@@ -1,0 +1,730 @@
+//! ClipTray — Native FreeModOS `uitk` Rust clipboard history manager.
+//! Polls FreeModOS clipboard updates, stores searchable history under
+//! `/home/.appdata/cliptray`, supports pinning favorite snippets, transforms,
+//! quick compose, and one-click clipboard restoration.
+
+#![cfg_attr(target_os = "none", no_std)]
+#![cfg_attr(target_os = "none", no_main)]
+
+extern crate alloc;
+
+mod engine;
+mod layout;
+
+#[cfg(target_os = "none")]
+mod storage;
+#[cfg(target_os = "none")]
+mod ui;
+
+#[cfg(target_os = "none")]
+mod app {
+    use alloc::{format, string::String};
+    use gui_core::Font8x16;
+    use uitk::{clipboard, key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
+    use userlib::syscall;
+    use winproto::{
+        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, POINTER_KIND_DOWN,
+        POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN,
+        VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_TAB, VK_UP, WS_VISIBLE,
+    };
+
+    use crate::engine::{apply_transform, wrap_lines, ClipTrayEngine, StatusTone, TransformKind};
+    use crate::layout::{
+        self, HitTarget, PREVIEW_MAX_COLS, PREVIEW_VISIBLE_LINES, VISIBLE_ROWS, WIN_H, WIN_W,
+        WIN_X, WIN_Y,
+    };
+    use crate::storage;
+    use crate::ui::{self, PointerState};
+
+    const POLL_INTERVAL_NS: u64 = 500_000_000;
+    const DOUBLE_CLICK_NS: u64 = 420_000_000;
+    const STARTUP_WARMUP_NS: u64 = 1_800_000_000;
+    const VK_F4: u16 = 0x73;
+
+    struct ClipTrayApp {
+        eng: ClipTrayEngine,
+        ptr: PointerState,
+        drag: Option<(i32, i32)>,
+        last_gui_seq: u32,
+        last_fs_seq: u32,
+        last_poll_ns: u64,
+        last_row_click: Option<(u64, u64)>,
+    }
+
+    impl ClipTrayApp {
+        fn new(client: &mut GuiClient) -> Self {
+            let eng = storage::load_history().unwrap_or_else(ClipTrayEngine::new_with_samples);
+            let mut app = Self {
+                eng,
+                ptr: PointerState::default(),
+                drag: None,
+                last_gui_seq: 0,
+                last_fs_seq: 0,
+                last_poll_ns: syscall::clock_ns(),
+                last_row_click: None,
+            };
+            // Sync initial clipboard state without failing if empty.
+            let (gui_seq, fmts) = client.clipboard_formats();
+            app.last_gui_seq = gui_seq;
+            app.eng.clipboard_seq = gui_seq;
+            app.last_fs_seq = clipboard::fs_sequence();
+            if gui_seq > 0 && !fmts.is_empty() {
+                if let Some(txt) = read_live_clipboard_payload(client, &fmts) {
+                    app.eng.capture_clipboard(&txt);
+                    app.eng.ensure_valid_selection(VISIBLE_ROWS);
+                }
+            }
+            app.persist_if_dirty();
+            app
+        }
+
+        fn persist_if_dirty(&mut self) {
+            if self.eng.dirty {
+                self.eng.saved_ok = storage::save_history(&self.eng);
+                self.eng.dirty = false;
+            }
+        }
+
+        fn poll_clipboard(&mut self, client: &mut GuiClient, force: bool) -> bool {
+            let now = syscall::clock_ns();
+            if !force && (!self.eng.poll_enabled || now.saturating_sub(self.last_poll_ns) < POLL_INTERVAL_NS) {
+                return false;
+            }
+            self.last_poll_ns = now;
+            let mut changed = false;
+
+            let (gui_seq, fmts) = client.clipboard_formats();
+            if gui_seq != self.last_gui_seq || force {
+                let seq_changed = gui_seq != self.last_gui_seq;
+                self.last_gui_seq = gui_seq;
+                self.eng.clipboard_seq = gui_seq;
+                if let Some(txt) = read_live_clipboard_payload(client, &fmts) {
+                    if self.eng.capture_clipboard(&txt).is_some() {
+                        self.eng.ensure_valid_selection(VISIBLE_ROWS);
+                        changed = true;
+                    }
+                } else if force {
+                    self.eng.set_status(
+                        "System clipboard is currently empty",
+                        StatusTone::Neutral,
+                    );
+                    changed = true;
+                } else if seq_changed {
+                    changed = true;
+                }
+            }
+
+            let fs_seq = clipboard::fs_sequence();
+            if fs_seq != self.last_fs_seq {
+                self.last_fs_seq = fs_seq;
+                if let Some(txt) = clipboard::fs_get_text() {
+                    if !txt.is_empty() && self.eng.capture_clipboard(&txt).is_some() {
+                        self.eng.ensure_valid_selection(VISIBLE_ROWS);
+                        changed = true;
+                    }
+                }
+            }
+
+            if changed {
+                self.persist_if_dirty();
+            }
+            changed
+        }
+
+        fn restore_payload(
+            &mut self,
+            client: &mut GuiClient,
+            id: u64,
+            payload: &str,
+            note: Option<&str>,
+        ) {
+            let gui_ok = client.clipboard_set_text(payload).is_ok();
+            let _ = clipboard::fs_set_text(payload);
+            let (seq, _) = client.clipboard_formats();
+            self.last_gui_seq = seq;
+            self.eng.clipboard_seq = seq;
+            self.last_fs_seq = clipboard::fs_sequence();
+
+            if gui_ok {
+                self.eng.mark_restored(id, payload, note);
+            } else {
+                self.eng.set_status(
+                    format!("Clip #{id} saved to session store (compositor busy)"),
+                    StatusTone::Warning,
+                );
+            }
+            self.persist_if_dirty();
+        }
+
+        fn copy_selected(&mut self, client: &mut GuiClient) -> bool {
+            let Some(item) = self.eng.selected_item().cloned() else {
+                return false;
+            };
+            self.restore_payload(client, item.id, &item.text, None);
+            true
+        }
+
+        fn copy_transformed(&mut self, client: &mut GuiClient, kind: TransformKind) -> bool {
+            let Some(item) = self.eng.selected_item().cloned() else {
+                return false;
+            };
+            let transformed = apply_transform(&item.text, kind);
+            if transformed.is_empty() {
+                self.eng
+                    .set_status("Transform produced empty text", StatusTone::Warning);
+                return true;
+            }
+            self.restore_payload(client, item.id, &transformed, Some(kind.label()));
+            true
+        }
+
+        fn copy_visible_slot(&mut self, client: &mut GuiClient, one_based: usize) -> bool {
+            let ids = self.eng.filtered_ids();
+            let idx = self.eng.list_scroll + one_based.saturating_sub(1);
+            let Some(&id) = ids.get(idx) else {
+                return false;
+            };
+            self.eng.select_by_id(id, VISIBLE_ROWS);
+            self.copy_selected(client)
+        }
+
+        fn hit_at(&self, x: i32, y: i32) -> Option<HitTarget> {
+            let filtered = self.eng.filtered_ids();
+            let visible = filtered
+                .len()
+                .saturating_sub(self.eng.list_scroll)
+                .min(VISIBLE_ROWS);
+            let preview_scrollable = self
+                .eng
+                .selected_item()
+                .map(|it| wrap_lines(&it.text, PREVIEW_MAX_COLS).len() > PREVIEW_VISIBLE_LINES)
+                .unwrap_or(false);
+            layout::hit_test(
+                x,
+                y,
+                !self.eng.query.is_empty(),
+                visible,
+                self.eng.compose.is_some(),
+                self.eng.selected_item().is_some(),
+                preview_scrollable,
+            )
+        }
+
+        fn scroll_preview(&mut self, delta: i32) -> bool {
+            let Some(item) = self.eng.selected_item() else {
+                return false;
+            };
+            let total = wrap_lines(&item.text, PREVIEW_MAX_COLS).len();
+            let max_scroll = total.saturating_sub(PREVIEW_VISIBLE_LINES) as i32;
+            let next = (self.eng.preview_scroll as i32 + delta).clamp(0, max_scroll) as usize;
+            if next != self.eng.preview_scroll {
+                self.eng.preview_scroll = next;
+                true
+            } else {
+                false
+            }
+        }
+
+        fn handle_click(&mut self, client: &mut GuiClient, target: HitTarget, click_y: i32) -> bool {
+            if target != HitTarget::ClearHistory {
+                self.eng.confirm_clear = false;
+            }
+            match target {
+                HitTarget::SearchClear => {
+                    self.eng.set_query(String::new(), VISIBLE_ROWS);
+                    self.eng.search_focused = true;
+                    self.eng.set_status("Search cleared", StatusTone::Neutral);
+                }
+                HitTarget::SearchBox => {
+                    self.eng.compose = None;
+                    self.eng.search_focused = true;
+                }
+                HitTarget::TogglePoll => {
+                    self.eng.poll_enabled = !self.eng.poll_enabled;
+                    self.eng.dirty = true;
+                    self.eng.set_status(
+                        if self.eng.poll_enabled {
+                            "Live clipboard polling resumed"
+                        } else {
+                            "Live clipboard polling paused"
+                        },
+                        StatusTone::Neutral,
+                    );
+                    self.persist_if_dirty();
+                }
+                HitTarget::CaptureNow => {
+                    self.poll_clipboard(client, true);
+                }
+                HitTarget::NewClip => {
+                    if self.eng.compose.is_some() {
+                        self.eng.compose = None;
+                        self.eng.set_status("Returned to clip inspector", StatusTone::Neutral);
+                    } else {
+                        self.eng.open_compose_new();
+                    }
+                }
+                HitTarget::ClearHistory => {
+                    let removed = self.eng.press_clear_history(VISIBLE_ROWS);
+                    if removed > 0 {
+                        self.persist_if_dirty();
+                    }
+                }
+                HitTarget::FilterTab(tab) => {
+                    self.eng.search_focused = false;
+                    self.eng.set_filter(tab, VISIBLE_ROWS);
+                }
+                HitTarget::CycleSort => {
+                    self.eng.cycle_sort(VISIBLE_ROWS);
+                }
+                HitTarget::ListScrollbar => {
+                    let mid = (layout::LIST_SCROLLBAR.top + layout::LIST_SCROLLBAR.bottom) / 2;
+                    let delta = if click_y < mid { -(VISIBLE_ROWS as i32) } else { VISIBLE_ROWS as i32 };
+                    self.eng.scroll_list(delta, VISIBLE_ROWS);
+                }
+                HitTarget::RowPin(slot) => {
+                    let ids = self.eng.filtered_ids();
+                    if let Some(&id) = ids.get(self.eng.list_scroll + slot) {
+                        self.eng.toggle_pin(id, VISIBLE_ROWS);
+                        self.persist_if_dirty();
+                    }
+                }
+                HitTarget::Row(slot) => {
+                    self.eng.search_focused = false;
+                    self.eng.compose = None;
+                    let ids = self.eng.filtered_ids();
+                    if let Some(&id) = ids.get(self.eng.list_scroll + slot) {
+                        let now = syscall::clock_ns();
+                        let is_double = self
+                            .last_row_click
+                            .map(|(prev_id, ts)| prev_id == id && now.saturating_sub(ts) <= DOUBLE_CLICK_NS)
+                            .unwrap_or(false);
+                        self.last_row_click = Some((id, now));
+                        self.eng.select_by_id(id, VISIBLE_ROWS);
+                        if is_double {
+                            self.copy_selected(client);
+                        }
+                    }
+                }
+                HitTarget::PreviewUp => {
+                    self.scroll_preview(-3);
+                }
+                HitTarget::PreviewDown => {
+                    self.scroll_preview(3);
+                }
+                HitTarget::Transform(kind) => {
+                    self.copy_transformed(client, kind);
+                }
+                HitTarget::EditSelected => {
+                    self.eng.open_compose_edit_selected();
+                }
+                HitTarget::CopySelected => {
+                    self.copy_selected(client);
+                }
+                HitTarget::PinSelected => {
+                    if let Some(id) = self.eng.selected_id {
+                        self.eng.toggle_pin(id, VISIBLE_ROWS);
+                        self.persist_if_dirty();
+                    }
+                }
+                HitTarget::DeleteSelected => {
+                    if let Some(id) = self.eng.selected_id {
+                        self.eng.delete_item(id, VISIBLE_ROWS);
+                        self.persist_if_dirty();
+                    }
+                }
+                HitTarget::ComposeBox => {}
+                HitTarget::ComposePinToggle => {
+                    if let Some(comp) = self.eng.compose.as_mut() {
+                        comp.pin_on_save = !comp.pin_on_save;
+                    }
+                }
+                HitTarget::ComposeSaveCopy => {
+                    self.commit_compose(client, true);
+                }
+                HitTarget::ComposeSave => {
+                    self.commit_compose(client, false);
+                }
+                HitTarget::ComposeCancel => {
+                    self.eng.compose = None;
+                    self.eng.set_status("Cancelled snippet composer", StatusTone::Neutral);
+                }
+            }
+            true
+        }
+
+        fn commit_compose(&mut self, client: &mut GuiClient, also_copy: bool) {
+            let Some(comp) = self.eng.compose.clone() else { return };
+            if let Some(id) = self.eng.save_composed(&comp.buffer, comp.pin_on_save, comp.editing_id) {
+                self.eng.ensure_valid_selection(VISIBLE_ROWS);
+                if also_copy {
+                    self.restore_payload(client, id, &comp.buffer, None);
+                } else {
+                    self.persist_if_dirty();
+                }
+            }
+        }
+
+        fn handle_key(&mut self, client: &mut GuiClient, vk: u16, mods: u32, input: u32) -> bool {
+            let ctrl = (mods & MOD_CTRL) != 0;
+            let alt = (mods & MOD_ALT) != 0;
+
+            if self.eng.compose.is_some() {
+                if vk == VK_ESCAPE {
+                    self.eng.compose = None;
+                    self.eng.set_status("Cancelled snippet composer", StatusTone::Neutral);
+                    return true;
+                }
+                if ctrl && (vk == VK_RETURN || vk == b'S' as u16) {
+                    self.commit_compose(client, true);
+                    return true;
+                }
+                if vk == VK_RETURN {
+                    if let Some(comp) = self.eng.compose.as_mut() {
+                        if comp.buffer.len() < 8192 {
+                            comp.buffer.push('\n');
+                        }
+                    }
+                    return true;
+                }
+                if vk == VK_BACK {
+                    if let Some(comp) = self.eng.compose.as_mut() {
+                        comp.buffer.pop();
+                    }
+                    return true;
+                }
+                if vk == VK_TAB {
+                    if let Some(comp) = self.eng.compose.as_mut() {
+                        if comp.buffer.len() < 8190 {
+                            comp.buffer.push_str("  ");
+                        }
+                    }
+                    return true;
+                }
+                if !ctrl && !alt {
+                    if let Some(ch) = decode_printable(vk, mods, input) {
+                        if let Some(comp) = self.eng.compose.as_mut() {
+                            if comp.buffer.len() < 8192 {
+                                comp.buffer.push(ch);
+                                return true;
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+
+            // Global shortcuts in normal/search mode
+            if ctrl {
+                match vk {
+                    0x46 => {
+                        // Ctrl+F
+                        self.eng.search_focused = true;
+                        return true;
+                    }
+                    0x4E => {
+                        // Ctrl+N
+                        self.eng.open_compose_new();
+                        return true;
+                    }
+                    0x50 => {
+                        // Ctrl+P
+                        if let Some(id) = self.eng.selected_id {
+                            self.eng.toggle_pin(id, VISIBLE_ROWS);
+                            self.persist_if_dirty();
+                            return true;
+                        }
+                    }
+                    0x44 => {
+                        // Ctrl+D
+                        if let Some(id) = self.eng.selected_id {
+                            self.eng.delete_item(id, VISIBLE_ROWS);
+                            self.persist_if_dirty();
+                            return true;
+                        }
+                    }
+                    0x52 => {
+                        // Ctrl+R
+                        self.poll_clipboard(client, true);
+                        return true;
+                    }
+                    0x31..=0x39 => {
+                        return self.copy_visible_slot(client, (vk - 0x30) as usize);
+                    }
+                    _ => return false,
+                }
+            }
+
+            if alt {
+                if vk == 0x50 {
+                    if let Some(id) = self.eng.selected_id {
+                        self.eng.toggle_pin(id, VISIBLE_ROWS);
+                        self.persist_if_dirty();
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            match vk {
+                VK_UP => {
+                    self.eng.move_selection(-1, VISIBLE_ROWS);
+                    return true;
+                }
+                VK_DOWN => {
+                    self.eng.move_selection(1, VISIBLE_ROWS);
+                    return true;
+                }
+                VK_PRIOR => {
+                    self.eng.move_selection(-(VISIBLE_ROWS as i32), VISIBLE_ROWS);
+                    return true;
+                }
+                VK_NEXT => {
+                    self.eng.move_selection(VISIBLE_ROWS as i32, VISIBLE_ROWS);
+                    return true;
+                }
+                VK_HOME if self.eng.query.is_empty() => {
+                    self.eng.move_selection(-10_000, VISIBLE_ROWS);
+                    return true;
+                }
+                VK_END if self.eng.query.is_empty() => {
+                    self.eng.move_selection(10_000, VISIBLE_ROWS);
+                    return true;
+                }
+                VK_RETURN => {
+                    return self.copy_selected(client);
+                }
+                VK_TAB => {
+                    let next = self.eng.filter.next();
+                    self.eng.set_filter(next, VISIBLE_ROWS);
+                    return true;
+                }
+                VK_ESCAPE => {
+                    if self.eng.confirm_clear {
+                        self.eng.confirm_clear = false;
+                        self.eng.set_status("Clear cancelled", StatusTone::Neutral);
+                        return true;
+                    }
+                    if !self.eng.query.is_empty() {
+                        self.eng.set_query(String::new(), VISIBLE_ROWS);
+                        self.eng.set_status("Search cleared", StatusTone::Neutral);
+                        return true;
+                    }
+                    self.eng.search_focused = false;
+                    return true;
+                }
+                VK_DELETE if self.eng.query.is_empty() => {
+                    if let Some(id) = self.eng.selected_id {
+                        self.eng.delete_item(id, VISIBLE_ROWS);
+                        self.persist_if_dirty();
+                        return true;
+                    }
+                    return false;
+                }
+                VK_BACK => {
+                    if !self.eng.query.is_empty() {
+                        let mut q = self.eng.query.clone();
+                        q.pop();
+                        self.eng.search_focused = true;
+                        self.eng.set_query(q, VISIBLE_ROWS);
+                        return true;
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+
+            // Typing any printable key filters live in the search box!
+            if let Some(ch) = decode_printable(vk, mods, input) {
+                if self.eng.query.len() < 96 {
+                    let mut q = self.eng.query.clone();
+                    q.push(ch);
+                    self.eng.search_focused = true;
+                    self.eng.set_query(q, VISIBLE_ROWS);
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn draw(&self, client: &mut GuiClient, win: &mut ShmWindow, font: &Font8x16<'_>) {
+            let mut surf = client.surface_mut(win);
+            ui::paint(&mut surf, font, win.active, &self.eng, self.ptr);
+            drop(surf);
+            let _ = client.commit_full(win);
+        }
+    }
+
+    fn decode_printable(vk: u16, mods: u32, input: u32) -> Option<char> {
+        if let Some(ch) = key_char(vk, mods, input) {
+            if !ch.is_control() {
+                return Some(ch);
+            }
+        }
+        let b = vk_to_ascii(vk, mods)?;
+        if (0x20..=0x7E).contains(&b) {
+            Some(b as char)
+        } else {
+            None
+        }
+    }
+
+    fn read_live_clipboard_payload(client: &mut GuiClient, fmts: &[u32]) -> Option<String> {
+        if fmts.is_empty() {
+            return None;
+        }
+        if let Some(txt) = client.clipboard_get_text() {
+            if !txt.is_empty() {
+                return Some(txt);
+            }
+        }
+        if fmts.contains(&clipboard::CF_URI_LIST) || fmts.contains(&clipboard::CF_HDROP) {
+            let (paths, _cut) = client.clipboard_get_files();
+            if !paths.is_empty() {
+                return Some(paths.join("\n"));
+            }
+        }
+        None
+    }
+
+    pub fn main(_args: &[u8]) -> i32 {
+        let start_ns = syscall::clock_ns();
+        let Ok(mut client) =
+            GuiClient::connect(CLIENT_FLAG_NONE, (WIN_W * WIN_H * 4) as usize + 8192)
+        else {
+            return 1;
+        };
+        let font = Font8x16::embedded();
+        let mut app = ClipTrayApp::new(&mut client);
+
+        // Let the launching terminal settle and receive initial compositor theme/clipboard state
+        // before presenting the window.
+        let present_at = start_ns.saturating_add(STARTUP_WARMUP_NS);
+        loop {
+            for ev in client.drain_events() {
+                if matches!(ev, UiEvent::Disconnected) {
+                    return 0;
+                }
+            }
+            let now = syscall::clock_ns();
+            if now >= present_at {
+                break;
+            }
+            let wait_ns = (present_at - now).min(200_000_000);
+            if client.is_disconnected() || client.wait_next(&[], wait_ns).is_err() {
+                return 0;
+            }
+        }
+
+        let Ok(mut win) =
+            client.create_window(WIN_X, WIN_Y, WIN_W, WIN_H, WS_VISIBLE, 0, "ClipTray")
+        else {
+            return 2;
+        };
+        app.draw(&mut client, &mut win, &font);
+
+        loop {
+            let mut redraw = false;
+            for ev in client.drain_events() {
+                client.apply_event_to_window(&mut win, &ev);
+                if client.handle_caption_minimize(&win, &ev, false) {
+                    continue;
+                }
+                match ev {
+                    UiEvent::Disconnected => return 0,
+                    UiEvent::CloseRequest(_) => {
+                        app.persist_if_dirty();
+                        let _ = client.destroy_window(win.wid);
+                        return 0;
+                    }
+                    UiEvent::ThemeChanged(_) => redraw = true,
+                    UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
+                        if !win.focused {
+                            app.ptr = PointerState::default();
+                            app.drag = None;
+                        }
+                        redraw = true;
+                    }
+                    UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
+                        if (k.modifiers & MOD_ALT) != 0 && k.vk == VK_F4 {
+                            app.persist_if_dirty();
+                            let _ = client.destroy_window(win.wid);
+                            return 0;
+                        }
+                        redraw |= app.handle_key(&mut client, k.vk, k.modifiers, k.input);
+                    }
+                    UiEvent::Pointer(p) => match p.kind {
+                        POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
+                            if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.persist_if_dirty();
+                                let _ = client.destroy_window(win.wid);
+                                return 0;
+                            }
+                            let hit = app.hit_at(p.x, p.y);
+                            app.ptr.hover = hit;
+                            app.ptr.pressed = hit;
+                            if hit.is_none() && win.is_in_titlebar(p.x, p.y) {
+                                app.drag = Some((p.x, p.y));
+                            }
+                            redraw = true;
+                        }
+                        POINTER_KIND_MOVE => {
+                            if let Some((dx, dy)) = app.drag {
+                                let (nx, ny) = (p.screen_x - dx, (p.screen_y - dy).max(0));
+                                if (nx, ny) != (win.x, win.y) {
+                                    let _ = client.move_window(&mut win, nx, ny);
+                                }
+                            } else {
+                                let hover = app.hit_at(p.x, p.y);
+                                if app.ptr.hover != hover {
+                                    app.ptr.hover = hover;
+                                    redraw = true;
+                                }
+                            }
+                        }
+                        POINTER_KIND_UP => {
+                            if let Some(target) = app.ptr.pressed.take() {
+                                app.ptr.hover = app.hit_at(p.x, p.y);
+                                if app.ptr.hover == Some(target) {
+                                    redraw |= app.handle_click(&mut client, target, p.y);
+                                } else {
+                                    redraw = true;
+                                }
+                            }
+                            app.drag = None;
+                        }
+                        POINTER_KIND_WHEEL => {
+                            let step = if p.wheel > 0 { -1 } else if p.wheel < 0 { 1 } else { 0 };
+                            if step != 0 {
+                                if layout::PREVIEW_BOX.contains_point(p.x, p.y) {
+                                    redraw |= app.scroll_preview(step * 2);
+                                } else if layout::LIST_PANEL.contains_point(p.x, p.y) {
+                                    app.eng.scroll_list(step, VISIBLE_ROWS);
+                                    redraw = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+
+            if app.poll_clipboard(&mut client, false) {
+                redraw = true;
+            }
+            if redraw {
+                app.draw(&mut client, &mut win, &font);
+            }
+            client.maybe_send_idle_ack(win.pending_commit);
+            if client.is_disconnected() || client.wait_next(&[], POLL_INTERVAL_NS).is_err() {
+                app.persist_if_dirty();
+                return 0;
+            }
+        }
+    }
+
+    userlib::entry!(main);
+}
+
+#[cfg(not(target_os = "none"))]
+fn main() {}

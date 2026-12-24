@@ -1,0 +1,1144 @@
+//! DrawBoard — Excalidraw-style native FreeModOS vector whiteboard & diagram studio.
+#![cfg_attr(target_os = "none", no_std)]
+#![cfg_attr(target_os = "none", no_main)]
+#![cfg_attr(not(target_os = "none"), allow(dead_code))]
+
+extern crate alloc;
+
+mod engine;
+mod layout;
+mod raster;
+
+#[cfg(target_os = "none")]
+mod app {
+    use alloc::{format, string::String, vec::Vec};
+    use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
+    use uitk::{
+        desktop_theme,
+        fonts::{self, Weight},
+        theme, vk_to_ascii, widgets, GuiClient, ShmWindow, UiEvent,
+    };
+    use userlib::syscall;
+    use winproto::{
+        CLIENT_FLAG_NONE, CURSOR_ARROW, CURSOR_CROSS, CURSOR_HAND, CURSOR_IBEAM, CURSOR_SIZEALL,
+        KEY_FLAG_DOWN, MK_LBUTTON, MK_MBUTTON, MOD_CTRL, MOD_SHIFT, POINTER_KIND_DOWN,
+        POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN,
+        VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP, WS_VISIBLE,
+    };
+
+    use crate::{
+        engine::{
+            fill_color, stroke_color, CanvasTheme, Document, ShapeKind, StrokeStyle, Tool,
+            GRID_STEP,
+        },
+        layout::{self, UiTarget, CANVAS_RECT, SIDEBAR_RECT, STATUS_RECT, TOOLBAR_RECT, WIN_H, WIN_W, WIN_X, WIN_Y},
+        raster,
+    };
+
+    const APP_DIR: &str = "/home/.appdata/drawboard";
+    const SCENE_PATH: &str = "/home/.appdata/drawboard/scene.dbd";
+    const SVG_PATH: &str = "/home/.appdata/drawboard/diagram.svg";
+    const HOME_SVG_PATH: &str = "/home/drawboard_diagram.svg";
+
+    #[inline]
+    fn c(rgb: u32) -> Color {
+        Color::from_xrgb_u32(rgb)
+    }
+
+    struct App {
+        doc: Document,
+        font: Font8x16<'static>,
+        hover: Option<UiTarget>,
+        layer_scroll: usize,
+        win_drag: Option<(i32, i32)>,
+    }
+
+    impl App {
+        fn new() -> Self {
+            let mut doc = Document::new();
+            if let Some(saved) = read_text_file(SCENE_PATH) {
+                if doc.deserialize_scene(&saved) && !doc.elements.is_empty() {
+                    doc.set_status("Restored saved scene.dbd", true);
+                } else {
+                    doc.load_preset(doc.preset, false);
+                }
+            }
+            Self {
+                doc,
+                font: Font8x16::embedded(),
+                hover: None,
+                layer_scroll: 0,
+                win_drag: None,
+            }
+        }
+
+        fn visible_layer_count(&self) -> usize {
+            self.doc.elements.len().saturating_sub(self.layer_scroll).min(layout::MAX_VISIBLE_LAYERS)
+        }
+
+        fn save_scene(&mut self) {
+            let data = self.doc.serialize_scene();
+            if write_text_file(SCENE_PATH, data.as_bytes()) {
+                self.doc.dirty = false;
+                self.doc.set_status(
+                    format!("Saved scene.dbd ({} objs)", self.doc.elements.len()),
+                    true,
+                );
+            } else {
+                self.doc.set_status("Save failed (check /home/.appdata)", false);
+            }
+        }
+
+        fn export_svg(&mut self) {
+            let svg = self.doc.export_svg();
+            let bytes = svg.as_bytes();
+            let ok1 = write_text_file(SVG_PATH, bytes);
+            let _ = write_text_file(HOME_SVG_PATH, bytes);
+            if ok1 {
+                self.doc.set_status(
+                    format!(
+                        "Exported diagram.svg ({} bytes, {} objs)",
+                        bytes.len(),
+                        self.doc.elements.len()
+                    ),
+                    true,
+                );
+            } else {
+                self.doc.set_status(
+                    format!("SVG built ({} bytes, disk read-only)", bytes.len()),
+                    false,
+                );
+            }
+        }
+
+        fn handle_ui_click(&mut self, target: UiTarget) {
+            match target {
+                UiTarget::Tool(i) => {
+                    self.doc.tool = Tool::from_index(i);
+                    self.doc.editing_label = false;
+                    self.doc.set_status(format!("Tool: {}", self.doc.tool.name()), false);
+                }
+                UiTarget::Undo => {
+                    self.doc.undo();
+                }
+                UiTarget::Redo => {
+                    self.doc.redo();
+                }
+                UiTarget::GridToggle => {
+                    self.doc.show_grid = !self.doc.show_grid;
+                    self.doc.set_status(
+                        if self.doc.show_grid { "Grid ON" } else { "Grid OFF" },
+                        false,
+                    );
+                }
+                UiTarget::SnapToggle => {
+                    self.doc.snap_grid = !self.doc.snap_grid;
+                    self.doc.set_status(
+                        if self.doc.snap_grid { "Snap 20px ON" } else { "Snap OFF" },
+                        false,
+                    );
+                }
+                UiTarget::CanvasThemeToggle => {
+                    self.doc.canvas_theme = self.doc.canvas_theme.toggle();
+                    self.doc.set_status(
+                        if self.doc.canvas_theme == CanvasTheme::Paper {
+                            "Whiteboard Paper mode"
+                        } else {
+                            "Blueprint Dark mode"
+                        },
+                        true,
+                    );
+                }
+                UiTarget::PresetCycle => {
+                    let next = self.doc.preset.next();
+                    self.doc.load_preset(next, true);
+                    self.layer_scroll = 0;
+                }
+                UiTarget::SaveBtn => self.save_scene(),
+                UiTarget::ExportSvgBtn => self.export_svg(),
+                UiTarget::StrokeSwatch(i) => {
+                    self.doc.set_stroke(i as u8);
+                    self.doc.set_status("Updated stroke color", false);
+                }
+                UiTarget::FillSwatch(i) => {
+                    self.doc.set_fill(i as u8);
+                    self.doc.set_status(
+                        if i == 0 { "Fill: Transparent" } else { "Updated fill tint" },
+                        false,
+                    );
+                }
+                UiTarget::WidthBtn(w) => {
+                    self.doc.set_width(w);
+                    self.doc.set_status(format!("Stroke width {}px", w), false);
+                }
+                UiTarget::StyleBtn(i) => {
+                    let st = StrokeStyle::from_index(i);
+                    self.doc.set_style(st);
+                    self.doc.set_status(format!("Style: {}", st.label()), false);
+                }
+                UiTarget::LabelInput => {
+                    if self.doc.selected.is_none() {
+                        if let Some(first) = self.doc.elements.first() {
+                            let id = first.id;
+                            self.doc.select_id(Some(id));
+                        }
+                    }
+                    if self.doc.selected.is_some() {
+                        self.doc.editing_label = true;
+                        self.doc.set_status("Editing label - type text, Enter to finish", false);
+                    }
+                }
+                UiTarget::DupBtn => {
+                    self.doc.duplicate_selected();
+                }
+                UiTarget::DelBtn => {
+                    self.doc.delete_selected();
+                }
+                UiTarget::FrontBtn => {
+                    self.doc.bring_to_front();
+                }
+                UiTarget::BackBtn => {
+                    self.doc.send_to_back();
+                }
+                UiTarget::ClearBtn => {
+                    self.doc.clear_all();
+                    self.layer_scroll = 0;
+                }
+                UiTarget::ZoomOut => self.doc.zoom_out(),
+                UiTarget::ZoomIn => self.doc.zoom_in(),
+                UiTarget::LayerRow(row) => {
+                    // Display top-most elements first
+                    let len = self.doc.elements.len();
+                    let rev_idx = self.layer_scroll + row;
+                    if rev_idx < len {
+                        let id = self.doc.elements[len - 1 - rev_idx].id;
+                        self.doc.select_id(Some(id));
+                        self.doc.set_status("Selected layer element", false);
+                    }
+                }
+                UiTarget::Canvas => {}
+            }
+        }
+
+        fn handle_key(&mut self, vk: u16, mods: u32) -> bool {
+            let ctrl = (mods & MOD_CTRL) != 0;
+            let shift = (mods & MOD_SHIFT) != 0;
+
+            if ctrl {
+                match vk {
+                    0x5A => {
+                        if shift {
+                            return self.doc.redo();
+                        }
+                        return self.doc.undo();
+                    }
+                    0x59 => return self.doc.redo(),
+                    0x44 => return self.doc.duplicate_selected(),
+                    0x53 => {
+                        self.save_scene();
+                        return true;
+                    }
+                    0x45 => {
+                        self.export_svg();
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+
+            if self.doc.editing_label {
+                match vk {
+                    VK_ESCAPE | VK_RETURN => {
+                        self.doc.editing_label = false;
+                        self.doc.set_status("Label updated", true);
+                        return true;
+                    }
+                    VK_BACK => {
+                        return self.doc.backspace_label();
+                    }
+                    _ => {
+                        if let Some(b) = vk_to_ascii(vk, mods) {
+                            if (0x20..=0x7E).contains(&b) {
+                                return self.doc.append_label_char(b as char);
+                            }
+                        }
+                        return false;
+                    }
+                }
+            }
+
+            let step = if self.doc.snap_grid { GRID_STEP } else { 8 };
+            match vk {
+                VK_ESCAPE => {
+                    self.doc.drag = None;
+                    if self.doc.tool != Tool::Select {
+                        self.doc.tool = Tool::Select;
+                    } else {
+                        self.doc.select_id(None);
+                    }
+                    self.doc.set_status("Select mode", false);
+                    true
+                }
+                VK_RETURN => {
+                    if self.doc.selected.is_some() {
+                        self.doc.editing_label = true;
+                        self.doc.set_status("Editing label - type text, Enter to finish", false);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                VK_TAB => {
+                    self.doc.cycle_selection();
+                    true
+                }
+                VK_DELETE | VK_BACK => self.doc.delete_selected(),
+                VK_LEFT => self.doc.nudge_selected(-step, 0),
+                VK_RIGHT => self.doc.nudge_selected(step, 0),
+                VK_UP => self.doc.nudge_selected(0, -step),
+                VK_DOWN => self.doc.nudge_selected(0, step),
+                _ => {
+                    let Some(ch) = vk_to_ascii(vk, mods) else {
+                        return false;
+                    };
+                    match ch.to_ascii_lowercase() {
+                        b'1' | b'v' => self.handle_ui_click(UiTarget::Tool(0)),
+                        b'2' | b'r' => self.handle_ui_click(UiTarget::Tool(1)),
+                        b'3' | b'o' => self.handle_ui_click(UiTarget::Tool(2)),
+                        b'4' | b'd' => self.handle_ui_click(UiTarget::Tool(3)),
+                        b'5' | b'l' => self.handle_ui_click(UiTarget::Tool(4)),
+                        b'6' | b'a' => self.handle_ui_click(UiTarget::Tool(5)),
+                        b'7' | b't' => self.handle_ui_click(UiTarget::Tool(6)),
+                        b'g' => self.handle_ui_click(UiTarget::GridToggle),
+                        b's' => self.handle_ui_click(UiTarget::SnapToggle),
+                        b'w' => self.handle_ui_click(UiTarget::CanvasThemeToggle),
+                        b'p' => self.handle_ui_click(UiTarget::PresetCycle),
+                        b'e' => self.export_svg(),
+                        b'[' => {
+                            self.doc.send_to_back();
+                        }
+                        b']' => {
+                            self.doc.bring_to_front();
+                        }
+                        b'+' | b'=' => self.doc.zoom_in(),
+                        b'-' => self.doc.zoom_out(),
+                        _ => return false,
+                    }
+                    true
+                }
+            }
+        }
+
+        fn cursor_for_pos(&self, x: i32, y: i32) -> u32 {
+            if self.doc.drag.is_some() {
+                return if self.doc.tool == Tool::Select {
+                    CURSOR_SIZEALL
+                } else {
+                    CURSOR_CROSS
+                };
+            }
+            match layout::hit_ui(x, y, self.visible_layer_count()) {
+                Some(UiTarget::LabelInput) => CURSOR_IBEAM,
+                Some(UiTarget::Canvas) => {
+                    if self.doc.tool != Tool::Select {
+                        CURSOR_CROSS
+                    } else if self.doc.hit_handle(x, y).is_some() || self.doc.hit_element(x, y).is_some() {
+                        CURSOR_SIZEALL
+                    } else {
+                        CURSOR_ARROW
+                    }
+                }
+                Some(_) => CURSOR_HAND,
+                None => CURSOR_ARROW,
+            }
+        }
+
+        fn draw(&self, client: &mut GuiClient, win: &mut ShmWindow) {
+            let mut surf = client.surface_mut(win);
+            let appearance = desktop_theme();
+            let p = appearance.palette();
+
+            let title = if self.doc.dirty {
+                "DrawBoard - Vector Whiteboard *"
+            } else {
+                "DrawBoard - Vector Whiteboard"
+            };
+            widgets::draw_window_frame_themed(&mut surf, &self.font, title, win.active, true, appearance);
+
+            self.draw_toolbar(&mut surf, p);
+            self.draw_sidebar(&mut surf, p);
+            self.draw_canvas(&mut surf, p);
+            self.draw_status_bar(&mut surf, p);
+
+            drop(surf);
+            let _ = client.commit_full(win);
+        }
+
+        fn draw_toolbar(&self, surf: &mut SurfaceMut<'_>, p: &gui_core::appearance::Palette) {
+            surf.fill_rect(TOOLBAR_RECT, c(p.bar));
+            surf.fill_rect(
+                Rect::new(TOOLBAR_RECT.left, TOOLBAR_RECT.bottom - 1, TOOLBAR_RECT.right, TOOLBAR_RECT.bottom),
+                c(p.line),
+            );
+
+            // 7 Excalidraw-style vector tool buttons
+            for (i, tool) in Tool::ALL.iter().copied().enumerate() {
+                let r = layout::tool_rect(i);
+                let active = self.doc.tool == tool;
+                let hovered = self.hover == Some(UiTarget::Tool(i));
+                let bg = if active {
+                    c(p.selection)
+                } else if hovered {
+                    c(p.raised)
+                } else {
+                    c(p.surface)
+                };
+                let border = if active || hovered { c(p.accent) } else { c(p.line) };
+                let ink = if active { c(p.on_selection) } else { c(p.text) };
+                surf.fill_rounded_rect(r, 5, bg);
+                surf.draw_rounded_outline(r, 5, border);
+                raster::draw_tool_icon(surf, Rect::new(r.left, r.top, r.right - 4, r.bottom), tool, ink);
+
+                // Tiny shortcut number 1..7 in bottom-right
+                let num = [b'1' + (i as u8)];
+                let num_s = core::str::from_utf8(&num).unwrap_or("");
+                let num_col = if active { c(p.on_selection) } else { c(p.muted) };
+                fonts::draw_text(
+                    surf,
+                    &self.font,
+                    Weight::Regular,
+                    12,
+                    r.right - 9,
+                    r.bottom - 15,
+                    num_s,
+                    num_col,
+                    r,
+                );
+            }
+
+            // Vertical divider
+            surf.fill_rect(Rect::from_xywh(290, TOOLBAR_RECT.top + 7, 1, 24), c(p.line));
+
+            // Action pills
+            self.draw_pill(
+                surf,
+                layout::undo_rect(),
+                "Undo",
+                false,
+                !self.doc.undo_stack.is_empty(),
+                self.hover == Some(UiTarget::Undo),
+                p,
+            );
+            self.draw_pill(
+                surf,
+                layout::redo_rect(),
+                "Redo",
+                false,
+                !self.doc.redo_stack.is_empty(),
+                self.hover == Some(UiTarget::Redo),
+                p,
+            );
+            self.draw_pill(
+                surf,
+                layout::grid_rect(),
+                "Grid",
+                self.doc.show_grid,
+                true,
+                self.hover == Some(UiTarget::GridToggle),
+                p,
+            );
+            self.draw_pill(
+                surf,
+                layout::snap_rect(),
+                "Snap",
+                self.doc.snap_grid,
+                true,
+                self.hover == Some(UiTarget::SnapToggle),
+                p,
+            );
+            self.draw_pill(
+                surf,
+                layout::theme_rect(),
+                self.doc.canvas_theme.label(),
+                self.doc.canvas_theme == CanvasTheme::Paper,
+                true,
+                self.hover == Some(UiTarget::CanvasThemeToggle),
+                p,
+            );
+            self.draw_pill(
+                surf,
+                layout::preset_rect(),
+                self.doc.preset.label(),
+                false,
+                true,
+                self.hover == Some(UiTarget::PresetCycle),
+                p,
+            );
+            self.draw_pill(
+                surf,
+                layout::save_rect(),
+                "Save",
+                false,
+                true,
+                self.hover == Some(UiTarget::SaveBtn),
+                p,
+            );
+
+            // Primary Export SVG button
+            let svg_r = layout::export_svg_rect();
+            let svg_hover = self.hover == Some(UiTarget::ExportSvgBtn);
+            let svg_bg = if svg_hover { theme::ACCENT } else { c(p.selection) };
+            surf.fill_rounded_rect(svg_r, 5, svg_bg);
+            surf.draw_rounded_outline(svg_r, 5, c(p.accent));
+            let label = "Export SVG";
+            let tw = fonts::text_width(Weight::Bold, 12, label);
+            fonts::draw_text(
+                surf,
+                &self.font,
+                Weight::Bold,
+                12,
+                svg_r.left + (svg_r.width() - tw) / 2,
+                svg_r.top + (svg_r.height() - FONT_H) / 2,
+                label,
+                c(p.on_selection),
+                svg_r,
+            );
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn draw_pill(
+            &self,
+            surf: &mut SurfaceMut<'_>,
+            rect: Rect,
+            label: &str,
+            active: bool,
+            enabled: bool,
+            hovered: bool,
+            p: &gui_core::appearance::Palette,
+        ) {
+            let bg = if active {
+                c(p.selection)
+            } else if hovered && enabled {
+                c(p.raised)
+            } else {
+                c(p.surface)
+            };
+            let border = if active || (hovered && enabled) {
+                c(p.accent)
+            } else {
+                c(p.line)
+            };
+            let ink = if !enabled {
+                c(p.muted)
+            } else if active {
+                c(p.on_selection)
+            } else {
+                c(p.text)
+            };
+            surf.fill_rounded_rect(rect, 5, bg);
+            surf.draw_rounded_outline(rect, 5, border);
+            let tw = fonts::text_width(Weight::Regular, 12, label);
+            fonts::draw_text(
+                surf,
+                &self.font,
+                Weight::Regular,
+                12,
+                rect.left + ((rect.width() - tw) / 2).max(2),
+                rect.top + (rect.height() - FONT_H) / 2,
+                label,
+                ink,
+                rect,
+            );
+        }
+
+        fn draw_sidebar(&self, surf: &mut SurfaceMut<'_>, p: &gui_core::appearance::Palette) {
+            surf.fill_rect(SIDEBAR_RECT, c(p.surface));
+            surf.fill_rect(
+                Rect::new(SIDEBAR_RECT.right - 1, SIDEBAR_RECT.top, SIDEBAR_RECT.right, SIDEBAR_RECT.bottom),
+                c(p.line),
+            );
+
+            // Section 1: Stroke color
+            fonts::draw_text(
+                surf,
+                &self.font,
+                Weight::Bold,
+                12,
+                12,
+                layout::WORK_TOP + 6,
+                "STROKE COLOR",
+                c(p.muted),
+                SIDEBAR_RECT,
+            );
+            for i in 0..layout::SWATCH_COUNT {
+                let r = layout::stroke_swatch_rect(i);
+                let col = stroke_color(i as u8, self.doc.canvas_theme);
+                let sel = self.doc.active_stroke as usize == i;
+                surf.fill_rounded_rect(r, 5, col);
+                if sel {
+                    surf.draw_rounded_outline(
+                        Rect::new(r.left - 2, r.top - 2, r.right + 2, r.bottom + 2),
+                        6,
+                        c(p.accent),
+                    );
+                } else {
+                    surf.draw_rounded_outline(r, 5, c(p.line));
+                }
+            }
+
+            // Section 2: Fill tint
+            fonts::draw_text(
+                surf,
+                &self.font,
+                Weight::Bold,
+                12,
+                12,
+                layout::WORK_TOP + 56,
+                "BACKGROUND FILL",
+                c(p.muted),
+                SIDEBAR_RECT,
+            );
+            for i in 0..layout::SWATCH_COUNT {
+                let r = layout::fill_swatch_rect(i);
+                let sel = self.doc.active_fill as usize == i;
+                if let Some(fc) = fill_color(i as u8, self.doc.canvas_theme) {
+                    surf.fill_rounded_rect(r, 5, fc);
+                } else {
+                    surf.fill_rounded_rect(r, 5, c(p.inset));
+                    raster::draw_line(
+                        surf,
+                        r.left + 4,
+                        r.bottom - 5,
+                        r.right - 5,
+                        r.top + 4,
+                        c(p.danger),
+                        2,
+                        false,
+                        255,
+                        r,
+                    );
+                }
+                if sel {
+                    surf.draw_rounded_outline(
+                        Rect::new(r.left - 2, r.top - 2, r.right + 2, r.bottom + 2),
+                        6,
+                        c(p.accent),
+                    );
+                } else {
+                    surf.draw_rounded_outline(r, 5, c(p.line));
+                }
+            }
+
+            // Section 3: Stroke Width & Style
+            fonts::draw_text(
+                surf,
+                &self.font,
+                Weight::Bold,
+                12,
+                12,
+                layout::WORK_TOP + 105,
+                "STROKE & STYLE",
+                c(p.muted),
+                SIDEBAR_RECT,
+            );
+            for (slot, lbl) in [(0, "1px"), (1, "2px"), (2, "3px")] {
+                let w = (slot as u8) + 1;
+                self.draw_pill(
+                    surf,
+                    layout::width_btn_rect(slot),
+                    lbl,
+                    self.doc.active_width == w,
+                    true,
+                    self.hover == Some(UiTarget::WidthBtn(w)),
+                    p,
+                );
+            }
+            for (slot, st) in StrokeStyle::ALL.iter().copied().enumerate() {
+                self.draw_pill(
+                    surf,
+                    layout::style_btn_rect(slot),
+                    st.label(),
+                    self.doc.active_style == st,
+                    true,
+                    self.hover == Some(UiTarget::StyleBtn(slot)),
+                    p,
+                );
+            }
+
+            // Divider
+            surf.fill_rect(Rect::from_xywh(12, layout::WORK_TOP + 183, 173, 1), c(p.line));
+
+            // Section 4: Selected Label & Actions
+            let hdr_txt = if self.doc.editing_label {
+                "LABEL (TYPING...)"
+            } else {
+                "ELEMENT LABEL"
+            };
+            fonts::draw_text(
+                surf,
+                &self.font,
+                Weight::Bold,
+                12,
+                12,
+                layout::WORK_TOP + 186,
+                hdr_txt,
+                if self.doc.editing_label { c(p.accent) } else { c(p.muted) },
+                SIDEBAR_RECT,
+            );
+
+            let input_r = layout::label_input_rect();
+            let sel_label = self
+                .doc
+                .selected_element()
+                .map(|e| e.label.as_str())
+                .unwrap_or("(no selection)");
+            surf.fill_rounded_rect(input_r, 5, c(p.inset));
+            surf.draw_rounded_outline(
+                input_r,
+                5,
+                if self.doc.editing_label { c(p.accent) } else { c(p.line) },
+            );
+            let inner = Rect::new(input_r.left + 7, input_r.top + 2, input_r.right - 7, input_r.bottom - 2);
+            let txt_col = if self.doc.selected.is_some() { c(p.text) } else { c(p.muted) };
+            let end_x = fonts::draw_text(
+                surf,
+                &self.font,
+                Weight::Regular,
+                12,
+                inner.left,
+                input_r.top + (input_r.height() - FONT_H) / 2,
+                sel_label,
+                txt_col,
+                inner,
+            );
+            if self.doc.editing_label {
+                let caret_x = end_x.min(inner.right - 2);
+                surf.fill_rect(Rect::from_xywh(caret_x, input_r.top + 5, 2, input_r.height() - 10), c(p.accent));
+            }
+
+            let has_sel = self.doc.selected.is_some();
+            self.draw_pill(surf, layout::dup_btn_rect(), "Dup", false, has_sel, self.hover == Some(UiTarget::DupBtn), p);
+            self.draw_pill(surf, layout::del_btn_rect(), "Del", false, has_sel, self.hover == Some(UiTarget::DelBtn), p);
+            self.draw_pill(surf, layout::front_btn_rect(), "Top", false, has_sel, self.hover == Some(UiTarget::FrontBtn), p);
+            self.draw_pill(surf, layout::back_btn_rect(), "Bot", false, has_sel, self.hover == Some(UiTarget::BackBtn), p);
+
+            // Section 5: Layers list
+            surf.fill_rect(Rect::from_xywh(12, layout::WORK_TOP + 262, 173, 1), c(p.line));
+            let layer_hdr = format!("LAYERS ({})", self.doc.elements.len());
+            fonts::draw_text(
+                surf,
+                &self.font,
+                Weight::Bold,
+                12,
+                12,
+                layout::WORK_TOP + 269,
+                &layer_hdr,
+                c(p.muted),
+                SIDEBAR_RECT,
+            );
+            self.draw_pill(
+                surf,
+                layout::clear_btn_rect(),
+                "Clear",
+                false,
+                !self.doc.elements.is_empty(),
+                self.hover == Some(UiTarget::ClearBtn),
+                p,
+            );
+
+            let total = self.doc.elements.len();
+            let visible = self.visible_layer_count();
+            for row in 0..visible {
+                let idx = total - 1 - (self.layer_scroll + row);
+                let el = &self.doc.elements[idx];
+                let r = layout::layer_row_rect(row);
+                let is_sel = self.doc.selected == Some(el.id);
+                let is_hov = self.hover == Some(UiTarget::LayerRow(row));
+                if is_sel {
+                    surf.fill_rounded_rect(r, 4, c(p.selection));
+                } else if is_hov {
+                    surf.fill_rounded_rect(r, 4, c(p.raised));
+                }
+
+                // Color swatch dot
+                let dot_col = stroke_color(el.stroke_idx, self.doc.canvas_theme);
+                surf.fill_circle(r.left + 9, r.top + r.height() / 2, 4, dot_col, r);
+
+                // Kind tag
+                let tag_col = if is_sel { c(p.on_selection) } else { c(p.muted) };
+                fonts::draw_text(
+                    surf,
+                    &self.font,
+                    Weight::Bold,
+                    12,
+                    r.left + 18,
+                    r.top + (r.height() - FONT_H) / 2,
+                    el.kind.tag(),
+                    tag_col,
+                    r,
+                );
+
+                // Title
+                let name_col = if is_sel { c(p.on_selection) } else { c(p.text) };
+                let name_clip = Rect::new(r.left + 50, r.top, r.right - 4, r.bottom);
+                fonts::draw_text(
+                    surf,
+                    &self.font,
+                    Weight::Regular,
+                    12,
+                    r.left + 50,
+                    r.top + (r.height() - FONT_H) / 2,
+                    el.display_title(),
+                    name_col,
+                    name_clip,
+                );
+            }
+        }
+
+        fn draw_canvas(&self, surf: &mut SurfaceMut<'_>, p: &gui_core::appearance::Palette) {
+            raster::paint_canvas_geometry(surf, &self.doc);
+
+            let clip = CANVAS_RECT.intersect(surf.bounds());
+            let label_ink = if self.doc.canvas_theme == CanvasTheme::Dark {
+                Color::rgb(241, 246, 252)
+            } else {
+                Color::rgb(20, 30, 48)
+            };
+
+            // Render crisp labels for all elements
+            for el in &self.doc.elements {
+                if el.label.is_empty() {
+                    continue;
+                }
+                match el.kind {
+                    ShapeKind::Text => {
+                        let (sx, sy) = self.doc.world_to_screen(el.x, el.y);
+                        let col = stroke_color(el.stroke_idx, self.doc.canvas_theme);
+                        let px = if self.doc.zoom_pct >= 125 { 16 } else { 14 };
+                        fonts::draw_text(
+                            surf,
+                            &self.font,
+                            Weight::Bold,
+                            px,
+                            sx + 4,
+                            sy + 4,
+                            &el.label,
+                            col,
+                            clip,
+                        );
+                    }
+                    ShapeKind::Line | ShapeKind::Arrow => {
+                        let (x0, y0) = self.doc.world_to_screen(el.x, el.y);
+                        let (x1, y1) = self.doc.world_to_screen(el.x + el.w, el.y + el.h);
+                        let mx = (x0 + x1) / 2;
+                        let my = (y0 + y1) / 2;
+                        let tw = fonts::text_width(Weight::Bold, 12, &el.label);
+                        let pill = Rect::from_xywh(mx - tw / 2 - 5, my - 10, tw + 10, 19).intersect(clip);
+                        if !pill.is_empty() {
+                            surf.fill_rounded_rect(pill, 4, self.doc.canvas_theme.bg());
+                            let col = stroke_color(el.stroke_idx, self.doc.canvas_theme);
+                            fonts::draw_text(
+                                surf,
+                                &self.font,
+                                Weight::Bold,
+                                12,
+                                mx - tw / 2,
+                                my - 8,
+                                &el.label,
+                                col,
+                                clip,
+                            );
+                        }
+                    }
+                    ShapeKind::Rect | ShapeKind::Ellipse | ShapeKind::Diamond => {
+                        let r = self.doc.world_rect_to_screen(el.world_bounds());
+                        let inner = Rect::new(r.left + 6, r.top + 4, r.right - 6, r.bottom - 4).intersect(clip);
+                        if inner.is_empty() {
+                            continue;
+                        }
+                        let px = if el.kind == ShapeKind::Diamond { 12 } else { 14 };
+                        let tw = fonts::text_width(Weight::Bold, px, &el.label);
+                        let tx = (r.left + r.right - tw) / 2;
+                        let ty = (r.top + r.bottom - FONT_H) / 2;
+                        fonts::draw_text(
+                            surf,
+                            &self.font,
+                            Weight::Bold,
+                            px,
+                            tx.max(inner.left),
+                            ty,
+                            &el.label,
+                            label_ink,
+                            inner,
+                        );
+                    }
+                }
+            }
+
+            // Floating bottom-right Zoom pill overlay inside the canvas
+            let z_bar = Rect::new(
+                layout::zoom_out_rect().left - 2,
+                layout::zoom_out_rect().top - 2,
+                layout::zoom_in_rect().right + 2,
+                layout::zoom_in_rect().bottom + 2,
+            );
+            surf.fill_rounded_rect(z_bar, 6, c(p.bar));
+            surf.draw_rounded_outline(z_bar, 6, c(p.line));
+            self.draw_pill(surf, layout::zoom_out_rect(), "-", false, self.doc.zoom_pct > 75, self.hover == Some(UiTarget::ZoomOut), p);
+            let z_txt = format!("{}%", self.doc.zoom_pct);
+            let zr = layout::zoom_label_rect();
+            let zw = fonts::text_width(Weight::Regular, 12, &z_txt);
+            fonts::draw_text(
+                surf,
+                &self.font,
+                Weight::Regular,
+                12,
+                zr.left + (zr.width() - zw) / 2,
+                zr.top + (zr.height() - FONT_H) / 2,
+                &z_txt,
+                c(p.text),
+                zr,
+            );
+            self.draw_pill(surf, layout::zoom_in_rect(), "+", false, self.doc.zoom_pct < 150, self.hover == Some(UiTarget::ZoomIn), p);
+        }
+
+        fn draw_status_bar(&self, surf: &mut SurfaceMut<'_>, p: &gui_core::appearance::Palette) {
+            surf.fill_rect(STATUS_RECT, c(p.bar));
+            surf.fill_rect(
+                Rect::new(STATUS_RECT.left, STATUS_RECT.top, STATUS_RECT.right, STATUS_RECT.top + 1),
+                c(p.line),
+            );
+
+            let ty = STATUS_RECT.top + (STATUS_RECT.height() - FONT_H) / 2 + 1;
+            let sel_info = match self.doc.selected_element() {
+                Some(el) => format!(
+                    "Tool: {}  |  {} objs  |  Sel: {} ({},{} {}x{})",
+                    self.doc.tool.name(),
+                    self.doc.elements.len(),
+                    el.kind.tag(),
+                    el.x,
+                    el.y,
+                    el.w,
+                    el.h
+                ),
+                None => format!(
+                    "Tool: {}  |  {} objs  |  Keys: 1-7 tools, G grid, P preset, W theme",
+                    self.doc.tool.name(),
+                    self.doc.elements.len()
+                ),
+            };
+            let left_clip = Rect::new(STATUS_RECT.left + 8, STATUS_RECT.top, STATUS_RECT.right - 290, STATUS_RECT.bottom);
+            fonts::draw_text(
+                surf,
+                &self.font,
+                Weight::Regular,
+                12,
+                STATUS_RECT.left + 10,
+                ty,
+                &sel_info,
+                c(p.muted),
+                left_clip,
+            );
+
+            // Right status toast
+            let msg_col = if self.doc.status_is_ok { theme::SUCCESS } else { c(p.accent) };
+            let mw = fonts::text_width(Weight::Regular, 12, &self.doc.status);
+            let mx = (STATUS_RECT.right - 12 - mw).max(STATUS_RECT.right - 285);
+            let right_clip = Rect::new(STATUS_RECT.right - 288, STATUS_RECT.top, STATUS_RECT.right - 8, STATUS_RECT.bottom);
+            fonts::draw_text(
+                surf,
+                &self.font,
+                Weight::Regular,
+                12,
+                mx,
+                ty,
+                &self.doc.status,
+                msg_col,
+                right_clip,
+            );
+        }
+    }
+
+    fn ensure_app_dir() {
+        let _ = syscall::mkdir(b"/home/.appdata");
+        let _ = syscall::mkdir(APP_DIR.as_bytes());
+    }
+
+    fn write_text_file(path: &str, data: &[u8]) -> bool {
+        ensure_app_dir();
+        let Ok(fd) = syscall::open(
+            path.as_bytes(),
+            abi::O_CREAT | abi::O_WRONLY | abi::O_TRUNC,
+        ) else {
+            return false;
+        };
+        let res = userlib::io::write_all(fd, data).is_ok();
+        let _ = syscall::close(fd);
+        res
+    }
+
+    fn read_text_file(path: &str) -> Option<String> {
+        let fd = syscall::open(path.as_bytes(), abi::O_RDONLY).ok()?;
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match syscall::read(fd, &mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.len().saturating_add(n) > 131_072 {
+                        break;
+                    }
+                    out.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => {
+                    let _ = syscall::close(fd);
+                    return None;
+                }
+            }
+        }
+        let _ = syscall::close(fd);
+        String::from_utf8(out).ok()
+    }
+
+    pub fn main(_args: &[u8]) -> i32 {
+        let Ok(mut client) =
+            GuiClient::connect(CLIENT_FLAG_NONE, (WIN_W * WIN_H * 4) as usize + 8192)
+        else {
+            return 1;
+        };
+        let Ok(mut win) = client.create_window(
+            WIN_X,
+            WIN_Y,
+            WIN_W,
+            WIN_H,
+            WS_VISIBLE,
+            0,
+            "DrawBoard",
+        ) else {
+            return 2;
+        };
+
+        let mut app = App::new();
+        app.draw(&mut client, &mut win);
+
+        loop {
+            let mut redraw = false;
+            for ev in client.drain_events() {
+                client.apply_event_to_window(&mut win, &ev);
+                if client.handle_caption_minimize(&win, &ev, false) {
+                    continue;
+                }
+                match ev {
+                    UiEvent::Disconnected => return 0,
+                    UiEvent::CloseRequest(_) => {
+                        let _ = client.destroy_window(win.wid);
+                        return 0;
+                    }
+                    UiEvent::ThemeChanged(_) | UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
+                        if !win.focused {
+                            app.win_drag = None;
+                            app.doc.drag = None;
+                        }
+                        redraw = true;
+                    }
+                    UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
+                        redraw |= app.handle_key(k.vk, k.modifiers);
+                    }
+                    UiEvent::Pointer(p) => match p.kind {
+                        POINTER_KIND_DOWN => {
+                            if p.buttons & MK_LBUTTON != 0 {
+                                if win.close_btn_rect().contains_point(p.x, p.y) {
+                                    let _ = client.destroy_window(win.wid);
+                                    return 0;
+                                }
+                                if win.is_in_titlebar(p.x, p.y) {
+                                    app.win_drag = Some((p.x, p.y));
+                                    continue;
+                                }
+                                let hit = layout::hit_ui(p.x, p.y, app.visible_layer_count());
+                                match hit {
+                                    Some(UiTarget::Canvas) => {
+                                        app.doc.begin_canvas_press(p.x, p.y, false);
+                                        redraw = true;
+                                    }
+                                    Some(target) => {
+                                        app.handle_ui_click(target);
+                                        redraw = true;
+                                    }
+                                    None => {
+                                        app.doc.editing_label = false;
+                                        redraw = true;
+                                    }
+                                }
+                            } else if p.buttons & MK_MBUTTON != 0 && CANVAS_RECT.contains_point(p.x, p.y) {
+                                app.doc.begin_canvas_press(p.x, p.y, true);
+                                redraw = true;
+                            }
+                            let _ = client.set_cursor(app.cursor_for_pos(p.x, p.y));
+                        }
+                        POINTER_KIND_MOVE => {
+                            if let Some((dx, dy)) = app.win_drag {
+                                let (nx, ny) = (p.screen_x - dx, (p.screen_y - dy).max(0));
+                                if (nx, ny) != (win.x, win.y) {
+                                    let _ = client.move_window(&mut win, nx, ny);
+                                }
+                            } else if app.doc.drag.is_some() {
+                                redraw |= app.doc.update_canvas_drag(p.x, p.y);
+                            } else {
+                                let nh = layout::hit_ui(p.x, p.y, app.visible_layer_count());
+                                if nh != app.hover {
+                                    app.hover = nh;
+                                    redraw = true;
+                                }
+                            }
+                            let _ = client.set_cursor(app.cursor_for_pos(p.x, p.y));
+                        }
+                        POINTER_KIND_UP => {
+                            app.win_drag = None;
+                            if app.doc.drag.is_some() {
+                                redraw |= app.doc.finish_canvas_drag();
+                            }
+                            let _ = client.set_cursor(app.cursor_for_pos(p.x, p.y));
+                        }
+                        POINTER_KIND_WHEEL => {
+                            if SIDEBAR_RECT.contains_point(p.x, p.y) {
+                                let max_scroll = app
+                                    .doc
+                                    .elements
+                                    .len()
+                                    .saturating_sub(layout::MAX_VISIBLE_LAYERS);
+                                if p.wheel < 0 {
+                                    app.layer_scroll = (app.layer_scroll + 1).min(max_scroll);
+                                } else if p.wheel > 0 {
+                                    app.layer_scroll = app.layer_scroll.saturating_sub(1);
+                                }
+                                redraw = true;
+                            } else if CANVAS_RECT.contains_point(p.x, p.y) {
+                                if p.wheel > 0 {
+                                    app.doc.zoom_in();
+                                } else if p.wheel < 0 {
+                                    app.doc.zoom_out();
+                                }
+                                redraw = true;
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            if redraw {
+                app.draw(&mut client, &mut win);
+            }
+            client.maybe_send_idle_ack(win.pending_commit);
+            if client.is_disconnected() || client.wait_forever().is_err() {
+                return 0;
+            }
+        }
+    }
+
+    userlib::entry!(main);
+}
+
+#[cfg(not(target_os = "none"))]
+fn main() {}

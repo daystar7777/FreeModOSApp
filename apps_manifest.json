@@ -1,0 +1,800 @@
+{
+  "apps": [
+    {
+      "id": "sevenzip",
+      "track": "A",
+      "name": "7-Zip",
+      "summary": "High-compression open-source file archiver (7z, ZIP, TAR, GZIP, XZ)",
+      "description": "7-Zip is a widely used open-source file archiver supporting 7z, XZ, BZIP2, GZIP, TAR, ZIP, and WIM formats. Packaged from the official Windows x64 release for FreeModOS.",
+      "category": "productivity",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://www.7-zip.org/",
+      "license": "LGPL-2.1-or-later / BSD-3-Clause",
+      "upstream_hint": "https://www.7-zip.org/download.html (official 7z*-x64.exe or 7z*-x64.msi — extract 7zFM.exe, 7zG.exe, 7z.exe, 7z.dll, License.txt)",
+      "icon_style": [
+        "archive",
+        "#1E40AF",
+        "#60A5FA",
+        "7Z"
+      ]
+    },
+    {
+      "id": "sumatrapdf",
+      "track": "A",
+      "name": "SumatraPDF",
+      "summary": "Fast, lightweight PDF, eBook (EPUB/MOBI), XPS, DjVu, and comic viewer",
+      "description": "SumatraPDF is a fast, minimal open-source document reader for PDF, EPUB, MOBI, CBZ, CBR, DjVu, and XPS files. Packaged from the official portable Windows x64 release for FreeModOS.",
+      "category": "productivity",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://www.sumatrapdfreader.org/",
+      "license": "GPL-3.0-or-later",
+      "upstream_hint": "https://www.sumatrapdfreader.org/download-free-pdf-viewer (official portable 64-bit ZIP — single-binary SumatraPDF-*.exe)",
+      "icon_style": [
+        "document",
+        "#D97706",
+        "#FDE047",
+        "PDF"
+      ]
+    },
+    {
+      "id": "notepadpp",
+      "track": "A",
+      "name": "Notepad++",
+      "summary": "Powerful open-source source code editor with syntax highlighting",
+      "description": "Notepad++ is a feature-rich source code editor based on Scintilla supporting 80+ programming languages, tabbed editing, search/replace with regex, and macro recording. Packaged from the official portable Windows x64 release.",
+      "category": "development",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://notepad-plus-plus.org/",
+      "license": "GPL-3.0-or-later",
+      "upstream_hint": "GitHub notepad-plus-plus/notepad-plus-plus latest release portable x64 .zip (npp.*.portable.x64.zip); trim localization/ to english.xml + korean.xml to keep file count <= 256",
+      "icon_style": [
+        "code",
+        "#15803D",
+        "#4ADE80",
+        "N++"
+      ]
+    },
+    {
+      "id": "keepassxc",
+      "track": "A",
+      "name": "KeePassXC",
+      "summary": "Cross-platform offline password manager with AES-256 KDBX vaults",
+      "description": "KeePassXC securely stores passwords, passkeys, and TOTP codes in encrypted KDBX databases completely offline. Packaged from the official portable Windows x64 release.",
+      "category": "productivity",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://keepassxc.org/",
+      "license": "GPL-2.0-or-later / GPL-3.0-or-later",
+      "upstream_hint": "GitHub keepassxreboot/keepassxc latest release Win64.zip (KeePassXC-*-Win64.zip); trim share/translations to en/ko and keep <= 256 files and <= 4 path levels",
+      "icon_style": [
+        "lock",
+        "#166534",
+        "#22C55E",
+        "KEY"
+      ]
+    },
+    {
+      "id": "sqlitebrowser",
+      "track": "A",
+      "name": "DB Browser for SQLite",
+      "summary": "Visual tool to create, browse, query, and edit SQLite databases",
+      "description": "DB Browser for SQLite (DB4S) is a high-quality visual open-source tool to design, browse, inspect, and execute SQL queries against SQLite database files. Packaged from the official Windows x64 release.",
+      "category": "development",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://sqlitebrowser.org/",
+      "license": "MPL-2.0 / GPL-3.0-or-later",
+      "upstream_hint": "GitHub sqlitebrowser/sqlitebrowser latest release win64.zip (DB.Browser.for.SQLite-*-win64.zip); trim translations to keep <= 256 files and <= 4 path levels",
+      "icon_style": [
+        "database",
+        "#0369A1",
+        "#38BDF8",
+        "SQL"
+      ]
+    },
+    {
+      "id": "winmerge",
+      "track": "A",
+      "name": "WinMerge",
+      "summary": "Visual file and folder differencing and merging tool",
+      "description": "WinMerge is an open-source visual differencing and merging tool for Windows capable of comparing text files, folders, images, and tables side by side. Packaged from the official portable Windows x64 ZIP.",
+      "category": "development",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://winmerge.org/",
+      "license": "GPL-2.0-or-later",
+      "upstream_hint": "GitHub WinMerge/winmerge latest release x64 zip (winmerge-*-x64-exe.zip); trim Languages/MergePlugins/ColorSchemes/Docs to keep <= 256 files and <= 4 path levels",
+      "icon_style": [
+        "diff",
+        "#7C3AED",
+        "#C084FC",
+        "+/-"
+      ]
+    },
+    {
+      "id": "qview",
+      "track": "A",
+      "name": "qView",
+      "summary": "Practical, minimal, super-fast open-source image viewer",
+      "description": "qView is a fast, clutter-free Qt image viewer designed for viewing PNG, JPEG, GIF, WebP, BMP, and SVG images with keyboard shortcuts and smooth zooming. Packaged from the official Windows x64 release.",
+      "category": "graphics",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://interversehq.com/qview/",
+      "license": "GPL-3.0-or-later",
+      "upstream_hint": "GitHub jurplel/qView latest release win64 installer or zip (extract with 7z); keep core Qt DLLs + platforms/qwindows.dll + imageformats + LICENSE, <= 256 files and <= 4 path levels",
+      "icon_style": [
+        "image",
+        "#BE185D",
+        "#F472B6",
+        "IMG"
+      ]
+    },
+    {
+      "id": "windirstat",
+      "track": "A",
+      "name": "WinDirStat",
+      "summary": "Disk usage statistics viewer and interactive treemap analyzer",
+      "description": "WinDirStat scans volumes and visualizes disk usage using a hierarchical directory tree, extension breakdown, and cushion treemap. Packaged from the official open-source Windows x64 release.",
+      "category": "system",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://windirstat.net/",
+      "license": "GPL-2.0-only",
+      "upstream_hint": "GitHub windirstat/windirstat latest release WinDirStat.zip (x64 WinDirStat.exe)",
+      "icon_style": [
+        "treemap",
+        "#0F766E",
+        "#2DD4BF",
+        "MAP"
+      ]
+    },
+    {
+      "id": "speedcrunch",
+      "track": "A",
+      "name": "SpeedCrunch",
+      "summary": "High-precision keyboard-driven scientific desktop calculator",
+      "description": "SpeedCrunch is a high-precision (50-digit) open-source scientific calculator with syntax highlighting, live expression preview, variables, unit conversions, and formula book. Packaged from the official portable Windows release.",
+      "category": "education",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://heldercorreia.bitbucket.io/speedcrunch/",
+      "license": "GPL-2.0-or-later",
+      "upstream_hint": "Bitbucket heldercorreia/speedcrunch or GitHub mirror SpeedCrunch-0.12-win32/portable zip (note: if 32-bit x86, verify WoW64 peldr compatibility; prefer 64-bit build if available)",
+      "icon_style": [
+        "calc",
+        "#B45309",
+        "#FBBF24",
+        "fx"
+      ]
+    },
+    {
+      "id": "puzzles",
+      "track": "A",
+      "name": "Portable Puzzles",
+      "summary": "Simon Tatham's classic one-player logic puzzle collection",
+      "description": "Simon Tatham's Portable Puzzle Collection provides classic logic puzzles including Solo (Sudoku), Mines, Net, Bridges, Light Up, Slant, and more in ultra-clean lightweight Win32 C binaries.",
+      "category": "games",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://www.chiark.greenend.org.uk/~sgtatham/puzzles/",
+      "license": "MIT",
+      "upstream_hint": "https://www.chiark.greenend.org.uk/~sgtatham/puzzles/puzzles.zip (official Windows zip; launch solo.exe or a small selector, bundle top puzzles + LICENCE)",
+      "icon_style": [
+        "puzzle",
+        "#4F46E5",
+        "#818CF8",
+        "PZL"
+      ]
+    },
+    {
+      "id": "devkit",
+      "track": "B",
+      "name": "DevKit Toolbox",
+      "summary": "Offline all-in-one developer utilities: JSON, Base64, URL, Hex, SHA-256, UUID, Regex, JWT",
+      "description": "DevKit Toolbox is a native FreeModOS uitk Rust developer Swiss Army knife inspired by DevToys. Includes JSON pretty/minify/validate, Base64/URL/Hex encode & decode, SHA-256/FNV/CRC32 hashing, UUID v4 generation, JWT payload decoder, and timestamp conversion with clipboard integration.",
+      "category": "development",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/devkit",
+      "license": "MIT",
+      "icon_style": [
+        "tools",
+        "#0284C7",
+        "#38BDF8",
+        "DEV"
+      ]
+    },
+    {
+      "id": "cliptray",
+      "track": "B",
+      "name": "ClipTray",
+      "summary": "Fast clipboard history manager with search, pinning, and persistent storage",
+      "description": "ClipTray is a native FreeModOS uitk Rust clipboard history manager inspired by Maccy and Ditto. Polls FreeModOS clipboard updates, stores searchable history under /home/.appdata/cliptray, supports pinning favorite snippets, one-click restore to clipboard, and clearing history.",
+      "category": "productivity",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/cliptray",
+      "license": "MIT",
+      "icon_style": [
+        "clipboard",
+        "#0D9488",
+        "#5EEAD4",
+        "CLP"
+      ]
+    },
+    {
+      "id": "snapnote",
+      "track": "B",
+      "name": "SnapNote",
+      "summary": "Lightweight canvas, image annotator, and screenshot markup studio",
+      "description": "SnapNote is a native FreeModOS uitk Rust visual annotation tool inspired by Shottr. Opens BMP/PPM screenshots from /home or creates blank canvases, lets users draw rectangles, arrows, highlights, freehand strokes, and redact boxes, undo/redo, and save annotated BMP/PPM output.",
+      "category": "system",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/snapnote",
+      "license": "MIT",
+      "icon_style": [
+        "annotate",
+        "#E11D48",
+        "#FB7185",
+        "SNP"
+      ]
+    },
+    {
+      "id": "localdrop",
+      "track": "B",
+      "name": "LocalDrop",
+      "summary": "LocalSend-compatible LAN file sharing & peer transfer utility",
+      "description": "LocalDrop is a native FreeModOS uitk Rust LAN file transfer tool built around LocalSend v2 protocol concepts. Browse local files under /home, configure peer host/port and device alias, prepare transfer manifests with SHA-256 digests, and exchange files over TCP/HTTP on the local network.",
+      "category": "internet",
+      "caps": [
+        "home-files",
+        "network"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/localdrop",
+      "license": "MIT",
+      "icon_style": [
+        "share",
+        "#059669",
+        "#34D399",
+        "LAN"
+      ]
+    },
+    {
+      "id": "carddeck",
+      "track": "B",
+      "name": "CardDeck FSRS",
+      "summary": "Spaced-repetition flashcard study app with FSRS scheduling and CSV import",
+      "description": "CardDeck is a native FreeModOS uitk Rust spaced-repetition flashcard trainer implementing Free Spaced Repetition Scheduler (FSRS) interval calculations, deck management, keyboard-driven flip/rate (Again/Hard/Good/Easy), built-in starter decks, CSV import/export, and persistent progress.",
+      "category": "education",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/carddeck",
+      "license": "MIT",
+      "icon_style": [
+        "cards",
+        "#7C3AED",
+        "#A78BFA",
+        "SRS"
+      ]
+    },
+    {
+      "id": "modchat",
+      "track": "B",
+      "name": "ModChat AI",
+      "summary": "Native AI chat client for OpenAI, Gemini, and local llama.cpp endpoints",
+      "description": "ModChat AI is a native FreeModOS uitk Rust desktop chat client supporting local llama.cpp servers and OpenAI/Gemini-compatible REST endpoints, system prompt presets, multi-turn conversation history saved under /home/.appdata/modchat, and offline demo/inspector mode.",
+      "category": "other",
+      "caps": [
+        "home-files",
+        "network"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/modchat",
+      "license": "MIT",
+      "icon_style": [
+        "chat",
+        "#2563EB",
+        "#60A5FA",
+        "AI"
+      ]
+    },
+    {
+      "id": "apiclient",
+      "track": "B",
+      "name": "API Client",
+      "summary": "Lightweight REST API tester with request collections and response inspector",
+      "description": "API Client is a native FreeModOS uitk Rust HTTP/HTTPS REST workbench inspired by Bruno. Supports GET/POST/PUT/DELETE methods, custom headers, JSON request bodies, saved collections under /home/.appdata/apiclient, status/latency metrics, and pretty-printed response inspection.",
+      "category": "development",
+      "caps": [
+        "home-files",
+        "network"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/apiclient",
+      "license": "MIT",
+      "icon_style": [
+        "api",
+        "#EA580C",
+        "#FB923C",
+        "API"
+      ]
+    },
+    {
+      "id": "rssreader",
+      "track": "B",
+      "name": "RSS Reader",
+      "summary": "Clean RSS 2.0 & Atom news feed reader with OPML support and offline cache",
+      "description": "RSS Reader is a native FreeModOS uitk Rust syndication reader supporting RSS 2.0 and Atom XML parsing, built-in sample feeds, custom feed subscriptions over HTTP/HTTPS, OPML export/import, unread tracking, and clean article reading pane.",
+      "category": "internet",
+      "caps": [
+        "home-files",
+        "network"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/rssreader",
+      "license": "MIT",
+      "icon_style": [
+        "rss",
+        "#D97706",
+        "#F59E0B",
+        "RSS"
+      ]
+    },
+    {
+      "id": "renamer",
+      "track": "B",
+      "name": "Batch Renamer",
+      "summary": "PowerRename-style batch file renamer with find/replace, numbering, preview, and undo",
+      "description": "Batch Renamer is a native FreeModOS uitk Rust file utility inspired by PowerRename. Browse any directory under /home, apply find/replace, prefix/suffix, case transforms, and sequential numbering with live collision-checked preview and one-click undo.",
+      "category": "system",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/renamer",
+      "license": "MIT",
+      "icon_style": [
+        "rename",
+        "#475569",
+        "#94A3B8",
+        "REN"
+      ]
+    },
+    {
+      "id": "chess",
+      "track": "B",
+      "name": "FreeModOS Chess",
+      "summary": "Playable desktop Chess with full rules, minimax AI opponent, and PGN export",
+      "description": "FreeModOS Chess is a native uitk Rust chess GUI featuring complete legal move generation (castling, en passant, promotion, check/checkmate/stalemate), selectable AI depth with alpha-beta minimax + piece-square evaluation, move history list, undo, and PGN export.",
+      "category": "games",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/chess",
+      "license": "MIT",
+      "icon_style": [
+        "chess",
+        "#1E293B",
+        "#F59E0B",
+        "K"
+      ]
+    },
+    {
+      "id": "mdok",
+      "track": "A",
+      "name": "mdok",
+      "summary": "Markdown, LaTeX, and PDF viewer with PDFium rendering and MCP server",
+      "description": "mdok is an ultra-fast Markdown, LaTeX, and PDF viewer powered by PDFium with built-in mdok-mcp.exe Model Context Protocol support. Migrated from FreeModOS OS default into an optional standalone App Store package.",
+      "category": "productivity",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://mdok.net/",
+      "license": "Proprietary / FreeModOS Redistributable (with Third-Party Notices)",
+      "upstream_hint": "https://mdok.net/downloads/mdok-0.3.0-preview.17-windows-x64-setup.exe (pinned core 7 files)",
+      "icon_style": [
+        "mdok",
+        "#0F766E",
+        "#5EEAD4",
+        "MD"
+      ]
+    },
+    {
+      "id": "wikinote",
+      "track": "B",
+      "name": "WikiNote",
+      "summary": "Local Markdown knowledge base with [[wikilinks]], backlinks, tags, and live preview",
+      "description": "WikiNote is a native FreeModOS uitk Rust personal wiki inspired by Obsidian and QOwnNotes. Manage linked Markdown notes under /home/.appdata/wikinote, navigate [[wikilinks]] and backlinks, filter by #tags, edit notes with live rendered preview, and inspect link graph stats.",
+      "category": "productivity",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/wikinote",
+      "license": "MIT",
+      "icon_style": [
+        "wiki",
+        "#6D28D9",
+        "#C4B5FD",
+        "WK"
+      ]
+    },
+    {
+      "id": "dayplan",
+      "track": "B",
+      "name": "DayPlan",
+      "summary": "Calendar, task checklist, Pomodoro focus timer, and .ics schedule exporter",
+      "description": "DayPlan is a native FreeModOS uitk Rust daily planner combining a monthly calendar grid, prioritized task checklist, Pomodoro focus countdown timer, and RFC 5545 .ics calendar export persisted under /home/.appdata/dayplan.",
+      "category": "productivity",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/dayplan",
+      "license": "MIT",
+      "icon_style": [
+        "calendar",
+        "#0369A1",
+        "#38BDF8",
+        "CAL"
+      ]
+    },
+    {
+      "id": "sheetlite",
+      "track": "B",
+      "name": "SheetLite",
+      "summary": "Lightweight spreadsheet and CSV editor with SUM, AVG, MIN, MAX, and IF formulas",
+      "description": "SheetLite is a native FreeModOS uitk Rust spreadsheet and CSV workbench. Open, sort, filter, and edit tabular data with live formula evaluation (=SUM, =AVG, =MIN, =MAX, =COUNT, =IF), cell formatting, and CSV/TSV export under /home/.appdata/sheetlite.",
+      "category": "productivity",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/sheetlite",
+      "license": "MIT",
+      "icon_style": [
+        "sheet",
+        "#15803D",
+        "#4ADE80",
+        "CSV"
+      ]
+    },
+    {
+      "id": "pdfcraft",
+      "track": "B",
+      "name": "PDFCraft",
+      "summary": "Visual PDF page organizer to reorder, rotate, split, extract, and merge PDFs",
+      "description": "PDFCraft is a native FreeModOS uitk Rust PDF workbench inspired by PDFarranger. Load or create multi-page documents, reorder, duplicate, rotate, delete, split, and merge pages visually, and write standards-compliant PDF 1.4 files under /home/.appdata/pdfcraft.",
+      "category": "productivity",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/pdfcraft",
+      "license": "MIT",
+      "icon_style": [
+        "pdfcraft",
+        "#B91C1C",
+        "#FCA5A5",
+        "PDF"
+      ]
+    },
+    {
+      "id": "hexview",
+      "track": "B",
+      "name": "HexView",
+      "summary": "Binary hex editor and data inspector with ASCII pane, byte editing, and search",
+      "description": "HexView is a native FreeModOS uitk Rust hex editor inspired by Hex Fiend and ImHex. Inspect /home files or ELF/PE headers in 16-column hex+ASCII view, decode u8/i16/u32/u64/f32/UTF-8 little & big endian values live, search hex patterns, and edit/save bytes.",
+      "category": "development",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/hexview",
+      "license": "MIT",
+      "icon_style": [
+        "hex",
+        "#1E293B",
+        "#38BDF8",
+        "HEX"
+      ]
+    },
+    {
+      "id": "gitdesk",
+      "track": "B",
+      "name": "GitDesk",
+      "summary": "Native Git workbench with status staging, side-by-side diff, and commit history",
+      "description": "GitDesk is a native FreeModOS uitk Rust Git GUI inspired by Lazygit and Gitui. Browse repository status, stage/unstage hunks, inspect colored unified diffs, explore branch commit graphs, and compose commits cleanly inside a dark-glass developer UI.",
+      "category": "development",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/gitdesk",
+      "license": "MIT",
+      "icon_style": [
+        "git",
+        "#C2410C",
+        "#FB923C",
+        "GIT"
+      ]
+    },
+    {
+      "id": "drawboard",
+      "track": "B",
+      "name": "DrawBoard",
+      "summary": "Excalidraw-style vector whiteboard and diagram studio with SVG export",
+      "description": "DrawBoard is a native FreeModOS uitk Rust vector diagramming whiteboard inspired by Excalidraw. Place rectangles, ellipses, diamonds, connectors, arrows, and labels on a crisp grid canvas, edit palette/stroke styles, undo/redo, and export clean .svg files.",
+      "category": "graphics",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/drawboard",
+      "license": "MIT",
+      "icon_style": [
+        "draw",
+        "#4338CA",
+        "#818CF8",
+        "SVG"
+      ]
+    },
+    {
+      "id": "spritepad",
+      "track": "B",
+      "name": "SpritePad",
+      "summary": "Pixel art and multi-frame sprite animation editor with palette and BMP/PPM export",
+      "description": "SpritePad is a native FreeModOS uitk Rust pixel art studio inspired by LibreSprite. Paint on zoomable 16x16/24x24 pixel canvases with pencil, bucket fill, mirror, eyedropper, onion skinning, multi-frame animation playback, and BMP/PPM sprite sheet export.",
+      "category": "graphics",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/spritepad",
+      "license": "MIT",
+      "icon_style": [
+        "sprite",
+        "#9D174D",
+        "#F472B6",
+        "PX"
+      ]
+    },
+    {
+      "id": "soundlab",
+      "track": "B",
+      "name": "SoundLab",
+      "summary": "Lightweight WAV waveform viewer, audio trimmer, fade/normalize editor, and tone synth",
+      "description": "SoundLab is a native FreeModOS uitk Rust audio waveform editor inspired by Audacity. Load PCM WAV recordings or synthesize test tones, inspect zoomable waveforms, select ranges to trim, fade in/out, normalize, or amplify, and export clean PCM WAV files.",
+      "category": "graphics",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/soundlab",
+      "license": "MIT",
+      "icon_style": [
+        "audio",
+        "#0E7490",
+        "#22D3EE",
+        "WAV"
+      ]
+    },
+    {
+      "id": "imgbatch",
+      "track": "B",
+      "name": "ImgBatch",
+      "summary": "Batch image resizer, filter pipeline, and BMP/PPM/PNG converter with live preview",
+      "description": "ImgBatch is a native FreeModOS uitk Rust batch image processor inspired by ImageMagick and oxipng. Queue images from /home or starter samples, configure resize scale, grayscale/sepia/invert/contrast filters, inspect before/after previews, and batch export.",
+      "category": "graphics",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/imgbatch",
+      "license": "MIT",
+      "icon_style": [
+        "imgbatch",
+        "#7E22CE",
+        "#D8B4FE",
+        "OPT"
+      ]
+    },
+    {
+      "id": "mediaplay",
+      "track": "B",
+      "name": "MediaPlay Studio",
+      "summary": "mpv-style media playlist player with SRT subtitle inspector and chapter markers",
+      "description": "MediaPlay Studio is a native FreeModOS uitk Rust media workbench inspired by mpv. Organize local audio/video playlists, scrub timeline chapters, inspect and edit synced SRT subtitle cues, toggle playback speed/loop modes, and preview visual frames.",
+      "category": "graphics",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/mediaplay",
+      "license": "MIT",
+      "icon_style": [
+        "media",
+        "#1D4ED8",
+        "#60A5FA",
+        "MPV"
+      ]
+    },
+    {
+      "id": "dualpane",
+      "track": "B",
+      "name": "DualPane Commander",
+      "summary": "Dual-pane orthodox file manager with keyboard F3-F8 workflow and quick preview",
+      "description": "DualPane Commander is a native FreeModOS uitk Rust dual-pane file manager inspired by Double Commander and Total Commander. Browse two /home directories side by side, copy, move, rename, create directories, delete safely, and inspect file metadata & text previews.",
+      "category": "system",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/dualpane",
+      "license": "MIT",
+      "icon_style": [
+        "dualpane",
+        "#334155",
+        "#38BDF8",
+        "FM"
+      ]
+    },
+    {
+      "id": "quickfind",
+      "track": "B",
+      "name": "QuickFind",
+      "summary": "Instant Everything-style file search indexer and app launcher for /home",
+      "description": "QuickFind is a native FreeModOS uitk Rust instant search utility inspired by Everything and Raycast. Indexes files under /home and installed apps under /home/apps, filters instantaneously by fuzzy name, extension, or size, and previews matching files.",
+      "category": "system",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/quickfind",
+      "license": "MIT",
+      "icon_style": [
+        "search",
+        "#0F766E",
+        "#2DD4BF",
+        "FND"
+      ]
+    },
+    {
+      "id": "diskbench",
+      "track": "B",
+      "name": "DiskBench",
+      "summary": "CrystalDiskMark-style real storage read/write throughput and IOPS benchmark",
+      "description": "DiskBench is a native FreeModOS uitk Rust storage benchmark inspired by CrystalDiskMark. Runs real sequential and random read/write tests in a temporary file under /home/.appdata/diskbench, displays MB/s and IOPS bar charts, and records historical runs.",
+      "category": "system",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/diskbench",
+      "license": "MIT",
+      "icon_style": [
+        "bench",
+        "#B45309",
+        "#FBBF24",
+        "IO"
+      ]
+    },
+    {
+      "id": "getflow",
+      "track": "B",
+      "name": "GetFlow",
+      "summary": "aria2-inspired download queue manager with progress bars, speed chart, and SHA-256 check",
+      "description": "GetFlow is a native FreeModOS uitk Rust download manager inspired by aria2 and Persepolis. Manage download queues, fetch HTTP URLs on demand via FreeModOS networking, inspect segment progress and throughput charts, verify SHA-256 checksums, and persist queue state.",
+      "category": "internet",
+      "caps": [
+        "home-files",
+        "network"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/getflow",
+      "license": "MIT",
+      "icon_style": [
+        "download",
+        "#047857",
+        "#34D399",
+        "DL"
+      ]
+    },
+    {
+      "id": "netprobe",
+      "track": "B",
+      "name": "NetProbe",
+      "summary": "Network diagnostics suite: TCP port scanner, HTTP latency chart, and CIDR subnet calculator",
+      "description": "NetProbe is a native FreeModOS uitk Rust network toolbox inspired by Nmap and Trippy. Calculate IPv4 CIDR subnets and netmasks offline, inspect common service port tables, and run on-demand TCP/HTTP reachability and latency probes with sparkline visualization.",
+      "category": "internet",
+      "caps": [
+        "home-files",
+        "network"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/netprobe",
+      "license": "MIT",
+      "icon_style": [
+        "netprobe",
+        "#0369A1",
+        "#34D399",
+        "NET"
+      ]
+    },
+    {
+      "id": "arcadepack",
+      "track": "B",
+      "name": "ArcadePack 3-in-1",
+      "summary": "Playable native Tetris, 2048, and Gomoku (5-in-a-row) arcade collection with high scores",
+      "description": "ArcadePack 3-in-1 is a native FreeModOS uitk Rust classic games bundle featuring falling-block Tetris, sliding-tile 2048, and Gomoku (오목) with an AI opponent, smooth keyboard/mouse controls, instant switching, and persistent local high scores.",
+      "category": "games",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/arcadepack",
+      "license": "MIT",
+      "icon_style": [
+        "arcade",
+        "#7C2D12",
+        "#FB923C",
+        "3IN1"
+      ]
+    },
+    {
+      "id": "bookread",
+      "track": "B",
+      "name": "BookRead",
+      "summary": "Clean EPUB and plain-text eBook reader with chapters, Light/Sepia/Dark themes, and bookmarks",
+      "description": "BookRead is a native FreeModOS uitk Rust eBook reader supporting local .txt/.md/.epub documents and built-in starter books. Features chapter navigation sidebar, Light/Sepia/Dark reading themes, font sizing, bookmarks, and saved reading positions.",
+      "category": "education",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/bookread",
+      "license": "MIT",
+      "icon_style": [
+        "book",
+        "#92400E",
+        "#FDE68A",
+        "BK"
+      ]
+    },
+    {
+      "id": "typeflow",
+      "track": "B",
+      "name": "TypeFlow",
+      "summary": "Monkeytype-inspired typing trainer with live WPM, accuracy graph, and coding drills",
+      "description": "TypeFlow is a native FreeModOS uitk Rust typing practice studio inspired by Monkeytype. Practice English prose, Rust/Python code snippets, and custom drills with real-time character highlighting, live WPM & accuracy graphs, and saved personal bests.",
+      "category": "education",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/typeflow",
+      "license": "MIT",
+      "icon_style": [
+        "typing",
+        "#1E3A8A",
+        "#93C5FD",
+        "WPM"
+      ]
+    },
+    {
+      "id": "snipbox",
+      "track": "B",
+      "name": "SnipBox",
+      "summary": "Espanso-style prompt and text snippet manager with {{variable}} expansion and clipboard copy",
+      "description": "SnipBox is a native FreeModOS uitk Rust prompt and snippet organizer inspired by Espanso and Raycast Snippets. Store reusable AI prompts, shell commands, and email templates with live {{variable}} substitution, search filtering, and one-click FreeModOS clipboard copy.",
+      "category": "other",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/snipbox",
+      "license": "MIT",
+      "icon_style": [
+        "snippet",
+        "#4C1D95",
+        "#C084FC",
+        "{{}}"
+      ]
+    }
+  ]
+}

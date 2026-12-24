@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""Generate crisp, bespoke 64x64 RGBA PNG icons (<= 32 KiB) for FreeModOS App Store apps."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from PIL import Image, ImageDraw, ImageFont
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def hex_rgb(s: str) -> tuple[int, int, int]:
+    s = s.lstrip("#")
+    return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+
+
+def blend(c1: tuple[int, int, int], c2: tuple[int, int, int], t: float) -> tuple[int, int, int]:
+    return (
+        int(c1[0] + (c2[0] - c1[0]) * t),
+        int(c1[1] + (c2[1] - c1[1]) * t),
+        int(c1[2] + (c2[2] - c1[2]) * t),
+    )
+
+
+def render_icon(kind: str, primary: str, accent: str, badge: str) -> Image.Image:
+    # Supersample 4x (256x256 -> 64x64) for crisp anti-aliased icons.
+    S = 256
+    img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    c1 = hex_rgb(primary)
+    c2 = hex_rgb(accent)
+    dark = blend(c1, (10, 14, 24), 0.35)
+
+    # Rounded square gradient background
+    grad = Image.new("RGBA", (S, S))
+    px = grad.load()
+    for y in range(S):
+        for x in range(S):
+            t = (x * 0.35 + y * 0.65) / S
+            r, g, b = blend(c1, dark, min(1.0, max(0.0, t)))
+            px[x, y] = (r, g, b, 255)
+
+    mask = Image.new("L", (S, S), 0)
+    md = ImageDraw.Draw(mask)
+    md.rounded_rectangle([12, 12, S - 12, S - 12], radius=52, fill=255)
+    img.paste(grad, (0, 0), mask)
+
+    d = ImageDraw.Draw(img)
+    # Subtle glossy highlight border
+    d.rounded_rectangle([14, 14, S - 14, S - 14], radius=50, outline=(*c2, 180), width=6)
+
+    white = (248, 250, 252, 245)
+    soft = (*c2, 235)
+    panel = (15, 23, 42, 175)
+
+    # Distinctive vector emblem per app category/type
+    if kind == "archive":
+        d.rounded_rectangle([46, 52, 210, 198], radius=20, fill=panel, outline=soft, width=8)
+        for y in range(66, 170, 20):
+            d.rectangle([118, y, 138, y + 10], fill=soft)
+        d.rounded_rectangle([106, 152, 150, 184], radius=8, fill=white)
+    elif kind == "document":
+        d.rounded_rectangle([58, 38, 198, 216], radius=18, fill=white)
+        d.polygon([(156, 38), (198, 80), (156, 80)], fill=soft)
+        for y in (100, 126, 152, 178):
+            d.rounded_rectangle([78, y, 176 if y != 178 else 140, y + 12], radius=6, fill=(*c1, 220))
+    elif kind == "code":
+        d.rounded_rectangle([40, 48, 216, 208], radius=22, fill=panel, outline=soft, width=6)
+        d.line([(92, 96), (64, 128), (92, 160)], fill=soft, width=14, joint="curve")
+        d.line([(164, 96), (192, 128), (164, 160)], fill=soft, width=14, joint="curve")
+        d.line([(140, 84), (116, 172)], fill=white, width=12)
+    elif kind == "lock":
+        d.arc([78, 42, 178, 142], start=180, end=360, fill=white, width=18)
+        d.rounded_rectangle([54, 108, 202, 214], radius=22, fill=panel, outline=soft, width=8)
+        d.ellipse([110, 136, 146, 172], fill=soft)
+        d.rectangle([121, 164, 135, 196], fill=soft)
+    elif kind == "database":
+        for y in (156, 114, 72):
+            d.rounded_rectangle([54, y, 202, y + 42], radius=16, fill=panel, outline=soft, width=7)
+        d.ellipse([54, 50, 202, 94], fill=soft, outline=white, width=5)
+    elif kind == "diff":
+        d.rounded_rectangle([40, 56, 122, 200], radius=14, fill=panel, outline=soft, width=6)
+        d.rounded_rectangle([134, 56, 216, 200], radius=14, fill=panel, outline=white, width=6)
+        d.rectangle([58, 92, 104, 108], fill=(74, 222, 128, 255))
+        d.rectangle([58, 124, 96, 140], fill=soft)
+        d.rectangle([152, 92, 198, 108], fill=(251, 113, 133, 255))
+        d.rectangle([152, 124, 194, 140], fill=white)
+    elif kind == "image":
+        d.rounded_rectangle([40, 50, 216, 206], radius=20, fill=panel, outline=soft, width=7)
+        d.ellipse([70, 74, 108, 112], fill=(253, 224, 71, 255))
+        d.polygon([(52, 194), (112, 122), (154, 166), (178, 140), (204, 194)], fill=soft)
+    elif kind == "treemap":
+        d.rounded_rectangle([44, 44, 144, 144], radius=14, fill=soft)
+        d.rounded_rectangle([154, 44, 212, 112], radius=14, fill=white)
+        d.rounded_rectangle([154, 122, 212, 212], radius=14, fill=(251, 191, 36, 240))
+        d.rounded_rectangle([44, 154, 144, 212], radius=14, fill=(96, 165, 250, 240))
+    elif kind == "calc":
+        d.rounded_rectangle([54, 38, 202, 218], radius=20, fill=panel, outline=soft, width=7)
+        d.rounded_rectangle([70, 54, 186, 98], radius=10, fill=soft)
+        for r in range(3):
+            for col in range(3):
+                bx = 72 + col * 40
+                by = 114 + r * 32
+                d.rounded_rectangle([bx, by, bx + 30, by + 22], radius=6, fill=white if (r, col) != (2, 2) else (251, 191, 36, 255))
+    elif kind == "puzzle":
+        coords = [(52, 52, soft), (132, 52, white), (52, 132, white), (132, 132, soft)]
+        for x, y, col in coords:
+            d.rounded_rectangle([x, y, x + 72, y + 72], radius=14, fill=col)
+        d.ellipse([114, 76, 144, 106], fill=soft)
+        d.ellipse([76, 114, 106, 144], fill=white)
+    elif kind == "tools":
+        d.rounded_rectangle([42, 46, 214, 210], radius=22, fill=panel, outline=soft, width=7)
+        d.ellipse([72, 76, 142, 146], outline=soft, width=16)
+        d.line([(132, 136), (186, 190)], fill=white, width=22)
+    elif kind == "clipboard":
+        d.rounded_rectangle([58, 52, 198, 216], radius=18, fill=panel, outline=soft, width=7)
+        d.rounded_rectangle([92, 34, 164, 68], radius=12, fill=soft)
+        for y in (92, 126, 160):
+            d.rounded_rectangle([80, y, 176, y + 14], radius=7, fill=white)
+    elif kind == "annotate":
+        d.rounded_rectangle([42, 46, 214, 210], radius=20, fill=panel, outline=soft, width=7)
+        d.rounded_rectangle([66, 72, 152, 142], radius=10, outline=(251, 191, 36, 255), width=10)
+        d.line([(122, 174), (190, 96)], fill=white, width=14)
+        d.polygon([(194, 90), (168, 96), (186, 116)], fill=white)
+    elif kind == "share":
+        d.ellipse([54, 104, 102, 152], fill=white)
+        d.ellipse([156, 56, 204, 104], fill=soft)
+        d.ellipse([156, 152, 204, 200], fill=soft)
+        d.line([(96, 118), (162, 86)], fill=white, width=12)
+        d.line([(96, 138), (162, 170)], fill=white, width=12)
+    elif kind == "cards":
+        d.rounded_rectangle([46, 76, 176, 196], radius=18, fill=panel, outline=soft, width=7)
+        d.rounded_rectangle([80, 52, 210, 172], radius=18, fill=white, outline=soft, width=6)
+        d.rounded_rectangle([104, 86, 186, 102], radius=6, fill=(*c1, 230))
+        d.rounded_rectangle([104, 114, 166, 128], radius=6, fill=soft)
+    elif kind == "chat":
+        d.rounded_rectangle([44, 54, 212, 176], radius=28, fill=panel, outline=soft, width=8)
+        d.polygon([(74, 174), (74, 212), (118, 174)], fill=soft)
+        for x in (92, 128, 164):
+            d.ellipse([x - 12, 103, x + 12, 127], fill=white)
+    elif kind == "api":
+        d.rounded_rectangle([40, 56, 216, 200], radius=20, fill=panel, outline=soft, width=7)
+        d.line([(66, 104), (186, 104)], fill=soft, width=14)
+        d.polygon([(196, 104), (168, 84), (168, 124)], fill=soft)
+        d.line([(190, 152), (70, 152)], fill=white, width=14)
+        d.polygon([(60, 152), (88, 132), (88, 172)], fill=white)
+    elif kind == "rss":
+        d.ellipse([58, 162, 98, 202], fill=white)
+        d.arc([20, 96, 164, 240], start=270, end=360, fill=soft, width=18)
+        d.arc([-24, 48, 212, 284], start=270, end=360, fill=white, width=18)
+    elif kind == "rename":
+        d.rounded_rectangle([40, 74, 216, 182], radius=18, fill=panel, outline=soft, width=7)
+        d.rectangle([124, 92, 134, 164], fill=white)
+        d.rectangle([108, 88, 150, 98], fill=white)
+        d.rectangle([108, 158, 150, 168], fill=white)
+        d.rounded_rectangle([58, 114, 110, 142], radius=6, fill=soft)
+        d.rounded_rectangle([148, 114, 198, 142], radius=6, fill=(74, 222, 128, 240))
+    elif kind == "chess":
+        for r in range(4):
+            for col in range(4):
+                x = 48 + col * 40
+                y = 48 + r * 40
+                fill = (241, 245, 249, 235) if (r + col) % 2 == 0 else (30, 41, 59, 235)
+                d.rectangle([x, y, x + 40, y + 40], fill=fill)
+        d.rounded_rectangle([48, 48, 208, 208], radius=10, outline=soft, width=8)
+        # Crown silhouette in center
+        d.polygon([(82, 166), (76, 106), (108, 132), (128, 86), (148, 132), (180, 106), (174, 166)], fill=soft, outline=panel, width=5)
+    elif kind == "mdok":
+        d.rounded_rectangle([46, 38, 210, 218], radius=20, fill=white, outline=soft, width=8)
+        d.polygon([(70, 168), (70, 88), (94, 88), (128, 134), (162, 88), (186, 88), (186, 168), (162, 168), (162, 122), (128, 164), (94, 122), (94, 168)], fill=(*c1, 245))
+    elif kind == "wiki":
+        d.ellipse([54, 62, 106, 114], fill=soft)
+        d.ellipse([150, 56, 202, 108], fill=white)
+        d.ellipse([102, 148, 154, 200], fill=soft)
+        d.line([(96, 94), (156, 84)], fill=white, width=10)
+        d.line([(86, 108), (118, 156)], fill=white, width=10)
+        d.line([(166, 104), (138, 156)], fill=white, width=10)
+    elif kind == "calendar":
+        d.rounded_rectangle([46, 56, 210, 210], radius=20, fill=panel, outline=soft, width=7)
+        d.rounded_rectangle([46, 56, 210, 104], radius=20, fill=soft)
+        d.rectangle([82, 38, 98, 72], fill=white)
+        d.rectangle([158, 38, 174, 72], fill=white)
+        for r in range(2):
+            for col in range(3):
+                bx = 68 + col * 44
+                by = 122 + r * 36
+                d.rounded_rectangle([bx, by, bx + 28, by + 22], radius=6, fill=white if (r, col) != (0, 2) else (251, 191, 36, 255))
+    elif kind == "sheet":
+        d.rounded_rectangle([44, 48, 212, 208], radius=18, fill=panel, outline=soft, width=7)
+        d.rectangle([50, 54, 206, 90], fill=soft)
+        for x in (102, 154):
+            d.line([(x, 54), (x, 202)], fill=white, width=6)
+        for y in (128, 166):
+            d.line([(50, y), (206, y)], fill=white, width=6)
+    elif kind == "pdfcraft":
+        d.rounded_rectangle([48, 66, 158, 206], radius=14, fill=panel, outline=soft, width=7)
+        d.rounded_rectangle([98, 46, 208, 186], radius=14, fill=white, outline=soft, width=6)
+        for y in (84, 112, 140):
+            d.rounded_rectangle([116, y, 190, y + 12], radius=5, fill=(*c1, 230))
+    elif kind == "hex":
+        d.rounded_rectangle([42, 46, 214, 210], radius=20, fill=panel, outline=soft, width=7)
+        for r in range(3):
+            for col in range(3):
+                bx = 62 + col * 48
+                by = 72 + r * 42
+                d.rounded_rectangle([bx, by, bx + 34, by + 24], radius=6, fill=soft if (r + col) % 2 == 0 else white)
+    elif kind == "git":
+        d.line([(88, 60), (88, 196)], fill=white, width=14)
+        d.line([(88, 128), (168, 92)], fill=soft, width=12)
+        d.line([(168, 92), (168, 156)], fill=soft, width=12)
+        for cx, cy, col in [(88, 66, soft), (88, 190, white), (168, 92, white), (168, 156, soft)]:
+            d.ellipse([cx - 18, cy - 18, cx + 18, cy + 18], fill=col, outline=panel, width=5)
+    elif kind == "draw":
+        d.rounded_rectangle([46, 48, 210, 208], radius=20, fill=panel, outline=soft, width=7)
+        d.ellipse([64, 68, 134, 138], outline=soft, width=10)
+        d.rounded_rectangle([118, 114, 192, 186], radius=10, outline=white, width=10)
+    elif kind == "sprite":
+        grid = [
+            "00111100",
+            "01111110",
+            "11011011",
+            "11111111",
+            "01100110",
+            "00111100",
+        ]
+        for r, row in enumerate(grid):
+            for col, ch in enumerate(row):
+                if ch == "1":
+                    x = 48 + col * 20
+                    y = 68 + r * 20
+                    d.rectangle([x, y, x + 18, y + 18], fill=soft if r < 3 else white)
+    elif kind == "audio":
+        d.rounded_rectangle([42, 48, 214, 208], radius=20, fill=panel, outline=soft, width=7)
+        heights = [26, 62, 108, 82, 124, 70, 96, 40]
+        for i, hh in enumerate(heights):
+            x = 62 + i * 18
+            d.rounded_rectangle([x, 128 - hh // 2, x + 10, 128 + hh // 2], radius=5, fill=soft if i % 2 == 0 else white)
+    elif kind == "imgbatch":
+        d.rounded_rectangle([46, 68, 168, 194], radius=16, fill=panel, outline=soft, width=7)
+        d.rounded_rectangle([88, 48, 210, 174], radius=16, fill=panel, outline=white, width=7)
+        d.polygon([(100, 162), (138, 108), (168, 142), (186, 120), (200, 162)], fill=soft)
+    elif kind == "media":
+        d.rounded_rectangle([40, 50, 216, 206], radius=22, fill=panel, outline=soft, width=7)
+        d.polygon([(100, 86), (100, 170), (174, 128)], fill=white)
+    elif kind == "dualpane":
+        d.rounded_rectangle([40, 50, 122, 206], radius=14, fill=panel, outline=soft, width=7)
+        d.rounded_rectangle([134, 50, 216, 206], radius=14, fill=panel, outline=white, width=7)
+        for y in (80, 112, 144, 176):
+            d.rounded_rectangle([54, y, 108, y + 12], radius=5, fill=soft)
+            d.rounded_rectangle([148, y, 202, y + 12], radius=5, fill=white)
+    elif kind == "search":
+        d.ellipse([54, 54, 164, 164], outline=white, width=16, fill=panel)
+        d.line([(148, 148), (202, 202)], fill=soft, width=22)
+    elif kind == "bench":
+        d.rounded_rectangle([42, 48, 214, 208], radius=20, fill=panel, outline=soft, width=7)
+        bars = [(72, 120, soft), (112, 82, white), (152, 148, (251, 191, 36, 255))]
+        for x, top, col in bars:
+            d.rounded_rectangle([x, top, x + 28, 188], radius=6, fill=col)
+    elif kind == "download":
+        d.line([(128, 52), (128, 152)], fill=white, width=18)
+        d.polygon([(82, 128), (174, 128), (128, 178)], fill=soft)
+        d.rounded_rectangle([56, 188, 200, 208], radius=8, fill=white)
+    elif kind == "netprobe":
+        d.ellipse([48, 48, 208, 208], outline=soft, width=10, fill=panel)
+        d.ellipse([80, 80, 176, 176], outline=white, width=8)
+        d.ellipse([114, 114, 142, 142], fill=soft)
+        d.line([(128, 128), (186, 76)], fill=(74, 222, 128, 255), width=10)
+    elif kind == "arcade":
+        d.rounded_rectangle([44, 46, 212, 210], radius=22, fill=panel, outline=soft, width=7)
+        for bx, by, col in [(74, 142, soft), (110, 142, soft), (146, 142, soft), (110, 106, white), (74, 70, (251, 191, 36, 255))]:
+            d.rounded_rectangle([bx, by, bx + 32, by + 32], radius=6, fill=col)
+    elif kind == "book":
+        d.rounded_rectangle([46, 54, 128, 202], radius=14, fill=white, outline=soft, width=6)
+        d.rounded_rectangle([128, 54, 210, 202], radius=14, fill=panel, outline=soft, width=6)
+        for y in (84, 112, 140):
+            d.rounded_rectangle([62, y, 112, y + 10], radius=4, fill=(*c1, 220))
+            d.rounded_rectangle([144, y, 194, y + 10], radius=4, fill=soft)
+    elif kind == "typing":
+        d.rounded_rectangle([38, 66, 218, 190], radius=18, fill=panel, outline=soft, width=7)
+        for r in range(2):
+            for col in range(5):
+                bx = 56 + col * 30
+                by = 88 + r * 30
+                d.rounded_rectangle([bx, by, bx + 22, by + 20], radius=5, fill=white if (r, col) != (0, 2) else soft)
+        d.rounded_rectangle([84, 152, 172, 170], radius=6, fill=soft)
+    elif kind == "snippet":
+        d.rounded_rectangle([42, 48, 214, 208], radius=20, fill=panel, outline=soft, width=7)
+        d.line([(86, 80), (66, 128), (86, 176)], fill=soft, width=14)
+        d.line([(170, 80), (190, 128), (170, 176)], fill=soft, width=14)
+        d.ellipse([112, 112, 144, 144], fill=white)
+    else:
+        d.rounded_rectangle([44, 44, 212, 212], radius=24, fill=panel, outline=soft, width=8)
+
+    out = img.resize((64, 64), Image.Resampling.LANCZOS)
+    return out
+
+
+def generate_one(app: dict, out_path: Path) -> Path:
+    kind, primary, accent, badge = app["icon_style"]
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    im = render_icon(kind, primary, accent, badge)
+    im.save(out_path, format="PNG", optimize=True)
+    size = out_path.stat().st_size
+    if size > 32 * 1024:
+        raise RuntimeError(f"Icon {out_path} exceeds 32 KiB ({size} B)")
+    return out_path
+
+
+def main(argv: list[str]) -> int:
+    manifest = json.loads((ROOT / "apps_manifest.json").read_text(encoding="utf-8"))
+    target_ids = set(argv[1:]) if len(argv) > 1 else None
+    count = 0
+    for app in manifest["apps"]:
+        if target_ids and app["id"] not in target_ids:
+            continue
+        out = ROOT / "dist" / app["id"] / "icon.png"
+        generate_one(app, out)
+        count += 1
+        print(f"icon: {app['id']} -> {out} ({out.stat().st_size} B)")
+    print(f"Generated {count} icons.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

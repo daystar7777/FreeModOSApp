@@ -1,0 +1,680 @@
+//! DualPane Commander — Native FreeModOS `uitk` dual-pane orthodox file manager.
+#![cfg_attr(target_os = "none", no_std)]
+#![cfg_attr(target_os = "none", no_main)]
+#![deny(clippy::float_arithmetic)]
+
+extern crate alloc;
+
+mod engine;
+mod layout;
+#[cfg(target_os = "none")]
+mod native_fs;
+#[cfg(target_os = "none")]
+mod render;
+
+#[cfg(target_os = "none")]
+mod app {
+    use alloc::{format, string::String};
+
+    use gui_core::Font8x16;
+    use uitk::{vk_to_ascii, GuiClient, ShmWindow, UiEvent};
+    use userlib::syscall;
+    use winproto::{
+        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MK_RBUTTON, MOD_CTRL, MOD_SHIFT,
+        POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK,
+        VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT,
+        VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP, WS_VISIBLE,
+    };
+
+    use crate::{
+        engine::{
+            CommanderEngine, ModalState, PreviewMode, StatusKind, APPS_DIR, HOME_DIR,
+            WORKSPACE_DIR, WORKSPACE_DOCS_DIR,
+        },
+        layout::{
+            editor_modal_layout, hit_test_dialog, hit_test_editor, hit_test_viewer,
+            viewer_modal_layout, AppLayout, FKeyAction, HitTarget, ModalHit, PreviewAction,
+            ToolbarAction, HEIGHT, WIDTH, WIN_X, WIN_Y,
+        },
+        native_fs::NativeFs,
+        render,
+    };
+
+    const VK_F2: u16 = VK_F1 + 1;
+    const VK_F3: u16 = VK_F1 + 2;
+    const VK_F4: u16 = VK_F1 + 3;
+    const VK_F5: u16 = VK_F1 + 4;
+    const VK_F6: u16 = VK_F1 + 5;
+    const VK_F7: u16 = VK_F1 + 6;
+    const VK_F8: u16 = VK_F1 + 7;
+    const VK_F9: u16 = VK_F1 + 8;
+
+    const DOUBLE_CLICK_TICKS: u64 = 45;
+
+    struct App {
+        fs: NativeFs,
+        engine: CommanderEngine,
+        layout: AppLayout,
+        hover: Option<HitTarget>,
+        drag: Option<(i32, i32)>,
+    }
+
+    impl App {
+        fn new() -> Self {
+            let mut fs = NativeFs::new();
+            let mut engine = CommanderEngine::new();
+            let layout = AppLayout::compute(true);
+            engine.init_and_seed(&mut fs, layout.left.visible_rows);
+            let layout = AppLayout::compute(engine.preview_open);
+            engine.left.ensure_cursor_visible(layout.left.visible_rows);
+            engine.right.ensure_cursor_visible(layout.right.visible_rows);
+            Self {
+                fs,
+                engine,
+                layout,
+                hover: None,
+                drag: None,
+            }
+        }
+
+        fn visible_rows(&self) -> usize {
+            self.layout.left.visible_rows
+        }
+
+        fn sync_layout(&mut self) {
+            self.layout = AppLayout::compute(self.engine.preview_open);
+        }
+
+        fn copy_to_clipboard(&mut self, text: &str, label: &str) {
+            if uitk::clipboard::fs_set(uitk::clipboard::CF_UTF8, text.as_bytes()).is_ok() {
+                self.engine
+                    .set_status(format!("Copied {label} to clipboard"), StatusKind::Success);
+            } else {
+                self.engine
+                    .set_status(format!("Clipboard unavailable ({label})"), StatusKind::Info);
+            }
+        }
+
+        fn handle_toolbar(&mut self, act: ToolbarAction) {
+            let vr = self.visible_rows();
+            let side = self.engine.active;
+            match act {
+                ToolbarAction::GoHome => {
+                    self.engine.navigate_pane(&self.fs, side, HOME_DIR, None, vr);
+                    self.engine.save_state(&mut self.fs);
+                }
+                ToolbarAction::GoWork => {
+                    self.engine.navigate_pane(&self.fs, side, WORKSPACE_DIR, None, vr);
+                    self.engine.save_state(&mut self.fs);
+                }
+                ToolbarAction::GoDocs => {
+                    self.engine.navigate_pane(&self.fs, side, WORKSPACE_DOCS_DIR, None, vr);
+                    self.engine.save_state(&mut self.fs);
+                }
+                ToolbarAction::GoApps => {
+                    self.engine.navigate_pane(&self.fs, side, APPS_DIR, None, vr);
+                    self.engine.save_state(&mut self.fs);
+                }
+                ToolbarAction::FocusFilter => {
+                    self.engine.filter_focused = true;
+                    self.engine.set_status(
+                        "Type to filter active pane • Enter to keep • Esc to clear",
+                        StatusKind::Info,
+                    );
+                }
+                ToolbarAction::ClearFilter => {
+                    self.engine.clear_filter(&self.fs, vr);
+                }
+                ToolbarAction::SwapPanes => {
+                    self.engine.swap_panes(&self.fs, vr);
+                    self.engine.save_state(&mut self.fs);
+                }
+                ToolbarAction::SyncPanes => {
+                    self.engine.sync_pane_to(&self.fs, side, vr);
+                    self.engine.save_state(&mut self.fs);
+                }
+                ToolbarAction::ToggleHidden => {
+                    self.engine.toggle_hidden(&self.fs, vr);
+                    self.engine.save_state(&mut self.fs);
+                }
+                ToolbarAction::TogglePreview => {
+                    let next_layout = AppLayout::compute(!self.engine.preview_open);
+                    self.engine.toggle_preview(&self.fs, next_layout.left.visible_rows);
+                    self.sync_layout();
+                    self.engine.save_state(&mut self.fs);
+                }
+                ToolbarAction::Refresh => {
+                    self.engine.reload_both(&self.fs, vr);
+                    self.engine.set_status("Reloaded both panes from /home", StatusKind::Info);
+                }
+            }
+        }
+
+        fn handle_fkey(&mut self, act: FKeyAction) {
+            match act {
+                FKeyAction::View => self.engine.open_viewer(&self.fs),
+                FKeyAction::Edit => self.engine.open_editor(&self.fs),
+                FKeyAction::Copy => self.engine.open_copy_modal(),
+                FKeyAction::Move => self.engine.open_move_modal(),
+                FKeyAction::Rename => self.engine.open_rename_modal(),
+                FKeyAction::MkDir => self.engine.open_mkdir_modal(),
+                FKeyAction::Delete => self.engine.open_delete_modal(),
+            }
+        }
+
+        fn handle_click(&mut self, x: i32, y: i32, right_btn: bool) -> bool {
+            // Modal intercepts all pointer clicks
+            if !matches!(self.engine.modal, ModalState::None) {
+                return self.handle_modal_click(x, y);
+            }
+
+            let has_filter = !self.engine.active_pane().filter.is_empty();
+            let Some(hit) = self.layout.hit_test(x, y, has_filter) else {
+                self.engine.filter_focused = false;
+                return false;
+            };
+
+            let vr = self.visible_rows();
+            match hit {
+                HitTarget::Toolbar(act) if !right_btn => {
+                    self.handle_toolbar(act);
+                    true
+                }
+                HitTarget::PaneUp(side) if !right_btn => {
+                    self.engine.active = side;
+                    self.engine.filter_focused = false;
+                    self.engine.go_parent(&self.fs, side, vr);
+                    self.engine.save_state(&mut self.fs);
+                    true
+                }
+                HitTarget::PaneEqual(side) if !right_btn => {
+                    self.engine.active = side;
+                    self.engine.filter_focused = false;
+                    self.engine.sync_pane_to(&self.fs, side, vr);
+                    self.engine.save_state(&mut self.fs);
+                    true
+                }
+                HitTarget::PaneSort(side, col) if !right_btn => {
+                    self.engine.filter_focused = false;
+                    self.engine.set_sort(&self.fs, side, col, vr);
+                    self.engine.save_state(&mut self.fs);
+                    true
+                }
+                HitTarget::PaneRow(side, row_i) => {
+                    if right_btn {
+                        self.engine.toggle_mark_at(&self.fs, side, row_i, vr);
+                        return true;
+                    }
+                    let now = syscall::ticks();
+                    let clicked_idx = self.engine.select_row(&self.fs, side, row_i, vr);
+                    if let Some(idx) = clicked_idx {
+                        let is_dbl = self.engine.last_click.is_some_and(|(ps, pi, pt)| {
+                            ps == side && pi == idx && now.saturating_sub(pt) <= DOUBLE_CLICK_TICKS
+                        });
+                        if is_dbl {
+                            self.engine.last_click = None;
+                            self.engine.enter_selected(&self.fs, vr);
+                            self.engine.save_state(&mut self.fs);
+                        } else {
+                            self.engine.last_click = Some((side, idx, now));
+                        }
+                    }
+                    true
+                }
+                HitTarget::PaneBody(side) => {
+                    self.engine.switch_pane(&self.fs, side);
+                    true
+                }
+                HitTarget::Preview(act) if !right_btn => {
+                    self.engine.filter_focused = false;
+                    match act {
+                        PreviewAction::Inspect => self.engine.open_viewer(&self.fs),
+                        PreviewAction::CopyPath => {
+                            let path = self.engine.preview.path.clone();
+                            if !path.is_empty() {
+                                self.copy_to_clipboard(&path, "path");
+                            }
+                        }
+                        PreviewAction::ModeText => {
+                            self.engine.preview_mode = PreviewMode::Text;
+                            self.engine.save_state(&mut self.fs);
+                        }
+                        PreviewAction::ModeHex => {
+                            self.engine.preview_mode = PreviewMode::Hex;
+                            self.engine.save_state(&mut self.fs);
+                        }
+                    }
+                    true
+                }
+                HitTarget::FKey(act) if !right_btn => {
+                    self.handle_fkey(act);
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        fn handle_modal_click(&mut self, x: i32, y: i32) -> bool {
+            let vr = self.visible_rows();
+            match &self.engine.modal {
+                ModalState::Viewer { .. } => match hit_test_viewer(x, y) {
+                    ModalHit::ViewerModeText => {
+                        if let ModalState::Viewer { mode, scroll, .. } = &mut self.engine.modal {
+                            *mode = PreviewMode::Text;
+                            *scroll = 0;
+                        }
+                        true
+                    }
+                    ModalHit::ViewerModeHex => {
+                        if let ModalState::Viewer { mode, scroll, .. } = &mut self.engine.modal {
+                            *mode = PreviewMode::Hex;
+                            *scroll = 0;
+                        }
+                        true
+                    }
+                    ModalHit::ViewerCopy => {
+                        let text = match &self.engine.modal {
+                            ModalState::Viewer { raw_text, .. } => raw_text.clone(),
+                            _ => String::new(),
+                        };
+                        if !text.is_empty() {
+                            self.copy_to_clipboard(&text, "file preview");
+                        }
+                        true
+                    }
+                    ModalHit::ViewerClose => {
+                        self.engine.cancel_modal();
+                        true
+                    }
+                    _ => false,
+                },
+                ModalState::Editor { .. } => match hit_test_editor(x, y) {
+                    ModalHit::EditorSave => {
+                        self.engine.save_editor(&mut self.fs, vr);
+                        true
+                    }
+                    ModalHit::EditorCancel => {
+                        self.engine.cancel_modal();
+                        true
+                    }
+                    _ => false,
+                },
+                ModalState::Input { .. } | ModalState::ConfirmDelete { .. } => {
+                    match hit_test_dialog(x, y) {
+                        ModalHit::ConfirmOk => {
+                            self.engine.confirm_modal(&mut self.fs, vr);
+                            true
+                        }
+                        ModalHit::ConfirmCancel => {
+                            self.engine.cancel_modal();
+                            true
+                        }
+                        _ => false,
+                    }
+                }
+                ModalState::None => false,
+            }
+        }
+
+        fn handle_wheel(&mut self, x: i32, y: i32, wheel: i32) -> bool {
+            let step: isize = if wheel > 0 { -3 } else { 3 };
+            match &self.engine.modal {
+                ModalState::Viewer { .. } => {
+                    let vl = viewer_modal_layout();
+                    self.engine.viewer_scroll(step, vl.visible_lines);
+                    return true;
+                }
+                ModalState::Editor { .. } => {
+                    let el = editor_modal_layout();
+                    self.engine.editor_move(step, 0, el.visible_lines);
+                    return true;
+                }
+                ModalState::None => {}
+                _ => return false,
+            }
+            let vr = self.visible_rows();
+            if self.layout.left.frame.contains_point(x, y) {
+                self.engine.scroll_pane(crate::layout::PaneSide::Left, step, vr);
+                true
+            } else if self.layout.right.frame.contains_point(x, y) {
+                self.engine.scroll_pane(crate::layout::PaneSide::Right, step, vr);
+                true
+            } else {
+                false
+            }
+        }
+
+        fn handle_key(&mut self, vk: u16, mods: u32) -> bool {
+            let ctrl = (mods & MOD_CTRL) != 0;
+            let shift = (mods & MOD_SHIFT) != 0;
+            let vr = self.visible_rows();
+
+            // 1. Active Modal keyboard routing
+            match &self.engine.modal {
+                ModalState::Viewer { .. } => {
+                    let vl = viewer_modal_layout();
+                    match vk {
+                        VK_ESCAPE | VK_F3 => self.engine.cancel_modal(),
+                        VK_UP => self.engine.viewer_scroll(-1, vl.visible_lines),
+                        VK_DOWN => self.engine.viewer_scroll(1, vl.visible_lines),
+                        VK_PRIOR => self.engine.viewer_scroll(-(vl.visible_lines as isize), vl.visible_lines),
+                        VK_NEXT => self.engine.viewer_scroll(vl.visible_lines as isize, vl.visible_lines),
+                        VK_HOME => self.engine.viewer_scroll(-10000, vl.visible_lines),
+                        VK_END => self.engine.viewer_scroll(10000, vl.visible_lines),
+                        0x48 => {
+                            // 'H' toggles Text/Hex inside viewer
+                            if let ModalState::Viewer { mode, scroll, .. } = &mut self.engine.modal {
+                                *mode = if *mode == PreviewMode::Hex {
+                                    PreviewMode::Text
+                                } else {
+                                    PreviewMode::Hex
+                                };
+                                *scroll = 0;
+                            }
+                        }
+                        _ => return false,
+                    }
+                    return true;
+                }
+                ModalState::Editor { .. } => {
+                    let el = editor_modal_layout();
+                    if ctrl && vk == 0x53 {
+                        // Ctrl+S save
+                        self.engine.save_editor(&mut self.fs, vr);
+                        return true;
+                    }
+                    match vk {
+                        VK_ESCAPE => self.engine.cancel_modal(),
+                        VK_UP => self.engine.editor_move(-1, 0, el.visible_lines),
+                        VK_DOWN => self.engine.editor_move(1, 0, el.visible_lines),
+                        VK_LEFT => self.engine.editor_move(0, -1, el.visible_lines),
+                        VK_RIGHT => self.engine.editor_move(0, 1, el.visible_lines),
+                        VK_RETURN => self.engine.editor_enter(el.visible_lines),
+                        VK_BACK => self.engine.editor_backspace(el.visible_lines),
+                        VK_TAB => {
+                            self.engine.editor_insert_char(' ', el.visible_lines);
+                            self.engine.editor_insert_char(' ', el.visible_lines);
+                        }
+                        _ => {
+                            if !ctrl {
+                                if let Some(b) = vk_to_ascii(vk, mods) {
+                                    if (0x20..=0x7E).contains(&b) {
+                                        self.engine.editor_insert_char(b as char, el.visible_lines);
+                                        return true;
+                                    }
+                                }
+                            }
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                ModalState::Input { .. } => {
+                    match vk {
+                        VK_ESCAPE => self.engine.cancel_modal(),
+                        VK_RETURN => {
+                            self.engine.confirm_modal(&mut self.fs, vr);
+                        }
+                        VK_BACK => {
+                            if let ModalState::Input { value, error, .. } = &mut self.engine.modal {
+                                value.pop();
+                                error.clear();
+                            }
+                        }
+                        _ => {
+                            if !ctrl {
+                                if let Some(b) = vk_to_ascii(vk, mods) {
+                                    if (0x20..=0x7E).contains(&b) {
+                                        if let ModalState::Input { value, error, .. } =
+                                            &mut self.engine.modal
+                                        {
+                                            if value.len() < 180 {
+                                                value.push(b as char);
+                                                error.clear();
+                                            }
+                                        }
+                                        return true;
+                                    }
+                                }
+                            }
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                ModalState::ConfirmDelete { .. } => {
+                    match vk {
+                        VK_ESCAPE => self.engine.cancel_modal(),
+                        VK_RETURN | 0x59 => {
+                            self.engine.confirm_modal(&mut self.fs, vr);
+                        }
+                        _ => return false,
+                    }
+                    return true;
+                }
+                ModalState::None => {}
+            }
+
+            // 2. Inline Filter Input focus
+            if self.engine.filter_focused {
+                match vk {
+                    VK_ESCAPE => {
+                        self.engine.clear_filter(&self.fs, vr);
+                        return true;
+                    }
+                    VK_RETURN => {
+                        self.engine.filter_focused = false;
+                        return true;
+                    }
+                    VK_BACK => {
+                        self.engine.filter_backspace(&self.fs, vr);
+                        return true;
+                    }
+                    VK_DOWN => {
+                        self.engine.filter_focused = false;
+                        self.engine.move_cursor(&self.fs, 1, vr);
+                        return true;
+                    }
+                    VK_UP => {
+                        self.engine.filter_focused = false;
+                        self.engine.move_cursor(&self.fs, -1, vr);
+                        return true;
+                    }
+                    VK_TAB => {
+                        self.engine.filter_focused = false;
+                        self.engine.toggle_active_pane(&self.fs);
+                        return true;
+                    }
+                    _ => {
+                        if !ctrl {
+                            if let Some(b) = vk_to_ascii(vk, mods) {
+                                if (0x20..=0x7E).contains(&b) {
+                                    self.engine.filter_push_char(&self.fs, b as char, vr);
+                                    return true;
+                                }
+                            }
+                        }
+                        return false;
+                    }
+                }
+            }
+
+            // 3. Ctrl Shortcuts
+            if ctrl {
+                match vk {
+                    0x55 => self.handle_toolbar(ToolbarAction::SwapPanes),     // Ctrl+U
+                    0x45 => self.handle_toolbar(ToolbarAction::SyncPanes),     // Ctrl+E
+                    0x48 => self.handle_toolbar(ToolbarAction::ToggleHidden),  // Ctrl+H
+                    0x51 => self.handle_toolbar(ToolbarAction::TogglePreview), // Ctrl+Q
+                    0x52 => self.handle_toolbar(ToolbarAction::Refresh),       // Ctrl+R
+                    0x46 => self.handle_toolbar(ToolbarAction::FocusFilter),   // Ctrl+F
+                    0x41 => self.engine.toggle_select_all(),                   // Ctrl+A
+                    0x4E => self.engine.open_new_file_modal(),                 // Ctrl+N
+                    0x43 => {
+                        // Ctrl+C copies full path
+                        let p = self.engine.preview.path.clone();
+                        if !p.is_empty() {
+                            self.copy_to_clipboard(&p, "path");
+                        }
+                    }
+                    _ => return false,
+                }
+                return true;
+            }
+
+            // 4. Orthodox Commander Navigation & F-Key Workflow
+            match vk {
+                VK_TAB => self.engine.toggle_active_pane(&self.fs),
+                VK_UP => self.engine.move_cursor(&self.fs, -1, vr),
+                VK_DOWN => self.engine.move_cursor(&self.fs, 1, vr),
+                VK_PRIOR => self.engine.move_cursor(&self.fs, -(vr as isize), vr),
+                VK_NEXT => self.engine.move_cursor(&self.fs, vr as isize, vr),
+                VK_HOME => self.engine.jump_cursor(&self.fs, false, vr),
+                VK_END => self.engine.jump_cursor(&self.fs, true, vr),
+                VK_RETURN => {
+                    self.engine.enter_selected(&self.fs, vr);
+                    self.engine.save_state(&mut self.fs);
+                }
+                VK_BACK => {
+                    let side = self.engine.active;
+                    self.engine.go_parent(&self.fs, side, vr);
+                    self.engine.save_state(&mut self.fs);
+                }
+                VK_SPACE | VK_INSERT => self.engine.toggle_mark_current(&self.fs, vr),
+                VK_ESCAPE => self.engine.clear_filter(&self.fs, vr),
+                0xBF => self.handle_toolbar(ToolbarAction::FocusFilter), // '/'
+                VK_F2 => self.handle_toolbar(ToolbarAction::Refresh),
+                VK_F3 => self.engine.open_viewer(&self.fs),
+                VK_F4 => self.engine.open_editor(&self.fs),
+                VK_F5 => self.engine.open_copy_modal(),
+                VK_F6 => {
+                    if shift {
+                        self.engine.open_rename_modal();
+                    } else {
+                        self.engine.open_move_modal();
+                    }
+                }
+                VK_F7 => self.engine.open_mkdir_modal(),
+                VK_F8 | VK_DELETE => self.engine.open_delete_modal(),
+                VK_F9 => self.engine.open_rename_modal(),
+                _ => return false,
+            }
+            true
+        }
+
+        fn draw(&self, client: &mut GuiClient, win: &mut ShmWindow, font: &Font8x16<'_>) {
+            let mut surf = client.surface_mut(win);
+            render::paint(&mut surf, font, &self.engine, &self.layout, win.active, self.hover);
+            drop(surf);
+            let _ = client.commit_full(win);
+        }
+    }
+
+    pub fn main(_args: &[u8]) -> i32 {
+        let Ok(mut client) =
+            GuiClient::connect(CLIENT_FLAG_NONE, (WIDTH * HEIGHT * 4) as usize + 8192)
+        else {
+            return 1;
+        };
+        let Ok(mut win) = client.create_window(
+            WIN_X,
+            WIN_Y,
+            WIDTH,
+            HEIGHT,
+            WS_VISIBLE,
+            0,
+            "DualPane Commander",
+        ) else {
+            return 2;
+        };
+        let font = Font8x16::embedded();
+        let mut app = App::new();
+        app.draw(&mut client, &mut win, &font);
+
+        loop {
+            let mut redraw = false;
+            for ev in client.drain_events() {
+                client.apply_event_to_window(&mut win, &ev);
+                if client.handle_caption_minimize(&win, &ev, false) {
+                    continue;
+                }
+                match ev {
+                    UiEvent::Disconnected => {
+                        app.engine.save_state(&mut app.fs);
+                        return 0;
+                    }
+                    UiEvent::CloseRequest(_) => {
+                        app.engine.save_state(&mut app.fs);
+                        let _ = client.destroy_window(win.wid);
+                        return 0;
+                    }
+                    UiEvent::ThemeChanged(_) | UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
+                        if !win.focused {
+                            app.drag = None;
+                            app.hover = None;
+                        }
+                        redraw = true;
+                    }
+                    UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
+                        redraw |= app.handle_key(k.vk, k.modifiers);
+                    }
+                    UiEvent::Pointer(p) => match p.kind {
+                        POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
+                            if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.engine.save_state(&mut app.fs);
+                                let _ = client.destroy_window(win.wid);
+                                return 0;
+                            }
+                            if win.is_in_titlebar(p.x, p.y) {
+                                app.drag = Some((p.x, p.y));
+                            } else {
+                                redraw |= app.handle_click(p.x, p.y, false);
+                            }
+                        }
+                        POINTER_KIND_DOWN if p.buttons & MK_RBUTTON != 0 => {
+                            redraw |= app.handle_click(p.x, p.y, true);
+                        }
+                        POINTER_KIND_MOVE => {
+                            if let Some((dx, dy)) = app.drag {
+                                let (nx, ny) = (p.screen_x - dx, (p.screen_y - dy).max(0));
+                                if (nx, ny) != (win.x, win.y) {
+                                    let _ = client.move_window(&mut win, nx, ny);
+                                }
+                            } else if matches!(app.engine.modal, ModalState::None) {
+                                let has_filter = !app.engine.active_pane().filter.is_empty();
+                                let next_hover = app.layout.hit_test(p.x, p.y, has_filter);
+                                if next_hover != app.hover {
+                                    app.hover = next_hover;
+                                    redraw = true;
+                                }
+                            }
+                        }
+                        POINTER_KIND_UP => {
+                            app.drag = None;
+                        }
+                        POINTER_KIND_WHEEL => {
+                            if p.wheel != 0 {
+                                redraw |= app.handle_wheel(p.x, p.y, p.wheel);
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            if redraw {
+                app.draw(&mut client, &mut win, &font);
+            }
+            client.maybe_send_idle_ack(win.pending_commit);
+            if client.is_disconnected() || client.wait_forever().is_err() {
+                app.engine.save_state(&mut app.fs);
+                return 0;
+            }
+        }
+    }
+
+    userlib::entry!(main);
+}
+
+#[cfg(not(target_os = "none"))]
+fn main() {}

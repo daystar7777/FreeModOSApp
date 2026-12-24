@@ -1,0 +1,792 @@
+{
+  "release": "v0.1.0",
+  "repo": "daystar7777/FreeModOSApp",
+  "count": 41,
+  "packages": [
+    {
+      "id": "sevenzip",
+      "track": "A",
+      "name": "7-Zip",
+      "category": "productivity",
+      "version": "26.6.0",
+      "filename": "sevenzip-26.6.0.fmp",
+      "size": 4683303,
+      "file_count": 12,
+      "sha256": "822506b502be0dee8c80acb33795db792a189d6692a6b8944be8e3cbd33acf30",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://www.7-zip.org/",
+      "license": "LGPL-2.1-or-later / BSD-3-Clause",
+      "notes": "Packaged official upstream 7-Zip 26.06 (x64) for FreeModOS App Store",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/sevenzip-26.6.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "sumatrapdf",
+      "track": "A",
+      "name": "SumatraPDF",
+      "category": "productivity",
+      "version": "3.6.1",
+      "filename": "sumatrapdf-3.6.1.fmp",
+      "size": 20383125,
+      "file_count": 5,
+      "sha256": "a6448aefc0d37f6385f21dce76aceb7605bdd4a69c720c781992bed6ca49c1ab",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://www.sumatrapdfreader.org/",
+      "license": "GPL-3.0-or-later",
+      "notes": "Official SumatraPDF 3.6.1 x64 portable for FreeModOS (writable AppData settings)",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/sumatrapdf-3.6.1.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "notepadpp",
+      "track": "A",
+      "name": "Notepad++",
+      "category": "development",
+      "version": "8.9.9.1",
+      "filename": "notepadpp-8.9.9.1.fmp",
+      "size": 19620780,
+      "file_count": 126,
+      "sha256": "049c3ab3243ebaddbb9663d24fcd09169199549f542b6a894c436a633aa5177a",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://notepad-plus-plus.org/",
+      "license": "GPL-3.0-or-later",
+      "notes": "Official Notepad++ 8.9.9.1 x64 for FreeModOS (GDI mode + AppData config)",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/notepadpp-8.9.9.1.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "keepassxc",
+      "track": "A",
+      "name": "KeePassXC",
+      "category": "productivity",
+      "version": "2.8.0",
+      "filename": "keepassxc-2.8.0.fmp",
+      "size": 49762810,
+      "file_count": 53,
+      "sha256": "f839f005badac49f3153c0f89360532837a8a36cd602e1d6acd133834aac645b",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://keepassxc.org/",
+      "license": "GPL-2.0-or-later / GPL-3.0-or-later",
+      "notes": "Packaged official upstream 2.8.0 for FreeModOS App Store",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/keepassxc-2.8.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "sqlitebrowser",
+      "track": "A",
+      "name": "DB Browser for SQLite",
+      "category": "development",
+      "version": "3.13.1",
+      "filename": "sqlitebrowser-3.13.1.fmp",
+      "size": 38980251,
+      "file_count": 57,
+      "sha256": "2206a787e7a21c4ff5be9fba7ee9e5c043002f35eea9d995a6944ba7b2c992b1",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://sqlitebrowser.org/",
+      "license": "MPL-2.0 / GPL-3.0-or-later",
+      "notes": "Packaged official upstream DB Browser for SQLite v3.13.1 (win64) for FreeModOS App Store; added qtlogging.ini to silence qt.network.monitor startup warning dialog and disabled online update check",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/sqlitebrowser-3.13.1.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "winmerge",
+      "track": "A",
+      "name": "WinMerge",
+      "category": "development",
+      "version": "2.16.60.2",
+      "filename": "winmerge-2.16.60.2.fmp",
+      "size": 15837608,
+      "file_count": 39,
+      "sha256": "dbe9ad586382526011d53079d73cc254a71dec6cfbf898237c30305fe4c78df4",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://winmerge.org/",
+      "license": "GPL-2.0-or-later",
+      "notes": "Packaged official upstream 2.16.60.2 for FreeModOS App Store",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/winmerge-2.16.60.2.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "qview",
+      "track": "A",
+      "name": "qView",
+      "category": "graphics",
+      "version": "7.1.0",
+      "filename": "qview-7.1.0.fmp",
+      "size": 31483981,
+      "file_count": 47,
+      "sha256": "d4868a853e2f7e8985f3d1d72e5e110a0274cdc6461bbcd0c8a96bd2318c8fb6",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://interversehq.com/qview/",
+      "license": "GPL-3.0-or-later",
+      "notes": "Packaged official upstream qView 7.1 (win64) with MSVC 14.x runtime DLLs for FreeModOS App Store",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/qview-7.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "windirstat",
+      "track": "A",
+      "name": "WinDirStat",
+      "category": "system",
+      "version": "2.9.3",
+      "filename": "windirstat-2.9.3.fmp",
+      "size": 2998903,
+      "file_count": 4,
+      "sha256": "f3d0e35dab5c3f8bd45db9579be028bf401228fe67ce96797a807ba98cb5fea3",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://windirstat.net/",
+      "license": "GPL-2.0-only",
+      "notes": "Official WinDirStat 2.9.3 x64 for FreeModOS (scans C:\\home on launch)",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/windirstat-2.9.3.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "speedcrunch",
+      "track": "A",
+      "name": "SpeedCrunch",
+      "category": "education",
+      "version": "1.2.0",
+      "filename": "speedcrunch-1.2.0.fmp",
+      "size": 40478549,
+      "file_count": 23,
+      "sha256": "95721a45d1a89bfa8c4e249192e22e204340d8de189b7e15f78579fa43f0ec13",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://heldercorreia.bitbucket.io/speedcrunch/",
+      "license": "GPL-2.0-or-later",
+      "notes": "Packaged official upstream SpeedCrunch 1.2.0 Windows x64 portable release for FreeModOS App Store",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/speedcrunch-1.2.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "puzzles",
+      "track": "A",
+      "name": "Portable Puzzles",
+      "category": "games",
+      "version": "2026.11.29",
+      "filename": "puzzles-2026.11.29.fmp",
+      "size": 7505361,
+      "file_count": 43,
+      "sha256": "d11b15636d7f70db6716b8e03e83299607a899ea0e2bc69553e48de43362cb68",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://www.chiark.greenend.org.uk/~sgtatham/puzzles/",
+      "license": "MIT",
+      "notes": "Packaged official upstream 2026.11.29 (20261129.8291b01) for FreeModOS App Store",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/puzzles-2026.11.29.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "devkit",
+      "track": "B",
+      "name": "DevKit Toolbox",
+      "category": "development",
+      "version": "0.1.0",
+      "filename": "devkit-0.1.0.fmp",
+      "size": 289822,
+      "file_count": 1,
+      "sha256": "f4a096cee09dd14226a423c9ab9fe614e76213975a4f8f76a758ae624d9346eb",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/devkit",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/devkit-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "cliptray",
+      "track": "B",
+      "name": "ClipTray",
+      "category": "productivity",
+      "version": "0.1.0",
+      "filename": "cliptray-0.1.0.fmp",
+      "size": 385736,
+      "file_count": 1,
+      "sha256": "6b53a7c0378f1b5b054bb233a929fee8d71c32c49668c64b1da49eefaa419e84",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/cliptray",
+      "license": "MIT",
+      "notes": "Fix startup window presentation timing, word-boundary preview wrap, and Alt+F4 close",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/cliptray-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "snapnote",
+      "track": "B",
+      "name": "SnapNote",
+      "category": "system",
+      "version": "0.1.0",
+      "filename": "snapnote-0.1.0.fmp",
+      "size": 191118,
+      "file_count": 1,
+      "sha256": "715bc2dd34ffdb12325d1d864b239d3d869dacee0e4110caa6034fab79f0baac",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/snapnote",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/snapnote-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "localdrop",
+      "track": "B",
+      "name": "LocalDrop",
+      "category": "internet",
+      "version": "0.1.0",
+      "filename": "localdrop-0.1.0.fmp",
+      "size": 467223,
+      "file_count": 1,
+      "sha256": "a603b4414be5daf8e0c1513020d9c263a757ba48b3cc4b74875718e51bb3a8a6",
+      "caps": [
+        "home-files",
+        "network"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/localdrop",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/localdrop-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "carddeck",
+      "track": "B",
+      "name": "CardDeck FSRS",
+      "category": "education",
+      "version": "0.1.0",
+      "filename": "carddeck-0.1.0.fmp",
+      "size": 408051,
+      "file_count": 1,
+      "sha256": "2571728866934d0cf1b2979667ca5244d09ae55eacd0b98232e94749aab69902",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/carddeck",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release (startup pacing + Alt+F4 close)",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/carddeck-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "modchat",
+      "track": "B",
+      "name": "ModChat AI",
+      "category": "other",
+      "version": "0.1.0",
+      "filename": "modchat-0.1.0.fmp",
+      "size": 433108,
+      "file_count": 1,
+      "sha256": "881d67e409d294bc2697258cb10042ca8150f8c2c719c78379043526014e04d2",
+      "caps": [
+        "home-files",
+        "network"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/modchat",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/modchat-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "apiclient",
+      "track": "B",
+      "name": "API Client",
+      "category": "development",
+      "version": "0.1.0",
+      "filename": "apiclient-0.1.0.fmp",
+      "size": 436462,
+      "file_count": 1,
+      "sha256": "df298781d81c7c74b2ca819f132aeded738cdc1a03b7c71b5b2dc4a589aa17ba",
+      "caps": [
+        "home-files",
+        "network"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/apiclient",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/apiclient-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "rssreader",
+      "track": "B",
+      "name": "RSS Reader",
+      "category": "internet",
+      "version": "0.1.0",
+      "filename": "rssreader-0.1.0.fmp",
+      "size": 420628,
+      "file_count": 1,
+      "sha256": "bea98ff0aa6680d12ba173a6656ef28b1f42cd4a875cee090463f3917a17a04d",
+      "caps": [
+        "home-files",
+        "network"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/rssreader",
+      "license": "MIT",
+      "notes": "Polished 3-pane UI, clean startup timing, Alt+F4 close support",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/rssreader-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "renamer",
+      "track": "B",
+      "name": "Batch Renamer",
+      "category": "system",
+      "version": "0.1.0",
+      "filename": "renamer-0.1.0.fmp",
+      "size": 383635,
+      "file_count": 1,
+      "sha256": "ddc649bfbdeffbbc537daddc8098bfe5ed78c40ee76f98b0b19e6dbe4f95eaf4",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/renamer",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/renamer-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "chess",
+      "track": "B",
+      "name": "FreeModOS Chess",
+      "category": "games",
+      "version": "0.1.0",
+      "filename": "chess-0.1.0.fmp",
+      "size": 388006,
+      "file_count": 1,
+      "sha256": "efa2a5856e2ddbb26a97fad8610b8c02c3221901c3465322b3843ce1ae516254",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/chess",
+      "license": "MIT",
+      "notes": "Native FreeModOS uitk Chess with unobstructed coordinate bezel rails and opening analysis",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/chess-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "mdok",
+      "track": "A",
+      "name": "mdok",
+      "category": "productivity",
+      "version": "0.3.0",
+      "filename": "mdok-0.3.0.fmp",
+      "size": 21431288,
+      "file_count": 8,
+      "sha256": "85721588a550eba61da767539eb21b41bbad66b392533bf8580dc6f0fb83fe02",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://mdok.net/",
+      "license": "Proprietary / FreeModOS Redistributable (with Third-Party Notices)",
+      "notes": "Official mdok 0.3.0-preview.17 (mdok.exe + pdfium.dll + mdok-mcp.exe + notices) migrated from OS default to App Store",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/mdok-0.3.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "wikinote",
+      "track": "B",
+      "name": "WikiNote",
+      "category": "productivity",
+      "version": "0.1.0",
+      "filename": "wikinote-0.1.0.fmp",
+      "size": 254320,
+      "file_count": 1,
+      "sha256": "7a1fe9935c48c6cd53e7fed572ed1ffec8d8711b74b3155dd93454d55193d94e",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/wikinote",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/wikinote-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "dayplan",
+      "track": "B",
+      "name": "DayPlan",
+      "category": "productivity",
+      "version": "0.1.0",
+      "filename": "dayplan-0.1.0.fmp",
+      "size": 265035,
+      "file_count": 1,
+      "sha256": "d8b6eb7b7e01495e1bbba93340120dca3856bdcf087ae36f8ba30dafdebbd297",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/dayplan",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/dayplan-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "sheetlite",
+      "track": "B",
+      "name": "SheetLite",
+      "category": "productivity",
+      "version": "0.1.0",
+      "filename": "sheetlite-0.1.0.fmp",
+      "size": 512760,
+      "file_count": 1,
+      "sha256": "3cbb1fac7f22073806a49b0d12dcde9a8d8760a79bddf6890f54507aaf57ce7d",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/sheetlite",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/sheetlite-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "pdfcraft",
+      "track": "B",
+      "name": "PDFCraft",
+      "category": "productivity",
+      "version": "0.1.0",
+      "filename": "pdfcraft-0.1.0.fmp",
+      "size": 215673,
+      "file_count": 1,
+      "sha256": "d12678264c3783914dd31fdb61f3299584dd4d39efc897d0c4cb53696cf20b41",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/pdfcraft",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/pdfcraft-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "hexview",
+      "track": "B",
+      "name": "HexView",
+      "category": "development",
+      "version": "0.1.0",
+      "filename": "hexview-0.1.0.fmp",
+      "size": 211511,
+      "file_count": 1,
+      "sha256": "08b62d4660ac51241fa798f3c49961ab7319d457217d8f847563bbb47690e103",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/hexview",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/hexview-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "gitdesk",
+      "track": "B",
+      "name": "GitDesk",
+      "category": "development",
+      "version": "0.1.0",
+      "filename": "gitdesk-0.1.0.fmp",
+      "size": 407408,
+      "file_count": 1,
+      "sha256": "5ee895db332b44c751b4e81c4cac06d6d6812bcc753085070684d8453b41dfca",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/gitdesk",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/gitdesk-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "drawboard",
+      "track": "B",
+      "name": "DrawBoard",
+      "category": "graphics",
+      "version": "0.1.0",
+      "filename": "drawboard-0.1.0.fmp",
+      "size": 314702,
+      "file_count": 1,
+      "sha256": "352d59771431da06f25f6d5ca7254fc5f29b1bdf110eb487abbecaedbca436c9",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/drawboard",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/drawboard-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "spritepad",
+      "track": "B",
+      "name": "SpritePad",
+      "category": "graphics",
+      "version": "0.1.0",
+      "filename": "spritepad-0.1.0.fmp",
+      "size": 308762,
+      "file_count": 1,
+      "sha256": "0634f95f59ea24b6745375cf6468bf35d5877609a21fd729877009332946eaf9",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/spritepad",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/spritepad-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "soundlab",
+      "track": "B",
+      "name": "SoundLab",
+      "category": "graphics",
+      "version": "0.1.0",
+      "filename": "soundlab-0.1.0.fmp",
+      "size": 204186,
+      "file_count": 1,
+      "sha256": "e9a7dd1ca80cc40e385cc40c45e82e7de712a466abd56ac4535e4fe4f947f5c4",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/soundlab",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/soundlab-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "imgbatch",
+      "track": "B",
+      "name": "ImgBatch",
+      "category": "graphics",
+      "version": "0.1.0",
+      "filename": "imgbatch-0.1.0.fmp",
+      "size": 343222,
+      "file_count": 1,
+      "sha256": "50d8c0f5d2a6526ceb05318982ff880eecab3dcc087d91df888949470dc72ca0",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/imgbatch",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/imgbatch-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "mediaplay",
+      "track": "B",
+      "name": "MediaPlay Studio",
+      "category": "graphics",
+      "version": "0.1.0",
+      "filename": "mediaplay-0.1.0.fmp",
+      "size": 415455,
+      "file_count": 1,
+      "sha256": "286e96dcc0e1dfcd4050c8c1b797a397d1f667277d7a0487fdfeda02aefa7df6",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/mediaplay",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/mediaplay-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "dualpane",
+      "track": "B",
+      "name": "DualPane Commander",
+      "category": "system",
+      "version": "0.1.0",
+      "filename": "dualpane-0.1.0.fmp",
+      "size": 443837,
+      "file_count": 1,
+      "sha256": "c138d082be530c9e04bb679591dc7e43490121275ca19921b7a826f1a3afddfd",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/dualpane",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/dualpane-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "quickfind",
+      "track": "B",
+      "name": "QuickFind",
+      "category": "system",
+      "version": "0.1.0",
+      "filename": "quickfind-0.1.0.fmp",
+      "size": 473080,
+      "file_count": 1,
+      "sha256": "70d6abb51148aaae631a4dccace4073ef28ca9f22357530483396c6c0dcec8f1",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/quickfind",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/quickfind-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "diskbench",
+      "track": "B",
+      "name": "DiskBench",
+      "category": "system",
+      "version": "0.1.0",
+      "filename": "diskbench-0.1.0.fmp",
+      "size": 334396,
+      "file_count": 1,
+      "sha256": "85b1249b1d792e2afbbf462b6b5610345e9d2e5eece32ae0709965093c7680a3",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/diskbench",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/diskbench-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "getflow",
+      "track": "B",
+      "name": "GetFlow",
+      "category": "internet",
+      "version": "0.1.0",
+      "filename": "getflow-0.1.0.fmp",
+      "size": 396706,
+      "file_count": 1,
+      "sha256": "83cdbf62684fcd812a4f7aaeab236eaaecce858a9b892bb321de2b96f3cc6c56",
+      "caps": [
+        "home-files",
+        "network"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/getflow",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/getflow-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "netprobe",
+      "track": "B",
+      "name": "NetProbe",
+      "category": "internet",
+      "version": "0.1.0",
+      "filename": "netprobe-0.1.0.fmp",
+      "size": 428097,
+      "file_count": 1,
+      "sha256": "09b06b3085f6acf8fbcaa31774ae379cb3262a8a1c185fd2d5a14760432de3c2",
+      "caps": [
+        "home-files",
+        "network"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/netprobe",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/netprobe-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "arcadepack",
+      "track": "B",
+      "name": "ArcadePack 3-in-1",
+      "category": "games",
+      "version": "0.1.0",
+      "filename": "arcadepack-0.1.0.fmp",
+      "size": 317156,
+      "file_count": 1,
+      "sha256": "3b8c75197b4e00e495301240213584667ad6c72da428afde1cc1951a0b99a7a6",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/arcadepack",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/arcadepack-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "bookread",
+      "track": "B",
+      "name": "BookRead",
+      "category": "education",
+      "version": "0.1.0",
+      "filename": "bookread-0.1.0.fmp",
+      "size": 441753,
+      "file_count": 1,
+      "sha256": "cc4e55c826e527605d630f10ece12748c44321182ba1647fdece1ef7175baa2c",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/bookread",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/bookread-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "typeflow",
+      "track": "B",
+      "name": "TypeFlow",
+      "category": "education",
+      "version": "0.1.0",
+      "filename": "typeflow-0.1.0.fmp",
+      "size": 370192,
+      "file_count": 1,
+      "sha256": "b0dddcf3d634aa0202147b6a4bc3c4483ea67e3541a3acea28dd194d94eabf73",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/typeflow",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/typeflow-0.1.0.fmp",
+      "verified_qemu": true
+    },
+    {
+      "id": "snipbox",
+      "track": "B",
+      "name": "SnipBox",
+      "category": "other",
+      "version": "0.1.0",
+      "filename": "snipbox-0.1.0.fmp",
+      "size": 375477,
+      "file_count": 1,
+      "sha256": "b7071e152c692e64eedab74c42ea548341dbe4f3ca1e7d3757a218adaaf3c825",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/snipbox",
+      "license": "MIT",
+      "notes": "Initial native FreeModOS uitk release",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.1.0/snipbox-0.1.0.fmp",
+      "verified_qemu": true
+    }
+  ]
+}

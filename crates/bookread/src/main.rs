@@ -1,0 +1,1848 @@
+//! BookRead — Native FreeModOS `uitk` Rust eBook reader (.epub, .md, .txt)
+//! with chapter sidebar, Light/Sepia/Dark themes, font sizing, bookmarks, search,
+//! and persistent reading positions under `/home/.appdata/bookread/`.
+#![cfg_attr(target_os = "none", no_std)]
+#![cfg_attr(target_os = "none", no_main)]
+
+extern crate alloc;
+
+mod engine;
+mod epub;
+mod library;
+
+#[cfg(target_os = "none")]
+mod app {
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
+    use uitk::{
+        file_picker::{self, PickerMode, PickerRequest},
+        fonts::{self, Weight},
+        vk_to_ascii, widgets, GuiClient, ShmWindow, UiEvent,
+    };
+    use userlib::syscall;
+    use winproto::{
+        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_CTRL, POINTER_KIND_DOWN,
+        POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DOWN, VK_END,
+        VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB,
+        VK_UP, WS_VISIBLE,
+    };
+
+    use crate::engine::{
+        HitTarget, Layout, LineStyle, LocalFileEntry, ReaderState, ReadingTheme, SidebarTab,
+        ThemePalette, BOOKMARK_ROW_H, CHAPTER_ROW_H, LIBRARY_BOOK_ROW_H, LIBRARY_FILE_ROW_H,
+        LIBRARY_SECTION_H, WIN_H, WIN_W, WIN_X, WIN_Y,
+    };
+    use crate::epub::{self, BookFormat};
+
+    const APPDATA_ROOT: &str = "/home/.appdata";
+    const APPDATA_DIR: &str = "/home/.appdata/bookread";
+    const STATE_PATH: &str = "/home/.appdata/bookread/state.tsv";
+    const MAX_BOOK_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_STATE_BYTES: usize = 256 * 1024;
+
+    // ========================================================================
+    // Safe FreeModOS File I/O Helpers (never panic!)
+    // ========================================================================
+
+    fn ensure_appdata_dir() {
+        let _ = syscall::mkdir(APPDATA_ROOT.as_bytes());
+        let _ = syscall::mkdir(APPDATA_DIR.as_bytes());
+    }
+
+    fn read_file_bounded(path: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        let fd = syscall::open(path.as_bytes(), abi::O_RDONLY).ok()?;
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let remaining = max_bytes.saturating_sub(out.len());
+            if remaining == 0 {
+                break;
+            }
+            let chunk = remaining.min(buf.len());
+            match syscall::read(fd, &mut buf[..chunk]) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(_) => {
+                    let _ = syscall::close(fd);
+                    return None;
+                }
+            }
+        }
+        let _ = syscall::close(fd);
+        Some(out)
+    }
+
+    fn write_file_bytes(path: &str, data: &[u8]) -> bool {
+        ensure_appdata_dir();
+        let flags = abi::O_CREAT | abi::O_WRONLY | abi::O_TRUNC;
+        let Ok(fd) = syscall::open(path.as_bytes(), flags) else {
+            return false;
+        };
+        let ok = userlib::io::write_all(fd, data).is_ok();
+        let _ = syscall::close(fd);
+        ok
+    }
+
+    fn load_persisted_state(state: &mut ReaderState) {
+        if let Some(raw) = read_file_bounded(STATE_PATH, MAX_STATE_BYTES) {
+            if let Ok(text) = core::str::from_utf8(&raw) {
+                state.deserialize_state(text);
+            }
+        }
+    }
+
+    fn save_persisted_state(state: &mut ReaderState) {
+        if !state.dirty_persist {
+            return;
+        }
+        let data = state.serialize_state();
+        let _ = write_file_bytes(STATE_PATH, data.as_bytes());
+        state.dirty_persist = false;
+    }
+
+    fn classify_local_ext(name: &str) -> Option<BookFormat> {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".epub") {
+            Some(BookFormat::Epub)
+        } else if lower.ends_with(".md") || lower.ends_with(".markdown") {
+            Some(BookFormat::Markdown)
+        } else if lower.ends_with(".txt") {
+            Some(BookFormat::PlainText)
+        } else {
+            None
+        }
+    }
+
+    fn scan_local_files() -> Vec<LocalFileEntry> {
+        let dirs = [
+            "/home",
+            "/home/Documents",
+            "/home/Downloads",
+            "/home/.appdata/bookread",
+        ];
+        let mut found: Vec<LocalFileEntry> = Vec::new();
+        for dir in dirs {
+            let Ok(fd) = syscall::open(dir.as_bytes(), abi::O_RDONLY | abi::O_DIRECTORY) else {
+                continue;
+            };
+            let mut ent = abi::DirEntryEx::EMPTY;
+            let mut seen = 0usize;
+            while seen < 64 {
+                match syscall::readdir_ex(fd, &mut ent) {
+                    Ok(true) => {
+                        seen += 1;
+                        if ent.is_dir != 0 {
+                            continue;
+                        }
+                        let name = String::from_utf8_lossy(ent.name_bytes()).into_owned();
+                        if name.starts_with('.') {
+                            continue;
+                        }
+                        if let Some(fmt) = classify_local_ext(&name) {
+                            let full_path = format!("{dir}/{name}");
+                            if !found.iter().any(|f| f.path == full_path) {
+                                found.push(LocalFileEntry {
+                                    path: full_path,
+                                    name,
+                                    size: ent.size,
+                                    format: fmt,
+                                });
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            let _ = syscall::close(fd);
+        }
+        found.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        found
+    }
+
+    fn open_local_file(state: &mut ReaderState, path: &str) {
+        let Some(bytes) = read_file_bounded(path, MAX_BOOK_BYTES) else {
+            state.status_msg = format!("Could not read {path}");
+            return;
+        };
+        match epub::load_book_bytes(path, &bytes) {
+            Ok(book) => {
+                state.add_or_open_book(book);
+                rebuild_layout_with_fonts(state);
+                save_persisted_state(state);
+            }
+            Err(err) => {
+                state.status_msg = format!("Open failed: {err}");
+            }
+        }
+    }
+
+    fn rebuild_layout_with_fonts(state: &mut ReaderState) {
+        state.rebuild_layout(|bold, px, s| {
+            let weight = if bold { Weight::Bold } else { Weight::Regular };
+            fonts::text_width(weight, px, s)
+        });
+    }
+
+    // ========================================================================
+    // Drawing Helpers
+    // ========================================================================
+
+    #[inline]
+    fn draw_text_in_row(
+        surf: &mut SurfaceMut<'_>,
+        font: &Font8x16<'_>,
+        weight: Weight,
+        px: u16,
+        x: i32,
+        row_top: i32,
+        row_h: i32,
+        text: &str,
+        color: Color,
+        clip: Rect,
+    ) -> i32 {
+        let cell_top = row_top + (row_h - FONT_H) / 2;
+        fonts::draw_text(surf, font, weight, px, x, cell_top, text, color, clip)
+    }
+
+    fn draw_pill_btn(
+        surf: &mut SurfaceMut<'_>,
+        font: &Font8x16<'_>,
+        rect: Rect,
+        label: &str,
+        active: bool,
+        hovered: bool,
+        p: &ThemePalette,
+        swatch: Option<Color>,
+    ) {
+        let bg = if active {
+            p.btn_active
+        } else if hovered {
+            p.btn_hover
+        } else {
+            p.btn_bg
+        };
+        let border = if active { p.accent } else { p.line };
+        let fg = if active { p.btn_active_text } else { p.ink };
+        surf.fill_rounded_rect(rect, 6, bg);
+        surf.draw_rounded_outline(rect, 6, border);
+
+        let tw = fonts::text_width(if active { Weight::Bold } else { Weight::Regular }, 12, label);
+        if let Some(sw) = swatch {
+            let total_w = 10 + 5 + tw;
+            let start_x = rect.left + ((rect.width() - total_w) / 2).max(4);
+            let cy = (rect.top + rect.bottom) / 2;
+            surf.fill_circle(start_x + 4, cy, 5, p.line, rect);
+            surf.fill_circle(start_x + 4, cy, 4, sw, rect);
+            draw_text_in_row(
+                surf,
+                font,
+                if active { Weight::Bold } else { Weight::Regular },
+                12,
+                start_x + 13,
+                rect.top,
+                rect.height(),
+                label,
+                fg,
+                rect,
+            );
+        } else {
+            let tx = rect.left + ((rect.width() - tw) / 2).max(3);
+            draw_text_in_row(
+                surf,
+                font,
+                if active { Weight::Bold } else { Weight::Regular },
+                12,
+                tx,
+                rect.top,
+                rect.height(),
+                label,
+                fg,
+                rect,
+            );
+        }
+    }
+
+    fn draw_bookmark_icon(surf: &mut SurfaceMut<'_>, x: i32, y: i32, filled: bool, color: Color) {
+        // 8x11 notched ribbon icon
+        if filled {
+            surf.fill_rect(Rect::from_xywh(x, y, 8, 9), color);
+            surf.fill_rect(Rect::from_xywh(x, y + 9, 3, 2), color);
+            surf.fill_rect(Rect::from_xywh(x + 5, y + 9, 3, 2), color);
+            surf.fill_rect(Rect::from_xywh(x, y + 11, 2, 1), color);
+            surf.fill_rect(Rect::from_xywh(x + 6, y + 11, 2, 1), color);
+        } else {
+            surf.fill_rect(Rect::from_xywh(x, y, 8, 1), color);
+            surf.fill_rect(Rect::from_xywh(x, y, 1, 11), color);
+            surf.fill_rect(Rect::from_xywh(x + 7, y, 1, 11), color);
+            surf.put_rgb(x + 1, y + 10, color);
+            surf.put_rgb(x + 2, y + 9, color);
+            surf.put_rgb(x + 3, y + 8, color);
+            surf.put_rgb(x + 4, y + 8, color);
+            surf.put_rgb(x + 5, y + 9, color);
+            surf.put_rgb(x + 6, y + 10, color);
+        }
+    }
+
+    fn draw_mini_book_cover(
+        surf: &mut SurfaceMut<'_>,
+        rect: Rect,
+        accent_rgb: (u8, u8, u8),
+        badge: &str,
+        font: &Font8x16<'_>,
+    ) {
+        let base = Color::rgb(accent_rgb.0, accent_rgb.1, accent_rgb.2);
+        let spine = Color::rgb(
+            accent_rgb.0.saturating_sub(36),
+            accent_rgb.1.saturating_sub(36),
+            accent_rgb.2.saturating_sub(36),
+        );
+        let gold = Color::rgb(253, 230, 138);
+        surf.fill_rounded_rect(rect, 5, base);
+        surf.fill_rect(Rect::new(rect.left, rect.top + 2, rect.left + 7, rect.bottom - 2), spine);
+        surf.fill_rect(Rect::new(rect.left + 7, rect.top + 1, rect.left + 8, rect.bottom - 1), gold);
+        surf.fill_rect(
+            Rect::new(rect.left + 12, rect.top + 12, rect.right - 6, rect.top + 14),
+            gold,
+        );
+        surf.fill_rect(
+            Rect::new(rect.left + 12, rect.top + 18, rect.right - 12, rect.top + 20),
+            Color::rgb(255, 255, 255),
+        );
+        surf.draw_rounded_outline(rect, 5, Color::rgb(255, 240, 200));
+        let short = if badge.len() > 4 { &badge[..4] } else { badge };
+        let bw = fonts::text_width(Weight::Bold, 12, short);
+        let bx = rect.left + 7 + ((rect.width() - 7 - bw) / 2).max(2);
+        draw_text_in_row(
+            surf,
+            font,
+            Weight::Bold,
+            12,
+            bx,
+            rect.bottom - 20,
+            18,
+            short,
+            Color::rgb(255, 248, 225),
+            rect,
+        );
+    }
+
+    fn paint(
+        surf: &mut SurfaceMut<'_>,
+        font: &Font8x16<'_>,
+        active_win: bool,
+        state: &ReaderState,
+        hover: Option<HitTarget>,
+    ) {
+        let p = state.theme.palette();
+        let l = state.layout();
+        let book = state.current_book();
+        let win_title = format!("BookRead — {}", book.title);
+
+        widgets::draw_window_frame(surf, font, &win_title, active_win, true);
+
+        // Fill client interior
+        surf.fill_rect(
+            Rect::new(1, crate::engine::TITLEBAR_H, WIN_W as i32 - 1, WIN_H as i32 - 1),
+            p.page_surround,
+        );
+
+        // 1. Top Toolbar
+        draw_toolbar(surf, font, &l, state, hover, &p);
+
+        // 2. Left Sidebar (if open)
+        if state.sidebar_open {
+            draw_sidebar(surf, font, &l, state, hover, &p);
+        }
+
+        // 3. Reading Pane
+        draw_reading_pane(surf, font, &l, state, hover, &p);
+
+        // 4. Bottom Status Bar + Progress Bar
+        draw_status_bar(surf, font, &l, state, &p);
+    }
+
+    fn draw_toolbar(
+        surf: &mut SurfaceMut<'_>,
+        font: &Font8x16<'_>,
+        l: &Layout,
+        state: &ReaderState,
+        hover: Option<HitTarget>,
+        p: &ThemePalette,
+    ) {
+        surf.fill_rect(l.toolbar, p.chrome_bg);
+        surf.fill_rect(
+            Rect::new(l.toolbar.left, l.toolbar.bottom - 1, l.toolbar.right, l.toolbar.bottom),
+            p.line,
+        );
+
+        draw_pill_btn(
+            surf,
+            font,
+            l.btn_toc,
+            "TOC",
+            state.sidebar_open,
+            hover == Some(HitTarget::ToggleSidebar),
+            p,
+            None,
+        );
+
+        draw_pill_btn(
+            surf,
+            font,
+            l.tab_chapters,
+            "Chapters",
+            state.sidebar_open && state.sidebar_tab == SidebarTab::Chapters,
+            hover == Some(HitTarget::Tab(SidebarTab::Chapters)),
+            p,
+            None,
+        );
+        draw_pill_btn(
+            surf,
+            font,
+            l.tab_bookmarks,
+            "Bookmarks",
+            state.sidebar_open && state.sidebar_tab == SidebarTab::Bookmarks,
+            hover == Some(HitTarget::Tab(SidebarTab::Bookmarks)),
+            p,
+            None,
+        );
+        draw_pill_btn(
+            surf,
+            font,
+            l.tab_library,
+            "Library",
+            state.sidebar_open && state.sidebar_tab == SidebarTab::Library,
+            hover == Some(HitTarget::Tab(SidebarTab::Library)),
+            p,
+            None,
+        );
+
+        // Reading Theme Switcher (Light / Sepia / Dark) with authentic color swatches
+        draw_pill_btn(
+            surf,
+            font,
+            l.btn_theme_light,
+            "Light",
+            state.theme == ReadingTheme::Light,
+            hover == Some(HitTarget::Theme(ReadingTheme::Light)),
+            p,
+            Some(Color::rgb(255, 255, 255)),
+        );
+        draw_pill_btn(
+            surf,
+            font,
+            l.btn_theme_sepia,
+            "Sepia",
+            state.theme == ReadingTheme::Sepia,
+            hover == Some(HitTarget::Theme(ReadingTheme::Sepia)),
+            p,
+            Some(Color::rgb(245, 222, 179)),
+        );
+        draw_pill_btn(
+            surf,
+            font,
+            l.btn_theme_dark,
+            "Dark",
+            state.theme == ReadingTheme::Dark,
+            hover == Some(HitTarget::Theme(ReadingTheme::Dark)),
+            p,
+            Some(Color::rgb(30, 41, 66)),
+        );
+
+        // Font size controls
+        draw_pill_btn(
+            surf,
+            font,
+            l.btn_font_down,
+            "A-",
+            false,
+            hover == Some(HitTarget::FontDown),
+            p,
+            None,
+        );
+        surf.fill_rounded_rect(l.font_badge, 5, p.input_bg);
+        surf.draw_rounded_outline(l.font_badge, 5, p.line);
+        let sz_txt = format!("{}px", state.font_px());
+        let sz_w = fonts::text_width(Weight::Bold, 12, &sz_txt);
+        draw_text_in_row(
+            surf,
+            font,
+            Weight::Bold,
+            12,
+            l.font_badge.left + ((l.font_badge.width() - sz_w) / 2).max(2),
+            l.font_badge.top,
+            l.font_badge.height(),
+            &sz_txt,
+            p.ink,
+            l.font_badge,
+        );
+        draw_pill_btn(
+            surf,
+            font,
+            l.btn_font_up,
+            "A+",
+            false,
+            hover == Some(HitTarget::FontUp),
+            p,
+            None,
+        );
+
+        // Bookmark toggle button with live ribbon icon (centered)
+        let is_bm = state.current_bookmark_index().is_some();
+        let bm_bg = if is_bm {
+            p.btn_active
+        } else if hover == Some(HitTarget::ToggleBookmark) {
+            p.btn_hover
+        } else {
+            p.btn_bg
+        };
+        let bm_fg = if is_bm { p.btn_active_text } else { p.ink };
+        let bm_lbl = if is_bm { "Saved" } else { "Mark" };
+        let bm_wt = if is_bm { Weight::Bold } else { Weight::Regular };
+        let bm_tw = fonts::text_width(bm_wt, 12, bm_lbl);
+        let bm_total = 8 + 6 + bm_tw;
+        let bm_sx = l.btn_bookmark.left + ((l.btn_bookmark.width() - bm_total) / 2).max(6);
+        surf.fill_rounded_rect(l.btn_bookmark, 6, bm_bg);
+        surf.draw_rounded_outline(l.btn_bookmark, 6, if is_bm { p.accent } else { p.line });
+        draw_bookmark_icon(
+            surf,
+            bm_sx,
+            l.btn_bookmark.top + 8,
+            is_bm,
+            if is_bm { Color::rgb(253, 224, 71) } else { p.accent },
+        );
+        draw_text_in_row(
+            surf,
+            font,
+            bm_wt,
+            12,
+            bm_sx + 14,
+            l.btn_bookmark.top,
+            l.btn_bookmark.height(),
+            bm_lbl,
+            bm_fg,
+            l.btn_bookmark,
+        );
+
+        // Open / Library shortcut button
+        draw_pill_btn(
+            surf,
+            font,
+            l.btn_open,
+            "Open",
+            false,
+            hover == Some(HitTarget::OpenLibrary),
+            p,
+            None,
+        );
+    }
+
+    fn draw_sidebar(
+        surf: &mut SurfaceMut<'_>,
+        font: &Font8x16<'_>,
+        l: &Layout,
+        state: &ReaderState,
+        hover: Option<HitTarget>,
+        p: &ThemePalette,
+    ) {
+        surf.fill_rect(l.sidebar, p.sidebar_bg);
+        surf.fill_rect(
+            Rect::new(l.sidebar.right - 1, l.sidebar.top, l.sidebar.right, l.sidebar.bottom),
+            p.line,
+        );
+
+        match state.sidebar_tab {
+            SidebarTab::Chapters => draw_chapters_tab(surf, font, l, state, hover, p),
+            SidebarTab::Bookmarks => draw_bookmarks_tab(surf, font, l, state, hover, p),
+            SidebarTab::Library => draw_library_tab(surf, font, l, state, hover, p),
+        }
+    }
+
+    fn draw_chapters_tab(
+        surf: &mut SurfaceMut<'_>,
+        font: &Font8x16<'_>,
+        l: &Layout,
+        state: &ReaderState,
+        hover: Option<HitTarget>,
+        p: &ThemePalette,
+    ) {
+        let book = state.current_book();
+
+        // Book Summary Card
+        surf.fill_rounded_rect(l.book_card, 8, p.sidebar_card);
+        surf.draw_rounded_outline(l.book_card, 8, p.line);
+
+        let cover = Rect::from_xywh(l.book_card.left + 8, l.book_card.top + 8, 44, 62);
+        draw_mini_book_cover(surf, cover, book.accent_rgb, book.format.badge(), font);
+
+        let meta_clip = Rect::new(
+            cover.right + 10,
+            l.book_card.top + 4,
+            l.book_card.right - 8,
+            l.book_card.bottom - 4,
+        );
+        let title_lines = crate::engine::wrap_text(&book.title, meta_clip.width(), |s| {
+            fonts::text_width(Weight::Bold, 12, s)
+        });
+        for (ti, tline) in title_lines.iter().take(2).enumerate() {
+            draw_text_in_row(
+                surf,
+                font,
+                Weight::Bold,
+                12,
+                meta_clip.left,
+                l.book_card.top + 6 + (ti as i32) * 15,
+                15,
+                tline,
+                p.heading,
+                meta_clip,
+            );
+        }
+        draw_text_in_row(
+            surf,
+            font,
+            Weight::Regular,
+            12,
+            meta_clip.left,
+            l.book_card.top + 37,
+            15,
+            &book.author,
+            p.muted,
+            meta_clip,
+        );
+        let pct = state.book_progress_pct();
+        let meta = format!(
+            "Ch {}/{} • {}%",
+            state.chapter_idx + 1,
+            book.chapters.len(),
+            pct
+        );
+        draw_text_in_row(
+            surf,
+            font,
+            Weight::Bold,
+            12,
+            meta_clip.left,
+            l.book_card.top + 52,
+            15,
+            &meta,
+            p.accent_text,
+            meta_clip,
+        );
+        // Mini progress bar inside book card
+        let pb = Rect::new(meta_clip.left, l.book_card.bottom - 9, meta_clip.right - 2, l.book_card.bottom - 5);
+        surf.fill_rounded_rect(pb, 2, p.line);
+        let fill_w = ((pb.width() as u32 * pct) / 100) as i32;
+        if fill_w > 0 {
+            surf.fill_rounded_rect(Rect::from_xywh(pb.left, pb.top, fill_w.max(4), pb.height()), 2, p.accent);
+        }
+
+        // In-book Search Box + < > buttons
+        surf.fill_rounded_rect(l.search_box, 6, p.input_bg);
+        surf.draw_rounded_outline(
+            l.search_box,
+            6,
+            if state.search_focused { p.accent } else { p.line },
+        );
+        let s_inner = Rect::new(l.search_box.left + 8, l.search_box.top + 2, l.search_box.right - 6, l.search_box.bottom - 2);
+        if state.search_query.is_empty() && !state.search_focused {
+            draw_text_in_row(
+                surf,
+                font,
+                Weight::Regular,
+                12,
+                s_inner.left,
+                s_inner.top,
+                s_inner.height(),
+                "Search in book...",
+                p.muted,
+                s_inner,
+            );
+        } else {
+            let shown = if state.search_focused {
+                format!("{}|", state.search_query)
+            } else {
+                state.search_query.clone()
+            };
+            draw_text_in_row(
+                surf,
+                font,
+                Weight::Regular,
+                12,
+                s_inner.left,
+                s_inner.top,
+                s_inner.height(),
+                &shown,
+                p.ink,
+                s_inner,
+            );
+        }
+        draw_pill_btn(
+            surf,
+            font,
+            l.search_prev,
+            "<",
+            false,
+            hover == Some(HitTarget::SearchPrev),
+            p,
+            None,
+        );
+        draw_pill_btn(
+            surf,
+            font,
+            l.search_next,
+            ">",
+            false,
+            hover == Some(HitTarget::SearchNext),
+            p,
+            None,
+        );
+
+        // Chapter List
+        let clip = l.chapter_list;
+        for (idx, ch) in book.chapters.iter().enumerate() {
+            let row_y = clip.top + (idx as i32) * CHAPTER_ROW_H - state.sidebar_scroll;
+            let row = Rect::new(clip.left + 2, row_y + 2, clip.right - 2, row_y + CHAPTER_ROW_H - 2);
+            if row.bottom <= clip.top || row.top >= clip.bottom {
+                continue;
+            }
+            let vis = row.intersect(clip);
+            let is_cur = idx == state.chapter_idx;
+            let is_hov = hover == Some(HitTarget::ChapterRow(idx));
+            if is_cur {
+                surf.fill_rounded_rect(vis, 6, p.accent_soft);
+                surf.fill_rounded_rect(
+                    Rect::new(row.left, row.top + 5, row.left + 3, row.bottom - 5).intersect(clip),
+                    1,
+                    p.accent,
+                );
+            } else if is_hov {
+                surf.fill_rounded_rect(vis, 6, p.btn_bg);
+            }
+
+            let num = format!("{:02}", idx + 1);
+            draw_text_in_row(
+                surf,
+                font,
+                Weight::Bold,
+                12,
+                row.left + 10,
+                row.top,
+                row.height(),
+                &num,
+                if is_cur { p.accent } else { p.muted },
+                vis,
+            );
+
+            let has_bm = state.chapter_has_bookmark(idx);
+            let title_clip = Rect::new(
+                row.left + 32,
+                row.top,
+                row.right - if has_bm { 18 } else { 6 },
+                row.bottom,
+            )
+            .intersect(clip);
+            draw_text_in_row(
+                surf,
+                font,
+                if is_cur { Weight::Bold } else { Weight::Regular },
+                12,
+                row.left + 32,
+                row.top,
+                row.height(),
+                &ch.title,
+                if is_cur { p.heading } else { p.ink },
+                title_clip,
+            );
+
+            if has_bm {
+                let cy = (row.top + row.bottom) / 2;
+                surf.fill_circle(row.right - 10, cy, 3, p.ribbon, clip);
+            }
+        }
+    }
+
+    fn draw_bookmarks_tab(
+        surf: &mut SurfaceMut<'_>,
+        font: &Font8x16<'_>,
+        l: &Layout,
+        state: &ReaderState,
+        hover: Option<HitTarget>,
+        p: &ThemePalette,
+    ) {
+        draw_pill_btn(
+            surf,
+            font,
+            l.bm_add_btn,
+            "+ Bookmark Current Page",
+            true,
+            hover == Some(HitTarget::AddBookmarkBtn),
+            p,
+            None,
+        );
+
+        let clip = l.bm_list;
+        if state.bookmarks.is_empty() {
+            draw_text_in_row(
+                surf,
+                font,
+                Weight::Regular,
+                12,
+                clip.left + 12,
+                clip.top + 16,
+                20,
+                "No bookmarks saved yet.",
+                p.muted,
+                clip,
+            );
+            draw_text_in_row(
+                surf,
+                font,
+                Weight::Regular,
+                12,
+                clip.left + 12,
+                clip.top + 38,
+                20,
+                "Press B or click Mark above.",
+                p.muted,
+                clip,
+            );
+            return;
+        }
+
+        for (idx, bm) in state.bookmarks.iter().enumerate() {
+            let row_y = clip.top + (idx as i32) * BOOKMARK_ROW_H - state.sidebar_scroll;
+            let row = Rect::new(clip.left + 2, row_y + 2, clip.right - 2, row_y + BOOKMARK_ROW_H - 3);
+            if row.bottom <= clip.top || row.top >= clip.bottom {
+                continue;
+            }
+            let vis = row.intersect(clip);
+            let is_hov = matches!(
+                hover,
+                Some(HitTarget::BookmarkJump(i)) | Some(HitTarget::BookmarkDelete(i)) if i == idx
+            );
+            surf.fill_rounded_rect(vis, 6, if is_hov { p.btn_hover } else { p.sidebar_card });
+            surf.draw_rounded_outline(vis, 6, p.line);
+
+            draw_bookmark_icon(surf, row.left + 8, row.top + 8, true, p.ribbon);
+            let txt_clip = Rect::new(row.left + 22, row.top + 2, row.right - 26, row.bottom - 2).intersect(clip);
+            draw_text_in_row(
+                surf,
+                font,
+                Weight::Bold,
+                12,
+                row.left + 22,
+                row.top + 4,
+                16,
+                &bm.chapter_title,
+                p.heading,
+                txt_clip,
+            );
+            draw_text_in_row(
+                surf,
+                font,
+                Weight::Regular,
+                12,
+                row.left + 22,
+                row.top + 20,
+                14,
+                &bm.book_title,
+                p.accent_text,
+                txt_clip,
+            );
+            draw_text_in_row(
+                surf,
+                font,
+                Weight::Regular,
+                12,
+                row.left + 8,
+                row.top + 35,
+                16,
+                &bm.excerpt,
+                p.muted,
+                Rect::new(row.left + 8, row.top + 34, row.right - 8, row.bottom - 2).intersect(clip),
+            );
+
+            // Delete [x] target
+            let del = Rect::new(row.right - 24, row.top + 5, row.right - 4, row.top + 25);
+            let del_hov = hover == Some(HitTarget::BookmarkDelete(idx));
+            if del_hov {
+                surf.fill_rounded_rect(del.intersect(clip), 4, p.danger);
+            }
+            draw_text_in_row(
+                surf,
+                font,
+                Weight::Bold,
+                12,
+                del.left + 6,
+                del.top,
+                del.height(),
+                "x",
+                if del_hov { Color::rgb(255, 255, 255) } else { p.muted },
+                del.intersect(clip),
+            );
+        }
+    }
+
+    fn draw_library_tab(
+        surf: &mut SurfaceMut<'_>,
+        font: &Font8x16<'_>,
+        l: &Layout,
+        state: &ReaderState,
+        hover: Option<HitTarget>,
+        p: &ThemePalette,
+    ) {
+        draw_pill_btn(
+            surf,
+            font,
+            l.lib_pick_btn,
+            "Open File...",
+            true,
+            hover == Some(HitTarget::PickFileBtn),
+            p,
+            None,
+        );
+        draw_pill_btn(
+            surf,
+            font,
+            l.lib_scan_btn,
+            "Scan /home",
+            false,
+            hover == Some(HitTarget::RescanBtn),
+            p,
+            None,
+        );
+
+        let clip = l.lib_list;
+        let mut y = clip.top - state.sidebar_scroll;
+
+        // Section 1: Loaded / Built-in Books
+        draw_text_in_row(
+            surf,
+            font,
+            Weight::Bold,
+            12,
+            clip.left + 6,
+            y,
+            LIBRARY_SECTION_H,
+            "BOOKS ON SHELF",
+            p.muted,
+            clip,
+        );
+        y += LIBRARY_SECTION_H;
+
+        for (i, book) in state.books.iter().enumerate() {
+            let row = Rect::new(clip.left + 2, y + 2, clip.right - 2, y + LIBRARY_BOOK_ROW_H - 2);
+            y += LIBRARY_BOOK_ROW_H;
+            if row.bottom <= clip.top || row.top >= clip.bottom {
+                continue;
+            }
+            let vis = row.intersect(clip);
+            let is_cur = i == state.active_book;
+            let is_hov = hover == Some(HitTarget::LibraryBook(i));
+            surf.fill_rounded_rect(
+                vis,
+                6,
+                if is_cur {
+                    p.accent_soft
+                } else if is_hov {
+                    p.btn_hover
+                } else {
+                    p.sidebar_card
+                },
+            );
+            surf.draw_rounded_outline(vis, 6, if is_cur { p.accent } else { p.line });
+
+            // Mini vertical book spine bar
+            let spine = Rect::new(row.left + 6, row.top + 6, row.left + 12, row.bottom - 6).intersect(clip);
+            surf.fill_rounded_rect(
+                spine,
+                2,
+                Color::rgb(book.accent_rgb.0, book.accent_rgb.1, book.accent_rgb.2),
+            );
+
+            let tclip = Rect::new(row.left + 18, row.top + 2, row.right - 6, row.bottom - 2).intersect(clip);
+            draw_text_in_row(
+                surf,
+                font,
+                Weight::Bold,
+                12,
+                row.left + 18,
+                row.top + 4,
+                16,
+                &book.title,
+                p.heading,
+                tclip,
+            );
+            let sub = format!(
+                "{} • {} ch • {}%",
+                book.author,
+                book.chapters.len(),
+                state.progress_pct_for_book(i)
+            );
+            draw_text_in_row(
+                surf,
+                font,
+                Weight::Regular,
+                12,
+                row.left + 18,
+                row.top + 23,
+                16,
+                &sub,
+                p.muted,
+                tclip,
+            );
+        }
+
+        y += 8;
+        // Section 2: Discovered Local Files in /home
+        draw_text_in_row(
+            surf,
+            font,
+            Weight::Bold,
+            12,
+            clip.left + 6,
+            y,
+            LIBRARY_SECTION_H,
+            "LOCAL FILES (/home)",
+            p.muted,
+            clip,
+        );
+        y += LIBRARY_SECTION_H;
+
+        if state.local_files.is_empty() {
+            draw_text_in_row(
+                surf,
+                font,
+                Weight::Regular,
+                12,
+                clip.left + 6,
+                y + 2,
+                18,
+                "No .epub/.md/.txt found yet.",
+                p.muted,
+                clip,
+            );
+            draw_text_in_row(
+                surf,
+                font,
+                Weight::Regular,
+                12,
+                clip.left + 6,
+                y + 22,
+                18,
+                "Use Open File or place in /home.",
+                p.muted,
+                clip,
+            );
+        } else {
+            for (i, f) in state.local_files.iter().enumerate() {
+                let row = Rect::new(clip.left + 2, y + 2, clip.right - 2, y + LIBRARY_FILE_ROW_H - 2);
+                y += LIBRARY_FILE_ROW_H;
+                if row.bottom <= clip.top || row.top >= clip.bottom {
+                    continue;
+                }
+                let vis = row.intersect(clip);
+                let is_hov = hover == Some(HitTarget::LibraryLocalFile(i));
+                surf.fill_rounded_rect(vis, 6, if is_hov { p.btn_hover } else { p.sidebar_card });
+                surf.draw_rounded_outline(vis, 6, p.line);
+
+                let badge_rect = Rect::new(row.left + 6, row.top + 9, row.left + 44, row.top + 27);
+                surf.fill_rounded_rect(badge_rect.intersect(clip), 4, p.accent_soft);
+                let bt = f.format.badge();
+                let bw = fonts::text_width(Weight::Bold, 12, bt);
+                draw_text_in_row(
+                    surf,
+                    font,
+                    Weight::Bold,
+                    12,
+                    badge_rect.left + ((badge_rect.width() - bw) / 2).max(2),
+                    badge_rect.top,
+                    badge_rect.height(),
+                    bt,
+                    p.accent_text,
+                    badge_rect.intersect(clip),
+                );
+
+                let fclip = Rect::new(row.left + 50, row.top + 2, row.right - 6, row.bottom - 2).intersect(clip);
+                draw_text_in_row(
+                    surf,
+                    font,
+                    Weight::Regular,
+                    12,
+                    row.left + 50,
+                    row.top + 3,
+                    16,
+                    &f.name,
+                    p.ink,
+                    fclip,
+                );
+                let kb = (f.size + 1023) / 1024;
+                let info = format!("{kb} KB • {}", f.path);
+                draw_text_in_row(
+                    surf,
+                    font,
+                    Weight::Regular,
+                    12,
+                    row.left + 50,
+                    row.top + 19,
+                    16,
+                    &info,
+                    p.muted,
+                    fclip,
+                );
+            }
+        }
+    }
+
+    fn draw_reading_pane(
+        surf: &mut SurfaceMut<'_>,
+        font: &Font8x16<'_>,
+        l: &Layout,
+        state: &ReaderState,
+        hover: Option<HitTarget>,
+        p: &ThemePalette,
+    ) {
+        surf.fill_rect(l.reading_pane, p.page_surround);
+
+        // Elevated Reading Page Card
+        surf.fill_rounded_rect(l.page_card, 10, p.page_bg);
+        surf.draw_rounded_outline(l.page_card, 10, p.page_border);
+
+        // Classic hanging Bookmark Ribbon if current reading spot is bookmarked
+        if state.current_bookmark_index().is_some() {
+            let rx = l.page_card.right - 34;
+            let ry = l.page_card.top + 1;
+            surf.fill_rect(Rect::from_xywh(rx, ry, 16, 22), p.ribbon);
+            // Notched bottom tail
+            for dy in 0..8 {
+                let left_w = (8 - dy).max(0);
+                surf.fill_rect(Rect::from_xywh(rx, ry + 22 + dy, left_w, 1), p.ribbon);
+                surf.fill_rect(
+                    Rect::from_xywh(rx + 16 - left_w, ry + 22 + dy, left_w, 1),
+                    p.ribbon,
+                );
+            }
+        }
+
+        // Render visible wrapped lines
+        let clip = l.page_text;
+        let body_px = state.font_px();
+        let h2_px = (body_px + 4).min(20);
+        let h3_px = (body_px + 2).min(20);
+
+        for line in &state.lines {
+            let sy = clip.top + line.y - state.scroll_y;
+            if sy + line.height <= clip.top || sy >= clip.bottom {
+                continue;
+            }
+
+            // Highlight search match block
+            if let Some(hb) = state.highlight_block {
+                if line.block_idx == Some(hb) {
+                    let hl = Rect::new(clip.left - 6, sy, clip.right + 6, sy + line.height).intersect(clip);
+                    surf.fill_rounded_rect(hl, 4, p.match_bg);
+                }
+            }
+
+            match line.style {
+                LineStyle::ChapterKicker => {
+                    draw_text_in_row(
+                        surf,
+                        font,
+                        Weight::Bold,
+                        12,
+                        clip.left,
+                        sy,
+                        line.height,
+                        &line.text,
+                        p.accent,
+                        clip,
+                    );
+                }
+                LineStyle::ChapterTitle => {
+                    draw_text_in_row(
+                        surf,
+                        font,
+                        Weight::Bold,
+                        20,
+                        clip.left,
+                        sy,
+                        line.height,
+                        &line.text,
+                        p.heading,
+                        clip,
+                    );
+                }
+                LineStyle::ChapterRule => {
+                    let rule = Rect::from_xywh(clip.left, sy + 4, 56, 3).intersect(clip);
+                    surf.fill_rounded_rect(rule, 1, p.accent);
+                }
+                LineStyle::Heading2 => {
+                    draw_text_in_row(
+                        surf,
+                        font,
+                        Weight::Bold,
+                        h2_px,
+                        clip.left,
+                        sy,
+                        line.height,
+                        &line.text,
+                        p.heading,
+                        clip,
+                    );
+                }
+                LineStyle::Heading3 => {
+                    draw_text_in_row(
+                        surf,
+                        font,
+                        Weight::Bold,
+                        h3_px,
+                        clip.left,
+                        sy,
+                        line.height,
+                        &line.text,
+                        p.accent_text,
+                        clip,
+                    );
+                }
+                LineStyle::Paragraph => {
+                    draw_text_in_row(
+                        surf,
+                        font,
+                        Weight::Regular,
+                        body_px,
+                        clip.left,
+                        sy,
+                        line.height,
+                        &line.text,
+                        p.ink,
+                        clip,
+                    );
+                }
+                LineStyle::Quote => {
+                    let bg = Rect::new(clip.left + 6, sy, clip.right - 4, sy + line.height).intersect(clip);
+                    surf.fill_rect(bg, p.quote_bg);
+                    let bar = Rect::new(clip.left + 6, sy, clip.left + 9, sy + line.height).intersect(clip);
+                    surf.fill_rect(bar, p.accent);
+                    draw_text_in_row(
+                        surf,
+                        font,
+                        Weight::Regular,
+                        body_px,
+                        clip.left + 20,
+                        sy,
+                        line.height,
+                        &line.text,
+                        p.muted,
+                        clip,
+                    );
+                }
+                LineStyle::BulletFirst => {
+                    let cy = sy + line.height / 2;
+                    surf.fill_circle(clip.left + 7, cy, 3, p.accent, clip);
+                    draw_text_in_row(
+                        surf,
+                        font,
+                        Weight::Regular,
+                        body_px,
+                        clip.left + 18,
+                        sy,
+                        line.height,
+                        &line.text,
+                        p.ink,
+                        clip,
+                    );
+                }
+                LineStyle::BulletCont => {
+                    draw_text_in_row(
+                        surf,
+                        font,
+                        Weight::Regular,
+                        body_px,
+                        clip.left + 18,
+                        sy,
+                        line.height,
+                        &line.text,
+                        p.ink,
+                        clip,
+                    );
+                }
+                LineStyle::Code => {
+                    let bg = Rect::new(clip.left + 4, sy, clip.right - 4, sy + line.height).intersect(clip);
+                    surf.fill_rect(bg, p.code_bg);
+                    surf.draw_text_8x16(
+                        font,
+                        clip.left + 12,
+                        sy + (line.height - FONT_H) / 2,
+                        &line.text,
+                        p.accent_text,
+                        None,
+                        clip,
+                    );
+                }
+                LineStyle::Rule => {
+                    let tw = fonts::text_width(Weight::Regular, 14, &line.text);
+                    let tx = clip.left + (clip.width() - tw) / 2;
+                    draw_text_in_row(
+                        surf,
+                        font,
+                        Weight::Regular,
+                        14,
+                        tx,
+                        sy,
+                        line.height,
+                        &line.text,
+                        p.muted,
+                        clip,
+                    );
+                }
+                LineStyle::Spacer => {}
+            }
+        }
+
+        // Scrollbar
+        surf.fill_rounded_rect(l.scrollbar, 4, p.chrome_bg);
+        let max_s = state.max_scroll();
+        let track_h = l.scrollbar.height().max(1);
+        let thumb_h = if state.content_height <= 0 || max_s == 0 {
+            track_h
+        } else {
+            ((track_h as i64 * state.viewport_height() as i64) / state.content_height as i64)
+                .clamp(28, track_h as i64) as i32
+        };
+        let thumb_y = if max_s <= 0 {
+            l.scrollbar.top
+        } else {
+            l.scrollbar.top
+                + (((track_h - thumb_h) as i64 * state.scroll_y as i64) / max_s as i64) as i32
+        };
+        let thumb = Rect::new(l.scrollbar.left + 1, thumb_y, l.scrollbar.right - 1, thumb_y + thumb_h);
+        surf.fill_rounded_rect(thumb, 3, p.accent);
+
+        // Bottom Chapter & Page Navigation Strip
+        draw_pill_btn(
+            surf,
+            font,
+            l.btn_prev_ch,
+            "< Prev Chapter",
+            false,
+            hover == Some(HitTarget::PrevChapter),
+            p,
+            None,
+        );
+        draw_pill_btn(
+            surf,
+            font,
+            l.btn_prev_pg,
+            "Pg-",
+            false,
+            hover == Some(HitTarget::PrevPage),
+            p,
+            None,
+        );
+        draw_pill_btn(
+            surf,
+            font,
+            l.btn_next_pg,
+            "Pg+",
+            false,
+            hover == Some(HitTarget::NextPage),
+            p,
+            None,
+        );
+        draw_pill_btn(
+            surf,
+            font,
+            l.btn_next_ch,
+            "Next Chapter >",
+            false,
+            hover == Some(HitTarget::NextChapter),
+            p,
+            None,
+        );
+
+        let (cur_pg, tot_pg) = state.page_numbers();
+        let ch_count = state.current_book().chapters.len();
+        let mid_label = format!(
+            "Page {cur_pg} of {tot_pg}  •  Ch {} / {ch_count}",
+            state.chapter_idx + 1
+        );
+        let mid_rect = Rect::new(l.btn_prev_pg.right + 6, l.btn_prev_ch.top, l.btn_next_pg.left - 6, l.btn_prev_ch.bottom);
+        let mw = fonts::text_width(Weight::Regular, 12, &mid_label);
+        let mx = mid_rect.left + ((mid_rect.width() - mw) / 2).max(2);
+        draw_text_in_row(
+            surf,
+            font,
+            Weight::Regular,
+            12,
+            mx,
+            mid_rect.top,
+            mid_rect.height(),
+            &mid_label,
+            p.muted,
+            mid_rect,
+        );
+    }
+
+    fn draw_status_bar(
+        surf: &mut SurfaceMut<'_>,
+        font: &Font8x16<'_>,
+        l: &Layout,
+        state: &ReaderState,
+        p: &ThemePalette,
+    ) {
+        // Continuous thin reading progress bar
+        surf.fill_rect(l.progress_bar, p.line);
+        let pct = state.book_progress_pct();
+        let fill_w = ((l.progress_bar.width() as u32 * pct) / 100) as i32;
+        if fill_w > 0 {
+            surf.fill_rect(
+                Rect::from_xywh(
+                    l.progress_bar.left,
+                    l.progress_bar.top,
+                    fill_w,
+                    l.progress_bar.height(),
+                ),
+                p.accent,
+            );
+        }
+
+        surf.fill_rect(l.status_bar, p.status_bg);
+
+        let left_txt = format!(
+            "{}%  •  ~{} min left  •  {} bookmarks",
+            pct,
+            state.est_minutes_left(),
+            state.bookmarks.len()
+        );
+        let left_clip = Rect::new(l.status_bar.left + 12, l.status_bar.top, 280, l.status_bar.bottom);
+        draw_text_in_row(
+            surf,
+            font,
+            Weight::Bold,
+            12,
+            left_clip.left,
+            left_clip.top,
+            left_clip.height(),
+            &left_txt,
+            p.accent_text,
+            left_clip,
+        );
+
+        let mid_clip = Rect::new(286, l.status_bar.top, 560, l.status_bar.bottom);
+        draw_text_in_row(
+            surf,
+            font,
+            Weight::Regular,
+            12,
+            mid_clip.left,
+            mid_clip.top,
+            mid_clip.height(),
+            &state.status_msg,
+            p.ink,
+            mid_clip,
+        );
+
+        let hint = "Space:Page  N/P:Ch  B:Mark  T:Theme";
+        let hw = fonts::text_width(Weight::Regular, 12, hint);
+        let right_x = (l.status_bar.right - hw - 12).max(564);
+        let right_clip = Rect::new(564, l.status_bar.top, l.status_bar.right - 8, l.status_bar.bottom);
+        draw_text_in_row(
+            surf,
+            font,
+            Weight::Regular,
+            12,
+            right_x,
+            right_clip.top,
+            right_clip.height(),
+            hint,
+            p.muted,
+            right_clip,
+        );
+    }
+
+    // ========================================================================
+    // Event Handling
+    // ========================================================================
+
+    fn handle_click(state: &mut ReaderState, target: HitTarget) -> bool {
+        if target != HitTarget::SearchBox {
+            state.search_focused = false;
+        }
+        match target {
+            HitTarget::ToggleSidebar => state.toggle_sidebar(),
+            HitTarget::Tab(tab) => state.set_tab(tab),
+            HitTarget::Theme(theme) => state.set_theme(theme),
+            HitTarget::FontDown => state.decrease_font(),
+            HitTarget::FontUp => state.increase_font(),
+            HitTarget::ToggleBookmark => {
+                state.toggle_bookmark();
+            }
+            HitTarget::OpenLibrary => {
+                state.local_files = scan_local_files();
+                state.set_tab(SidebarTab::Library);
+                state.status_msg = format!(
+                    "Library: {} books, {} local files",
+                    state.books.len(),
+                    state.local_files.len()
+                );
+            }
+            HitTarget::SearchBox => {
+                state.search_focused = true;
+            }
+            HitTarget::SearchPrev => state.search_prev(),
+            HitTarget::SearchNext => state.search_next(),
+            HitTarget::ChapterRow(idx) => state.select_chapter(idx),
+            HitTarget::AddBookmarkBtn => state.add_bookmark_here(),
+            HitTarget::BookmarkJump(idx) => {
+                state.jump_to_bookmark(idx);
+            }
+            HitTarget::BookmarkDelete(idx) => state.delete_bookmark(idx),
+            HitTarget::PickFileBtn => {
+                let req = PickerRequest {
+                    mode: PickerMode::Open,
+                    start_dir: "/home",
+                    filter_exts: "epub,md,txt",
+                    default_name: "",
+                };
+                match file_picker::pick_file(&req) {
+                    Ok(Some(chosen)) => open_local_file(state, &chosen),
+                    Ok(None) => state.status_msg = String::from("File open cancelled"),
+                    Err(_) => {
+                        state.local_files = scan_local_files();
+                        state.status_msg = String::from("Scanned /home for local books");
+                    }
+                }
+            }
+            HitTarget::RescanBtn => {
+                state.local_files = scan_local_files();
+                state.status_msg = format!("Found {} local file(s) in /home", state.local_files.len());
+            }
+            HitTarget::LibraryBook(idx) => {
+                state.open_book_index(idx);
+                state.sidebar_tab = SidebarTab::Chapters;
+                state.sidebar_scroll = 0;
+            }
+            HitTarget::LibraryLocalFile(idx) => {
+                if let Some(path) = state.local_files.get(idx).map(|f| f.path.clone()) {
+                    open_local_file(state, &path);
+                }
+            }
+            HitTarget::PrevChapter => {
+                state.prev_chapter();
+            }
+            HitTarget::NextChapter => {
+                state.next_chapter();
+            }
+            HitTarget::PrevPage => state.page_up(),
+            HitTarget::NextPage => state.page_down(),
+            HitTarget::Scrollbar(rel_y) => state.scroll_to_track_y(rel_y),
+            HitTarget::ReadingCanvas => {}
+        }
+        if state.layout_dirty {
+            rebuild_layout_with_fonts(state);
+        }
+        save_persisted_state(state);
+        true
+    }
+
+    fn handle_key(state: &mut ReaderState, vk: u16, mods: u32) -> bool {
+        if state.search_focused {
+            match vk {
+                VK_ESCAPE => {
+                    state.search_focused = false;
+                    return true;
+                }
+                VK_RETURN => {
+                    state.search_next();
+                    if state.layout_dirty {
+                        rebuild_layout_with_fonts(state);
+                    }
+                    return true;
+                }
+                VK_BACK => {
+                    let mut q = state.search_query.clone();
+                    q.pop();
+                    state.set_search_query(q);
+                    if state.layout_dirty {
+                        rebuild_layout_with_fonts(state);
+                    }
+                    return true;
+                }
+                _ => {
+                    if let Some(b) = vk_to_ascii(vk, mods) {
+                        if b.is_ascii_graphic() || b == b' ' {
+                            if state.search_query.len() < 48 {
+                                let mut q = state.search_query.clone();
+                                q.push(b as char);
+                                state.set_search_query(q);
+                                if state.layout_dirty {
+                                    rebuild_layout_with_fonts(state);
+                                }
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+
+        // Ctrl shortcuts
+        if mods & MOD_CTRL != 0 {
+            if let Some(ch) = vk_to_ascii(vk, 0) {
+                match ch {
+                    b'f' | b'F' => {
+                        state.set_tab(SidebarTab::Chapters);
+                        state.search_focused = true;
+                        return true;
+                    }
+                    b'b' | b'B' => {
+                        state.toggle_bookmark();
+                        save_persisted_state(state);
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            return false;
+        }
+
+        let mut handled = true;
+        match vk {
+            VK_DOWN => state.scroll_by(36),
+            VK_UP => state.scroll_by(-36),
+            VK_NEXT | VK_SPACE => state.page_down(),
+            VK_PRIOR => state.page_up(),
+            VK_HOME => {
+                state.scroll_y = 0;
+                state.save_current_position();
+            }
+            VK_END => {
+                state.scroll_y = state.max_scroll();
+                state.save_current_position();
+            }
+            VK_RIGHT => {
+                state.next_chapter();
+            }
+            VK_LEFT => {
+                state.prev_chapter();
+            }
+            VK_TAB => {
+                let next_tab = match state.sidebar_tab {
+                    SidebarTab::Chapters => SidebarTab::Bookmarks,
+                    SidebarTab::Bookmarks => SidebarTab::Library,
+                    SidebarTab::Library => SidebarTab::Chapters,
+                };
+                state.set_tab(next_tab);
+            }
+            VK_ESCAPE => {
+                if !state.search_query.is_empty() {
+                    state.set_search_query(String::new());
+                } else {
+                    handled = false;
+                }
+            }
+            _ => {
+                if let Some(ch) = vk_to_ascii(vk, mods) {
+                    match ch {
+                        b'j' | b'J' => state.scroll_by(42),
+                        b'k' | b'K' => state.scroll_by(-42),
+                        b'n' | b'N' => {
+                            state.next_chapter();
+                        }
+                        b'p' | b'P' => {
+                            state.prev_chapter();
+                        }
+                        b'b' | b'B' => {
+                            state.toggle_bookmark();
+                        }
+                        b't' | b'T' => state.cycle_theme(),
+                        b's' | b'S' => state.toggle_sidebar(),
+                        b'+' | b'=' | b']' => state.increase_font(),
+                        b'-' | b'_' | b'[' => state.decrease_font(),
+                        b'/' => {
+                            state.set_tab(SidebarTab::Chapters);
+                            state.search_focused = true;
+                        }
+                        b'1' => state.set_tab(SidebarTab::Chapters),
+                        b'2' => state.set_tab(SidebarTab::Bookmarks),
+                        b'3' => {
+                            state.local_files = scan_local_files();
+                            state.set_tab(SidebarTab::Library);
+                        }
+                        _ => handled = false,
+                    }
+                } else {
+                    handled = false;
+                }
+            }
+        }
+
+        if handled {
+            if state.layout_dirty {
+                rebuild_layout_with_fonts(state);
+            }
+            save_persisted_state(state);
+        }
+        handled
+    }
+
+    pub fn main(args: &[u8]) -> i32 {
+        let Ok(mut client) =
+            GuiClient::connect(CLIENT_FLAG_NONE, (WIN_W * WIN_H * 4) as usize + 8192)
+        else {
+            return 1;
+        };
+        let Ok(mut win) =
+            client.create_window(WIN_X, WIN_Y, WIN_W, WIN_H, WS_VISIBLE, 0, "BookRead")
+        else {
+            return 2;
+        };
+        let font = Font8x16::embedded();
+        let mut state = ReaderState::new();
+        load_persisted_state(&mut state);
+        state.local_files = scan_local_files();
+
+        // If launched with a file path argument, open it cleanly.
+        if let Ok(arg_str) = core::str::from_utf8(args) {
+            let trimmed = arg_str.trim().trim_matches('"');
+            if trimmed.starts_with('/') {
+                open_local_file(&mut state, trimmed);
+            }
+        }
+        if state.layout_dirty {
+            rebuild_layout_with_fonts(&mut state);
+        }
+
+        let mut hover: Option<HitTarget> = None;
+        let mut drag: Option<(i32, i32)> = None;
+        let mut dragging_scrollbar = false;
+
+        let draw = |client: &mut GuiClient,
+                    win: &mut ShmWindow,
+                    state: &ReaderState,
+                    hover: Option<HitTarget>| {
+            let mut surf = client.surface_mut(win);
+            paint(&mut surf, &font, win.active, state, hover);
+            drop(surf);
+            let _ = client.commit_full(win);
+        };
+
+        draw(&mut client, &mut win, &state, hover);
+
+        loop {
+            let mut redraw = false;
+            for ev in client.drain_events() {
+                client.apply_event_to_window(&mut win, &ev);
+                if client.handle_caption_minimize(&win, &ev, false) {
+                    continue;
+                }
+                match ev {
+                    UiEvent::Disconnected => {
+                        state.save_current_position();
+                        save_persisted_state(&mut state);
+                        return 0;
+                    }
+                    UiEvent::CloseRequest(_) => {
+                        state.save_current_position();
+                        save_persisted_state(&mut state);
+                        let _ = client.destroy_window(win.wid);
+                        return 0;
+                    }
+                    UiEvent::ThemeChanged(_) | UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
+                        if !win.focused {
+                            drag = None;
+                            dragging_scrollbar = false;
+                        }
+                        redraw = true;
+                    }
+                    UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
+                        redraw |= handle_key(&mut state, k.vk, k.modifiers);
+                    }
+                    UiEvent::Pointer(p) => match p.kind {
+                        POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
+                            if win.close_btn_rect().contains_point(p.x, p.y) {
+                                state.save_current_position();
+                                save_persisted_state(&mut state);
+                                let _ = client.destroy_window(win.wid);
+                                return 0;
+                            }
+                            if win.is_in_titlebar(p.x, p.y) {
+                                drag = Some((p.x, p.y));
+                            } else if let Some(target) = state.hit_test(p.x, p.y) {
+                                if matches!(target, HitTarget::Scrollbar(_)) {
+                                    dragging_scrollbar = true;
+                                }
+                                redraw |= handle_click(&mut state, target);
+                            } else {
+                                state.search_focused = false;
+                                redraw = true;
+                            }
+                        }
+                        POINTER_KIND_MOVE => {
+                            if let Some((dx, dy)) = drag {
+                                let nx = p.screen_x - dx;
+                                let ny = (p.screen_y - dy).max(0);
+                                if (nx, ny) != (win.x, win.y) {
+                                    let _ = client.move_window(&mut win, nx, ny);
+                                }
+                            } else if dragging_scrollbar {
+                                let sb = state.layout().scrollbar;
+                                state.scroll_to_track_y(p.y - sb.top);
+                                redraw = true;
+                            } else {
+                                let next_hover = state.hit_test(p.x, p.y);
+                                if next_hover != hover {
+                                    hover = next_hover;
+                                    redraw = true;
+                                }
+                            }
+                        }
+                        POINTER_KIND_UP => {
+                            if dragging_scrollbar {
+                                save_persisted_state(&mut state);
+                                dragging_scrollbar = false;
+                            }
+                            drag = None;
+                        }
+                        POINTER_KIND_WHEEL if p.wheel != 0 => {
+                            let step = if p.wheel > 0 { -54 } else { 54 };
+                            let l = state.layout();
+                            if state.sidebar_open && l.sidebar.contains_point(p.x, p.y) {
+                                state.scroll_sidebar_by(step);
+                            } else {
+                                state.scroll_by(step);
+                                save_persisted_state(&mut state);
+                            }
+                            redraw = true;
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+
+            if redraw {
+                if state.layout_dirty {
+                    rebuild_layout_with_fonts(&mut state);
+                }
+                draw(&mut client, &mut win, &state, hover);
+            }
+            client.maybe_send_idle_ack(win.pending_commit);
+            if client.is_disconnected() || client.wait_forever().is_err() {
+                state.save_current_position();
+                save_persisted_state(&mut state);
+                return 0;
+            }
+        }
+    }
+
+    userlib::entry!(main);
+}
+
+#[cfg(not(target_os = "none"))]
+fn main() {}
