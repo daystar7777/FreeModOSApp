@@ -8,6 +8,7 @@ tools/setup_store_ssh_server.sh
 build/
 .venv/
 target/
+target-build/
 __pycache__/
 *.pyc
 .DS_Store

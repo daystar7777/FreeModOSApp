@@ -22,7 +22,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SDK = ROOT.parent / "appstore-sdk"
-STORE_LOCAL = ROOT.parent / "store-portal-latest/store"
+STORE_LOCAL = (
+    ROOT.parent / "store-portal-latest/store"
+    if (ROOT.parent / "store-portal-latest/store").is_dir()
+    else ROOT.parent / "FreeModOSSevice/store"
+)
 sys.path.insert(0, str(STORE_LOCAL))
 sys.path.insert(0, str(SDK / "tools"))
 
@@ -33,6 +37,11 @@ DEFAULT_SSH_KEY = Path.home() / ".ssh/id_ed25519_freemodos_store"
 DEFAULT_OFFICIAL_KEY = Path.home() / ".freemodos/official.key"
 DEFAULT_MIRROR_BASE = "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0"
 FEATURED_IDS = (
+    "photostudio",
+    "wordstudio",
+    "deckstudio",
+    "gridstudio",
+    "vectorstudio",
     "mdok",
     "devkit",
     "codepad",
@@ -341,7 +350,13 @@ print(json.dumps({"published": True, "channel": req["channel"], "serial": req["s
 """
 
 
-def build_payload_bundle(official_key_path: Path, mirror_base: str, admin_uid: int, dev_uid: int) -> tuple[dict, bytes]:
+def build_payload_bundle(
+    official_key_path: Path,
+    mirror_base: str,
+    admin_uid: int,
+    dev_uid: int,
+    only_ids: set[str] | None = None,
+) -> tuple[dict, bytes]:
     dev_key = sdk_fmpkg.load_key_text(official_key_path.expanduser().read_text(encoding="utf-8"))
     ed_pub = sdk_fmpkg.public_bytes(dev_key)
     pq_pub = sdk_fmpkg.pqc_public_bytes(dev_key)
@@ -355,6 +370,8 @@ def build_payload_bundle(official_key_path: Path, mirror_base: str, admin_uid: i
         with tarfile.open(tar_path, "w:gz") as tar:
             for app in manifest["apps"]:
                 aid = app["id"]
+                if only_ids is not None and aid not in only_ids:
+                    continue
                 pj = ROOT / "dist" / aid / "package.json"
                 vr = ROOT / "dist" / aid / "verify_report.json"
                 if not pj.is_file() or not vr.is_file():
@@ -456,6 +473,7 @@ def main() -> int:
     ap.add_argument("--store-env", default="/etc/freemodos-store.env")
     ap.add_argument("--store-user", default="freemodos-store")
     ap.add_argument("--channels", nargs="+", default=["stable", "beta"])
+    ap.add_argument("--only-ids", default="", help="Optional comma-separated subset of app IDs to deploy")
     ap.add_argument("--mode", choices=("inspect", "deploy"), default="inspect")
     args = ap.parse_args()
 
@@ -496,9 +514,11 @@ def main() -> int:
     if not dev or not admin:
         raise SystemExit(f"Cannot match approved developer for key_id={local_kid} or active admin on server: {info}")
 
-    print(f"[1/5] Preparing 41-app signed metadata + 123 media bundle locally (key_id={local_kid}, dev_uid={dev['user_id']}, admin_uid={admin['id']})...")
-    payload, tar_bytes = build_payload_bundle(args.official_key, args.mirror_base, admin["id"], dev["user_id"])
-    assert payload["count"] == 41, f"Expected 41 verified apps, found {payload['count']}"
+    only_ids = {s.strip() for s in args.only_ids.split(",") if s.strip()} if args.only_ids else None
+    print(f"[1/5] Preparing signed metadata + media bundle locally (key_id={local_kid}, dev_uid={dev['user_id']}, admin_uid={admin['id']})...")
+    payload, tar_bytes = build_payload_bundle(args.official_key, args.mirror_base, admin["id"], dev["user_id"], only_ids=only_ids)
+    expected_count = len(only_ids) if only_ids is not None else 41
+    assert payload["count"] == expected_count, f"Expected {expected_count} verified apps, found {payload['count']}"
     print(f"      Bundle ready: {payload['count']} apps, {len(tar_bytes) / (1024*1024):.2f} MiB compressed media+metadata")
 
     stage_dir = "/tmp/fmos-deploy-41"

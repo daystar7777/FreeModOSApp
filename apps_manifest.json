@@ -786,6 +786,101 @@
         "#C084FC",
         "{{}}"
       ]
+    },
+    {
+      "id": "photostudio",
+      "track": "B",
+      "name": "PhotoStudio Pro",
+      "summary": "Photoshop-compatible layered raster & .psd/.png/.jpg/.bmp photo editor with masks, adjustments, and filters",
+      "description": "PhotoStudio Pro is a 100% original MIT-licensed native FreeModOS uitk Rust photo and raster image studio. Edit multi-layer compositions with opacity, visibility, masks, and blend modes (Normal, Multiply, Screen, Overlay, Soft Light, Difference, Darken, Lighten), paint with soft/hard brushes, eraser, fill bucket, shapes, selection/crop, apply non-destructive adjustments (Brightness, Contrast, Saturation, Hue, Exposure, Gamma, Levels) and convolution filters (Gaussian Blur, Sharpen, Emboss, Edge Detect, Sepia, Grayscale, Invert), and open/save standard layered Adobe .psd, .png, .bmp, .ppm, .jpg, and .pdf files with full OS semantic control.",
+      "category": "graphics",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/photostudio",
+      "license": "MIT",
+      "icon_style": [
+        "photostudio",
+        "#1E1B4B",
+        "#38BDF8",
+        "PS"
+      ]
+    },
+    {
+      "id": "wordstudio",
+      "track": "B",
+      "name": "WordStudio Pro",
+      "summary": "Microsoft Word-compatible .docx rich document processor with styles, tables, find/replace, and PDF/MD export",
+      "description": "WordStudio Pro is a 100% original MIT-licensed native FreeModOS uitk Rust word processor with full ECMA-376 OOXML (.docx) read/write compatibility. Author formatted documents with Heading 1-3, Normal, Quote, and Code styles, inline Bold/Italic/Underline, alignment, bulleted & numbered lists, interactive tables, page breaks, headers/footers, live word/character counts, Find & Replace, multi-level Undo/Redo, Markdown import/export, and native PDF 1.4 publishing with full OS semantic control.",
+      "category": "productivity",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/wordstudio",
+      "license": "MIT",
+      "icon_style": [
+        "wordstudio",
+        "#1D4ED8",
+        "#93C5FD",
+        "W"
+      ]
+    },
+    {
+      "id": "deckstudio",
+      "track": "B",
+      "name": "DeckStudio Pro",
+      "summary": "PowerPoint-compatible .pptx presentation editor with slide layouts, themes, shapes, speaker notes, and presenter mode",
+      "description": "DeckStudio Pro is a 100% original MIT-licensed native FreeModOS uitk Rust presentation studio with full ECMA-376 OOXML (.pptx) read/write compatibility. Build 16:9 slide decks with thumbnail filmstrip navigation, reorder/duplicate/delete slides, built-in themes (Midnight, Corporate, Clean Paper, Emerald, Warm Sunset), Title/Bullets/2-Column/Comparison/Metrics layouts, text boxes, shapes, data tables, speaker notes, fullscreen Presenter Mode, and multi-page 16:9 PDF export with full OS semantic control.",
+      "category": "productivity",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/deckstudio",
+      "license": "MIT",
+      "icon_style": [
+        "deckstudio",
+        "#C2410C",
+        "#FDBA74",
+        "PPT"
+      ]
+    },
+    {
+      "id": "gridstudio",
+      "track": "B",
+      "name": "GridStudio Pro",
+      "summary": "Excel-compatible .xlsx multi-sheet spreadsheet with 50+ formulas, cell formatting, sorting, and live charts",
+      "description": "GridStudio Pro is a 100% original MIT-licensed native FreeModOS uitk Rust spreadsheet studio with full ECMA-376 OOXML (.xlsx) multi-sheet read/write compatibility (sharedStrings, styles, formulas, cached values, sheet tabs). Includes a 50+ function formula engine (SUM, AVERAGE, MIN, MAX, COUNT, COUNTA, IF, IFS, AND, OR, NOT, SUMIF, COUNTIF, AVERAGEIF, VLOOKUP, HLOOKUP, INDEX, MATCH, ROUND, ABS, SQRT, POWER, MOD, CONCAT, LEFT, RIGHT, MID, LEN, UPPER, LOWER, TRIM, IFERROR, PMT, NPV, etc.), number formats (Currency, Percent, Fixed, Comma), column sorting, filter search, live inline Bar/Line/Pie charts, CSV/TSV I/O, and PDF export with full OS semantic control.",
+      "category": "productivity",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/gridstudio",
+      "license": "MIT",
+      "icon_style": [
+        "gridstudio",
+        "#15803D",
+        "#86EFAC",
+        "XLS"
+      ]
+    },
+    {
+      "id": "vectorstudio",
+      "track": "B",
+      "name": "VectorStudio Pro",
+      "summary": "Illustrator-compatible .svg Bezier vector editor with layers, gradients, pen tool, alignment, and PDF/PNG export",
+      "description": "VectorStudio Pro is a 100% original MIT-licensed native FreeModOS uitk Rust vector illustration studio with standards-compliant SVG 1.1 read/write compatibility. Create and edit multi-layer vector artwork with Cubic/Quadratic Bezier Pen paths, Rectangles, Rounded Rectangles, Ellipses, Polygons, Stars, Lines, Arrows, and Text nodes, stroke/fill/opacity/linear-gradient styling, snap-to-grid, alignment/distribution, z-order controls, transform/scale/rotate, Undo/Redo, and crisp PNG & vector PDF 1.4 export with full OS semantic control.",
+      "category": "graphics",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/vectorstudio",
+      "license": "MIT",
+      "icon_style": [
+        "vectorstudio",
+        "#9A3412",
+        "#FBBF24",
+        "SVG"
+      ]
     }
   ]
 }

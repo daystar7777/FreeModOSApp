@@ -288,6 +288,50 @@ def render_icon(kind: str, primary: str, accent: str, badge: str) -> Image.Image
         d.line([(86, 80), (66, 128), (86, 176)], fill=soft, width=14)
         d.line([(170, 80), (190, 128), (170, 176)], fill=soft, width=14)
         d.ellipse([112, 112, 144, 144], fill=white)
+    elif kind == "photostudio":
+        # Layered creative canvas + aperture brush emblem
+        d.rounded_rectangle([40, 46, 216, 210], radius=22, fill=panel, outline=soft, width=7)
+        d.polygon([(64, 176), (128, 146), (192, 176), (128, 202)], fill=(*c1, 240), outline=soft, width=4)
+        d.polygon([(64, 144), (128, 114), (192, 144), (128, 170)], fill=soft, outline=white, width=4)
+        d.polygon([(64, 110), (128, 80), (192, 110), (128, 136)], fill=white)
+        d.ellipse([156, 56, 198, 98], fill=(244, 114, 182, 245), outline=white, width=4)
+    elif kind == "wordstudio":
+        # Rich document page with formatted W header and paragraph lines
+        d.rounded_rectangle([52, 36, 204, 220], radius=18, fill=white)
+        d.polygon([(158, 36), (204, 82), (158, 82)], fill=soft)
+        d.rounded_rectangle([72, 62, 142, 92], radius=8, fill=(*c1, 240))
+        for y, w_end in ((110, 184), (132, 184), (154, 160), (176, 184), (196, 136)):
+            d.rounded_rectangle([72, y, w_end, y + 10], radius=5, fill=(*c1, 200))
+    elif kind == "deckstudio":
+        # 16:9 presentation slide with pie chart & bullet bars
+        d.rounded_rectangle([34, 52, 222, 190], radius=18, fill=panel, outline=soft, width=7)
+        d.rectangle([120, 190, 136, 214], fill=white)
+        d.rounded_rectangle([84, 208, 172, 220], radius=6, fill=soft)
+        d.pieslice([56, 84, 128, 156], start=0, end=270, fill=soft)
+        d.pieslice([62, 78, 134, 150], start=270, end=360, fill=white)
+        for y in (88, 114, 140):
+            d.rounded_rectangle([144, y, 200, y + 12], radius=6, fill=white)
+    elif kind == "gridstudio":
+        # Multi-sheet spreadsheet grid with emerald header & mini bar chart
+        d.rounded_rectangle([38, 42, 218, 214], radius=18, fill=panel, outline=soft, width=7)
+        d.rounded_rectangle([46, 50, 210, 86], radius=10, fill=soft)
+        for x in (100, 154):
+            d.line([(x, 86), (x, 206)], fill=(*c2, 160), width=4)
+        for y in (126, 166):
+            d.line([(46, y), (210, y)], fill=(*c2, 160), width=4)
+        d.rectangle([162, 152, 174, 196], fill=white)
+        d.rectangle([178, 132, 190, 196], fill=(250, 204, 21, 255))
+        d.rectangle([194, 112, 204, 196], fill=soft)
+    elif kind == "vectorstudio":
+        # Bezier curve with control handles & pen nib
+        d.rounded_rectangle([40, 44, 216, 212], radius=22, fill=panel, outline=soft, width=7)
+        d.arc([58, 76, 198, 216], start=200, end=340, fill=white, width=10)
+        d.line([(66, 116), (128, 76)], fill=soft, width=5)
+        d.line([(128, 76), (190, 116)], fill=soft, width=5)
+        d.ellipse([54, 104, 78, 128], fill=soft, outline=white, width=4)
+        d.ellipse([178, 104, 202, 128], fill=soft, outline=white, width=4)
+        d.rectangle([116, 64, 140, 88], fill=(251, 191, 36, 255), outline=white, width=4)
+        d.polygon([(128, 124), (104, 186), (128, 172), (152, 186)], fill=white)
     else:
         d.rounded_rectangle([44, 44, 212, 212], radius=24, fill=panel, outline=soft, width=8)
 

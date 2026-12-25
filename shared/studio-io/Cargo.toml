@@ -1,0 +1,13 @@
+[package]
+name = "studio-io"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Stack-safe pure-Rust no_std+alloc ZIP, DEFLATE, XML, PNG/BMP/PPM/JPEG, PDF 1.4, and FS primitives for FreeModOS Studio apps"
+
+[dependencies]
+miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"] }
+
+[target.'cfg(target_os = "none")'.dependencies]
+abi = { path = "../../../appstore-sdk/shared/abi" }
+userlib = { path = "../../../appstore-sdk/user/userlib", features = ["alloc"] }

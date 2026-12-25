@@ -26,7 +26,7 @@ def main() -> int:
     out_img = ROOT / "build/sys-gui-store.img"
     out_img.parent.mkdir(parents=True, exist_ok=True)
 
-    def staging_repo_config(profile, *, local_key=None, apps=None, url=None, keys=None, disabled=False):
+    def staging_repo_config(profile, *, local_key=None, apps=None, url=None, keys=None, disabled=False, guest_tier=None):
         return [
             ("/etc/pkg/keys.txt", staging_pub),
             ("/etc/pkg/repos.txt", b"official /home/repo\n"),
@@ -43,6 +43,8 @@ def main() -> int:
         str(SDK / "tools/mkdisk.py"),
         "--profile",
         "gui-test",
+        "--guest-tier",
+        "slim",
         "--output",
         str(out_img),
     ]
