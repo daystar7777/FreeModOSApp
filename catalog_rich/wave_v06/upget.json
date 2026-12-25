@@ -4,7 +4,7 @@
   "target_scope": "common",
   "languages": "common,ko,en",
   "featured": true,
-  "notes_ko": "v0.2.0 — 25종 공식 업스트림 Win64 앱·AI 브라우저(Aside/Ego Lite)·LLM CLI·런타임 직접 다운로드 설치기, 상수 메모리 스트리밍 ZIP/CRX3/TAR.GZ 압축 해제, SHA-256 검증, CLI/GUI 듀얼 모드",
+  "notes_ko": "v0.3.0 — 25종 공식 업스트림 설치기: Aside 3중 SHA-256 BCJ2+LZMA 직추출, Ego Lite 공식 Omaha4 CRX3+Copy-7z 직추출, 상수 메모리 ZIP/CRX3/7z/TAR.GZ 스트리밍 추출",
   "ko": {
     "name": "UpGet 업스트림 설치기",
     "summary": "25종 공식 업스트림 Win64 앱·AI 브라우저·LLM CLI·런타임을 벤더 공식 HTTPS에서 직접 검증·설치하는 FreeModOS 네이티브 관리자",

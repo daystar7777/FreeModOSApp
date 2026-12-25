@@ -1,6 +1,6 @@
 [package]
 name = "upget"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "UpGet — MIT-licensed native FreeModOS Official Upstream App Installer & Runtime Manager"
@@ -9,6 +9,7 @@ description = "UpGet — MIT-licensed native FreeModOS Official Upstream App Ins
 gui-core = { path = "../../../appstore-sdk/user/gui-core" }
 app-semantic = { path = "../../shared/app-semantic" }
 miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"] }
+lzma-rust2 = { version = "=0.26.1", default-features = false, features = ["optimization"] }
 
 [target.'cfg(target_os = "none")'.dependencies]
 abi = { path = "../../../appstore-sdk/shared/abi" }
@@ -20,7 +21,7 @@ fetch = { path = "../../../appstore-sdk/user/fetch" }
 winshell-common = { path = "../../../appstore-sdk/user/winshell-common", default-features = false }
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"

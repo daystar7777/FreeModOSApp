@@ -15,6 +15,95 @@ pub const UPSTREAM_ROOT: &str = "/home/apps-upstream";
 pub const CACHE_DIR: &str = "/home/apps-upstream/.cache";
 pub const DOWNLOADS_DIR: &str = "/home/Downloads";
 pub const INSTALLED_MARKER: &str = ".upget-installed.json";
+pub const ASIDE_APP_DIR: &str = "/home/AppData/Local/Aside/Application";
+pub const EGOLITE_APP_DIR: &str = "/home/AppData/Local/Citro Labs/ego lite/Application";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Omaha4Target {
+    pub version: String,
+    pub url: String,
+    pub sha256: String,
+}
+
+/// Parses an official Chromium Omaha4 JSON update response (stripping XSSI `)]}'` prefix)
+/// and extracts the `nextversion`, first HTTPS download `url`, and `out.sha256`.
+pub fn parse_omaha4_response(raw: &str) -> Result<Omaha4Target, String> {
+    let body = raw
+        .strip_prefix(")]}'")
+        .unwrap_or(raw)
+        .trim();
+    let version = extract_omaha_str(body, "\"nextversion\"")
+        .unwrap_or_else(|| String::from("latest"));
+    let url = extract_omaha_str(body, "\"url\"")
+        .ok_or_else(|| String::from("Omaha4 response missing download url"))?;
+    if !url.starts_with("https://") {
+        return Err(String::from("Omaha4 download url is not HTTPS"));
+    }
+    let sha256 = extract_omaha_str(body, "\"sha256\"")
+        .ok_or_else(|| String::from("Omaha4 response missing sha256"))?;
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(String::from("Omaha4 response returned invalid sha256"));
+    }
+    Ok(Omaha4Target {
+        version,
+        url,
+        sha256,
+    })
+}
+
+fn extract_omaha_str(haystack: &str, key: &str) -> Option<String> {
+    let mut rest = haystack;
+    while let Some(pos) = rest.find(key) {
+        let after = rest[pos + key.len()..].trim_start();
+        let Some(after_colon) = after.strip_prefix(':') else {
+            rest = &rest[pos + key.len()..];
+            continue;
+        };
+        let s = after_colon.trim_start();
+        let Some(inner) = s.strip_prefix('"') else {
+            rest = &rest[pos + key.len()..];
+            continue;
+        };
+        let mut out = String::new();
+        let bytes = inner.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if i + 1 < bytes.len() => {
+                    match bytes[i + 1] {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'u' if i + 5 < bytes.len() => {
+                            if let Ok(hex) = core::str::from_utf8(&bytes[i + 2..i + 6]) {
+                                if let Ok(v) = u16::from_str_radix(hex, 16) {
+                                    if let Some(c) = char::from_u32(v as u32) {
+                                        out.push(c);
+                                    }
+                                }
+                            }
+                            i += 4;
+                        }
+                        other => out.push(other as char),
+                    }
+                    i += 2;
+                }
+                b'"' => return Some(out),
+                _ => {
+                    let ch = inner[i..].chars().next()?;
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        return None;
+    }
+    None
+}
+
+pub fn build_egolite_omaha4_request() -> &'static str {
+    r#"{"request":{"@os":"win","@updater":"egoupdater","acceptformat":"crx3,download,puff,run,xz,zucc","arch":"x64","dedup":"cr","domainjoined":false,"ismachine":false,"os":{"arch":"x64","platform":"Windows","version":"10.0.19045.0"},"prodversion":"0.6.6.28","protocol":"4.0","requestid":"{11111111-1111-1111-1111-111111111111}","sessionid":"{22222222-2222-2222-2222-222222222222}","updater":"EgoUpdater","updaterversion":"0.6.6.28","apps":[{"appid":"{712B23BF-E734-4038-BE42-D5736B6D9570}","ap":"-arch_x64-statsdef_1","enabled":true,"installdate":-1,"updatecheck":{},"version":"0.0.0.0"}]}}"#
+}
 
 pub const SLOT_PREFIX: &[u8] = b"UPGET_DEFAULT_ID:";
 pub const SLOT_LEN: usize = 64;
@@ -188,6 +277,7 @@ pub enum CliCommand {
     Help,
     List { json: bool },
     Info { id: String },
+    Resolve { id: String },
     Install {
         id: String,
         accept_license: bool,
@@ -275,6 +365,10 @@ pub fn parse_cli_args(raw: &[u8]) -> CliCommand {
         "info" => match args.get(1) {
             Some(id) => CliCommand::Info { id: id.clone() },
             None => CliCommand::Error(String::from("usage: upget info <id>")),
+        },
+        "resolve" => match args.get(1) {
+            Some(id) => CliCommand::Resolve { id: id.clone() },
+            None => CliCommand::Error(String::from("usage: upget resolve <id>")),
         },
         "verify" => match args.get(1) {
             Some(id) => CliCommand::Verify { id: id.clone() },

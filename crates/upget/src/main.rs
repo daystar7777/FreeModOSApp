@@ -12,12 +12,14 @@
 extern crate alloc;
 
 mod archive;
+mod aside_unpack;
 mod catalog;
 mod engine;
 mod layout;
 #[cfg(target_os = "none")]
 mod ops;
 mod semantic;
+mod sevenz;
 #[cfg(target_os = "none")]
 mod ui;
 
@@ -42,14 +44,18 @@ mod tests {
         extract_crx3_streaming, extract_targz_streaming, extract_zip_streaming,
         sanitize_archive_path, validate_magic, ExtractLimits, MemorySink, Sha256, SliceReader,
     };
+    use crate::aside_unpack::BufferedSliceReader;
     use crate::catalog::{
         catalog_to_json, find_recipe, Category, PackageKind, TierFilter, RECIPES, RECIPE_COUNT,
     };
     use crate::engine::{
-        calc_pct, format_bytes_human, parse_cli_args, parse_default_recipe_slot,
-        parse_recipe_json_id, read_embedded_default_slot, CliCommand, InstalledRecord, UpgetState,
-        SLOT_LEN,
+        build_egolite_omaha4_request, calc_pct, format_bytes_human, parse_cli_args,
+        parse_default_recipe_slot, parse_omaha4_response, parse_recipe_json_id,
+        read_embedded_default_slot, CliCommand, InstalledRecord, UpgetState, SLOT_LEN,
     };
+    use crate::sevenz::test_builders::build_copy_7z;
+    use crate::sevenz::{extract_copy_7z_at, find_embedded_7z_offset};
+    use lzma_rust2::Read as LzmaRead;
     use crate::layout::{WIN_H, WIN_W};
     use crate::semantic::{
         build_semantic_tree, handle_semantic_act, SemanticEffect, NID_CAT_BASE,
@@ -100,7 +106,60 @@ mod tests {
         assert!(find_recipe("up-aside").is_some());
         assert!(find_recipe("up-egolite").is_some());
         assert!(!find_recipe("up-runtime-python").unwrap().secondary_url.is_empty());
-        assert!(!find_recipe("up-egolite").unwrap().secondary_url.is_empty());
+    }
+
+    #[test]
+    fn sevenz_embedded_copy_extract_and_omaha4_json_parser_work() {
+        // 1. Build a Copy-only 7z archive wrapped inside a fake PE installer (like Ego Lite)
+        let sz_blob = build_copy_7z(
+            &["Chrome-bin", "Chrome-bin/0.6.6.28"],
+            &[
+                ("Chrome-bin/ego.exe", b"MZ\x90\x00Ego Lite binary"),
+                ("Chrome-bin/0.6.6.28/ego-browser.exe", b"MZ\x90\x00ego-browser CLI"),
+            ],
+        );
+        let mut fake_pe = vec![b'M', b'Z'];
+        fake_pe.resize(4096, 0xCC);
+        fake_pe.extend_from_slice(&sz_blob);
+        fake_pe.extend_from_slice(b"TRAILING_CERT_BYTES");
+
+        let mut pe_reader = SliceReader::new(&fake_pe);
+        let off = find_embedded_7z_offset(&mut pe_reader).expect("find embedded 7z");
+        assert_eq!(off, 4096);
+
+        let mut sink = MemorySink::new();
+        let rep = extract_copy_7z_at(
+            &mut pe_reader,
+            off,
+            Some("Chrome-bin/"),
+            &mut sink,
+            ExtractLimits::default(),
+            |_, _, _| {},
+        )
+        .expect("extract copy 7z");
+        assert_eq!(rep.files_extracted, 2);
+        assert_eq!(sink.get_file("ego.exe").unwrap(), b"MZ\x90\x00Ego Lite binary");
+        assert_eq!(
+            sink.get_file("0.6.6.28/ego-browser.exe").unwrap(),
+            b"MZ\x90\x00ego-browser CLI"
+        );
+
+        // 2. BufferedSliceReader streaming sanity test
+        let mut br = BufferedSliceReader::new(SliceReader::new(&fake_pe), 4096, 6, 4096);
+        let mut magic = [0u8; 6];
+        br.read_exact(&mut magic).expect("read 7z magic");
+        assert_eq!(magic, crate::sevenz::SEVENZ_MAGIC);
+
+        // 3. Omaha4 real Citro Labs response JSON parsing
+        assert!(build_egolite_omaha4_request().contains("{712B23BF-E734-4038-BE42-D5736B6D9570}"));
+        let sample = ")]}'\n{\"response\":{\"protocol\":\"4.0\",\"apps\":[{\"updatecheck\":{\"status\":\"ok\",\"nextversion\":\"0.6.6.28\",\"pipelines\":[{\"operations\":[{\"type\":\"download\",\"out\":{\"sha256\":\"db7cc6dff38119521cb9294009d7cd5c14a4bf0657c1a796a5fdb99b3a982548\"},\"urls\":[{\"url\":\"https://d1klwchks1nojq.cloudfront.net/ego.crx3?a=1\\u0026b=2\"}]}]}]}}]}}";
+        let target = parse_omaha4_response(sample).expect("parse omaha4");
+        assert_eq!(target.version, "0.6.6.28");
+        assert_eq!(target.url, "https://d1klwchks1nojq.cloudfront.net/ego.crx3?a=1&b=2");
+        assert_eq!(
+            target.sha256,
+            "db7cc6dff38119521cb9294009d7cd5c14a4bf0657c1a796a5fdb99b3a982548"
+        );
     }
 
     #[test]

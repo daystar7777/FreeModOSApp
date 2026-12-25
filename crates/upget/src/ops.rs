@@ -31,11 +31,17 @@ use crate::archive::{
     digest_to_hex, extract_crx3_streaming, extract_targz_streaming, extract_zip_streaming,
     validate_magic, ExtractLimits, ExtractReport, ExtractSink, ReadSeek,
 };
+use crate::aside_unpack::{
+    decompress_aside_from_slice, decompress_aside_packed_7z, ASIDE_ARCHIVE_LEN,
+    ASIDE_ARCHIVE_SHA256, ASIDE_INSTALLER_LEN, ASIDE_INSTALLER_SHA256,
+};
 use crate::catalog::{find_recipe, find_recipe_index, PackageKind, Recipe, RunnerKind, RECIPES};
 use crate::engine::{
-    calc_pct, format_bytes_human, parse_recipe_json_id, CliCommand, InstalledRecord, UpgetState,
-    CACHE_DIR, INSTALLED_MARKER, UPSTREAM_ROOT,
+    build_egolite_omaha4_request, calc_pct, format_bytes_human, parse_omaha4_response,
+    parse_recipe_json_id, CliCommand, InstalledRecord, UpgetState, ASIDE_APP_DIR, CACHE_DIR,
+    EGOLITE_APP_DIR, INSTALLED_MARKER, UPSTREAM_ROOT,
 };
+use crate::sevenz::{extract_copy_7z_at, find_embedded_7z_offset, SEVENZ_MAGIC};
 
 const MAX_REDIRECTS: usize = 10;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -246,7 +252,7 @@ impl ExtractSink for DiskExtractSink {
         let full = format!("{}/{}", self.base_dir, rel_path);
         let fd = syscall::open(full.as_bytes(), O_WRONLY | O_CREAT | O_TRUNC)
             .map_err(|e| format!("create {full} failed: {}", userlib::errno_name(e)))?;
-        self.active = Some(BulkFileWriter::new(fd, 64 * 1024));
+        self.active = Some(BulkFileWriter::new(fd, 256 * 1024));
         Ok(fd)
     }
 
@@ -599,7 +605,7 @@ fn hash_local_file(path: &str) -> Result<(u64, String, Vec<u8>), String> {
     let fd = syscall::open(path.as_bytes(), O_RDONLY)
         .map_err(|e| format!("open {path} failed: {}", userlib::errno_name(e)))?;
     let mut sha = FastSha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 256 * 1024];
     let mut total = 0u64;
     let mut magic_head = Vec::with_capacity(16);
     let mut err_out = None;
@@ -647,7 +653,7 @@ fn stream_copy_file(src_path: &str, dst_path: &str) -> Result<u64, String> {
         }
     };
     let mut writer = BulkFileWriter::new(dfd, MAX_FILE_WRITE_LEN);
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 256 * 1024];
     let mut total = 0u64;
     let mut err_out = None;
     loop {
@@ -758,7 +764,7 @@ fn install_single_archive_or_file(
                 },
             )
         }
-        PackageKind::Crx3 => {
+        PackageKind::Crx3 | PackageKind::Omaha4Crx3 => {
             let mut reader = DiskReadSeek::open(src_file)?;
             let mut sink = DiskExtractSink::new(String::from(install_dir))?;
             extract_crx3_streaming(
@@ -791,12 +797,640 @@ fn install_single_archive_or_file(
     }
 }
 
+/// Sends an HTTPS JSON POST request (used for official Chromium Omaha4 updatecheck APIs).
+fn post_json_https(raw_url: &str, json_body: &str, bounded_gui: bool) -> Result<String, String> {
+    let parsed =
+        parse_url(raw_url.as_bytes()).ok_or_else(|| format!("invalid Omaha4 URL: {raw_url}"))?;
+    let host_str = String::from_utf8_lossy(&parsed.host).into_owned();
+    let path_str = String::from_utf8_lossy(&parsed.path).into_owned();
+
+    let mut cli = if bounded_gui {
+        let deadline = syscall::clock_ns().saturating_add(GUI_NET_TIMEOUT_NS);
+        NetClient::connect_until(deadline).map_err(|e| format!("netsrv connect failed: {e}"))?
+    } else {
+        NetClient::connect().map_err(|e| format!("netsrv connect failed: {e}"))?
+    };
+    let _ = cli
+        .wait_dhcp()
+        .map_err(|e| format!("network DHCP not ready: {e}"))?;
+
+    let ip = if let Some(ip4) = parse_ipv4(&parsed.host) {
+        ip4
+    } else {
+        cli.resolve(&parsed.host)
+            .map_err(|e| format!("DNS lookup failed for {host_str}: {e}"))?
+    };
+    let sock = if parsed.https {
+        cli.tls_connect(ip, parsed.port, &parsed.host, false)
+            .map_err(|e| format!("TLS handshake failed ({host_str}): {e}"))?
+    } else {
+        cli.tcp_connect(ip, parsed.port)
+            .map_err(|e| format!("TCP connect failed ({host_str}): {e}"))?
+    };
+
+    let def_port = if parsed.https { 443 } else { 80 };
+    let host_hdr = if parsed.port != def_port {
+        format!("{host_str}:{}", parsed.port)
+    } else {
+        host_str
+    };
+    let req = format!(
+        "POST {path_str} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: EgoUpdater/0.6.6.28\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+        json_body.len()
+    );
+    if let Err(e) = cli.send_all(sock, req.as_bytes()) {
+        cli.close_sock(sock);
+        return Err(format!("Omaha4 POST send failed: {e}"));
+    }
+
+    let mut head_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut body: Vec<u8> = Vec::new();
+    let mut header_end: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut chunked = ChunkedDecoder::new();
+
+    loop {
+        match cli.recv_chunk(sock, NETPROTO_MAX_SHM_BUF) {
+            Ok(0) => break,
+            Ok(n) => {
+                let slice = cli.shm_slice(n);
+                if header_end.is_none() {
+                    head_buf.extend_from_slice(slice);
+                    if let Some(pos) = head_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hend = pos + 4;
+                        let head = parse_response_head(&head_buf[..hend])
+                            .ok_or_else(|| String::from("malformed Omaha4 HTTP response"))?;
+                        if head.status < 200 || head.status >= 300 {
+                            cli.close_sock(sock);
+                            return Err(format!("Omaha4 HTTP status {}", head.status));
+                        }
+                        is_chunked = head.chunked;
+                        header_end = Some(hend);
+                        let rem = &head_buf[hend..];
+                        if !rem.is_empty() {
+                            if is_chunked {
+                                let _ = chunked.feed(rem, &mut |ch: &[u8]| {
+                                    body.extend_from_slice(ch);
+                                    Ok::<(), &'static str>(())
+                                });
+                            } else {
+                                body.extend_from_slice(rem);
+                            }
+                        }
+                    } else if head_buf.len() > MAX_HEADER_BYTES {
+                        cli.close_sock(sock);
+                        return Err(String::from("Omaha4 response header too large"));
+                    }
+                } else if is_chunked {
+                    let _ = chunked.feed(slice, &mut |ch: &[u8]| {
+                        body.extend_from_slice(ch);
+                        Ok::<(), &'static str>(())
+                    });
+                    if chunked.is_done() {
+                        break;
+                    }
+                } else {
+                    body.extend_from_slice(slice);
+                    if body.len() > 256 * 1024 {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    cli.close_sock(sock);
+    String::from_utf8(body).map_err(|_| String::from("non-UTF8 Omaha4 response"))
+}
+
+fn find_version_subdir_binary(app_dir: &str, filename: &str) -> Option<String> {
+    let fd = syscall::open(app_dir.as_bytes(), O_RDONLY | O_DIRECTORY).ok()?;
+    let mut ent = DirEntryEx::EMPTY;
+    let mut found = None;
+    for _ in 0..256 {
+        match syscall::readdir_ex(fd, &mut ent) {
+            Ok(true) => {
+                if ent.is_dir == 0 {
+                    continue;
+                }
+                let Ok(name) = core::str::from_utf8(ent.name_bytes()) else {
+                    continue;
+                };
+                if name.starts_with('.') || !name.as_bytes()[0].is_ascii_digit() {
+                    continue;
+                }
+                let cand = format!("{app_dir}/{name}/{filename}");
+                if file_size_on_disk(&cand).is_some() {
+                    found = Some(cand);
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    let _ = syscall::close(fd);
+    found
+}
+
+fn remove_dir_tree(root: &str) -> u32 {
+    let mut dirs_to_scan = vec![String::from(root)];
+    let mut dirs_postorder: Vec<String> = Vec::new();
+    let mut removed_count = 0u32;
+
+    while let Some(dir) = dirs_to_scan.pop() {
+        let Ok(fd) = syscall::open(dir.as_bytes(), O_RDONLY | O_DIRECTORY) else {
+            continue;
+        };
+        let mut ent = DirEntryEx::EMPTY;
+        for _ in 0..8192 {
+            match syscall::readdir_ex(fd, &mut ent) {
+                Ok(true) => {
+                    let nb = ent.name_bytes();
+                    if nb.is_empty() || nb == b"." || nb == b".." {
+                        continue;
+                    }
+                    let Ok(name) = core::str::from_utf8(nb) else {
+                        continue;
+                    };
+                    let child = format!("{dir}/{name}");
+                    if ent.is_dir != 0 {
+                        dirs_to_scan.push(child);
+                    } else if syscall::unlink(child.as_bytes()).is_ok() {
+                        removed_count = removed_count.saturating_add(1);
+                    }
+                }
+                Ok(false) | Err(_) => break,
+            }
+        }
+        let _ = syscall::close(fd);
+        dirs_postorder.push(dir);
+    }
+
+    for dir in dirs_postorder.into_iter().rev() {
+        if syscall::unlink(dir.as_bytes()).is_ok() {
+            removed_count = removed_count.saturating_add(1);
+        }
+    }
+    removed_count
+}
+
+/// In-RAM single-file sink used to inflate Aside's `mini_installer.exe` directly into RAM
+/// without writing 232 MiB to FAT32 and reading it back.
+struct VecExtractSink {
+    target_name: &'static str,
+    buf: Vec<u8>,
+    active: bool,
+    captured: bool,
+}
+
+impl VecExtractSink {
+    fn new(target_name: &'static str, buf: Vec<u8>) -> Self {
+        Self {
+            target_name,
+            buf,
+            active: false,
+            captured: false,
+        }
+    }
+}
+
+impl ExtractSink for VecExtractSink {
+    fn ensure_dir(&mut self, _rel_dir: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn create_file(&mut self, rel_path: &str) -> Result<u32, String> {
+        if rel_path.eq_ignore_ascii_case(self.target_name) {
+            self.buf.clear();
+            self.active = true;
+            self.captured = true;
+            Ok(1)
+        } else {
+            self.active = false;
+            Ok(2)
+        }
+    }
+
+    fn write_file_chunk(&mut self, handle: u32, data: &[u8]) -> Result<(), String> {
+        if handle == 1 && self.active {
+            if self.buf.len().saturating_add(data.len()) > self.buf.capacity() {
+                return Err(String::from("in-RAM Aside mini_installer.exe overflow"));
+            }
+            self.buf.extend_from_slice(data);
+        }
+        Ok(())
+    }
+
+    fn close_file(&mut self, _handle: u32) -> Result<(), String> {
+        self.active = false;
+        Ok(())
+    }
+}
+
+/// Full app-local Aside 2.0.2650.118 installer (triple SHA-256 verified, bypasses VC++ system setup).
+fn install_aside_app_local(
+    recipe: &Recipe,
+    local_override: Option<&str>,
+    bounded_gui: bool,
+    mut on_progress: impl FnMut(ProgressUpdate<'_>),
+) -> Result<InstalledRecord, String> {
+    ensure_win64_profile_dirs();
+    ensure_dir_tree(UPSTREAM_ROOT)?;
+    ensure_dir_tree(CACHE_DIR)?;
+    let install_dir = format!("{UPSTREAM_ROOT}/{}", recipe.id);
+    ensure_dir_tree(&install_dir)?;
+
+    let mini_path = format!("{install_dir}/mini_installer.exe");
+    let temp_7z = format!("{CACHE_DIR}/aside-chrome.7z");
+    let src_sha: String;
+    let mut installer_ram: Option<Vec<u8>> = None;
+    let mut predecoded_7z_path: Option<String> = None;
+
+    let try_unpack_crx3_to_ram = |crx_path: &str,
+                                  on_prog: &mut dyn FnMut(ProgressUpdate<'_>)|
+     -> Result<Option<Vec<u8>>, String> {
+        let mut ram_buf: Vec<u8> = Vec::new();
+        if ram_buf.try_reserve_exact(ASIDE_INSTALLER_LEN as usize).is_err() {
+            return Ok(None);
+        }
+        on_prog(ProgressUpdate {
+            pct: 25,
+            label: "Unpacking Aside CRX3 directly into RAM (zero-disk fast path)...",
+        });
+        let mut reader = DiskReadSeek::open(crx_path)?;
+        let mut sink = VecExtractSink::new("mini_installer.exe", ram_buf);
+        extract_crx3_streaming(&mut reader, &mut sink, ExtractLimits::default(), |_, _, _| {})?;
+        if !sink.captured || sink.buf.len() as u64 != ASIDE_INSTALLER_LEN {
+            return Err(String::from("Aside CRX3 missing expected mini_installer.exe"));
+        }
+        on_prog(ProgressUpdate {
+            pct: 52,
+            label: "Verifying mini_installer.exe SHA-256 in RAM...",
+        });
+        let mut sha = FastSha256::new();
+        sha.update(&sink.buf);
+        let mi_sha = digest_to_hex(&sha.finalize());
+        if !mi_sha.eq_ignore_ascii_case(ASIDE_INSTALLER_SHA256) {
+            return Err(format!("Aside mini_installer.exe SHA-256 mismatch: {mi_sha}"));
+        }
+        Ok(Some(sink.buf))
+    };
+
+    if let Some(local_path) = local_override {
+        on_progress(ProgressUpdate {
+            pct: 10,
+            label: "Hashing local Aside package...",
+        });
+        let (_bytes, sha, magic) = hash_local_file(local_path)?;
+        if magic.len() >= 6 && magic[..6] == SEVENZ_MAGIC {
+            // Pre-decoded chrome.7z provided locally — strictly pinned to ASIDE_ARCHIVE_SHA256!
+            if !sha.eq_ignore_ascii_case(ASIDE_ARCHIVE_SHA256) {
+                return Err(format!(
+                    "Aside chrome.7z SHA-256 mismatch (got {sha})"
+                ));
+            }
+            src_sha = sha;
+            predecoded_7z_path = Some(String::from(local_path));
+        } else if magic.len() >= 2 && &magic[..2] == b"MZ" {
+            // Direct mini_installer.exe provided locally
+            if !sha.eq_ignore_ascii_case(ASIDE_INSTALLER_SHA256) {
+                return Err(format!(
+                    "Aside mini_installer.exe SHA-256 mismatch (got {sha})"
+                ));
+            }
+            src_sha = sha;
+            let mut ram_buf: Vec<u8> = Vec::new();
+            if ram_buf.try_reserve_exact(ASIDE_INSTALLER_LEN as usize).is_ok() {
+                on_progress(ProgressUpdate {
+                    pct: 45,
+                    label: "Loading local mini_installer.exe into RAM...",
+                });
+                let fd_mi = syscall::open(local_path.as_bytes(), O_RDONLY)
+                    .map_err(|e| format!("open {local_path} failed: {}", userlib::errno_name(e)))?;
+                ram_buf.resize(ASIDE_INSTALLER_LEN as usize, 0);
+                let mut off = 0usize;
+                let mut ok = true;
+                while off < ram_buf.len() {
+                    let take = (ram_buf.len() - off).min(MAX_FILE_WRITE_LEN);
+                    match syscall::read_at_advance(fd_mi, &mut ram_buf[off..off + take], off as u64) {
+                        Ok(n) if n > 0 => off += n,
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                let _ = syscall::close(fd_mi);
+                if ok && off == ram_buf.len() {
+                    installer_ram = Some(ram_buf);
+                }
+            }
+            if installer_ram.is_none() {
+                let _ = stream_copy_file(local_path, &mini_path)?;
+            }
+        } else {
+            verify_digest_or_magic(recipe.sha256, &sha, PackageKind::Crx3, &magic)?;
+            src_sha = sha;
+            installer_ram = try_unpack_crx3_to_ram(local_path, &mut on_progress)?;
+            if installer_ram.is_none() {
+                let _ = install_single_archive_or_file(
+                    PackageKind::Crx3,
+                    local_path,
+                    &install_dir,
+                    recipe.cache_filename,
+                    &mut on_progress,
+                )?;
+            }
+        }
+    } else {
+        let cache_path = format!("{CACHE_DIR}/{}", recipe.cache_filename);
+        let dl = download_url_to_file(recipe.url, &cache_path, bounded_gui, &mut on_progress)?;
+        on_progress(ProgressUpdate {
+            pct: 45,
+            label: "Verifying Aside CRX3 SHA-256...",
+        });
+        verify_digest_or_magic(recipe.sha256, &dl.sha256_hex, PackageKind::Crx3, &dl.magic_head)?;
+        src_sha = dl.sha256_hex;
+
+        installer_ram = try_unpack_crx3_to_ram(&dl.path, &mut on_progress)?;
+        if installer_ram.is_none() {
+            let _ = install_single_archive_or_file(
+                PackageKind::Crx3,
+                &dl.path,
+                &install_dir,
+                recipe.cache_filename,
+                &mut on_progress,
+            )?;
+        }
+        // Reclaim 232 MiB cache immediately before 878 MiB BCJ2+LZMA decode!
+        let _ = syscall::unlink(dl.path.as_bytes());
+    }
+
+    let sevenz_source = if let Some(ref pre) = predecoded_7z_path {
+        pre.clone()
+    } else {
+        if installer_ram.is_none() {
+            on_progress(ProgressUpdate {
+                pct: 52,
+                label: "Verifying mini_installer.exe SHA-256 (low-RAM path)...",
+            });
+            let (_mi_sz, mi_sha, _) = hash_local_file(&mini_path)?;
+            if !mi_sha.eq_ignore_ascii_case(ASIDE_INSTALLER_SHA256) {
+                let _ = syscall::unlink(mini_path.as_bytes());
+                return Err(format!("Aside mini_installer.exe SHA-256 mismatch: {mi_sha}"));
+            }
+        }
+
+        // Stream BCJ2+LZMA CHROME.PACKED.7Z -> temp chrome.7z while hashing ARCHIVE_SHA256!
+        let _ = syscall::unlink(temp_7z.as_bytes());
+        let fd_7z = syscall::open(temp_7z.as_bytes(), O_WRONLY | O_CREAT | O_TRUNC)
+            .map_err(|e| format!("create temp aside-chrome.7z failed: {}", userlib::errno_name(e)))?;
+        let mut writer_7z = BulkFileWriter::new(fd_7z, MAX_FILE_WRITE_LEN);
+        let mut sha_7z = FastSha256::new();
+        let mut last_pct = 0u8;
+
+        on_progress(ProgressUpdate {
+            pct: 55,
+            label: "Decoding Aside BCJ2+LZMA payload (878 MiB)...",
+        });
+        let dec_res = if let Some(ref raw_installer) = installer_ram {
+            decompress_aside_from_slice(raw_installer, |chunk, written| {
+                sha_7z.update(chunk);
+                writer_7z.write(chunk)?;
+                let p = calc_pct(written, ASIDE_ARCHIVE_LEN);
+                if p >= last_pct + 10 || p == 100 {
+                    last_pct = p;
+                    let gpct = 55 + (p as u32 * 25 / 100) as u8;
+                    let lbl = format!("Decoding Aside payload... {p}%");
+                    on_progress(ProgressUpdate { pct: gpct, label: &lbl });
+                }
+                Ok(())
+            })
+        } else {
+            decompress_aside_packed_7z(
+                || DiskReadSeek::open(&mini_path),
+                |chunk, written| {
+                    sha_7z.update(chunk);
+                    writer_7z.write(chunk)?;
+                    let p = calc_pct(written, ASIDE_ARCHIVE_LEN);
+                    if p >= last_pct + 10 || p == 100 {
+                        last_pct = p;
+                        let gpct = 55 + (p as u32 * 25 / 100) as u8;
+                        let lbl = format!("Decoding Aside payload... {p}%");
+                        on_progress(ProgressUpdate { pct: gpct, label: &lbl });
+                    }
+                    Ok(())
+                },
+            )
+        };
+        drop(installer_ram);
+        let flush_res = writer_7z.flush();
+        let _ = syscall::close(fd_7z);
+        let _ = syscall::unlink(mini_path.as_bytes());
+        if let Err(e) = dec_res.and(flush_res) {
+            let _ = syscall::unlink(temp_7z.as_bytes());
+            return Err(e);
+        }
+
+        let got_7z_sha = digest_to_hex(&sha_7z.finalize());
+        if !got_7z_sha.eq_ignore_ascii_case(ASIDE_ARCHIVE_SHA256) {
+            let _ = syscall::unlink(temp_7z.as_bytes());
+            return Err(format!("Aside chrome.7z SHA-256 mismatch: {got_7z_sha}"));
+        }
+        temp_7z.clone()
+    };
+
+    // Unpack verified chrome.7z (2,226 files) straight into /home/AppData/Local/Aside/Application/
+    on_progress(ProgressUpdate {
+        pct: 82,
+        label: "Installing Aside application files (2,226 files)...",
+    });
+    let _ = remove_dir_tree(ASIDE_APP_DIR);
+    ensure_dir_tree(ASIDE_APP_DIR)?;
+
+    let mut reader_7z = DiskReadSeek::open(&sevenz_source)?;
+    let mut sink = DiskExtractSink::new(String::from(ASIDE_APP_DIR))?;
+    let rep_res = extract_copy_7z_at(
+        &mut reader_7z,
+        0,
+        Some("Chrome-bin/"),
+        &mut sink,
+        ExtractLimits::default(),
+        |name, idx, total| {
+            if idx == 1 || idx == total || idx % 100 == 0 {
+                let pct = 82 + (calc_pct(idx as u64, total.max(1) as u64) as u32 * 16 / 100) as u8;
+                let lbl = format!("Installing Aside ({idx}/{total}): {name}");
+                on_progress(ProgressUpdate {
+                    pct: pct.min(98),
+                    label: &lbl,
+                });
+            }
+        },
+    );
+    drop(reader_7z);
+    if predecoded_7z_path.is_none() {
+        let _ = syscall::unlink(temp_7z.as_bytes());
+    }
+    let report = rep_res?;
+
+    let aside_exe = format!("{ASIDE_APP_DIR}/Aside.exe");
+    if file_size_on_disk(&aside_exe).is_none() {
+        return Err(String::from("Aside install finished without creating Aside.exe"));
+    }
+
+    let rec = InstalledRecord {
+        id: String::from(recipe.id),
+        version: String::from(recipe.version),
+        sha256: src_sha,
+        files: report.files_extracted,
+        bytes: report.total_bytes,
+        entry: aside_exe,
+        source_url: String::from(recipe.url),
+    };
+    write_small_file(&format!("{install_dir}/{INSTALLED_MARKER}"), rec.to_json().as_bytes())?;
+    on_progress(ProgressUpdate {
+        pct: 100,
+        label: "Aside installed cleanly!",
+    });
+    Ok(rec)
+}
+
+/// Full app-local Ego Lite installer via official Citro Labs Omaha4 CRX3 -> Copy-7z straight to
+/// `/home/AppData/Local/Citro Labs/ego lite/Application/ego.exe` (constant RAM, no VC++/updater setup).
+fn install_egolite_app_local(
+    recipe: &Recipe,
+    local_override: Option<&str>,
+    bounded_gui: bool,
+    mut on_progress: impl FnMut(ProgressUpdate<'_>),
+) -> Result<InstalledRecord, String> {
+    ensure_win64_profile_dirs();
+    ensure_dir_tree(UPSTREAM_ROOT)?;
+    ensure_dir_tree(CACHE_DIR)?;
+    let install_dir = format!("{UPSTREAM_ROOT}/{}", recipe.id);
+    ensure_dir_tree(&install_dir)?;
+
+    let mini_path = format!("{install_dir}/mini_installer_uncompressed.exe");
+    let src_sha: String;
+    let resolved_ver: String;
+    let resolved_url: String;
+
+    if let Some(local_path) = local_override {
+        on_progress(ProgressUpdate {
+            pct: 10,
+            label: "Hashing local Ego Lite package...",
+        });
+        let (_bytes, sha, magic) = hash_local_file(local_path)?;
+        src_sha = sha;
+        resolved_ver = String::from(recipe.version);
+        resolved_url = String::from(local_path);
+        if magic.len() >= 2 && &magic[..2] == b"MZ" {
+            // Direct mini_installer_uncompressed.exe provided locally
+            let _ = stream_copy_file(local_path, &mini_path)?;
+        } else {
+            validate_magic(PackageKind::Crx3, &magic)?;
+            let _ = install_single_archive_or_file(
+                PackageKind::Crx3,
+                local_path,
+                &install_dir,
+                recipe.cache_filename,
+                &mut on_progress,
+            )?;
+        }
+    } else {
+        on_progress(ProgressUpdate {
+            pct: 2,
+            label: "Querying official Citro Labs Omaha4 server...",
+        });
+        let omaha_raw = post_json_https(recipe.url, build_egolite_omaha4_request(), bounded_gui)?;
+        let target = parse_omaha4_response(&omaha_raw)?;
+        resolved_ver = target.version;
+        resolved_url = target.url.clone();
+
+        let cache_path = format!("{CACHE_DIR}/ego-{resolved_ver}-x64.crx3");
+        let dl = download_url_to_file(&target.url, &cache_path, bounded_gui, &mut on_progress)?;
+        on_progress(ProgressUpdate {
+            pct: 68,
+            label: "Verifying Omaha4 CRX3 SHA-256...",
+        });
+        verify_digest_or_magic(&target.sha256, &dl.sha256_hex, PackageKind::Crx3, &dl.magic_head)?;
+        src_sha = dl.sha256_hex;
+
+        let _ = install_single_archive_or_file(
+            PackageKind::Crx3,
+            &dl.path,
+            &install_dir,
+            recipe.cache_filename,
+            &mut on_progress,
+        )?;
+        // Reclaim 364 MiB CRX3 immediately before extracting 784 MiB Chrome-bin!
+        let _ = syscall::unlink(dl.path.as_bytes());
+    }
+
+    on_progress(ProgressUpdate {
+        pct: 78,
+        label: "Scanning embedded Chrome-bin 7z archive...",
+    });
+    let _ = remove_dir_tree(EGOLITE_APP_DIR);
+    ensure_dir_tree(EGOLITE_APP_DIR)?;
+
+    let mut reader = DiskReadSeek::open(&mini_path)?;
+    let sz_off = find_embedded_7z_offset(&mut reader)?;
+    let mut sink = DiskExtractSink::new(String::from(EGOLITE_APP_DIR))?;
+    let rep_res = extract_copy_7z_at(
+        &mut reader,
+        sz_off,
+        Some("Chrome-bin/"),
+        &mut sink,
+        ExtractLimits::default(),
+        |name, idx, total| {
+            if idx == 1 || idx == total || idx % 40 == 0 {
+                let pct = 80 + (calc_pct(idx as u64, total.max(1) as u64) as u32 * 18 / 100) as u8;
+                let lbl = format!("Installing Ego Lite ({idx}/{total}): {name}");
+                on_progress(ProgressUpdate {
+                    pct: pct.min(98),
+                    label: &lbl,
+                });
+            }
+        },
+    );
+    drop(reader);
+    let _ = syscall::unlink(mini_path.as_bytes());
+    let report = rep_res?;
+
+    let ego_exe = format!("{EGOLITE_APP_DIR}/ego.exe");
+    if file_size_on_disk(&ego_exe).is_none() {
+        return Err(String::from("Ego Lite install finished without creating ego.exe"));
+    }
+
+    let rec = InstalledRecord {
+        id: String::from(recipe.id),
+        version: resolved_ver,
+        sha256: src_sha,
+        files: report.files_extracted,
+        bytes: report.total_bytes,
+        entry: ego_exe,
+        source_url: resolved_url,
+    };
+    write_small_file(&format!("{install_dir}/{INSTALLED_MARKER}"), rec.to_json().as_bytes())?;
+    on_progress(ProgressUpdate {
+        pct: 100,
+        label: "Ego Lite installed cleanly!",
+    });
+    Ok(rec)
+}
+
 pub fn install_recipe_on_disk(
     recipe: &Recipe,
     local_override: Option<&str>,
     bounded_gui: bool,
     mut on_progress: impl FnMut(ProgressUpdate<'_>),
 ) -> Result<InstalledRecord, String> {
+    if recipe.id == "up-aside" {
+        return install_aside_app_local(recipe, local_override, bounded_gui, on_progress);
+    }
+    if recipe.id == "up-egolite" {
+        return install_egolite_app_local(recipe, local_override, bounded_gui, on_progress);
+    }
     ensure_dir_tree(UPSTREAM_ROOT)?;
     ensure_dir_tree(CACHE_DIR)?;
     let install_dir = format!("{UPSTREAM_ROOT}/{}", recipe.id);
@@ -904,7 +1538,13 @@ pub fn verify_recipe_on_disk(recipe: &Recipe) -> Result<String, String> {
         return Err(format!("manifest id mismatch: {} != {}", rec.id, recipe.id));
     }
 
-    let primary_target = format!("{install_dir}/{}", recipe.entry);
+    let primary_target = if recipe.id == "up-aside" {
+        format!("{ASIDE_APP_DIR}/Aside.exe")
+    } else if recipe.id == "up-egolite" {
+        format!("{EGOLITE_APP_DIR}/ego.exe")
+    } else {
+        format!("{install_dir}/{}", recipe.entry)
+    };
     let fallback_target = format!("{install_dir}/{}", recipe.cache_filename);
     let found_path = if let Some(sz) = file_size_on_disk(&primary_target) {
         if sz == 0 {
@@ -935,50 +1575,30 @@ pub fn verify_recipe_on_disk(recipe: &Recipe) -> Result<String, String> {
 /// Stack-safe iterative recursive directory deletion (never deep-recurses on 64 KiB stack).
 pub fn remove_recipe_on_disk(recipe: &Recipe) -> Result<u32, String> {
     let root = format!("{UPSTREAM_ROOT}/{}", recipe.id);
-    // BFS collect all directories, delete files immediately, then unlink dirs bottom-up
-    let mut dirs_to_scan = vec![root.clone()];
-    let mut dirs_postorder: Vec<String> = Vec::new();
-    let mut removed_count = 0u32;
-
-    while let Some(dir) = dirs_to_scan.pop() {
-        let Ok(fd) = syscall::open(dir.as_bytes(), O_RDONLY | O_DIRECTORY) else {
-            continue;
-        };
-        let mut ent = DirEntryEx::EMPTY;
-        for _ in 0..8192 {
-            match syscall::readdir_ex(fd, &mut ent) {
-                Ok(true) => {
-                    let nb = ent.name_bytes();
-                    if nb.is_empty() || nb == b"." || nb == b".." {
-                        continue;
-                    }
-                    let Ok(name) = core::str::from_utf8(nb) else {
-                        continue;
-                    };
-                    let child = format!("{dir}/{name}");
-                    if ent.is_dir != 0 {
-                        dirs_to_scan.push(child);
-                    } else if syscall::unlink(child.as_bytes()).is_ok() {
-                        removed_count = removed_count.saturating_add(1);
-                    }
-                }
-                Ok(false) | Err(_) => break,
-            }
-        }
-        let _ = syscall::close(fd);
-        dirs_postorder.push(dir);
+    let mut removed_count = remove_dir_tree(&root);
+    if recipe.id == "up-aside" {
+        removed_count = removed_count.saturating_add(remove_dir_tree(ASIDE_APP_DIR));
+    } else if recipe.id == "up-egolite" {
+        removed_count = removed_count.saturating_add(remove_dir_tree(EGOLITE_APP_DIR));
     }
-
-    for dir in dirs_postorder.into_iter().rev() {
-        if syscall::unlink(dir.as_bytes()).is_ok() {
-            removed_count = removed_count.saturating_add(1);
-        }
-    }
-
     if removed_count == 0 {
         return Err(format!("nothing removed (directory {root} not found)"));
     }
     Ok(removed_count)
+}
+
+fn children_may_jit() -> bool {
+    matches!(
+        syscall::proc_ctl(abi::PROC_CTL_DYNCODE_GET, 0, 0, 0),
+        Ok(info) if ((info as u64) & abi::DYNCODE_INFO_CHILD_JIT) != 0
+    )
+}
+
+fn is_chromium_recipe(id: &str) -> bool {
+    matches!(
+        id,
+        "up-aside" | "up-egolite" | "up-chrome" | "up-edge" | "up-vscode" | "up-vscodium"
+    )
 }
 
 fn ensure_win64_profile_dirs() {
@@ -1055,7 +1675,13 @@ pub fn launch_recipe_on_disk(
 ) -> Result<(String, i32), String> {
     ensure_win64_profile_dirs();
     let install_dir = format!("{UPSTREAM_ROOT}/{}", recipe.id);
-    let primary_target = format!("{install_dir}/{}", recipe.entry);
+    let primary_target = if recipe.id == "up-aside" {
+        format!("{ASIDE_APP_DIR}/Aside.exe")
+    } else if recipe.id == "up-egolite" {
+        format!("{EGOLITE_APP_DIR}/ego.exe")
+    } else {
+        format!("{install_dir}/{}", recipe.entry)
+    };
     let fallback_target = format!("{install_dir}/{}", recipe.cache_filename);
 
     let (bin, cmdline, cwd) = match recipe.runner {
@@ -1139,39 +1765,38 @@ pub fn launch_recipe_on_disk(
                 }
                 primary_target.clone()
             } else if recipe.id == "up-egolite"
-                && extra_args.first().map(|s| s.as_str()) == Some("ego-browser")
+                && matches!(
+                    extra_args.first().map(|s| s.as_str()),
+                    Some("ego-browser") | Some("ego-browser-mcp")
+                )
             {
-                let node_exe = format!("{UPSTREAM_ROOT}/up-runtime-node/node-v22.14.0-win-x64/node.exe");
-                let cli_js = format!("{install_dir}/index.js");
-                if file_size_on_disk(&node_exe).is_none() {
-                    return Err(String::from(
-                        "missing up-runtime-node — install up-runtime-node to run ego-browser CLI",
-                    ));
-                }
-                if file_size_on_disk(&cli_js).is_none() {
-                    return Err(format!("missing ego-browser CLI at {cli_js}"));
-                }
-                let mut cmd = format!(
-                    "{} {}",
-                    quote_windows_arg(&node_exe),
-                    quote_windows_arg(&cli_js)
-                );
+                let exe_name = if extra_args[0] == "ego-browser-mcp" {
+                    "ego-browser-mcp.exe"
+                } else {
+                    "ego-browser.exe"
+                };
+                let cli_exe = find_version_subdir_binary(EGOLITE_APP_DIR, exe_name)
+                    .ok_or_else(|| format!("missing {exe_name} under {EGOLITE_APP_DIR}"))?;
+                let mut cmd = quote_windows_arg(&cli_exe);
                 for a in &extra_args[1..] {
                     cmd.push(' ');
                     cmd.push_str(&quote_windows_arg(a));
                 }
-                let code = spawn_with_handles("/bin/peldr.elf", &cmd, &install_dir, wait_exit)?;
+                let code = spawn_with_handles(
+                    "/bin/peldr.elf",
+                    &cmd,
+                    &parent_of(&cli_exe, EGOLITE_APP_DIR),
+                    wait_exit,
+                )?;
                 return Ok((format!("Launched /bin/peldr.elf {cmd} (exit={code})"), code));
             } else if recipe.id == "up-aside"
-                && extra_args.is_empty()
-                && file_size_on_disk("/home/AppData/Local/Aside/Application/Aside.exe").is_some()
+                && file_size_on_disk(&format!("{ASIDE_APP_DIR}/Aside.exe")).is_some()
             {
-                String::from("/home/AppData/Local/Aside/Application/Aside.exe")
+                format!("{ASIDE_APP_DIR}/Aside.exe")
             } else if recipe.id == "up-egolite"
-                && extra_args.is_empty()
-                && file_size_on_disk("/home/AppData/Local/Citro Labs/ego lite/Application/ego.exe").is_some()
+                && file_size_on_disk(&format!("{EGOLITE_APP_DIR}/ego.exe")).is_some()
             {
-                String::from("/home/AppData/Local/Citro Labs/ego lite/Application/ego.exe")
+                format!("{EGOLITE_APP_DIR}/ego.exe")
             } else if file_size_on_disk(&primary_target).is_some() {
                 primary_target.clone()
             } else if file_size_on_disk(&fallback_target).is_some() {
@@ -1195,6 +1820,9 @@ pub fn launch_recipe_on_disk(
                 } else {
                     append_args(&mut cmd, "", extra_args);
                 }
+            }
+            if is_chromium_recipe(recipe.id) && !children_may_jit() && !cmd.contains("--js-flags") {
+                cmd.push_str(" --js-flags=--jitless");
             }
             ("/bin/peldr.elf", cmd, parent_of(&target, &install_dir))
         }
@@ -1230,12 +1858,13 @@ pub fn run_cli(cmd: CliCommand) -> i32 {
     match cmd {
         CliCommand::Help => {
             stdout_str(
-                "UpGet 0.2.0 — FreeModOS Official Upstream App Installer & Runtime Manager\n\
+                "UpGet 0.3.0 — FreeModOS Official Upstream App Installer & Runtime Manager\n\
                  Zero-rehosting policy: downloads directly from official vendor HTTPS URLs.\n\n\
                  Usage:\n\
                    upget                                             Launch GUI studio\n\
                    upget list                                        List all 25 recipes & installed status\n\
                    upget info <id>                                   Show JSON recipe details\n\
+                   upget resolve <id>                                Resolve live official download URL/SHA-256\n\
                    upget install <id> --accept-license [--local F]   Download, verify & install\n\
                    upget verify <id>                                 Verify installed files & manifest\n\
                    upget launch <id> [extra args...]                 Launch installed app via peldr/msiexec\n\
@@ -1268,6 +1897,35 @@ pub fn run_cli(cmd: CliCommand) -> i32 {
                 1
             }
         },
+        CliCommand::Resolve { id } => {
+            let Some(recipe) = find_recipe(&id) else {
+                stdout_str(&format!("UPGET: error: unknown recipe id '{id}'\n"));
+                return 1;
+            };
+            if recipe.pkg_kind == PackageKind::Omaha4Crx3 {
+                match post_json_https(recipe.url, build_egolite_omaha4_request(), false)
+                    .and_then(|raw| parse_omaha4_response(&raw))
+                {
+                    Ok(t) => {
+                        stdout_str(&format!(
+                            "UPGET: resolved id={} version={} sha256={} url={}\n",
+                            recipe.id, t.version, t.sha256, t.url
+                        ));
+                        0
+                    }
+                    Err(e) => {
+                        stdout_str(&format!("UPGET: resolve failed: {e}\n"));
+                        7
+                    }
+                }
+            } else {
+                stdout_str(&format!(
+                    "UPGET: resolved id={} version={} sha256={} url={}\n",
+                    recipe.id, recipe.version, recipe.sha256, recipe.url
+                ));
+                0
+            }
+        }
         CliCommand::Install {
             id,
             accept_license,
@@ -1291,11 +1949,13 @@ pub fn run_cli(cmd: CliCommand) -> i32 {
                 recipe.id, recipe.title, recipe.version, recipe.publisher
             ));
             stdout_str(&format!("UPGET: url={}\n", recipe.url));
+            let start_ns = syscall::clock_ns();
             let mut last_pct = 255u8;
             match install_recipe_on_disk(recipe, local_path.as_deref(), false, |p| {
-                if p.pct != last_pct && (p.pct == 100 || p.pct % 10 == 0 || last_pct == 255) {
+                if p.pct != last_pct {
                     last_pct = p.pct;
-                    stdout_str(&format!("UPGET: [{}%] {}\n", p.pct, p.label));
+                    let el_s = syscall::clock_ns().saturating_sub(start_ns) / 1_000_000_000;
+                    stdout_str(&format!("UPGET: [{}% +{}s] {}\n", p.pct, el_s, p.label));
                 }
             }) {
                 Ok(rec) => {

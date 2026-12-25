@@ -219,8 +219,8 @@ pub fn sanitize_archive_path(raw: &str) -> Result<Option<String>, String> {
 // Exact IEEE 802.3 CRC-32 (reflected polynomial 0xEDB88320)
 // ============================================================================
 
-const fn build_crc32_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+const fn build_crc32_tables() -> [[u32; 256]; 4] {
+    let mut t = [[0u32; 256]; 4];
     let mut i = 0usize;
     while i < 256 {
         let mut crc = i as u32;
@@ -233,13 +233,24 @@ const fn build_crc32_table() -> [u32; 256] {
             }
             bit += 1;
         }
-        table[i] = crc;
+        t[0][i] = crc;
         i += 1;
     }
-    table
+    let mut j = 0usize;
+    while j < 256 {
+        let mut c = t[0][j];
+        let mut k = 1usize;
+        while k < 4 {
+            c = t[0][(c & 0xFF) as usize] ^ (c >> 8);
+            t[k][j] = c;
+            k += 1;
+        }
+        j += 1;
+    }
+    t
 }
 
-static CRC32_TABLE: [u32; 256] = build_crc32_table();
+static CRC32_TABLES: [[u32; 256]; 4] = build_crc32_tables();
 
 #[derive(Debug, Clone, Copy)]
 pub struct Crc32Hasher {
@@ -253,9 +264,18 @@ impl Crc32Hasher {
 
     pub fn update(&mut self, data: &[u8]) {
         let mut crc = self.state;
-        for &b in data {
+        let mut chunks = data.chunks_exact(4);
+        for ch in &mut chunks {
+            let word = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+            crc ^= word;
+            crc = CRC32_TABLES[3][(crc & 0xFF) as usize]
+                ^ CRC32_TABLES[2][((crc >> 8) & 0xFF) as usize]
+                ^ CRC32_TABLES[1][((crc >> 16) & 0xFF) as usize]
+                ^ CRC32_TABLES[0][(crc >> 24) as usize];
+        }
+        for &b in chunks.remainder() {
             let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
-            crc = (crc >> 8) ^ CRC32_TABLE[idx];
+            crc = (crc >> 8) ^ CRC32_TABLES[0][idx];
         }
         self.state = crc;
     }
@@ -265,7 +285,6 @@ impl Crc32Hasher {
     }
 }
 
-#[cfg(test)]
 pub fn crc32(data: &[u8]) -> u32 {
     let mut h = Crc32Hasher::new();
     h.update(data);
@@ -565,10 +584,10 @@ pub fn extract_zip_streaming<R: ReadSeek, S: ExtractSink>(
         return Err(String::from("ZIP central directory out of bounds"));
     }
 
-    // 2. Reusable heap buffers (constant ~160 KiB total RAM!)
+    // 2. Reusable heap buffers (constant ~420 KiB total RAM)
     let mut inflate_state = InflateState::new_boxed(DataFormat::Raw);
-    let mut in_buf = vec![0u8; 32 * 1024];
-    let mut out_buf = vec![0u8; 64 * 1024];
+    let mut in_buf = vec![0u8; 128 * 1024];
+    let mut out_buf = vec![0u8; 256 * 1024];
     let mut report = ExtractReport::default();
 
     // 3. Walk Central Directory record-by-record directly from disk
@@ -1391,7 +1410,7 @@ pub fn validate_magic(kind: crate::catalog::PackageKind, header: &[u8]) -> Resul
                 Err(String::from("downloaded file is not a valid GZIP (.tar.gz)"))
             }
         }
-        PackageKind::Crx3 => {
+        PackageKind::Crx3 | PackageKind::Omaha4Crx3 => {
             if header.len() >= 8
                 && &header[0..4] == b"Cr24"
                 && u32::from_le_bytes([header[4], header[5], header[6], header[7]]) == 3

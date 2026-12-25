@@ -34,8 +34,12 @@ BUILD_FMP = ROOT / "tools" / "build_fmp.py"
 SLOT_PREFIX = b"UPGET_DEFAULT_ID:"
 SLOT_LEN = 64
 DEFAULT_SLOT = b"UPGET_DEFAULT_ID:upget" + b"\x00" * (SLOT_LEN - len(b"UPGET_DEFAULT_ID:upget"))
-UPGET_VERSION = "0.2.0"
+UPGET_VERSION = "0.3.0"
 PKG_VERSION = "0.1.0"
+RECIPE_VERSION_OVERRIDES = {
+    "up-aside": "0.2.0",
+    "up-egolite": "0.2.0",
+}
 
 sys.path.insert(0, str(SDK / "tools"))
 import fmpkg  # noqa: E402
@@ -231,18 +235,18 @@ RECIPE_COPY: dict[str, dict[str, str]] = {
     "up-aside": {
         "ko_name": "Aside AI 브라우저 (공식 설치기)",
         "en_name": "Aside AI Browser (Official Installer)",
-        "ko_role": "AT YOUR SIDE INC 공식 에이전트 AI 데스크톱 브라우저(Win64 CRX3 오프라인 패키지)",
-        "en_role": "AT YOUR SIDE INC's official agentic AI desktop browser (Win64 CRX3 offline package)",
-        "ko_extra": "FreeModOS `aside.rs`와 동일한 고정 SHA-256으로 CRX3 내부 `mini_installer.exe`를 스트리밍 추출해 `/bin/peldr.elf`로 설치·실행합니다.",
-        "en_extra": "Verifies the pinned CRX3 SHA-256 matching FreeModOS `aside.rs`, extracts `mini_installer.exe`, and installs/launches `Aside.exe` via `/bin/peldr.elf`.",
+        "ko_role": "AT YOUR SIDE INC 공식 에이전트 AI 데스크톱 브라우저(Win64 CRX3)",
+        "en_role": "AT YOUR SIDE INC's official agentic AI desktop browser (Win64 CRX3)",
+        "ko_extra": "CRX3·`mini_installer.exe`·`chrome.7z` 3중 SHA-256 검증 후 VC++ 전역 설치 없이 2,226개 앱 파일을 직추출해 `Aside.exe`를 `/bin/peldr.elf`로 실행합니다.",
+        "en_extra": "Triple SHA-256 verified (CRX3/`mini_installer`/`chrome.7z`), extracts 2,226 app-local files, and runs `Aside.exe` via `/bin/peldr.elf`.",
     },
     "up-egolite": {
         "ko_name": "Ego Lite AI 브라우저 (공식 설치기)",
         "en_name": "Ego Lite AI Browser (Official Installer)",
-        "ko_role": "Citro Labs의 AI 에이전트 전용 병렬 Space 브라우저 및 MIT `ego-browser` 브리지",
-        "en_role": "Citro Labs' parallel-Space AI agent browser with MIT `ego-browser` bridge",
-        "ko_extra": "공식 `egoliteSetup.exe`와 고정 SHA-256 검증 MIT `ego-browser-v2.3.0.zip`을 함께 배치해 `/bin/peldr.elf` 실험적 티어로 실행합니다.",
-        "en_extra": "Installs official `egoliteSetup.exe` alongside the SHA-256-verified MIT `ego-browser-v2.3.0.zip` skill bundle via `/bin/peldr.elf` (Experimental tier).",
+        "ko_role": "Citro Labs의 AI 에이전트 병렬 Space 브라우저(`ego.exe`·`ego-browser.exe`)",
+        "en_role": "Citro Labs' parallel-Space AI agent browser (`ego.exe`, `ego-browser.exe`)",
+        "ko_extra": "공식 Omaha4 CRX3·SHA-256 검증 후 716개 파일을 직추출하며 `ego-browser.exe`·MCP는 실구동 검증, `ego.exe`(Chromium 160)는 실험적입니다.",
+        "en_extra": "Queries Citro Labs Omaha4, verifies CRX3 SHA-256, extracts 716 files; `ego-browser`/`mcp` verified, `ego.exe` (Chromium 160) experimental.",
     },
 }
 
@@ -423,7 +427,7 @@ def build_wave_v06_metadata(recipes: list[dict]) -> list[Path]:
         "target_scope": "common",
         "languages": "common,ko,en",
         "featured": bool(upget_m.get("featured", True)),
-        "notes_ko": "v0.2.0 — 25종 공식 업스트림 Win64 앱·AI 브라우저(Aside/Ego Lite)·LLM CLI·런타임 직접 다운로드 설치기, 상수 메모리 스트리밍 ZIP/CRX3/TAR.GZ 압축 해제, SHA-256 검증, CLI/GUI 듀얼 모드",
+        "notes_ko": "v0.3.0 — 25종 공식 업스트림 설치기: Aside 3중 SHA-256 BCJ2+LZMA 직추출, Ego Lite 공식 Omaha4 CRX3+Copy-7z 직추출, 상수 메모리 ZIP/CRX3/7z/TAR.GZ 스트리밍 추출",
         "ko": {
             "name": "UpGet 업스트림 설치기",
             "summary": "25종 공식 업스트림 Win64 앱·AI 브라우저·LLM CLI·런타임을 벤더 공식 HTTPS에서 직접 검증·설치하는 FreeModOS 네이티브 관리자",
@@ -537,13 +541,14 @@ def build_wave_v06_metadata(recipes: list[dict]) -> list[Path]:
         assert 10 <= len(ko_sum) <= 200
         assert 10 <= len(en_sum) <= 200
 
+        pkg_ver = RECIPE_VERSION_OVERRIDES.get(rid, PKG_VERSION)
         doc = {
             "app_id": rid,
             "category": m["category"],
             "target_scope": "common",
             "languages": "common,ko,en",
             "featured": bool(m.get("featured", False)),
-            "notes_ko": f"v0.1.0 — {r['title']} {r['version']}({r['publisher']}, {r['license']}) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+            "notes_ko": f"v{pkg_ver} — {r['title']} {r['version']}({r['publisher']}, {r['license']}) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지",
             "ko": {
                 "name": cp["ko_name"],
                 "summary": ko_sum,
@@ -591,7 +596,7 @@ def main() -> int:
                 "upget",
                 RELEASE_ELF,
                 [("upstream-notice.txt", master_notice)],
-                "v0.2.0 — UpGet Official Upstream App Installer & Runtime Manager (25 official recipes + CRX3)",
+                "v0.3.0 — UpGet Official Upstream App Installer & Runtime Manager (Aside BCJ2+LZMA + Ego Lite Omaha4 Copy-7z)",
                 version=UPGET_VERSION,
             )
             built_metas.append(meta)
@@ -614,6 +619,7 @@ def main() -> int:
             notice_file = tdir / f"{rid}.notice.txt"
             notice_file.write_text(make_upstream_notice(r), encoding="utf-8")
 
+            r_ver = RECIPE_VERSION_OVERRIDES.get(rid, PKG_VERSION)
             meta = run_build_fmp(
                 rid,
                 patched_elf,
@@ -621,8 +627,8 @@ def main() -> int:
                     ("recipe.json", recipe_file),
                     ("upstream-notice.txt", notice_file),
                 ],
-                f"v0.1.0 — Official upstream installer recipe for {r['title']} ({r['publisher']}, {r['license']})",
-                version=PKG_VERSION,
+                f"v{r_ver} — Official upstream installer recipe for {r['title']} ({r['publisher']}, {r['license']})",
+                version=r_ver,
             )
             built_metas.append(meta)
 
