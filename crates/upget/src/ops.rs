@@ -39,7 +39,7 @@ use crate::catalog::{find_recipe, find_recipe_index, PackageKind, Recipe, Runner
 use crate::engine::{
     build_egolite_omaha4_request, calc_pct, format_bytes_human, parse_omaha4_response,
     parse_recipe_json_id, CliCommand, InstalledRecord, UpgetState, ASIDE_APP_DIR, CACHE_DIR,
-    EGOLITE_APP_DIR, INSTALLED_MARKER, UPSTREAM_ROOT,
+    EGOLITE_APP_DIR, INSTALLED_MARKER, LEGACY_EGOLITE_APP_DIR, UPSTREAM_ROOT,
 };
 use crate::sevenz::{extract_copy_7z_at, find_embedded_7z_offset, SEVENZ_MAGIC};
 
@@ -1296,7 +1296,8 @@ fn install_aside_app_local(
 }
 
 /// Full app-local Ego Lite installer via official Citro Labs Omaha4 CRX3 -> Copy-7z straight to
-/// `/home/AppData/Local/Citro Labs/ego lite/Application/ego.exe` (constant RAM, no VC++/updater setup).
+/// kernel sandbox-whitelisted `/home/AppData/Local/Programs/EgoLite/Application/ego.exe`
+/// (constant RAM, no VC++/updater setup, full Chromium 160 sandbox ON).
 fn install_egolite_app_local(
     recipe: &Recipe,
     local_override: Option<&str>,
@@ -1370,6 +1371,7 @@ fn install_egolite_app_local(
         pct: 78,
         label: "Scanning embedded Chrome-bin 7z archive...",
     });
+    let _ = remove_dir_tree(LEGACY_EGOLITE_APP_DIR);
     let _ = remove_dir_tree(EGOLITE_APP_DIR);
     ensure_dir_tree(EGOLITE_APP_DIR)?;
 
@@ -1580,6 +1582,7 @@ pub fn remove_recipe_on_disk(recipe: &Recipe) -> Result<u32, String> {
         removed_count = removed_count.saturating_add(remove_dir_tree(ASIDE_APP_DIR));
     } else if recipe.id == "up-egolite" {
         removed_count = removed_count.saturating_add(remove_dir_tree(EGOLITE_APP_DIR));
+        removed_count = removed_count.saturating_add(remove_dir_tree(LEGACY_EGOLITE_APP_DIR));
     }
     if removed_count == 0 {
         return Err(format!("nothing removed (directory {root} not found)"));
@@ -1747,9 +1750,10 @@ pub fn launch_recipe_on_disk(
         RunnerKind::Peldr => {
             // Special conveniences:
             // - `up-runtime-python uv ...` -> invoke bundled `uv.exe`
-            // - `up-aside` -> prefer installed `/home/AppData/Local/Aside/Application/Aside.exe` if present
-            // - `up-egolite ego-browser ...` -> invoke extracted MIT `index.js` via `up-runtime-node`
-            // - `up-egolite` -> prefer installed `/home/AppData/Local/Citro Labs/ego lite/Application/ego.exe` if present
+            // - `up-aside daemon` -> launch bundled `aside-daemon.exe` directly
+            // - `up-aside` -> pre-start `aside-daemon.exe` detached (non-headless) & launch `Aside.exe`
+            // - `up-egolite ego-browser|ego-browser-mcp ...` -> launch version-subdir CLI binary
+            // - `up-egolite` -> launch `/home/AppData/Local/Programs/EgoLite/Application/ego.exe`
             let target = if recipe.id == "up-runtime-python"
                 && extra_args.first().map(|s| s.as_str()) == Some("uv")
             {
@@ -1764,6 +1768,26 @@ pub fn launch_recipe_on_disk(
                     return Ok((format!("Launched /bin/peldr.elf {cmd} (exit={code})"), code));
                 }
                 primary_target.clone()
+            } else if recipe.id == "up-aside"
+                && extra_args.first().map(|s| s.as_str()) == Some("daemon")
+            {
+                let daemon_exe = find_version_subdir_binary(
+                    ASIDE_APP_DIR,
+                    "AsideDaemon/win-x64/aside-daemon.exe",
+                )
+                .ok_or_else(|| format!("missing aside-daemon.exe under {ASIDE_APP_DIR}"))?;
+                let mut cmd = quote_windows_arg(&daemon_exe);
+                for a in &extra_args[1..] {
+                    cmd.push(' ');
+                    cmd.push_str(&quote_windows_arg(a));
+                }
+                let code = spawn_with_handles(
+                    "/bin/peldr.elf",
+                    &cmd,
+                    &parent_of(&daemon_exe, ASIDE_APP_DIR),
+                    wait_exit,
+                )?;
+                return Ok((format!("Launched /bin/peldr.elf {cmd} (exit={code})"), code));
             } else if recipe.id == "up-egolite"
                 && matches!(
                     extra_args.first().map(|s| s.as_str()),
@@ -1792,6 +1816,23 @@ pub fn launch_recipe_on_disk(
             } else if recipe.id == "up-aside"
                 && file_size_on_disk(&format!("{ASIDE_APP_DIR}/Aside.exe")).is_some()
             {
+                // Pre-start `aside-daemon.exe` detached for GUI sessions so `127.0.0.1:21420/health`
+                // warms up without tripping Aside's 10s password-gate readiness timeout on DBT.
+                let is_headless = extra_args.iter().any(|a| a.starts_with("--headless"));
+                if !is_headless {
+                    if let Some(daemon_exe) = find_version_subdir_binary(
+                        ASIDE_APP_DIR,
+                        "AsideDaemon/win-x64/aside-daemon.exe",
+                    ) {
+                        let dcmd = quote_windows_arg(&daemon_exe);
+                        let _ = spawn_with_handles(
+                            "/bin/peldr.elf",
+                            &dcmd,
+                            &parent_of(&daemon_exe, ASIDE_APP_DIR),
+                            false,
+                        );
+                    }
+                }
                 format!("{ASIDE_APP_DIR}/Aside.exe")
             } else if recipe.id == "up-egolite"
                 && file_size_on_disk(&format!("{EGOLITE_APP_DIR}/ego.exe")).is_some()
@@ -1858,7 +1899,7 @@ pub fn run_cli(cmd: CliCommand) -> i32 {
     match cmd {
         CliCommand::Help => {
             stdout_str(
-                "UpGet 0.3.0 — FreeModOS Official Upstream App Installer & Runtime Manager\n\
+                "UpGet 0.3.1 — FreeModOS Official Upstream App Installer & Runtime Manager\n\
                  Zero-rehosting policy: downloads directly from official vendor HTTPS URLs.\n\n\
                  Usage:\n\
                    upget                                             Launch GUI studio\n\

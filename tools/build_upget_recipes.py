@@ -34,11 +34,11 @@ BUILD_FMP = ROOT / "tools" / "build_fmp.py"
 SLOT_PREFIX = b"UPGET_DEFAULT_ID:"
 SLOT_LEN = 64
 DEFAULT_SLOT = b"UPGET_DEFAULT_ID:upget" + b"\x00" * (SLOT_LEN - len(b"UPGET_DEFAULT_ID:upget"))
-UPGET_VERSION = "0.3.0"
+UPGET_VERSION = "0.3.1"
 PKG_VERSION = "0.1.0"
 RECIPE_VERSION_OVERRIDES = {
-    "up-aside": "0.2.0",
-    "up-egolite": "0.2.0",
+    "up-aside": "0.3.0",
+    "up-egolite": "0.3.0",
 }
 
 sys.path.insert(0, str(SDK / "tools"))
@@ -237,16 +237,16 @@ RECIPE_COPY: dict[str, dict[str, str]] = {
         "en_name": "Aside AI Browser (Official Installer)",
         "ko_role": "AT YOUR SIDE INC 공식 에이전트 AI 데스크톱 브라우저(Win64 CRX3)",
         "en_role": "AT YOUR SIDE INC's official agentic AI desktop browser (Win64 CRX3)",
-        "ko_extra": "CRX3·`mini_installer.exe`·`chrome.7z` 3중 SHA-256 검증 후 VC++ 전역 설치 없이 2,226개 앱 파일을 직추출해 `Aside.exe`를 `/bin/peldr.elf`로 실행합니다.",
-        "en_extra": "Triple SHA-256 verified (CRX3/`mini_installer`/`chrome.7z`), extracts 2,226 app-local files, and runs `Aside.exe` via `/bin/peldr.elf`.",
+        "ko_extra": "3중 SHA-256 검증 후 2,226개 파일을 직추출하고 `aside-daemon.exe`(:21420) 선행 기동과 WinUI 3·Chromium 159 샌드박스 실구동을 지원합니다(권장 RAM 4 GiB 이상).",
+        "en_extra": "Triple SHA-256 verified, extracts 2,226 files, pre-starts `aside-daemon.exe` (:21420), and runs Aside.exe (WinUI 3 + Chromium 159 sandbox, >=4 GiB RAM recommended).",
     },
     "up-egolite": {
         "ko_name": "Ego Lite AI 브라우저 (공식 설치기)",
         "en_name": "Ego Lite AI Browser (Official Installer)",
         "ko_role": "Citro Labs의 AI 에이전트 병렬 Space 브라우저(`ego.exe`·`ego-browser.exe`)",
         "en_role": "Citro Labs' parallel-Space AI agent browser (`ego.exe`, `ego-browser.exe`)",
-        "ko_extra": "공식 Omaha4 CRX3·SHA-256 검증 후 716개 파일을 직추출하며 `ego-browser.exe`·MCP는 실구동 검증, `ego.exe`(Chromium 160)는 실험적입니다.",
-        "en_extra": "Queries Citro Labs Omaha4, verifies CRX3 SHA-256, extracts 716 files; `ego-browser`/`mcp` verified, `ego.exe` (Chromium 160) experimental.",
+        "ko_extra": "공식 Omaha4 CRX3 검증 후 샌드박스 허용 경로(`Programs/EgoLite`)에 716개 파일을 설치해 `ego.exe`(Chromium 160 GUI·V8)·`ego-browser.exe` 실구동을 지원합니다.",
+        "en_extra": "Verifies Omaha4 CRX3, installs 716 files into `Programs/EgoLite`, and runs `ego.exe` (Chromium 160 GUI/V8) and `ego-browser.exe`.",
     },
 }
 

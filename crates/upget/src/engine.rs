@@ -16,7 +16,11 @@ pub const CACHE_DIR: &str = "/home/apps-upstream/.cache";
 pub const DOWNLOADS_DIR: &str = "/home/Downloads";
 pub const INSTALLED_MARKER: &str = ".upget-installed.json";
 pub const ASIDE_APP_DIR: &str = "/home/AppData/Local/Aside/Application";
-pub const EGOLITE_APP_DIR: &str = "/home/AppData/Local/Citro Labs/ego lite/Application";
+/// Kernel `restricted_path_allowed()` whitelists `/home/AppData/Local/Programs/` for sandboxed
+/// Chromium child processes (eliminating `GPU process launch failed: error_code=39` with full
+/// Chromium 160 sandbox enabled!).
+pub const EGOLITE_APP_DIR: &str = "/home/AppData/Local/Programs/EgoLite/Application";
+pub const LEGACY_EGOLITE_APP_DIR: &str = "/home/AppData/Local/Citro Labs/ego lite/Application";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Omaha4Target {

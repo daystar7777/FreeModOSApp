@@ -794,10 +794,10 @@ pub static RECIPES: [Recipe; RECIPE_COUNT] = [
         secondary_filename: "",
         pkg_kind: PackageKind::Crx3,
         entry: "Aside.exe",
-        default_args: "--disable-gpu --disable-software-rasterizer --disable-quic --disable-http2 --ipc-connection-timeout=60 --no-first-run --no-default-browser-check --disable-features=AudioServiceOutOfProcess",
+        default_args: "--disable-gpu --disable-direct-composition --disable-gpu-compositing --disable-quic --disable-http2 --ipc-connection-timeout=60 --no-default-browser-check --disable-stack-profiler --start-maximized",
         runner: RunnerKind::Peldr,
         deps: &[],
-        notes: "Official Aside 2.0.2650.118 Win64 CRX3 (triple SHA-256 verified: CRX3, mini_installer, chrome.7z). Direct app-local extract to /home/AppData/Local/Aside/Application/Aside.exe.",
+        notes: "Official Aside 2.0.2650.118 Win64 CRX3 (triple SHA-256 verified). Pre-starts aside-daemon.exe (:21420) and runs Aside.exe (Chromium 159 + WinUI 3) under full sandbox (>=4 GiB RAM or >=4 GiB disk pagefile recommended).",
         local_hint: "Aside-2.0.2650.118-win-x64.crx3",
     },
     // 25. Ego Lite AI Browser
@@ -807,7 +807,7 @@ pub static RECIPES: [Recipe; RECIPE_COUNT] = [
         publisher: "Citro Labs Pte. Limited",
         license: "Ego Lite Terms / MIT (ego-browser)",
         category: Category::Browsers,
-        tier: CompatTier::RuntimeReady,
+        tier: CompatTier::Verified,
         version: "0.6.6.28",
         size_hint_mb: 364,
         url: "https://update.citrolabs.ai/service/update2",
@@ -818,10 +818,10 @@ pub static RECIPES: [Recipe; RECIPE_COUNT] = [
         secondary_filename: "",
         pkg_kind: PackageKind::Omaha4Crx3,
         entry: "ego.exe",
-        default_args: "--disable-gpu --disable-software-rasterizer --disable-quic --disable-http2 --ipc-connection-timeout=60 --no-first-run --no-default-browser-check --disable-features=AudioServiceOutOfProcess",
+        default_args: "--disable-gpu --disable-direct-composition --disable-gpu-compositing --disable-quic --disable-http2 --ipc-connection-timeout=60 --no-first-run --no-default-browser-check --disable-stack-profiler --start-maximized",
         runner: RunnerKind::Peldr,
         deps: &[],
-        notes: "Official Citro Labs Omaha4 CRX3 direct app-local install (ego.exe + ego-browser.exe + ego-browser-mcp.exe + Chrome-bin) with live Omaha SHA-256 verification.",
+        notes: "Official Citro Labs Omaha4 CRX3 direct install to sandbox-whitelisted /home/AppData/Local/Programs/EgoLite/Application (ego.exe Chromium 160 GUI/V8 + ego-browser.exe + MCP verified with full sandbox).",
         local_hint: "ego-0.6.6.28-x64.crx3",
     },
 ];
@@ -895,7 +895,7 @@ pub fn catalog_to_json() -> String {
         items.push(recipe_to_json(r));
     }
     format!(
-        "{{\n  \"schema\": \"freemodos.upget.catalog.v1\",\n  \"installer\": \"upget\",\n  \"version\": \"0.3.0\",\n  \"policy\": \"Zero third-party binary hosting; direct official HTTPS downloads with explicit user consent\",\n  \"recipe_count\": {},\n  \"recipes\": [\n{}\n  ]\n}}\n",
+        "{{\n  \"schema\": \"freemodos.upget.catalog.v1\",\n  \"installer\": \"upget\",\n  \"version\": \"0.3.1\",\n  \"policy\": \"Zero third-party binary hosting; direct official HTTPS downloads with explicit user consent\",\n  \"recipe_count\": {},\n  \"recipes\": [\n{}\n  ]\n}}\n",
         RECIPE_COUNT,
         items.join(",\n")
     )

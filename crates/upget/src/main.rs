@@ -163,6 +163,32 @@ mod tests {
     }
 
     #[test]
+    fn all_recipes_fit_sys_spawn_limit_and_kernel_sandbox_whitelist() {
+        use crate::engine::{ASIDE_APP_DIR, EGOLITE_APP_DIR, UPSTREAM_ROOT};
+        assert_eq!(ASIDE_APP_DIR, "/home/AppData/Local/Aside/Application");
+        assert!(
+            EGOLITE_APP_DIR.starts_with("/home/AppData/Local/Programs/"),
+            "EGOLITE_APP_DIR must stay inside kernel restricted_path_allowed() whitelist: {EGOLITE_APP_DIR}"
+        );
+        for r in &RECIPES {
+            let target = if r.id == "up-aside" {
+                format!("{ASIDE_APP_DIR}/Aside.exe")
+            } else if r.id == "up-egolite" {
+                format!("{EGOLITE_APP_DIR}/ego.exe")
+            } else {
+                format!("{UPSTREAM_ROOT}/{}/{}", r.id, r.entry)
+            };
+            let full_len = target.len() + 1 + r.default_args.len();
+            assert!(
+                full_len < 400,
+                "recipe {} default cmdline too close to 512B SYS_SPAWN limit ({}B)",
+                r.id,
+                full_len
+            );
+        }
+    }
+
+    #[test]
     fn embedded_default_recipe_slot_and_recipe_json_parsing() {
         let slot = read_embedded_default_slot();
         assert_eq!(slot.len(), SLOT_LEN);
