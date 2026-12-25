@@ -936,4 +936,20 @@ mod tests {
         assert_eq!(restored.active_profile().model, "claude-sonnet-4-custom");
         assert!(restored.active_profile().api_key.is_empty());
     }
+
+    #[test]
+    fn wrap_lines_preserves_word_boundaries_and_breaks_oversized_tokens() {
+        let s = "softbox rim lighting, physically accurate micro-scratches, shallow depth of field, studio editorial grade";
+        let wrapped = super::engine::wrap_lines(s, 84);
+        assert_eq!(wrapped.len(), 2);
+        assert_eq!(
+            wrapped[0],
+            "softbox rim lighting, physically accurate micro-scratches, shallow depth of field,"
+        );
+        assert_eq!(wrapped[1], "studio editorial grade");
+
+        let long_tok = "abcdefghijklmnopqrstuvwxyz";
+        let broken = super::engine::wrap_lines(long_tok, 10);
+        assert_eq!(broken, vec!["abcdefghij", "klmnopqrst", "uvwxyz"]);
+    }
 }

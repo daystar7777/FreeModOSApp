@@ -140,15 +140,15 @@ pub enum PackageKind {
 }
 
 impl PackageKind {
-    pub const fn label(self) -> &'static str {
+    pub const fn short_label(self) -> &'static str {
         match self {
-            Self::Zip => "ZIP Archive",
-            Self::TarGz => "TAR.GZ Archive",
-            Self::Crx3 => "CRX3 Offline Package",
-            Self::Omaha4Crx3 => "Omaha4 CRX3 Package",
-            Self::Exe => "Win64 EXE",
-            Self::Msi => "Windows MSI",
-            Self::LocalOrPortal => "Vendor Portal / Local",
+            Self::Zip => "ZIP",
+            Self::TarGz => "TAR.GZ",
+            Self::Crx3 => "CRX3",
+            Self::Omaha4Crx3 => "Omaha4 CRX3",
+            Self::Exe => "EXE",
+            Self::Msi => "MSI",
+            Self::LocalOrPortal => "Portal/Local",
         }
     }
 
@@ -895,7 +895,7 @@ pub fn catalog_to_json() -> String {
         items.push(recipe_to_json(r));
     }
     format!(
-        "{{\n  \"schema\": \"freemodos.upget.catalog.v1\",\n  \"installer\": \"upget\",\n  \"version\": \"0.3.1\",\n  \"policy\": \"Zero third-party binary hosting; direct official HTTPS downloads with explicit user consent\",\n  \"recipe_count\": {},\n  \"recipes\": [\n{}\n  ]\n}}\n",
+        "{{\n  \"schema\": \"freemodos.upget.catalog.v1\",\n  \"installer\": \"upget\",\n  \"version\": \"0.3.2\",\n  \"policy\": \"Zero third-party binary hosting; direct official HTTPS downloads with explicit user consent\",\n  \"recipe_count\": {},\n  \"recipes\": [\n{}\n  ]\n}}\n",
         RECIPE_COUNT,
         items.join(",\n")
     )

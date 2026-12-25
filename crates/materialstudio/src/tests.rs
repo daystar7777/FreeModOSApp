@@ -472,3 +472,129 @@ fn write_and_verify_brick_interop_artifacts() {
     let parsed = parse_mgraph_json(&read_json).expect("parse brick.mgraph.json");
     assert_eq!(parsed, graph);
 }
+
+#[test]
+fn fixed_point_math_256px_eval_and_sphere_lut_accuracy() {
+    use crate::math::{
+        asin_turns_q12, atan2_turns_q12, cos_q12, isqrt_u32, sin_q12, smootherstep_q12, Q12,
+    };
+    use crate::pbr::{render_pbr_sphere_with_lut, SphereLut, SPHERE_RENDER_SIZE};
+
+    assert_eq!(isqrt_u32(0), 0);
+    assert_eq!(isqrt_u32(16_777_216), 4096);
+    assert_eq!(isqrt_u32(100_000_000), 10_000);
+
+    // Check sin_q12 / cos_q12 across full 360 degrees
+    for deg in (0..360).step_by(15) {
+        let phase = (deg * Q12) / 360;
+        let rad = (deg as f32) * (PI / 180.0);
+        let s_err = ((sin_q12(phase) as f32) / 4096.0 - rad.sin()).abs();
+        let c_err = ((cos_q12(phase) as f32) / 4096.0 - rad.cos()).abs();
+        assert!(s_err < 0.005, "sin_q12 error {s_err} at {deg} deg");
+        assert!(c_err < 0.005, "cos_q12 error {c_err} at {deg} deg");
+    }
+    assert_eq!(atan2_turns_q12(4096, 4096), 512);
+    assert_eq!(atan2_turns_q12(4096, 0), 1024);
+    assert!((asin_turns_q12(2048) - 341).abs() <= 4); // PI/6 ~= 4096/12 = 341.3
+    assert_eq!(smootherstep_q12(0), 0);
+    assert_eq!(smootherstep_q12(2048), 2048);
+    assert_eq!(smootherstep_q12(4096), 4096);
+
+    // Evaluate all 6 presets at 256x256 and render 160x160 PBR sphere with cached SphereLut
+    let lut = SphereLut::new(SPHERE_RENDER_SIZE);
+    for preset in PresetKind::ALL {
+        let mut g = MaterialGraph::from_preset(preset);
+        g.map_size = 256;
+        let maps = evaluate_graph(&g);
+        assert_eq!(maps.size, 256);
+        assert_eq!((maps.albedo.width, maps.albedo.height), (256, 256));
+        assert_eq!((maps.normal.width, maps.normal.height), (256, 256));
+        let sphere = render_pbr_sphere_with_lut(&maps, &lut, 45);
+        assert_eq!((sphere.width, sphere.height), (SPHERE_RENDER_SIZE, SPHERE_RENDER_SIZE));
+        assert_ne!(sphere.get(80, 80), sphere.get(0, 0));
+    }
+}
+
+#[test]
+fn auto_layout_columns_pbr_output_pins_and_zero_hint_overlap() {
+    use crate::graph::{GRAPH_H, GRAPH_W, HINT_RESERVE_H, NODE_W, OUTPUT_NODE_H};
+
+    assert_eq!(OUTPUT_NODE_H, 108);
+    let hint_top = GRAPH_H - 22;
+
+    for preset in PresetKind::ALL {
+        let mut g = MaterialGraph::from_preset(preset);
+
+        // 1. Preset layout: ZERO nodes touch the bottom-right hint pill and PBR Output pins stay inside card
+        for n in &g.nodes {
+            let h = n.kind.height();
+            assert!(
+                n.y + h <= GRAPH_H - HINT_RESERVE_H,
+                "preset {:?} node '{}' bottom {} encroaches hint zone (limit {})",
+                preset,
+                n.name,
+                n.y + h,
+                GRAPH_H - HINT_RESERVE_H
+            );
+            assert!(n.y + h < hint_top);
+            if n.kind == NodeKind::PbrOutput {
+                for pi in 0..5 {
+                    let (_, py) = n.input_pin_pos(pi);
+                    assert!(
+                        py >= n.y + 26 && py <= n.y + OUTPUT_NODE_H - 14,
+                        "PBR Output pin {pi} y={py} out of clean range [{}, {}]",
+                        n.y + 26,
+                        n.y + OUTPUT_NODE_H - 14
+                    );
+                }
+            }
+        }
+
+        // 2. Auto-layout: verify intermediate filter nodes stay in col 1 (x == 130), no empty col 1,
+        //    no node overlaps, and no overlap with bottom hint pill!
+        g.auto_layout();
+
+        let col1_count = g.nodes.iter().filter(|n| n.x == 130).count();
+        assert!(
+            col1_count >= 1,
+            "preset {:?} auto_layout left column 1 empty!",
+            preset
+        );
+        if preset == PresetKind::RedBrickWall {
+            let weathered = g.find_node(3).expect("Weathered Hgt node #3");
+            assert_eq!(
+                weathered.x, 130,
+                "Weathered Hgt must remain in column 1 (x=130), got x={}",
+                weathered.x
+            );
+        }
+
+        // Verify pairwise non-overlap and hint margin clearance after auto_layout
+        for i in 0..g.nodes.len() {
+            let a = &g.nodes[i];
+            let ah = a.kind.height();
+            assert!(a.x >= 6 && a.x + NODE_W <= GRAPH_W - 6);
+            assert!(a.y >= 8 && a.y + ah <= GRAPH_H - HINT_RESERVE_H);
+            for j in (i + 1)..g.nodes.len() {
+                let b = &g.nodes[j];
+                let bh = b.kind.height();
+                let overlap_x = a.x < b.x + NODE_W && b.x < a.x + NODE_W;
+                let overlap_y = a.y < b.y + bh && b.y < a.y + ah;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "preset {:?} auto_layout overlap between '{}' and '{}'",
+                    preset,
+                    a.name,
+                    b.name
+                );
+            }
+        }
+
+        // 3. move_node clamp must also protect the bottom hint zone
+        let first_id = g.nodes[0].id;
+        let first_h = g.nodes[0].kind.height();
+        g.move_node(first_id, 400, 999);
+        let moved = g.find_node(first_id).unwrap();
+        assert!(moved.y + first_h <= GRAPH_H - HINT_RESERVE_H);
+    }
+}

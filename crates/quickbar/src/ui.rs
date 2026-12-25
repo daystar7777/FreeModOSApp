@@ -142,6 +142,31 @@ fn draw_pill_btn(
     fonts::draw_text(surf, font, w_style, px, tx, ty, label, fg, clip);
 }
 
+fn truncate_px(weight: Weight, px: u16, s: &str, max_w: i32) -> String {
+    if max_w <= 0 || s.is_empty() {
+        return String::new();
+    }
+    if fonts::text_width(weight, px, s) <= max_w {
+        return String::from(s);
+    }
+    let ell = "…";
+    let ell_w = fonts::text_width(weight, px, ell);
+    if ell_w >= max_w {
+        return String::new();
+    }
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if fonts::text_width(weight, px, &s[..next]) + ell_w > max_w {
+            break;
+        }
+        end = next;
+    }
+    let mut out = String::from(s[..end].trim_end());
+    out.push_str(ell);
+    out
+}
+
 fn draw_input_field(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
@@ -152,26 +177,75 @@ fn draw_input_field(
     pal: &Palette,
     px: u16,
 ) {
+    draw_input_field_inner(surf, font, rect, text, placeholder, focused, pal, px, false);
+}
+
+fn draw_search_input_field(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    rect: Rect,
+    text: &str,
+    placeholder: &str,
+    focused: bool,
+    pal: &Palette,
+    px: u16,
+) {
+    draw_input_field_inner(surf, font, rect, text, placeholder, focused, pal, px, true);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_input_field_inner(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    rect: Rect,
+    text: &str,
+    placeholder: &str,
+    focused: bool,
+    pal: &Palette,
+    px: u16,
+    with_prompt: bool,
+) {
     surf.fill_rounded_rect(rect, 6, pal.input_bg);
     let bcol = if focused { pal.border_hi } else { pal.border };
     surf.draw_rounded_outline(rect, 6, bcol);
-    let clip = Rect::new(rect.left + 8, rect.top + 2, rect.right - 8, rect.bottom - 2);
-    let ty = rect.top + ((rect.height() - px as i32) / 2).max(2);
+    let ty = rect.top + ((rect.height() - 16) / 2).max(1);
+    let text_left = if with_prompt {
+        let prompt_clip = Rect::new(rect.left + 6, rect.top + 2, rect.left + 24, rect.bottom - 2);
+        let pcol = if focused { pal.accent } else { pal.muted };
+        fonts::draw_text(
+            surf,
+            font,
+            Weight::Bold,
+            px,
+            rect.left + 10,
+            ty,
+            ">",
+            pcol,
+            prompt_clip,
+        );
+        rect.left + 24
+    } else {
+        rect.left + 8
+    };
+    let clip = Rect::new(text_left, rect.top + 2, rect.right - 8, rect.bottom - 2);
+    let caret_h = (rect.height() - 10).clamp(12, 18);
+    let caret_y = rect.top + (rect.height() - caret_h) / 2;
     if text.is_empty() {
+        if focused {
+            surf.fill_rect(Rect::from_xywh(text_left, caret_y, 2, caret_h), pal.accent);
+        }
+        let ph_x = if focused { text_left + 4 } else { text_left };
         fonts::draw_text(
             surf,
             font,
             Weight::Regular,
             px,
-            rect.left + 8,
+            ph_x,
             ty,
             placeholder,
             pal.muted,
             clip,
         );
-        if focused {
-            surf.fill_rect(Rect::from_xywh(rect.left + 8, ty, 2, px as i32), pal.accent);
-        }
     } else {
         // Keep trailing end visible when text exceeds width
         let tw = fonts::text_width(Weight::Regular, px, text);
@@ -184,7 +258,7 @@ fn draw_input_field(
         fonts::draw_text(surf, font, Weight::Regular, px, tx, ty, text, pal.text, clip);
         if focused {
             let cx = (tx + tw + 1).min(clip.right - 2);
-            surf.fill_rect(Rect::from_xywh(cx, ty, 2, px as i32), pal.accent);
+            surf.fill_rect(Rect::from_xywh(cx, caret_y, 2, caret_h), pal.accent);
         }
     }
 }
@@ -243,13 +317,14 @@ fn draw_instant_card(
     // Badge pill
     let badge_rect = Rect::from_xywh(card.left + 10, card.top + 8, 52, 18);
     surf.fill_rounded_rect(badge_rect, 4, pal.accent);
+    let ibw = fonts::text_width(Weight::Bold, 11, inst.kind_badge());
     fonts::draw_text(
         surf,
         font,
         Weight::Bold,
         11,
-        badge_rect.left + 8,
-        badge_rect.top + 3,
+        badge_rect.left + ((badge_rect.width() - ibw) / 2).max(2),
+        badge_rect.top + (badge_rect.height() - 16) / 2,
         inst.kind_badge(),
         pal.accent_fg,
         badge_rect,
@@ -525,7 +600,7 @@ fn draw_result_row(
         Weight::Bold,
         10,
         br.left + ((br.width() - bw) / 2).max(2),
-        br.top + 4,
+        br.top + (br.height() - 16) / 2,
         hit.badge,
         Color::rgb(12, 18, 30),
         br,
@@ -534,14 +609,14 @@ fn draw_result_row(
     // Right tag
     let tag_w = fonts::text_width(Weight::Regular, 11, &hit.right_tag).min(130);
     let tag_x = rect.right - tag_w - 10;
-    let tag_clip = Rect::new(tag_x - 2, rect.top + 4, rect.right - 6, rect.top + 22);
+    let tag_clip = Rect::new(tag_x - 2, rect.top + 2, rect.right - 6, rect.top + 20);
     fonts::draw_text(
         surf,
         font,
         Weight::Regular,
         11,
         tag_x,
-        rect.top + 6,
+        rect.top + 4,
         &hit.right_tag,
         pal.muted,
         tag_clip,
@@ -550,24 +625,24 @@ fn draw_result_row(
     // Optional pin star
     let mut tx = rect.left + 58;
     if hit.pinned {
-        let pr = Rect::from_xywh(tx, rect.top + 4, 14, 16);
-        fonts::draw_text(surf, font, Weight::Bold, 12, tx, rect.top + 4, "*", pal.pin_gold, pr);
+        let pr = Rect::from_xywh(tx, rect.top + 3, 14, 16);
+        fonts::draw_text(surf, font, Weight::Bold, 12, tx, rect.top + 3, "*", pal.pin_gold, pr);
         tx += 12;
     }
 
     // Highlighted title
-    let title_clip = Rect::new(tx, rect.top + 3, (tag_x - 8).max(tx + 20), rect.top + 21);
-    draw_highlighted_title(surf, font, tx, rect.top + 4, &hit.title, &hit.matched_chars, pal, title_clip);
+    let title_clip = Rect::new(tx, rect.top + 1, (tag_x - 8).max(tx + 20), rect.top + 19);
+    draw_highlighted_title(surf, font, tx, rect.top + 3, &hit.title, &hit.matched_chars, pal, title_clip);
 
-    // Subtitle line
-    let sub_clip = Rect::new(rect.left + 58, rect.top + 20, rect.right - 10, rect.bottom - 2);
+    // Subtitle line (raised with full descender clearance above row bottom)
+    let sub_clip = Rect::new(rect.left + 58, rect.top + 18, rect.right - 10, rect.bottom - 1);
     fonts::draw_text(
         surf,
         font,
         Weight::Regular,
         11,
         rect.left + 58,
-        rect.top + 22,
+        rect.top + 19,
         &hit.subtitle,
         pal.muted,
         sub_clip,
@@ -922,13 +997,13 @@ pub fn render(
         draw_pill_btn(surf, font, r, btn.label(), bg, pal.border, pal.text, false, 11);
     }
 
-    // 3. Spotlight Hero Search Bar
-    draw_input_field(
+    // 3. Spotlight Hero Search Bar (dedicated static '>' prompt + offset caret/placeholder)
+    draw_search_input_field(
         surf,
         font,
         Layout::query_input_rect(),
         &state.query,
-        "> Search apps, /home files, snippets, (128+256)*4, 100 km to mi, #38BDF8…",
+        "Search apps, /home files, snippets, (128+256)*4, 100 km to mi, #38BDF8…",
         state.focus == FocusField::Query,
         &pal,
         15,
@@ -1096,26 +1171,31 @@ pub fn render(
     } else {
         pal.muted
     };
+    let st_y = sl.top + (sl.height() - 16) / 2;
+    let status_fit = truncate_px(Weight::Regular, 11, &state.status_text, sl.width() - 12);
     fonts::draw_text(
         surf,
         font,
         Weight::Regular,
         11,
         sl.left + 8,
-        sl.top + 6,
-        &state.status_text,
+        st_y,
+        &status_fit,
         st_col,
         sl,
     );
-    let right_hint = "Up/Dn Nav · Enter Run · Ctrl+C Copy · Ctrl+S Save · Alt+F4 Exit";
+    let right_hint = "Up/Dn · Enter Run · ^C Copy · ^S Save · Alt+F4";
+    let hint_fit = truncate_px(Weight::Regular, 11, right_hint, sr.width() - 12);
+    let hw = fonts::text_width(Weight::Regular, 11, &hint_fit);
+    let hx = (sr.right - 8 - hw).max(sr.left + 4);
     fonts::draw_text(
         surf,
         font,
         Weight::Regular,
-        10,
-        sr.left + 4,
-        sr.top + 7,
-        right_hint,
+        11,
+        hx,
+        sr.top + (sr.height() - 16) / 2,
+        &hint_fit,
         pal.muted,
         sr,
     );

@@ -509,9 +509,12 @@ pub fn handle_semantic_act(
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },
         NODE_BTN_LOCK => match action {
-            SemanticAction::Invoke => {
-                state.lock_vault();
-                (SemanticOutcome::Ok, SemanticEffect::None)
+            SemanticAction::Invoke | SemanticAction::Select => {
+                if state.lock_vault() {
+                    (SemanticOutcome::Ok, SemanticEffect::None)
+                } else {
+                    (SemanticOutcome::Unsupported, SemanticEffect::None)
+                }
             }
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },

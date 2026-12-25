@@ -56,8 +56,8 @@ pub enum UiTarget {
 }
 
 pub fn tool_rect(idx: usize) -> Rect {
-    let x = 8 + (idx as i32) * 40;
-    Rect::from_xywh(x, TOOLBAR_Y + 5, 36, 28)
+    let x = 6 + (idx as i32) * 40;
+    Rect::from_xywh(x, TOOLBAR_Y + 5, 38, 28)
 }
 
 pub fn undo_rect() -> Rect {

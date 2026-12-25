@@ -624,6 +624,25 @@ impl App {
                 p,
             );
         }
+
+        // Clean horizontal separator & subtle "OPTS" divider between 9 drawing tools and 3 mode toggles
+        let div_y = layout::opts_divider_y();
+        let opts_w = fonts::text_width(Weight::Bold, 11, "OPTS");
+        let opts_x = TOOL_RAIL_RECT.left + (TOOL_RAIL_RECT.width() - opts_w) / 2;
+        surf.fill_rect(Rect::new(6, div_y, (opts_x - 4).max(6), div_y + 1), c(p.line));
+        surf.fill_rect(Rect::new((opts_x + opts_w + 4).min(102), div_y, 102, div_y + 1), c(p.line));
+        fonts::draw_text(
+            surf,
+            &self.font,
+            Weight::Bold,
+            11,
+            opts_x,
+            div_y - 7,
+            "OPTS",
+            c(p.muted),
+            TOOL_RAIL_RECT,
+        );
+
         self.draw_pill(
             surf,
             layout::pixel_perfect_rect(),
@@ -634,10 +653,11 @@ impl App {
             p,
         );
 
+        let fill_lbl = if self.doc.fill_shapes { "Solid" } else { "Outl" };
         self.draw_pill(
             surf,
             layout::fill_shapes_rect(),
-            "Fill",
+            fill_lbl,
             self.doc.fill_shapes,
             true,
             self.hover == Some(UiTarget::FillShapesToggle),
@@ -657,6 +677,8 @@ impl App {
             self.hover == Some(UiTarget::ToolModeCycle),
             p,
         );
+
+        surf.fill_rect(Rect::new(6, 260, 102, 261), c(p.line));
 
         // FG & BG color previews + Swap
         let (fr, fg, fb, _) = RgbaImage::unpack(self.doc.fg_color);

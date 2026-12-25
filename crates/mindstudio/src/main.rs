@@ -709,7 +709,32 @@ mod tests {
         assert!(st.update_pan(360, 260));
         st.end_pan();
         st.fit_view();
-        assert!((40..=120).contains(&st.zoom_pct));
+        assert!((25..=120).contains(&st.zoom_pct));
+
+        // Verify ALL 4 layout modes fit completely inside canvas viewport after fit_view()
+        let vp = crate::engine::UiLayout::canvas_rect();
+        for mode in LayoutMode::ALL {
+            st.set_layout_mode(mode);
+            assert!((25..=120).contains(&st.zoom_pct));
+            for ng in &st.cached_layout.nodes {
+                let sr = crate::layout::screen_node_rect(ng, vp, st.pan_x, st.pan_y, st.zoom_pct);
+                assert!(
+                    sr.left >= vp.left && sr.right <= vp.right && sr.top >= vp.top && sr.bottom <= vp.bottom,
+                    "Node #{} overflowed canvas in {:?}: sr={:?} vp={:?} zoom={}%",
+                    ng.id,
+                    mode,
+                    sr,
+                    vp,
+                    st.zoom_pct
+                );
+                if ng.has_children {
+                    let br = crate::layout::screen_fold_badge_rect(ng, sr, 24, 15);
+                    let overlaps = br.left < sr.right && br.right > sr.left && br.top < sr.bottom && br.bottom > sr.top;
+                    assert!(!overlaps, "Fold badge overlapped node #{} pill in {:?}", ng.id, mode);
+                }
+            }
+        }
+        st.set_layout_mode(LayoutMode::Radial);
 
         // All 5 themes cycle cleanly and return to MidnightNeon
         let start = st.map.theme;

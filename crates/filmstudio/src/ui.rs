@@ -433,7 +433,8 @@ pub fn draw_app(
         if major && tx + 34 < l.timeline_ruler.right {
             let secs = f / fps;
             let lbl = format!("00:{:02}", secs);
-            fonts::draw_text(&mut surf, font, Weight::Regular, 10, tx + 3, l.timeline_ruler.top + 3, &lbl, pal.muted, l.timeline_ruler);
+            let lbl_x = if f == 0 { tx + 7 } else { tx + 3 };
+            fonts::draw_text(&mut surf, font, Weight::Regular, 10, lbl_x, l.timeline_ruler.top + 3, &lbl, pal.muted, l.timeline_ruler);
         }
         f += tick_step;
     }
@@ -529,13 +530,13 @@ pub fn draw_app(
             );
         }
 
-        // Audio waveform preview bars inside A1 clips!
+        // Audio waveform preview bars inside lower half of A1 clips (clear of clip title text)
         if clip.track == TrackId::A1 && cr.width() >= 14 {
             let inner_w = (cr.width() - 8).max(1) as usize;
             let bar_step = 4usize;
             let num_bars = (inner_w / bar_step).clamp(2, 96);
             let bars = compute_clip_waveform(clip, num_bars, tl.fps);
-            let mid_y = cr.top + 26;
+            let mid_y = cr.top + 29;
             let wf_col = if is_track_off {
                 Color::rgb(70, 82, 98)
             } else {
@@ -546,7 +547,7 @@ pub fn draw_app(
                 if bx + 2 >= cr.right - 2 {
                     break;
                 }
-                let half_h = ((amp as i32) * 11 / 100).clamp(1, 11);
+                let half_h = ((amp as i32) * 7 / 100).clamp(1, 7);
                 surf.fill_rect(Rect::new(bx, mid_y - half_h, bx + 2, mid_y + half_h), wf_col);
             }
         }
@@ -574,12 +575,17 @@ pub fn draw_app(
         }
     }
 
-    // Playhead Scrubber Cap & Vertical Line across Ruler + V2 + V1 + A1
+    // Playhead Scrubber Cap (along lower ruler edge so timecode labels stay unobstructed) & Vertical Line
     let ph_x = l.frame_to_x(tl.playhead, total);
-    let cap = Rect::new((ph_x - 5).max(l.timeline_ruler.left), l.timeline_ruler.top + 1, (ph_x + 6).min(l.timeline_ruler.right), l.timeline_ruler.top + 12);
+    let cap = Rect::new(
+        (ph_x - 5).max(l.timeline_ruler.left),
+        l.timeline_ruler.bottom - 9,
+        (ph_x + 6).min(l.timeline_ruler.right),
+        l.timeline_ruler.bottom,
+    );
     surf.fill_rounded_rect(cap, 2, pal.danger);
     surf.fill_rect(
-        Rect::new(ph_x, l.timeline_ruler.top + 10, (ph_x + 2).min(l.timeline_ruler.right), l.track_a1_lane.bottom),
+        Rect::new(ph_x, l.timeline_ruler.bottom - 9, (ph_x + 2).min(l.timeline_ruler.right), l.track_a1_lane.bottom),
         pal.danger,
     );
 

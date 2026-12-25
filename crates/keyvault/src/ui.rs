@@ -914,7 +914,7 @@ fn paint_inspector_pane(
     if entry.notes.is_empty() && !n_foc {
         fonts::draw_text(s, font, Weight::Regular, 13, inner_n.left, inner_n.top, "Add secure notes...", c(p.muted), inner_n);
     } else {
-        let lines = wrap_lines(&entry.notes, 42);
+        let lines = wrap_lines(&entry.notes, 40);
         let skip = lines.len().saturating_sub(5);
         for (idx, line) in lines.iter().skip(skip).take(5).enumerate() {
             let ly = inner_n.top + (idx as i32) * 19;

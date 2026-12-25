@@ -99,6 +99,33 @@ fn draw_pin_glyph(s: &mut SurfaceMut<'_>, cx: i32, cy: i32, pinned: bool, ink: C
     }
 }
 
+fn fit_text(weight: Weight, px: u16, text: &str, max_w: i32) -> String {
+    if max_w <= 0 || text.is_empty() {
+        return String::new();
+    }
+    if fonts::text_width(weight, px, text) <= max_w {
+        return String::from(text);
+    }
+    let ell = "...";
+    let ell_w = fonts::text_width(weight, px, ell);
+    if ell_w >= max_w {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        out.push(ch);
+        if fonts::text_width(weight, px, &out) + ell_w > max_w {
+            out.pop();
+            break;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push_str(ell);
+    out
+}
+
 fn draw_pill_badge(
     s: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
@@ -553,10 +580,11 @@ fn paint_clip_row(
         idx_rect,
     );
 
-    // First-line preview text
+    // First-line preview text (pixel-width fitted with ellipsis)
     let pin_btn = layout::row_pin_rect(slot);
     let title_clip = Rect::new(idx_rect.right + 8, r.top + 4, pin_btn.left - 6, r.top + 25);
-    let preview = item.one_line_preview(46);
+    let raw_preview = item.one_line_preview(128);
+    let preview = fit_text(Weight::Bold, 14, &raw_preview, title_clip.width());
     fonts::draw_text(
         s,
         font,

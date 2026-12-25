@@ -7,7 +7,8 @@ use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE, ST_SELECTED}
 use studio_io::{decode_image, parse_xml, FsBackend, MemoryFs};
 
 use crate::engine::{
-    layout, AppState, CategoryFilter, MainTab, PangramPreset, WIN_H, WIN_W,
+    compute_scaled_dims, fit_ellipsis_with, layout, sample_alpha_bilinear, waterfall_sizes,
+    AppState, CategoryFilter, MainTab, PangramPreset, WIN_H, WIN_W,
 };
 use crate::export::{
     export_css_fontface, export_pdf_specimen, export_png_specimen, export_svg_specimen,
@@ -427,4 +428,51 @@ fn semantic_tree_all_tabs_36_plus_controls_and_actions() {
     assert!(fs.read_file("/home/qa_font.svg", 1024 * 1024).unwrap().starts_with(b"<?xml"));
     assert!(String::from_utf8(fs.read_file("/home/qa_font.css", 1024 * 1024).unwrap()).unwrap().contains("@font-face"));
     assert!(fs.read_file("/home/qa_font.png", 1024 * 1024).unwrap().starts_with(&[0x89, b'P', b'N', b'G']));
+}
+
+#[test]
+fn waterfall_scaling_compare_ellipsis_and_bilinear_sampler_invariants() {
+    // 1. Waterfall sizes strictly increase monotonically for every stepper base size (12..=48)
+    for base in (12..=48).step_by(4) {
+        let sizes = waterfall_sizes(base);
+        for w in sizes.windows(2) {
+            assert!(w[0] < w[1], "waterfall sizes must strictly increase for base={base}: {sizes:?}");
+        }
+        assert!(sizes.contains(&base), "waterfall must contain base={base}: {sizes:?}");
+    }
+    assert_eq!(waterfall_sizes(16), [12, 14, 16, 20, 24, 32]);
+
+    // 2. Integer scaled dimensions grow strictly monotonically for 16 -> 20 -> 24 -> 32 -> 48
+    let mut prev_h = 0;
+    for sz in [16u16, 20, 24, 32, 48] {
+        let (dw, dh) = compute_scaled_dims(100, 20, 16, sz);
+        assert!(dw >= 100);
+        assert!(dh > prev_h, "scaled height must grow for {sz}px: {dh} <= {prev_h}");
+        prev_h = dh;
+    }
+
+    // 3. Compare card ellipsis strictly bounds strings within inner width (290px) and is UTF-8 safe
+    let pangram = PangramPreset::English.text();
+    let korean = PangramPreset::Korean.text();
+    let measure_20 = |s: &str| (s.chars().count() as i32) * 11;
+    let fit_en = fit_ellipsis_with(pangram, 290, measure_20);
+    assert!(measure_20(&fit_en) <= 290);
+    assert!(fit_en.ends_with(".."));
+    let fit_kr = fit_ellipsis_with(korean, 290, |s| (s.chars().count() as i32) * 14);
+    assert!((fit_kr.chars().count() as i32) * 14 <= 290);
+    assert!(fit_kr.ends_with(".."));
+
+    // 4. Bilinear alpha upscaler preserves solid foreground & empty background and produces smooth transitions
+    // 2x2 source: left column white (255), right column black (0)
+    let mut buf = vec![0u8; 2 * 2 * 4];
+    for y in 0..2 {
+        let off = (y * 2) * 4;
+        buf[off..off + 3].copy_from_slice(&[255, 255, 255]);
+    }
+    assert_eq!(sample_alpha_bilinear(&buf, 2, 2, 0, 0, 8, 8, false), 255);
+    assert_eq!(sample_alpha_bilinear(&buf, 2, 2, 7, 7, 8, 8, false), 0);
+    let mid = sample_alpha_bilinear(&buf, 2, 2, 3, 4, 8, 8, false);
+    assert!(mid > 100 && mid < 255, "expected smooth mid transition, got {mid}");
+    assert_eq!(sample_alpha_bilinear(&buf, 2, 2, 0, 0, 8, 8, true), 255);
+    assert_eq!(sample_alpha_bilinear(&buf, 2, 2, 7, 7, 8, 8, true), 0);
 }

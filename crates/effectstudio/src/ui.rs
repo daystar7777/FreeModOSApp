@@ -258,7 +258,7 @@ pub fn draw_app(
     surf.fill_rect(Rect::from_xywh(d.right - 7, d.bottom + 1, 10, 2), tc);
     surf.fill_rect(Rect::from_xywh(d.right + 1, d.bottom - 7, 2, 10), tc);
 
-    // Top-left floating HUD badge (Active layer & Timecode)
+    // Top-left floating HUD badge (Active layer & Timecode), cleanly inset inside comp_display
     let sec = (state.comp.playhead as u32) / (state.comp.fps.max(1) as u32);
     let rem_f = (state.comp.playhead as u32) % (state.comp.fps.max(1) as u32);
     let hud = format!(
@@ -269,15 +269,15 @@ pub fn draw_app(
         active.blend_mode.short_label()
     );
     let hw = fonts::text_width(Weight::Bold, 11, &hud);
-    let hud_pill = Rect::from_xywh(l.viewport.left + 8, l.viewport.top + 6, (hw + 14).min(310), 20);
+    let hud_pill = Rect::from_xywh(d.left + 12, d.top + 10, (hw + 14).min(270), 20);
     surf.fill_rounded_rect_alpha(hud_pill, 4, Color::rgb(10, 14, 24), 210);
     surf.draw_rounded_outline(hud_pill, 4, Color::rgb(62, 84, 118));
     fonts::draw_text(&mut surf, font, Weight::Bold, 11, hud_pill.left + 7, hud_pill.top + 2, &hud, pal.text, hud_pill);
 
-    // Top-right VFX active count badge
+    // Top-right VFX active count badge, symmetrically inset inside comp_display
     let vfx_badge = format!("VFX Active: {}/7", state.comp.vfx.enabled_count());
     let vw = fonts::text_width(Weight::Bold, 11, &vfx_badge);
-    let vfx_pill = Rect::from_xywh(l.viewport.right - vw - 22, l.viewport.top + 6, vw + 14, 20);
+    let vfx_pill = Rect::from_xywh(d.right - vw - 26, d.top + 10, vw + 14, 20);
     surf.fill_rounded_rect_alpha(vfx_pill, 4, Color::rgb(10, 14, 24), 210);
     surf.draw_rounded_outline(vfx_pill, 4, pal.violet);
     fonts::draw_text(&mut surf, font, Weight::Bold, 11, vfx_pill.left + 7, vfx_pill.top + 2, &vfx_badge, pal.violet, vfx_pill);
@@ -338,7 +338,7 @@ pub fn draw_app(
         } else {
             ""
         };
-        let tname = format!("{}{}", truncate_chars(&layer.name, 13), tag);
+        let tname = format!("{}{}", truncate_chars(&layer.name, 20), tag);
         let name_col = if layer.muted { pal.muted } else if layer.solo { pal.amber } else { pal.text };
         fonts::draw_text(
             &mut surf,

@@ -1242,19 +1242,43 @@ pub fn wrap_lines(text: &str, max_cols: usize) -> Vec<String> {
             lines.push(String::new());
             continue;
         }
-        let mut cur = String::new();
-        let mut cur_len = 0usize;
-        for ch in raw.chars() {
-            if cur_len >= cols {
-                lines.push(cur);
-                cur = String::new();
-                cur_len = 0;
+        let mut rem = raw;
+        while !rem.is_empty() {
+            // Find byte offset of the `cols`-th char (if any)
+            let mut cut_byte = None;
+            for (count, (idx, _)) in rem.char_indices().enumerate() {
+                if count == cols {
+                    cut_byte = Some(idx);
+                    break;
+                }
             }
-            cur.push(ch);
-            cur_len += 1;
-        }
-        if !cur.is_empty() || lines.is_empty() {
-            lines.push(cur);
+            let Some(cut) = cut_byte else {
+                lines.push(String::from(rem));
+                break;
+            };
+            let prefix = &rem[..cut];
+            let next_is_ws = rem[cut..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch == ' ' || ch == '\t');
+            if next_is_ws {
+                lines.push(String::from(prefix.trim_end_matches([' ', '\t'])));
+                rem = rem[cut..].trim_start_matches([' ', '\t']);
+            } else if let Some(ws_pos) = prefix.rfind(|ch: char| ch == ' ' || ch == '\t') {
+                let left = prefix[..ws_pos].trim_end_matches([' ', '\t']);
+                if left.is_empty() {
+                    // Leading whitespace only before first long word: hard-break at `cols`
+                    lines.push(String::from(prefix));
+                    rem = &rem[cut..];
+                } else {
+                    lines.push(String::from(left));
+                    rem = rem[ws_pos..].trim_start_matches([' ', '\t']);
+                }
+            } else {
+                // Single token wider than `cols`: hard-break at `cols`
+                lines.push(String::from(prefix));
+                rem = &rem[cut..];
+            }
         }
     }
     if lines.is_empty() {
@@ -1396,5 +1420,68 @@ mod tests {
         // Cannot disable last remaining charset (Lower)
         assert!(!st.gen_toggle_charset(GenCharset::Lower));
         assert!(st.gen_cfg.lowercase);
+    }
+
+    #[test]
+    fn wrap_lines_breaks_on_word_boundaries_and_handles_long_tokens() {
+        // Exact demo entries that previously broke mid-word ("CI r"/"elease", "(E"/"d25519")
+        let n1 = "[Demo Entry] SSH signing key backup & CI release token notes.";
+        let w1 = wrap_lines(n1, 42);
+        assert_eq!(w1, alloc::vec![
+            String::from("[Demo Entry] SSH signing key backup & CI"),
+            String::from("release token notes."),
+        ]);
+        for line in &w1 {
+            assert!(line.chars().count() <= 42);
+        }
+
+        let n2 = "[Demo Entry] App Store developer portal (Ed25519 + ML-DSA-65).";
+        let w2 = wrap_lines(n2, 42);
+        assert_eq!(w2, alloc::vec![
+            String::from("[Demo Entry] App Store developer portal"),
+            String::from("(Ed25519 + ML-DSA-65)."),
+        ]);
+
+        // All 4 demo entries at 40 cols wrap cleanly without mid-word splits
+        for e in demo_entries() {
+            let wrapped = wrap_lines(&e.notes, 40);
+            assert!(wrapped.len() >= 2);
+            for line in &wrapped {
+                assert!(line.chars().count() <= 40, "line too long: {line}");
+            }
+            let rejoined = wrapped.join(" ");
+            assert_eq!(rejoined, e.notes, "word wrapping must not lose or split characters");
+        }
+
+        // Single token wider than max_cols hard-breaks cleanly without panicking
+        let long_tok = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        let w_long = wrap_lines(long_tok, 16);
+        assert_eq!(w_long.len(), 3);
+        assert_eq!(w_long.concat(), long_tok);
+
+        // Explicit newlines preserved
+        let multi = "First line\n\nSecond line here";
+        assert_eq!(
+            wrap_lines(multi, 20),
+            alloc::vec![
+                String::from("First line"),
+                String::new(),
+                String::from("Second line here"),
+            ]
+        );
+    }
+
+    #[test]
+    fn default_pbkdf2_iters_lock_and_unlock_roundtrip() {
+        let mut st = VaultState::new_demo([0x88u8; 32]);
+        assert_eq!(st.pbkdf2_iters, DEFAULT_PBKDF2_ITERS);
+        let orig = st.entries.clone();
+        assert!(st.lock_vault());
+        assert!(st.locked);
+        assert!(st.entries.is_empty());
+        st.set_unlock_input(String::from(DEFAULT_DEMO_PASSPHRASE));
+        assert!(st.unlock_vault(VISIBLE_ROWS));
+        assert!(!st.locked);
+        assert_eq!(st.entries, orig);
     }
 }

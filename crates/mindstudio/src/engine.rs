@@ -12,7 +12,7 @@ use crate::io_formats::{
     serialize_mind_json,
 };
 use crate::layout::{
-    compute_layout, fit_viewport, world_rect_to_screen, world_to_screen, MapLayout,
+    compute_layout, fit_viewport, screen_fold_badge_rect, screen_node_rect, MapLayout,
 };
 use crate::model::{
     LayoutMode, MindMap, OutlineRow, Priority, ThemeId, MAX_LABEL_LEN, MAX_NOTE_LEN,
@@ -458,7 +458,7 @@ impl MindStudioState {
     }
 
     pub fn zoom_step(&mut self, delta: i32) {
-        self.zoom_pct = (self.zoom_pct + delta).clamp(40, 200);
+        self.zoom_pct = (self.zoom_pct + delta).clamp(25, 200);
         self.set_status(format!("Zoom: {}%", self.zoom_pct), false);
     }
 
@@ -1058,22 +1058,21 @@ impl MindStudioState {
         let vp = UiLayout::canvas_rect();
         if vp.contains_point(x, y) {
             for ng in self.cached_layout.nodes.iter().rev() {
+                let sr = screen_node_rect(ng, vp, self.pan_x, self.pan_y, self.zoom_pct);
                 if ng.has_children {
-                    let (fx, fy) = world_to_screen(
-                        ng.fold_cx,
-                        ng.fold_cy,
-                        vp,
-                        self.pan_x,
-                        self.pan_y,
-                        self.zoom_pct,
-                    );
-                    let dx = x - fx;
-                    let dy = y - fy;
-                    if dx * dx + dy * dy <= 100 {
+                    let bw = if ng.hidden_count >= 10 {
+                        28
+                    } else if ng.hidden_count > 0 {
+                        22
+                    } else {
+                        16
+                    };
+                    let br = screen_fold_badge_rect(ng, sr, bw, 16);
+                    let hit_br = Rect::new(br.left - 3, br.top - 3, br.right + 3, br.bottom + 3);
+                    if hit_br.contains_point(x, y) {
                         return Some(HitTarget::CanvasFold(ng.id));
                     }
                 }
-                let sr = world_rect_to_screen(ng.rect, vp, self.pan_x, self.pan_y, self.zoom_pct);
                 if sr.contains_point(x, y) {
                     return Some(HitTarget::CanvasNode(ng.id));
                 }

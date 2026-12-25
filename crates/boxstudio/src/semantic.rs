@@ -599,14 +599,15 @@ pub fn build_semantic_tree(state: &BoxStudioState) -> SemanticTree {
                 true,
                 false,
             );
-            let first_line = state
-                .active_preview_text()
-                .lines()
-                .nth(state.preview_scroll)
+            let wrapped = crate::engine::wrap_preview_lines(
+                &state.active_preview_text(),
+                crate::engine::PREVIEW_WRAP_COLS,
+            );
+            let first_line_s: String = wrapped
+                .get(state.preview_scroll)
+                .map(|r| r.text.trim())
                 .unwrap_or("")
-                .trim()
                 .into();
-            let first_line_s: String = first_line;
             tree.document(
                 ID_DOC_PREVIEW,
                 layout::PREVIEW_VIEWPORT,

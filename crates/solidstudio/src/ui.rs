@@ -63,6 +63,24 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
+fn truncate_to_width(s: &str, weight: Weight, px: u16, max_w: i32) -> String {
+    if fonts::text_width(weight, px, s) <= max_w {
+        return String::from(s);
+    }
+    let mut out = String::new();
+    for ch in s.chars() {
+        let mut probe = out.clone();
+        probe.push(ch);
+        probe.push_str("..");
+        if fonts::text_width(weight, px, &probe) > max_w {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push_str("..");
+    out
+}
+
 fn draw_button(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
@@ -275,33 +293,49 @@ pub fn draw_app(
             eye,
         );
 
-        // Color dot + Part name + Kind badge
+        // Color dot + single-line centered Part name + right-aligned compact Type badge pill
         let rgb = p.material().rgb;
         let dot = Rect::from_xywh(eye.right + 4, row.top + 9, 8, 12);
         surf.fill_rounded_rect(dot, 2, Color::rgb(rgb[0], rgb[1], rgb[2]));
 
-        let nm = truncate_chars(&p.name, 12);
+        let badge_txt = p.kind.badge();
+        let badge_r = Rect::from_xywh(row.right - 34, row.top + 6, 30, 18);
+        let badge_bg = if is_sel {
+            Color::rgb(24, 52, 92)
+        } else {
+            Color::rgb(28, 38, 56)
+        };
+        let badge_bd = if is_sel { pal.accent } else { Color::rgb(54, 70, 96) };
+        surf.fill_rounded_rect(badge_r, 3, badge_bg);
+        surf.draw_rounded_outline(badge_r, 3, badge_bd);
+        let btw = fonts::text_width(Weight::Bold, 10, badge_txt);
         fonts::draw_text(
             &mut surf,
             font,
-            if is_sel { Weight::Bold } else { Weight::Regular },
+            Weight::Bold,
+            10,
+            badge_r.left + ((badge_r.width() - btw) / 2).max(1),
+            badge_r.top + (badge_r.height() - FONT_H) / 2,
+            badge_txt,
+            if is_sel { pal.accent } else { pal.muted },
+            badge_r,
+        );
+
+        let name_x = dot.right + 4;
+        let name_w = (badge_r.left - 3 - name_x).max(20);
+        let name_weight = if is_sel { Weight::Bold } else { Weight::Regular };
+        let nm = truncate_to_width(&p.name, name_weight, 11, name_w);
+        let name_clip = Rect::new(name_x, row.top, badge_r.left - 2, row.bottom);
+        fonts::draw_text(
+            &mut surf,
+            font,
+            name_weight,
             11,
-            dot.right + 4,
-            row.top + 2,
+            name_x,
+            row.top + (row.height() - FONT_H) / 2,
             &nm,
             if p.visible { pal.text } else { pal.muted },
-            row,
-        );
-        fonts::draw_text(
-            &mut surf,
-            font,
-            Weight::Regular,
-            10,
-            dot.right + 4,
-            row.top + 15,
-            p.kind.badge(),
-            pal.muted,
-            row,
+            name_clip,
         );
     }
 
@@ -466,12 +500,32 @@ fn draw_params_tab(
     surf.draw_rounded_outline(l.part_header, 4, pal.line);
     if let Some(p) = sel {
         let rgb = p.material().rgb;
-        let sw = Rect::from_xywh(l.part_header.left + 6, l.part_header.top + 6, 16, 18);
+        let sw = Rect::from_xywh(l.part_header.left + 6, l.part_header.top + 4, 14, l.part_header.height() - 8);
         surf.fill_rounded_rect(sw, 3, Color::rgb(rgb[0], rgb[1], rgb[2]));
-        let title = format!("{} [{}]", truncate_chars(&p.name, 14), p.kind.badge());
-        fonts::draw_text(surf, font, Weight::Bold, 11, sw.right + 6, l.part_header.top + 6, &title, pal.text, l.part_header);
+        let title = format!("{} [{}]", truncate_chars(&p.name, 15), p.kind.badge());
+        fonts::draw_text(
+            surf,
+            font,
+            Weight::Bold,
+            11,
+            sw.right + 6,
+            l.part_header.top + (l.part_header.height() - FONT_H) / 2,
+            &title,
+            pal.text,
+            l.part_header,
+        );
     } else {
-        fonts::draw_text(surf, font, Weight::Regular, 11, l.part_header.left + 8, l.part_header.top + 6, "No part selected", pal.muted, l.part_header);
+        fonts::draw_text(
+            surf,
+            font,
+            Weight::Regular,
+            11,
+            l.part_header.left + 8,
+            l.part_header.top + (l.part_header.height() - FONT_H) / 2,
+            "No part selected",
+            pal.muted,
+            l.part_header,
+        );
     }
 
     let dim_labels = sel
@@ -497,13 +551,14 @@ fn draw_params_tab(
 
         surf.fill_rounded_rect(row, 4, pal.inset);
         surf.draw_rounded_outline(row, 4, Color::rgb(42, 54, 76));
-        fonts::draw_text(surf, font, Weight::Bold, 11, row.left + 6, row.top + 4, lbl, pal.muted, row);
-        fonts::draw_text(surf, font, Weight::Bold, 11, row.left + 74, row.top + 4, &val, pal.text, row);
+        let ty = row.top + (row.height() - FONT_H) / 2;
+        fonts::draw_text(surf, font, Weight::Bold, 11, row.left + 6, ty, lbl, pal.muted, row);
+        fonts::draw_text(surf, font, Weight::Bold, 11, row.left + 74, ty, &val, pal.text, row);
         draw_button(surf, font, minus_r, "-", false, hovered == Some(Hit::ParamDec(field)), false, has_sel, pal);
         draw_button(surf, font, plus_r, "+", false, hovered == Some(Hit::ParamInc(field)), false, has_sel, pal);
     }
 
-    fonts::draw_text(surf, font, Weight::Bold, 11, 678, 439, "MATERIAL", pal.accent, l.sidebar);
+    fonts::draw_text(surf, font, Weight::Bold, 11, 678, 394, "MATERIAL", pal.accent, l.sidebar);
     let cur_mat = sel.map(|p| p.material_idx);
     for (i, &rect) in l.mat_swatches.iter().enumerate() {
         let m = MATERIALS[i];
@@ -511,9 +566,20 @@ fn draw_params_tab(
         let is_hov = hovered == Some(Hit::MaterialSwatch(i));
         surf.fill_rounded_rect(rect, 4, if is_sel { pal.selection } else { pal.raised });
         surf.draw_rounded_outline(rect, 4, if is_sel || is_hov { pal.accent } else { pal.line });
-        let chip = Rect::from_xywh(rect.left + 3, rect.top + 3, 10, rect.height() - 6);
+        let chip = Rect::from_xywh(rect.left + 5, rect.top + 4, 12, rect.height() - 8);
         surf.fill_rounded_rect(chip, 2, Color::rgb(m.rgb[0], m.rgb[1], m.rgb[2]));
-        fonts::draw_text(surf, font, Weight::Bold, 10, chip.right + 3, rect.top + 5, m.short, pal.text, rect);
+        surf.draw_rounded_outline(chip, 2, Color::rgb(14, 20, 32));
+        fonts::draw_text(
+            surf,
+            font,
+            Weight::Bold,
+            11,
+            chip.right + 6,
+            rect.top + (rect.height() - FONT_H) / 2,
+            m.short,
+            pal.text,
+            rect,
+        );
     }
 }
 

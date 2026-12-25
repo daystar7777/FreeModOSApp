@@ -29,6 +29,123 @@ pub const FONTS_VISIBLE: usize = 8;
 pub const GLYPHS_PER_PAGE: usize = 16; // 4 x 4 grid
 pub const MAX_FONT_FILE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Returns 6 strictly increasing waterfall specimen sizes anchored around `base` (12..=48px).
+/// For the default `base = 16`, yields `[12, 14, 16, 20, 24, 32]`.
+pub fn waterfall_sizes(base: u16) -> [u16; 6] {
+    let b = base.clamp(12, 48);
+    let top = b.saturating_add(16).clamp(28, 48);
+    if b <= 24 {
+        [12, 14, 16, 20, 24, top]
+    } else if b < top {
+        [12, 16, 20, 24, b, top]
+    } else {
+        [12, 16, 20, 24, 32, 48]
+    }
+}
+
+/// Computes integer-scaled target `(width, height)` when upscaling from `actual_px` to `target_px`.
+pub fn compute_scaled_dims(src_w: i32, src_h: i32, actual_px: u16, target_px: u16) -> (i32, i32) {
+    let ap = (actual_px as i32).max(1);
+    let tp = (target_px as i32).max(ap);
+    let dst_w = ((src_w.max(1) * tp + ap / 2) / ap).max(1);
+    let dst_h = ((src_h.max(1) * tp + ap / 2) / ap).max(1);
+    (dst_w, dst_h)
+}
+
+/// UTF-8-safe pixel-width truncation with `".."` suffix so `measure(result) <= max_w`.
+pub fn fit_ellipsis_with<F: FnMut(&str) -> i32>(
+    text: &str,
+    max_w: i32,
+    mut measure: F,
+) -> String {
+    if max_w <= 0 || text.is_empty() {
+        return String::new();
+    }
+    if measure(text) <= max_w {
+        return String::from(text);
+    }
+    if measure("..") > max_w {
+        return String::new();
+    }
+    let ends: Vec<usize> = text
+        .char_indices()
+        .map(|(i, ch)| i + ch.len_utf8())
+        .collect();
+    let mut lo = 0usize;
+    let mut hi = ends.len();
+    let mut best = 0usize;
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2;
+        let prefix = text[..ends[mid - 1]].trim_end();
+        let cand = format!("{prefix}..");
+        if measure(&cand) <= max_w {
+            best = mid;
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if best == 0 {
+        String::from("..")
+    } else {
+        let prefix = text[..ends[best - 1]].trim_end();
+        format!("{prefix}..")
+    }
+}
+
+/// Pure-integer Q8 fixed-point bilinear alpha sampler over a 32-bpp grayscale-on-black scratch buffer.
+/// When `sharpen` is true (2x..4x glyph upscaling), applies a gentle contrast ramp [32..224] -> [0..255]
+/// to keep diagonal edges crisp without staircasing or dropping thin strokes.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_alpha_bilinear(
+    buf: &[u8],
+    src_w: i32,
+    src_h: i32,
+    dx: i32,
+    dy: i32,
+    dst_w: i32,
+    dst_h: i32,
+    sharpen: bool,
+) -> u8 {
+    if src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 {
+        return 0;
+    }
+    let max_fx = ((src_w - 1) as i64) * 256;
+    let max_fy = ((src_h - 1) as i64) * 256;
+    let fx = (((2 * dx as i64 + 1) * (src_w as i64) * 128) / (dst_w as i64) - 128).clamp(0, max_fx);
+    let fy = (((2 * dy as i64 + 1) * (src_h as i64) * 128) / (dst_h as i64) - 128).clamp(0, max_fy);
+    let sx0 = (fx >> 8) as usize;
+    let sy0 = (fy >> 8) as usize;
+    let sx1 = (sx0 + 1).min((src_w - 1) as usize);
+    let sy1 = (sy0 + 1).min((src_h - 1) as usize);
+    let wx = (fx & 255) as u32;
+    let wy = (fy & 255) as u32;
+    let sw = src_w as usize;
+
+    let px_alpha = |x: usize, y: usize| -> u32 {
+        let off = (y * sw + x) * 4;
+        buf[off].max(buf[off + 1]).max(buf[off + 2]) as u32
+    };
+    let a00 = px_alpha(sx0, sy0);
+    let a10 = px_alpha(sx1, sy0);
+    let a01 = px_alpha(sx0, sy1);
+    let a11 = px_alpha(sx1, sy1);
+
+    let top = a00 * (256 - wx) + a10 * wx;
+    let bot = a01 * (256 - wx) + a11 * wx;
+    let raw = ((top * (256 - wy) + bot * wy + 32_768) >> 16).min(255);
+    if !sharpen {
+        return raw as u8;
+    }
+    if raw <= 32 {
+        0
+    } else if raw >= 224 {
+        255
+    } else {
+        (((raw - 32) * 255 + 96) / 192).min(255) as u8
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MainTab {
     Waterfall,

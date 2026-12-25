@@ -10,6 +10,7 @@ mod engine;
 mod export;
 mod geom;
 mod layout;
+mod raster;
 mod semantic;
 mod stencil_font;
 mod trace;
@@ -358,5 +359,165 @@ mod tests {
         assert!(dir.join("stencil.dxf").metadata().unwrap().len() > 500);
         assert!(dir.join("stencil.gcode").metadata().unwrap().len() > 500);
         assert!(dir.join("stencil.pdf").metadata().unwrap().len() > 1500);
+    }
+
+    #[test]
+    fn objects_scroll_browses_all_12_starter_items_and_validates_semantic_tree() {
+        use crate::semantic::{
+            item_id_for_row, visible_object_count, NID_OBJ_SCROLL_DOWN, NID_OBJ_SCROLL_UP,
+        };
+        let mut doc = StencilDoc::new();
+        let mut fs = MemoryFs::new();
+        assert_eq!(doc.items.len(), 12);
+
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let vis = visible_object_count(&doc);
+            for r in 0..vis {
+                seen.insert(item_id_for_row(&doc, r).unwrap());
+            }
+            build_semantic_tree(&doc).assert_valid(WIN_W, WIN_H);
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_OBJ_SCROLL_DOWN, SemanticAction::Invoke),
+                SemanticOutcome::Ok
+            );
+        }
+        assert_eq!(seen.len(), doc.items.len(), "Scrolling must reach every object in the list");
+        assert!(doc.obj_scroll > 0);
+        for _ in 0..8 {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_OBJ_SCROLL_UP, SemanticAction::Invoke),
+                SemanticOutcome::Ok
+            );
+        }
+        assert_eq!(doc.obj_scroll, 0);
+    }
+
+    #[test]
+    fn integer_rasterizer_draws_aa_lines_dashes_and_fills_within_clip() {
+        use crate::geom::Pt;
+        use crate::layout::MatView;
+        use crate::raster::{draw_aa_segment, draw_polyline, fill_polygon_alpha, isqrt_u64};
+        use gui_core::{Color, PixelFormat, Rect, SurfaceMut};
+
+        assert_eq!(isqrt_u64(0), 0);
+        assert_eq!(isqrt_u64(1), 1);
+        assert_eq!(isqrt_u64(65536), 256);
+        assert_eq!(isqrt_u64(1_000_000), 1000);
+
+        let w = 128u32;
+        let h = 128u32;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let clip = Rect::from_xywh(16, 16, 96, 96);
+        let view = MatView { ox: 16.0, oy: 16.0, px_per_mm: 1.0 };
+
+        {
+            let mut surf = SurfaceMut::new(w, h, (w * 4) as usize, PixelFormat::Bgrx, &mut buf)
+                .expect("surface");
+            // Diagonal AA segment crossing clip boundary
+            draw_aa_segment(&mut surf, clip, Pt::new(4.0, 4.0), Pt::new(120.0, 120.0), 2.0, Color::rgb(255, 0, 0), 255);
+            // Dashed polyline
+            draw_polyline(
+                &mut surf,
+                clip,
+                view,
+                &[Pt::new(8.0, 20.0), Pt::new(80.0, 20.0)],
+                false,
+                1.6,
+                Color::rgb(0, 128, 255),
+                245,
+                true,
+            );
+            // Filled polygon inside clip
+            let sq = [
+                Pt::new(30.0, 40.0),
+                Pt::new(60.0, 40.0),
+                Pt::new(60.0, 70.0),
+                Pt::new(30.0, 70.0),
+            ];
+            fill_polygon_alpha(&mut surf, clip, view, &sq, Color::rgb(16, 185, 129), 180);
+        }
+
+        // Verify strict clipping: pixels outside `clip` remain untouched (0)
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let non_zero = buf[off] != 0 || buf[off + 1] != 0 || buf[off + 2] != 0;
+                if !clip.contains_point(x as i32, y as i32) {
+                    assert!(!non_zero, "rasterizer leaked outside clip at ({x}, {y})");
+                }
+            }
+        }
+        // Verify interior of filled square and diagonal line received ink
+        let mid_off = ((70 * w + 60) * 4) as usize; // (60, 70) inside filled square (46..76, 56..86)
+        assert!(buf[mid_off + 1] > 100, "filled polygon should blend emerald green at interior");
+        let diag_off = ((32 * w + 32) * 4) as usize; // (32, 32) on diagonal line (BGRX -> red at +2)
+        assert!(buf[diag_off + 2] > 200, "AA diagonal line should paint red on centerline");
+    }
+
+    #[test]
+    fn mat_rev_stable_on_tab_switch_and_cached_toolpaths_match_fresh() {
+        let mut doc = StencilDoc::new();
+        let mut fs = MemoryFs::new();
+        let rev0 = doc.mat_rev;
+
+        // Switching inspector tabs must NOT bump `mat_rev` (cutting mat stays cached!)
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_TAB_TRACE, SemanticAction::Select), SemanticOutcome::Ok);
+        assert_eq!(doc.mat_rev, rev0);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_TAB_STENCIL, SemanticAction::Select), SemanticOutcome::Ok);
+        assert_eq!(doc.mat_rev, rev0);
+
+        // Mirroring HTV MUST bump `mat_rev` and keep cached toolpaths equal to fresh toolpaths
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_MIRROR_VINYL, SemanticAction::Toggle), SemanticOutcome::Ok);
+        assert!(doc.mat_rev > rev0);
+        for layer in [OpLayer::Cut, OpLayer::Score, OpLayer::Engrave] {
+            let cached = doc.cached_layer_toolpaths(layer);
+            let fresh = doc.toolpaths_for_layer(layer);
+            assert_eq!(cached.len(), fresh.len(), "cached toolpath count mismatch for {layer:?}");
+        }
+        assert_eq!(doc.cached_weeding_box(), doc.weeding_box_rect());
+
+        // Rasterize full Botanical Badge mirrored cutting mat onto 560x506 surface (exercises every layer)
+        use crate::layout::{mat_viewport, VIEWPORT_RECT};
+        use crate::raster::{draw_aa_segment, draw_polyline, fill_polygon_alpha};
+        use gui_core::{Color, PixelFormat, Rect, SurfaceMut};
+
+        let (mat_rect, view) = mat_viewport(doc.mat_w_mm, doc.mat_h_mm);
+        let vw = VIEWPORT_RECT.width() as u32;
+        let vh = VIEWPORT_RECT.height() as u32;
+        let local_mat = Rect::new(
+            mat_rect.left - VIEWPORT_RECT.left,
+            mat_rect.top - VIEWPORT_RECT.top,
+            mat_rect.right - VIEWPORT_RECT.left,
+            mat_rect.bottom - VIEWPORT_RECT.top,
+        );
+        let local_view = crate::layout::MatView {
+            ox: view.ox - VIEWPORT_RECT.left as f32,
+            oy: view.oy - VIEWPORT_RECT.top as f32,
+            px_per_mm: view.px_per_mm,
+        };
+        let mut buf = vec![0u8; (vw * vh * 4) as usize];
+        {
+            let mut surf = SurfaceMut::new(vw, vh, (vw * 4) as usize, PixelFormat::Bgrx, &mut buf).unwrap();
+            for (a, b) in doc.registration_mark_segments() {
+                draw_aa_segment(&mut surf, local_mat, local_view.to_screen(a), local_view.to_screen(b), 1.6, Color::rgb(226, 232, 240), 215);
+            }
+            for (layer, width, dashed) in [
+                (OpLayer::Engrave, 1.6, false),
+                (OpLayer::Score, 1.6, true),
+                (OpLayer::Cut, 2.0, false),
+            ] {
+                let (r, g, b) = layer.rgb_tuple();
+                for (pts, closed) in doc.cached_layer_toolpaths(layer) {
+                    draw_polyline(&mut surf, local_mat, local_view, pts, *closed, width, Color::rgb(r, g, b), 245, dashed);
+                }
+            }
+            for isl in &doc.report.floating_islands {
+                fill_polygon_alpha(&mut surf, local_mat, local_view, &isl.island_pts, Color::rgb(249, 115, 22), 55);
+                draw_polyline(&mut surf, local_mat, local_view, &isl.island_pts, true, 3.4, Color::rgb(251, 146, 60), 245, false);
+            }
+        }
+        let lit_pixels = buf.chunks_exact(4).filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0).count();
+        assert!(lit_pixels > 5_000, "full Botanical Badge mat render should paint >5000 pixels, got {lit_pixels}");
     }
 }

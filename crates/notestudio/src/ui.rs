@@ -221,6 +221,80 @@ fn draw_pill(
     fonts::draw_text(surf, font, w, 12, tx, ty, label, fg, rect);
 }
 
+fn fit_text(weight: Weight, px: u16, text: &str, max_w: i32) -> String {
+    if max_w <= 0 || text.is_empty() {
+        return String::new();
+    }
+    if fonts::text_width(weight, px, text) <= max_w {
+        return String::from(text);
+    }
+    let ell = "...";
+    let ell_w = fonts::text_width(weight, px, ell);
+    if ell_w >= max_w {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        out.push(ch);
+        if fonts::text_width(weight, px, &out) + ell_w > max_w {
+            out.pop();
+            break;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push_str(ell);
+    out
+}
+
+fn fit_middle_ellipsis(weight: Weight, px: u16, text: &str, max_w: i32) -> String {
+    if max_w <= 0 || text.is_empty() {
+        return String::new();
+    }
+    if fonts::text_width(weight, px, text) <= max_w {
+        return String::from(text);
+    }
+    let ell = "...";
+    let ell_w = fonts::text_width(weight, px, ell);
+    if ell_w >= max_w {
+        return String::new();
+    }
+    let budget = max_w - ell_w;
+    let chars: alloc::vec::Vec<char> = text.chars().collect();
+    if chars.len() <= 2 {
+        return fit_text(weight, px, text, max_w);
+    }
+    // Favor keeping the filename suffix slightly longer while showing path prefix
+    let prefix_budget = (budget * 38) / 100;
+    let mut prefix = String::new();
+    let mut prefix_chars = 0usize;
+    for &ch in &chars {
+        prefix.push(ch);
+        if fonts::text_width(weight, px, &prefix) > prefix_budget {
+            prefix.pop();
+            break;
+        }
+        prefix_chars += 1;
+    }
+    let rem_budget = (budget - fonts::text_width(weight, px, &prefix)).max(0);
+    let mut suffix_start = chars.len();
+    for i in (prefix_chars..chars.len()).rev() {
+        let cand: String = chars[i..].iter().collect();
+        if fonts::text_width(weight, px, &cand) <= rem_budget {
+            suffix_start = i;
+        } else {
+            break;
+        }
+    }
+    let mut out = prefix;
+    out.push_str(ell);
+    for &ch in &chars[suffix_start..] {
+        out.push(ch);
+    }
+    out
+}
+
 fn draw_input(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
@@ -244,6 +318,7 @@ fn draw_input(
     let ty = rect.top + ((rect.height() - 16) / 2).max(1);
     let single = value.replace('\n', " ");
     if single.is_empty() {
+        let ph = fit_text(Weight::Regular, 12, placeholder, inner.width());
         fonts::draw_text(
             surf,
             font,
@@ -251,7 +326,7 @@ fn draw_input(
             12,
             inner.left,
             ty,
-            placeholder,
+            &ph,
             pal.muted,
             inner,
         );
@@ -261,7 +336,7 @@ fn draw_input(
                 pal.caret,
             );
         }
-    } else {
+    } else if focused {
         let tw = fonts::text_width(Weight::Regular, 12, &single);
         let shift = (tw - inner.width() + 6).max(0);
         fonts::draw_text(
@@ -275,13 +350,28 @@ fn draw_input(
             pal.text,
             inner,
         );
-        if focused {
-            let cx = (inner.left + tw - shift).clamp(inner.left, inner.right - 2);
-            surf.fill_rect(
-                Rect::from_xywh(cx, rect.top + 4, 2, rect.height() - 8),
-                pal.caret,
-            );
-        }
+        let cx = (inner.left + tw - shift).clamp(inner.left, inner.right - 2);
+        surf.fill_rect(
+            Rect::from_xywh(cx, rect.top + 4, 2, rect.height() - 8),
+            pal.caret,
+        );
+    } else {
+        let disp = if single.starts_with('/') {
+            fit_middle_ellipsis(Weight::Regular, 12, &single, inner.width())
+        } else {
+            fit_text(Weight::Regular, 12, &single, inner.width())
+        };
+        fonts::draw_text(
+            surf,
+            font,
+            Weight::Regular,
+            12,
+            inner.left,
+            ty,
+            &disp,
+            pal.text,
+            inner,
+        );
     }
 }
 
@@ -701,15 +791,17 @@ fn draw_sidebar(
             } else if hov {
                 surf.fill_rounded_rect(r, 4, pal.btn_hover);
             }
-            let tclip = Rect::new(r.left + 6, r.top + 1, r.right - 4, r.top + 16);
+            let title_w = if sel { Weight::Bold } else { Weight::Regular };
+            let tclip = Rect::new(r.left + 6, r.top + 1, r.right - 6, r.top + 17);
+            let title_disp = fit_text(title_w, 12, &page.title, tclip.width());
             fonts::draw_text(
                 surf,
                 font,
-                if sel { Weight::Bold } else { Weight::Regular },
+                title_w,
                 12,
                 tclip.left,
-                r.top + 1,
-                &page.title,
+                r.top + 2,
+                &title_disp,
                 if sel { pal.accent } else { pal.text },
                 tclip,
             );
@@ -720,7 +812,8 @@ fn draw_sidebar(
             } else {
                 format!("{} {}", &page.created_at[..10.min(page.created_at.len())], page.tags.join(" "))
             };
-            let sclip = Rect::new(r.left + 6, r.top + 14, r.right - 4, r.bottom);
+            let sclip = Rect::new(r.left + 6, r.top + 15, r.right - 6, r.bottom - 1);
+            let sub_disp = fit_text(Weight::Regular, 10, &sub, sclip.width());
             fonts::draw_text(
                 surf,
                 font,
@@ -728,7 +821,7 @@ fn draw_sidebar(
                 10,
                 sclip.left,
                 r.top + 15,
-                &sub,
+                &sub_disp,
                 pal.muted,
                 sclip,
             );
@@ -890,6 +983,61 @@ fn draw_wrapped_text(
     }
 }
 
+fn draw_wrapped_code(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    rect: Rect,
+    code: &str,
+    fg: Color,
+    line_h: i32,
+    clip: Rect,
+) {
+    let eff = rect.intersect(clip);
+    if eff.is_empty() {
+        return;
+    }
+    let max_w = (rect.width() - 4).max(24);
+    let mut cy = rect.top;
+    for raw_line in code.lines() {
+        if cy + 12 > eff.bottom {
+            break;
+        }
+        if raw_line.is_empty() {
+            cy += line_h;
+            continue;
+        }
+        if fonts::text_width(Weight::Regular, 10, raw_line) <= max_w {
+            fonts::draw_text(surf, font, Weight::Regular, 10, rect.left + 2, cy, raw_line, fg, eff);
+            cy += line_h;
+            continue;
+        }
+        let mut cur = String::new();
+        for word in raw_line.split_whitespace() {
+            let cand = if cur.is_empty() {
+                String::from(word)
+            } else {
+                format!("{cur} {word}")
+            };
+            if !cur.is_empty() && fonts::text_width(Weight::Regular, 10, &cand) > max_w {
+                if cy + 12 > eff.bottom {
+                    break;
+                }
+                let fitted = fit_text(Weight::Regular, 10, &cur, max_w);
+                fonts::draw_text(surf, font, Weight::Regular, 10, rect.left + 2, cy, &fitted, fg, eff);
+                cy += line_h;
+                cur = format!("  {word}");
+            } else {
+                cur = cand;
+            }
+        }
+        if !cur.is_empty() && cy + 12 <= eff.bottom {
+            let fitted = fit_text(Weight::Regular, 10, &cur, max_w);
+            fonts::draw_text(surf, font, Weight::Regular, 10, rect.left + 2, cy, &fitted, fg, eff);
+            cy += line_h;
+        }
+    }
+}
+
 fn draw_card(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
@@ -945,9 +1093,22 @@ fn draw_card(
                 .intersect(vp),
             pal.card_border,
         );
-        let title_clip = Rect::new(card.left + 10, card.top + 3, card.right - 56, card.top + CARD_HDR_H - 2)
-            .intersect(vp);
+        let badge = match &blk.kind {
+            BlockKind::Code { language, .. } => language.as_str(),
+            BlockKind::Sticky { color, .. } => color.label(),
+            _ => blk.kind.kind_name(),
+        };
+        let bw = fonts::text_width(Weight::Regular, 10, badge);
+        let bx = (card.right - bw - 8).max(card.left + 10);
+        let title_clip = Rect::new(
+            card.left + 10,
+            card.top + 3,
+            (card.right - bw - 14).max(card.left + 10),
+            card.top + CARD_HDR_H - 2,
+        )
+        .intersect(vp);
         if !title_clip.is_empty() {
+            let title_disp = fit_text(Weight::Bold, 12, &blk.title, title_clip.width());
             fonts::draw_text(
                 surf,
                 font,
@@ -955,17 +1116,12 @@ fn draw_card(
                 12,
                 card.left + 10,
                 card.top + 5,
-                &blk.title,
+                &title_disp,
                 pal.text,
                 title_clip,
             );
         }
-        let badge = match &blk.kind {
-            BlockKind::Code { language, .. } => language.as_str(),
-            BlockKind::Sticky { color, .. } => color.label(),
-            _ => blk.kind.kind_name(),
-        };
-        let bclip = Rect::new(card.right - 54, card.top + 4, card.right - 6, card.top + CARD_HDR_H - 2)
+        let bclip = Rect::new(bx - 2, card.top + 4, card.right - 6, card.top + CARD_HDR_H - 2)
             .intersect(vp);
         if !bclip.is_empty() {
             fonts::draw_text(
@@ -973,7 +1129,7 @@ fn draw_card(
                 font,
                 Weight::Regular,
                 10,
-                card.right - 52,
+                bx,
                 card.top + 6,
                 badge,
                 pal.muted,
@@ -1079,14 +1235,7 @@ fn draw_card(
                 }
             }
             BlockKind::Code { code, .. } => {
-                let mut cy = body_r.top;
-                for line in code.lines() {
-                    if cy + 14 > body_clip.bottom {
-                        break;
-                    }
-                    surf.draw_text_8x16(font, body_r.left + 2, cy, line, pal.code_fg, None, body_clip);
-                    cy += 16;
-                }
+                draw_wrapped_code(surf, font, body_r, code, pal.code_fg, 15, vp);
             }
             BlockKind::Table { rows } => {
                 let cols = rows.first().map(|r| r.len()).unwrap_or(1).max(1) as i32;

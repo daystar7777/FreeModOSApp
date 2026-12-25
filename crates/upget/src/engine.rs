@@ -782,3 +782,269 @@ pub fn calc_pct(done: u64, total: u64) -> u8 {
     let p = done.saturating_mul(100) / total;
     p.min(100) as u8
 }
+
+// ============================================================================
+// UTF-8-Safe Pixel-Width Text Fitting & Word-Wrapping Helpers (Zero-Float)
+// ============================================================================
+
+/// Truncates `text` cleanly with `"..."` so `measure(result) <= max_w` (UTF-8 safe).
+pub fn truncate_ellipsis_with<F: FnMut(&str) -> i32>(
+    text: &str,
+    max_w: i32,
+    mut measure: F,
+) -> String {
+    if max_w <= 0 || text.is_empty() {
+        return String::new();
+    }
+    if measure(text) <= max_w {
+        return String::from(text);
+    }
+    if measure("...") > max_w {
+        if measure(".") <= max_w {
+            return String::from(".");
+        }
+        return String::new();
+    }
+    let ends: Vec<usize> = text
+        .char_indices()
+        .map(|(i, ch)| i + ch.len_utf8())
+        .collect();
+    let mut lo = 0usize;
+    let mut hi = ends.len();
+    let mut best = 0usize;
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2;
+        let prefix = text[..ends[mid - 1]].trim_end();
+        let cand = format!("{prefix}...");
+        if measure(&cand) <= max_w {
+            best = mid;
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if best == 0 {
+        String::from("...")
+    } else {
+        let prefix = text[..ends[best - 1]].trim_end();
+        format!("{prefix}...")
+    }
+}
+
+/// Ellipsizes `text` in the middle (`prefix...suffix`) so both domain/start AND filename/tail
+/// remain visible within `max_w` (UTF-8 safe).
+pub fn middle_ellipsis_with<F: FnMut(&str) -> i32>(
+    text: &str,
+    max_w: i32,
+    mut measure: F,
+) -> String {
+    if max_w <= 0 || text.is_empty() {
+        return String::new();
+    }
+    if measure(text) <= max_w {
+        return String::from(text);
+    }
+    if measure("...") > max_w {
+        return truncate_ellipsis_with(text, max_w, measure);
+    }
+    let mut starts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let n = starts.len();
+    starts.push(text.len());
+
+    let mut lo = 0usize;
+    let mut hi = n.saturating_sub(1);
+    let mut best_k = 0usize;
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2;
+        let left_chars = ((mid * 55 + 50) / 100).min(mid);
+        let right_chars = mid - left_chars;
+        let cand = format!(
+            "{}...{}",
+            &text[..starts[left_chars]],
+            &text[starts[n - right_chars]..]
+        );
+        if measure(&cand) <= max_w {
+            best_k = mid;
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if best_k == 0 {
+        String::from("...")
+    } else {
+        let left_chars = ((best_k * 55 + 50) / 100).min(best_k);
+        let right_chars = best_k - left_chars;
+        format!(
+            "{}...{}",
+            &text[..starts[left_chars]],
+            &text[starts[n - right_chars]..]
+        )
+    }
+}
+
+/// Tail-clips single-line editable text so the right end stays visible when focused (UTF-8 safe).
+pub fn tail_fit_with<F: FnMut(&str) -> i32>(text: &str, max_w: i32, mut measure: F) -> String {
+    if max_w <= 0 || text.is_empty() {
+        return String::new();
+    }
+    if measure(text) <= max_w {
+        return String::from(text);
+    }
+    let mut starts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let n = starts.len();
+    starts.push(text.len());
+    let mut lo = 0usize;
+    let mut hi = n;
+    let mut best = n;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if measure(&text[starts[mid]..]) <= max_w {
+            best = mid;
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    String::from(&text[starts[best]..])
+}
+
+/// Word-wraps `text` into at most `max_lines` lines each within `max_w` pixels (UTF-8 safe).
+/// If text overflows `max_lines`, the final line ends cleanly with `"..."`.
+pub fn wrap_words_to_width_with<F: FnMut(&str) -> i32>(
+    text: &str,
+    max_w: i32,
+    max_lines: usize,
+    mut measure: F,
+) -> Vec<String> {
+    if max_lines == 0 || max_w <= 0 {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = Vec::with_capacity(max_lines);
+    let paragraphs: Vec<&str> = text.split('\n').collect();
+
+    for (p_idx, raw_para) in paragraphs.iter().enumerate() {
+        if lines.len() >= max_lines {
+            break;
+        }
+        let mut rem = raw_para.trim();
+        if rem.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        while !rem.is_empty() && lines.len() < max_lines {
+            let is_last_line = lines.len() + 1 == max_lines;
+            let has_more_paras = p_idx + 1 < paragraphs.len();
+
+            if measure(rem) <= max_w {
+                if is_last_line && has_more_paras {
+                    let with_ell = format!("{rem}...");
+                    if measure(&with_ell) <= max_w {
+                        lines.push(with_ell);
+                    } else {
+                        lines.push(truncate_ellipsis_with(rem, max_w, &mut measure));
+                    }
+                } else {
+                    lines.push(String::from(rem));
+                }
+                break;
+            }
+
+            if is_last_line {
+                lines.push(truncate_ellipsis_with(rem, max_w, &mut measure));
+                break;
+            }
+
+            // Binary-search max char count that fits within max_w
+            let ends: Vec<usize> = rem
+                .char_indices()
+                .map(|(i, ch)| i + ch.len_utf8())
+                .collect();
+            let mut lo = 0usize;
+            let mut hi = ends.len();
+            let mut best = 0usize;
+            while lo < hi {
+                let mid = lo + (hi - lo + 1) / 2;
+                if measure(&rem[..ends[mid - 1]]) <= max_w {
+                    best = mid;
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            let fit_bytes = if best == 0 { ends[0] } else { ends[best - 1] };
+
+            let (line_slice, next_rem) = if fit_bytes >= rem.len() {
+                (rem, "")
+            } else if rem[fit_bytes..].starts_with(' ') || rem[fit_bytes..].starts_with('\t') {
+                (rem[..fit_bytes].trim_end(), rem[fit_bytes..].trim_start())
+            } else if let Some(ws) = rem[..fit_bytes].rfind(|c: char| c == ' ' || c == '\t') {
+                if ws > 0 {
+                    (rem[..ws].trim_end(), rem[ws..].trim_start())
+                } else {
+                    (&rem[..fit_bytes], rem[fit_bytes..].trim_start())
+                }
+            } else {
+                // Single token wider than max_w: prefer breaking after '/', '-', or '_' in second half
+                let half = fit_bytes / 2;
+                let break_at = rem[..fit_bytes]
+                    .rfind(|c: char| matches!(c, '/' | '-' | '_'))
+                    .map(|idx| idx + 1)
+                    .filter(|&idx| idx > half && idx < fit_bytes)
+                    .unwrap_or(fit_bytes);
+                (&rem[..break_at], rem[break_at..].trim_start())
+            };
+
+            lines.push(String::from(line_slice));
+            rem = next_rem;
+        }
+    }
+
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+/// Formats compact version-first sidebar subtitle so version is never clipped away.
+pub fn format_sidebar_subtitle(publisher: &str, version: &str) -> String {
+    if version == "stable" || version == "latest" {
+        format!("{version} · {publisher}")
+    } else {
+        format!("v{version} · {publisher}")
+    }
+}
+
+/// Formats the header metadata line so version, size, and package kind NEVER clip off the right edge.
+pub fn format_meta_line_with<F: FnMut(&str) -> i32>(
+    publisher: &str,
+    license: &str,
+    version: &str,
+    size_mb: u32,
+    pkg_short: &str,
+    max_w: i32,
+    mut measure: F,
+) -> String {
+    let ver = if version == "stable" || version == "latest" {
+        String::from(version)
+    } else {
+        format!("v{version}")
+    };
+    let tail = format!("{ver} · ~{size_mb} MiB · {pkg_short}");
+    let full = format!("{publisher} · {license} · {tail}");
+    if measure(&full) <= max_w {
+        return full;
+    }
+    let sep = " · ";
+    let tail_with_sep = format!("{sep}{tail}");
+    let reserved = measure(&tail_with_sep);
+    if reserved + 24 < max_w {
+        let left_raw = format!("{publisher} · {license}");
+        let left_fit = truncate_ellipsis_with(&left_raw, max_w - reserved, &mut measure);
+        let combined = format!("{left_fit}{tail_with_sep}");
+        if measure(&combined) <= max_w {
+            return combined;
+        }
+    }
+    truncate_ellipsis_with(&full, max_w, measure)
+}

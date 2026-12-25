@@ -193,23 +193,23 @@ pub fn layout() -> Layout {
     let filter_bar = Rect::new(8, 68, 892, 96);
     let y2 = 71;
     let h2 = 22;
-    let btn_filter_all = Rect::from_xywh(12, y2, 46, h2);
-    let btn_filter_picked = Rect::from_xywh(62, y2, 60, h2);
-    let btn_filter_rated = Rect::from_xywh(126, y2, 58, h2);
+    let btn_filter_all = Rect::from_xywh(12, y2, 44, h2);
+    let btn_filter_picked = Rect::from_xywh(60, y2, 56, h2);
+    let btn_filter_rated = Rect::from_xywh(120, y2, 54, h2);
     let btn_stars = [
-        Rect::from_xywh(192, y2, 24, h2),
-        Rect::from_xywh(218, y2, 28, h2),
-        Rect::from_xywh(248, y2, 28, h2),
-        Rect::from_xywh(278, y2, 28, h2),
-        Rect::from_xywh(308, y2, 28, h2),
-        Rect::from_xywh(338, y2, 28, h2),
+        Rect::from_xywh(180, y2, 24, h2),
+        Rect::from_xywh(206, y2, 27, h2),
+        Rect::from_xywh(235, y2, 27, h2),
+        Rect::from_xywh(264, y2, 27, h2),
+        Rect::from_xywh(293, y2, 27, h2),
+        Rect::from_xywh(322, y2, 27, h2),
     ];
-    let btn_flag_pick = Rect::from_xywh(374, y2, 52, h2);
-    let btn_flag_reject = Rect::from_xywh(430, y2, 52, h2);
-    let btn_flag_unflag = Rect::from_xywh(486, y2, 52, h2);
-    let btn_color_label = Rect::from_xywh(546, y2, 90, h2);
-    let btn_reset_dev = Rect::from_xywh(644, y2, 74, h2);
-    let exif_pill = Rect::new(724, y2, 888, y2 + h2);
+    let btn_flag_pick = Rect::from_xywh(355, y2, 46, h2);
+    let btn_flag_reject = Rect::from_xywh(405, y2, 44, h2);
+    let btn_flag_unflag = Rect::from_xywh(453, y2, 46, h2);
+    let btn_color_label = Rect::from_xywh(505, y2, 88, h2);
+    let btn_reset_dev = Rect::from_xywh(599, y2, 62, h2);
+    let exif_pill = Rect::new(667, y2, 888, y2 + h2);
 
     let left_rail = Rect::new(8, 100, 136, 476);
     let preset_btns = core::array::from_fn(|i| {
@@ -232,7 +232,7 @@ pub fn layout() -> Layout {
         (
             s,
             Rect::from_xywh(630, y, 256, 25),
-            Rect::from_xywh(676, y + 6, 104, 13),
+            Rect::from_xywh(682, y + 6, 98, 13),
             Rect::from_xywh(836, y + 2, 22, 21),
             Rect::from_xywh(862, y + 2, 22, 21),
         )

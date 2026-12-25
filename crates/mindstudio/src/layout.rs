@@ -108,13 +108,13 @@ impl MapLayout {
 pub fn measure_node(node: &MindNode, depth: u8) -> (i32, i32) {
     let char_w = if depth == 0 { 8 } else { 7 };
     let text_w = approx_text_px(&node.label, char_w);
-    let badge_extra = if node.priority != Priority::None { 28 } else { 0 }
-        + if node.progress > 0 { 30 } else { 0 };
-    let raw_w = text_w + badge_extra + if depth == 0 { 32 } else { 24 };
+    // Progress renders as a bottom bar inside the pill, so only priority badge needs horizontal space.
+    let badge_extra = if node.priority != Priority::None { 22 } else { 0 };
+    let raw_w = text_w + badge_extra + if depth == 0 { 26 } else { 20 };
     let (min_w, max_w, h) = match depth {
-        0 => (154, 212, 46),
-        1 => (132, 194, 38),
-        _ => (120, 184, 34),
+        0 => (136, 188, 48),
+        1 => (116, 168, 42),
+        _ => (108, 162, 40),
     };
     (raw_w.clamp(min_w, max_w), h)
 }
@@ -140,10 +140,10 @@ fn compute_bounds(nodes: &[NodeGeom], edges: &[EdgeGeom]) -> Rect {
     let mut max_x = i32::MIN;
     let mut max_y = i32::MIN;
     for n in nodes {
-        min_x = min_x.min(n.rect.left - 14);
-        min_y = min_y.min(n.rect.top - 10);
-        max_x = max_x.max(n.rect.right + 14);
-        max_y = max_y.max(n.rect.bottom + 10);
+        min_x = min_x.min(n.rect.left - 22);
+        min_y = min_y.min(n.rect.top - 16);
+        max_x = max_x.max(n.rect.right + 22);
+        max_y = max_y.max(n.rect.bottom + 24);
     }
     for e in edges {
         match e.kind {
@@ -371,9 +371,9 @@ fn layout_radial(map: &MindMap) -> MapLayout {
     let Some(root) = map.node(map.root_id) else {
         return out;
     };
-    const V_GAP: i32 = 16;
-    const H_GAP_ROOT: i32 = 54;
-    const H_GAP: i32 = 40;
+    const V_GAP: i32 = 12;
+    const H_GAP_ROOT: i32 = 34;
+    const H_GAP: i32 = 26;
 
     let spans = compute_v_spans(map, V_GAP);
     let (rw, rh) = measure_node(root, 0);
@@ -451,8 +451,8 @@ fn layout_logic_right(map: &MindMap) -> MapLayout {
     let Some(root) = map.node(map.root_id) else {
         return out;
     };
-    const V_GAP: i32 = 14;
-    const H_GAP: i32 = 44;
+    const V_GAP: i32 = 10;
+    const H_GAP: i32 = 32;
 
     let spans = compute_v_spans(map, V_GAP);
     let (rw, rh) = measure_node(root, 0);
@@ -498,8 +498,8 @@ fn layout_org_down(map: &MindMap) -> MapLayout {
     let Some(root) = map.node(map.root_id) else {
         return out;
     };
-    const H_GAP: i32 = 18;
-    const V_GAP: i32 = 44;
+    const H_GAP: i32 = 10;
+    const V_GAP: i32 = 56;
 
     // Post-order horizontal span computation
     let mut order: Vec<(u32, u8)> = Vec::with_capacity(map.nodes.len());
@@ -958,15 +958,63 @@ pub fn world_rect_to_screen(r: Rect, viewport: Rect, pan_x: i32, pan_y: i32, zoo
     Rect::new(l, t, ri.max(l + 1), b.max(t + 1))
 }
 
+/// Screen-space pill rect for a canvas node, enforcing a readable minimum height so
+/// 12px glyphs never clip vertically while preserving non-overlap at low zoom.
+#[inline]
+pub fn screen_node_rect(
+    ng: &NodeGeom,
+    viewport: Rect,
+    pan_x: i32,
+    pan_y: i32,
+    zoom_pct: i32,
+) -> Rect {
+    let sr = world_rect_to_screen(ng.rect, viewport, pan_x, pan_y, zoom_pct);
+    let min_h = if ng.depth == 0 {
+        24
+    } else if ng.side == LayoutSide::Down {
+        22
+    } else {
+        // Horizontal branches have 52px world vertical pitch (40h + 12v_gap); keep >=2px vertical gap.
+        ((52 * zoom_pct) / 100 - 2).clamp(18, 22)
+    };
+    if sr.height() >= min_h {
+        sr
+    } else {
+        let cy = (sr.top + sr.bottom) / 2;
+        let top = cy - min_h / 2;
+        Rect::new(sr.left, top, sr.right, top + min_h)
+    }
+}
+
+/// Compute screen-space fold badge rect cleanly offset OUTSIDE `pill` with a 4px air gap
+/// so it never overlaps the node pill border at any zoom level.
+#[inline]
+pub fn screen_fold_badge_rect(ng: &NodeGeom, pill: Rect, badge_w: i32, badge_h: i32) -> Rect {
+    let cx = (pill.left + pill.right) / 2;
+    let cy = (pill.top + pill.bottom) / 2;
+    match ng.side {
+        LayoutSide::Left => Rect::from_xywh(pill.left - 4 - badge_w, cy - badge_h / 2, badge_w, badge_h),
+        LayoutSide::Down | LayoutSide::RibBottom => {
+            Rect::from_xywh(cx - badge_w / 2, pill.bottom + 4, badge_w, badge_h)
+        }
+        LayoutSide::RibTop => {
+            Rect::from_xywh(cx - badge_w / 2, pill.top - 4 - badge_h, badge_w, badge_h)
+        }
+        LayoutSide::Center | LayoutSide::Right => {
+            Rect::from_xywh(pill.right + 4, cy - badge_h / 2, badge_w, badge_h)
+        }
+    }
+}
+
 /// Compute `(pan_x, pan_y, zoom_pct)` that neatly fits the entire map inside `viewport`.
 pub fn fit_viewport(bounds: Rect, viewport: Rect) -> (i32, i32, i32) {
     let bw = bounds.width().max(1);
     let bh = bounds.height().max(1);
-    let vw = (viewport.width() - 36).max(80);
-    let vh = (viewport.height() - 44).max(80);
+    let vw = (viewport.width() - 28).max(80);
+    let vh = (viewport.height() - 36).max(80);
     let zx = (vw * 100) / bw;
     let zy = (vh * 100) / bh;
-    let zoom = zx.min(zy).clamp(40, 120);
+    let zoom = zx.min(zy).clamp(25, 120);
     let pan_x = -(bounds.left + bounds.right) / 2;
     let pan_y = -(bounds.top + bounds.bottom) / 2;
     (pan_x, pan_y, zoom)

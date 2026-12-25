@@ -370,11 +370,11 @@ impl Layout {
     }
 
     pub fn status_left_rect() -> Rect {
-        Rect::from_xywh(14, 530, 520, 24)
+        Rect::from_xywh(14, 530, 452, 24)
     }
 
     pub fn status_right_rect() -> Rect {
-        Rect::from_xywh(538, 530, 308, 24)
+        Rect::from_xywh(470, 530, 376, 24)
     }
 }
 

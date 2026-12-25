@@ -253,8 +253,8 @@ impl Layout {
             btn_dup_pipe: Rect::from_xywh(116, 480, 98, 28),
             btn_reset_recipe: Rect::from_xywh(10, 514, 204, 28),
             stage_pills,
-            in_pipe_title: Rect::from_xywh(235, 124, 360, 26),
-            lbl_stage_hint: Rect::from_xywh(605, 124, 242, 26),
+            in_pipe_title: Rect::from_xywh(235, 124, 280, 26),
+            lbl_stage_hint: Rect::from_xywh(525, 124, 322, 26),
             in_prompt_spec: Rect::from_xywh(235, 172, 612, 28),
             in_style_mod: Rect::from_xywh(235, 220, 300, 26),
             in_negative: Rect::from_xywh(547, 220, 300, 26),
@@ -567,7 +567,7 @@ impl CraftState {
             bp_scroll: 0,
             active_provider: ByokKind::OpenAi,
             profiles,
-            focus: Some(FocusField::PromptSpec),
+            focus: None,
             cursor: 0,
             prng: 0x9E37_79B9_7F4A_7C15,
             status_text: String::from(
@@ -1206,24 +1206,66 @@ pub fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
 }
 
 pub fn wrap_lines(text: &str, max_cols: usize) -> Vec<String> {
+    let max_cols = max_cols.max(1);
     let mut lines = Vec::new();
     for raw in text.lines() {
         if raw.is_empty() {
             lines.push(String::new());
             continue;
         }
-        let mut cur = String::new();
-        let mut cur_chars = 0usize;
-        for ch in raw.chars() {
-            if cur_chars >= max_cols {
-                lines.push(cur);
-                cur = String::new();
-                cur_chars = 0;
-            }
-            cur.push(ch);
-            cur_chars += 1;
+        if raw.chars().count() <= max_cols {
+            lines.push(String::from(raw));
+            continue;
         }
-        if !cur.is_empty() {
+        let lead_spaces = raw.chars().take_while(|c| *c == ' ').count();
+        let indent_len = lead_spaces.min(max_cols.saturating_sub(1));
+        let mut cur = String::new();
+        for _ in 0..indent_len {
+            cur.push(' ');
+        }
+        let body = raw.trim_start_matches(' ');
+        if body.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut cur_len = indent_len;
+        let mut has_word = false;
+        for word in body.split_whitespace() {
+            let wlen = word.chars().count();
+            let sep = if has_word { 1 } else { 0 };
+            if cur_len + sep + wlen <= max_cols {
+                if has_word {
+                    cur.push(' ');
+                    cur_len += 1;
+                }
+                cur.push_str(word);
+                cur_len += wlen;
+                has_word = true;
+            } else {
+                if has_word {
+                    lines.push(cur);
+                    cur = String::new();
+                    cur_len = 0;
+                }
+                if wlen <= max_cols {
+                    cur.push_str(word);
+                    cur_len = wlen;
+                    has_word = true;
+                } else {
+                    for ch in word.chars() {
+                        if cur_len >= max_cols {
+                            lines.push(cur);
+                            cur = String::new();
+                            cur_len = 0;
+                        }
+                        cur.push(ch);
+                        cur_len += 1;
+                    }
+                    has_word = cur_len > 0;
+                }
+            }
+        }
+        if has_word {
             lines.push(cur);
         }
     }

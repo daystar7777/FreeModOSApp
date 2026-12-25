@@ -4,7 +4,7 @@
 
 use alloc::{vec, vec::Vec};
 
-use crate::geom::Pt;
+use crate::geom::{rot_cos_sin, Pt};
 
 /// Emit closed Cut polygons for a bold stencil letterform centered at `(cx, cy)` with height `size_mm`.
 /// Letters with enclosed counters (`O`, `A`, `B`, `D`, `P`, `R`, `Q`, `0`, `8`, `4`, `6`, `9`)
@@ -14,8 +14,11 @@ pub fn stencil_letter_loops(ch: char, cx: f32, cy: f32, size_mm: f32, rot_deg: f
     let h = size_mm.clamp(12.0, 200.0);
     let w = h * 0.72;
     let c = Pt::new(cx, cy);
+    let has_rot = libm::fabsf(rot_deg) >= 1e-4;
+    let (rc, rs) = if has_rot { rot_cos_sin(rot_deg) } else { (1.0, 0.0) };
     let map = |nx: f32, ny: f32| -> Pt {
-        Pt::new(cx + (nx - 0.5) * w, cy + (ny - 0.5) * h).rotate_around(c, rot_deg)
+        let p = Pt::new(cx + (nx - 0.5) * w, cy + (ny - 0.5) * h);
+        if has_rot { p.rotate_around_cs(c, rc, rs) } else { p }
     };
     let poly = |coords: &[(f32, f32)]| -> Vec<Pt> {
         coords.iter().map(|&(x, y)| map(x, y)).collect()
@@ -162,6 +165,8 @@ pub fn engrave_text_polylines(
     let start_x = cx - total_w * 0.5;
     let top_y = cy - h * 0.5;
     let center = Pt::new(cx, cy);
+    let has_rot = libm::fabsf(rot_deg) >= 1e-4;
+    let (rc, rs) = if has_rot { rot_cos_sin(rot_deg) } else { (1.0, 0.0) };
 
     let mut out = Vec::new();
     for (idx, ch) in chars.iter().enumerate() {
@@ -171,7 +176,7 @@ pub fn engrave_text_polylines(
             let mut pl = Vec::with_capacity(stroke.len());
             for &(nx, ny) in stroke {
                 let p = Pt::new(gx + nx * glyph_w, top_y + ny * h);
-                pl.push(p.rotate_around(center, rot_deg));
+                pl.push(if has_rot { p.rotate_around_cs(center, rc, rs) } else { p });
             }
             if pl.len() >= 2 {
                 out.push(pl);

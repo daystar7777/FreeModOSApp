@@ -750,6 +750,15 @@ pub fn handle_semantic_act(
                 _ => SemanticOutcome::Unsupported,
             };
         }
+        NODE_TOGGLE_PUNCT => {
+            return match action {
+                SemanticAction::Toggle | SemanticAction::Invoke => {
+                    eng.handle_hit(Hit::TogglePunct);
+                    SemanticOutcome::Ok
+                }
+                _ => SemanticOutcome::Unsupported,
+            };
+        }
         NODE_HEADER_PB | NODE_HEADER_RUNS | NODE_STATUS_BAR => {
             return SemanticOutcome::Unsupported;
         }
@@ -791,13 +800,6 @@ fn handle_practice_act(
         };
     }
     match node_id {
-        NODE_TOGGLE_PUNCT => match action {
-            SemanticAction::Toggle | SemanticAction::Invoke => {
-                eng.handle_hit(Hit::TogglePunct);
-                SemanticOutcome::Ok
-            }
-            _ => SemanticOutcome::Unsupported,
-        },
         NODE_PREV_SNIPPET => match action {
             SemanticAction::Invoke => {
                 eng.handle_hit(Hit::PrevSnippet);
@@ -1157,6 +1159,14 @@ mod tests {
             handle_semantic_act(&mut eng, NODE_TAB_DRILLS, SemanticAction::Select, t0),
             SemanticOutcome::Ok
         );
+        // NODE_TOGGLE_PUNCT is handled globally regardless of active tab
+        let before_mod = if eng.category.is_code() { eng.auto_indent } else { eng.punct_enabled };
+        assert_eq!(
+            handle_semantic_act(&mut eng, NODE_TOGGLE_PUNCT, SemanticAction::Toggle, t0),
+            SemanticOutcome::Ok
+        );
+        let after_mod = if eng.category.is_code() { eng.auto_indent } else { eng.punct_enabled };
+        assert_ne!(before_mod, after_mod);
         assert_eq!(
             handle_semantic_act(&mut eng, NODE_EDITOR_TITLE, SemanticAction::Focus, t0),
             SemanticOutcome::Ok

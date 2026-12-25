@@ -1096,14 +1096,20 @@ fn draw_browse_view(
                     surf.draw_rounded_outline(r, 5, c.accent);
                 }
 
-                let front_clip = Rect::new(243, r.top, 568, r.bottom);
-                let q = truncate_to_width(&card.front, front_clip.width() - 4, |s| {
-                    fonts::text_width(fonts::Weight::Regular, 14, s)
+                let weight = if selected {
+                    fonts::Weight::Bold
+                } else {
+                    fonts::Weight::Regular
+                };
+                // 12px clean right gutter before STATE column at x=575
+                let front_clip = Rect::new(245, r.top, 563, r.bottom);
+                let q = truncate_to_width(&card.front, front_clip.width(), |s| {
+                    fonts::text_width(weight, 14, s)
                 });
                 fonts::draw_text(
                     surf,
                     font,
-                    if selected { fonts::Weight::Bold } else { fonts::Weight::Regular },
+                    weight,
                     14,
                     245,
                     r.top + 6,

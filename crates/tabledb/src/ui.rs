@@ -442,9 +442,30 @@ fn draw_sidebar(
                 col.short_type()
             };
             let (b_bg, b_fg) = type_badge_colors(col.short_type(), col.primary_key, c);
-            let chip = Rect::new(r.right - 56, r.top + 2, r.right - 4, r.bottom - 2);
+            let chip = Rect::new(r.right - 56, r.top + 1, r.right - 4, r.bottom - 1);
             surf.fill_rounded_rect(chip, 3, b_bg);
             draw_centered_text(surf, font, chip, badge_txt, Weight::Bold, 12, b_fg);
+        }
+        if tbl.columns.len() > VISIBLE_SIDE_COLS {
+            let extra = tbl.columns.len() - VISIBLE_SIDE_COLS;
+            let foot_txt = format!("+{extra} more");
+            let foot = Rect::new(
+                lay.sidebar_schema_card.left + 8,
+                385,
+                lay.sidebar_schema_card.right - 8,
+                lay.sidebar_schema_card.bottom - 1,
+            );
+            fonts::draw_text(
+                surf,
+                font,
+                Weight::Regular,
+                11,
+                foot.left,
+                foot.top + (foot.height() - FONT_H) / 2,
+                &foot_txt,
+                c.muted,
+                foot,
+            );
         }
     }
 
@@ -478,7 +499,8 @@ fn draw_sidebar(
             if ov.hover == Some(hit) { c.accent } else { c.line },
         );
         let ty = r.top + (r.height() - FONT_H) / 2;
-        let left_clip = Rect::new(r.left + 8, r.top, r.left + 114, r.bottom);
+        let left_clip = Rect::new(r.left + 6, r.top, r.left + 96, r.bottom);
+        let lbl_fit = truncate_px(Weight::Bold, 12, preset.label, left_clip.width());
         fonts::draw_text(
             surf,
             font,
@@ -486,19 +508,24 @@ fn draw_sidebar(
             12,
             left_clip.left,
             ty,
-            preset.label,
+            &lbl_fit,
             c.text,
             left_clip,
         );
-        let right_clip = Rect::new(r.left + 116, r.top, r.right - 6, r.bottom);
+        let lbl_end = (left_clip.left + fonts::text_width(Weight::Bold, 12, &lbl_fit) + 6)
+            .min(r.left + 98);
+        let right_clip = Rect::new(lbl_end, r.top, r.right - 6, r.bottom);
+        let desc_fit = truncate_px(Weight::Regular, 10, preset.desc, right_clip.width());
+        let desc_w = fonts::text_width(Weight::Regular, 10, &desc_fit);
+        let desc_x = (right_clip.right - desc_w).max(right_clip.left);
         fonts::draw_text(
             surf,
             font,
             Weight::Regular,
-            12,
-            right_clip.left,
+            10,
+            desc_x,
             ty,
-            preset.desc,
+            &desc_fit,
             c.muted,
             right_clip,
         );
@@ -780,7 +807,7 @@ fn draw_schema_mode(
 
             // Type pill
             let (tb, tf) = type_badge_colors(col.short_type(), col.primary_key, c);
-            let pill = Rect::new(splits[1] + 6, r.top + 4, splits[2] - 12, r.bottom - 4);
+            let pill = Rect::new(splits[1] + 6, r.top + 3, splits[2] - 12, r.bottom - 3);
             surf.fill_rounded_rect(pill, 4, tb);
             draw_centered_text(surf, font, pill, &col.col_type, Weight::Bold, 12, tf);
 
@@ -809,10 +836,31 @@ fn draw_schema_mode(
             let c3 = Rect::new(splits[3] + 8, r.top, splits[4] - 6, r.bottom);
             fonts::draw_text(surf, font, Weight::Regular, 12, c3.left, ty, &sample, c.emerald, c3);
         }
+        if tbl.columns.len() > SCHEMA_VISIBLE_COLS {
+            let extra = tbl.columns.len() - SCHEMA_VISIBLE_COLS;
+            let more_txt = format!("+{extra} more column(s)");
+            let foot = Rect::new(
+                lay.schema_cols_card.left + 10,
+                310,
+                lay.schema_cols_card.right - 10,
+                lay.schema_cols_card.bottom - 1,
+            );
+            fonts::draw_text(
+                surf,
+                font,
+                Weight::Regular,
+                11,
+                foot.left,
+                foot.top + (foot.height() - FONT_H) / 2,
+                &more_txt,
+                c.muted,
+                foot,
+            );
+        }
 
         // 2. Bottom Left: CREATE TABLE DDL card
         draw_card(surf, lay.schema_ddl_card, c);
-        let ddl_hdr = Rect::from_xywh(242, 323, 280, 18);
+        let ddl_hdr = Rect::from_xywh(242, lay.schema_ddl_card.top + 5, 280, 18);
         fonts::draw_text(
             surf,
             font,
@@ -845,7 +893,7 @@ fn draw_schema_mode(
 
     // 3. Bottom Right: SQLite3 Binary Format Inspector card
     draw_card(surf, lay.sqlite_info_card, c);
-    let sq_hdr = Rect::from_xywh(544, 323, 280, 18);
+    let sq_hdr = Rect::from_xywh(544, lay.sqlite_info_card.top + 5, 280, 18);
     fonts::draw_text(
         surf,
         font,
@@ -1085,7 +1133,8 @@ fn draw_data_grid(
     let h_ty = hdr_rect.top + (hdr_rect.height() - FONT_H) / 2;
     for (ci, cname) in cols.iter().enumerate() {
         let w = col_widths[ci];
-        let cell = Rect::new(x + 6, hdr_rect.top, (x + w - 4).min(hdr_rect.right), hdr_rect.bottom);
+        let pad_l = if ci == 0 { 12 } else { 6 };
+        let cell = Rect::new(x + pad_l, hdr_rect.top, (x + w - 4).min(hdr_rect.right), hdr_rect.bottom);
         fonts::draw_text(surf, font, Weight::Bold, 12, cell.left, h_ty, cname, c.accent, cell);
         x += w;
         if ci + 1 < cols.len() && x < hdr_rect.right {
@@ -1140,7 +1189,9 @@ fn draw_data_grid(
             let val = row.get(ci).unwrap_or(&Value::Null);
             let txt = val.display();
             let fg = cell_value_color(val, &txt, c);
-            let cell = Rect::new(cx + 6, r.top, (cx + *w - 4).min(r.right), r.bottom);
+            // Extra 6px left inset on col 0 keeps row 1's cyan selection bar well clear of text.
+            let pad_l = if ci == 0 { 12 } else { 6 };
+            let cell = Rect::new(cx + pad_l, r.top, (cx + *w - 4).min(r.right), r.bottom);
             fonts::draw_text(surf, font, Weight::Regular, 12, cell.left, ty, &txt, fg, cell);
             cx += *w;
             if ci + 1 < col_widths.len() && cx < r.right {
@@ -1430,6 +1481,31 @@ fn draw_status_bar(
         c.muted,
         lay.status_right,
     );
+}
+
+fn truncate_px(weight: Weight, px: u16, s: &str, max_w: i32) -> String {
+    if max_w <= 0 || s.is_empty() {
+        return String::new();
+    }
+    if fonts::text_width(weight, px, s) <= max_w {
+        return String::from(s);
+    }
+    let ell = "…";
+    let ell_w = fonts::text_width(weight, px, ell);
+    if ell_w >= max_w {
+        return String::new();
+    }
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if fonts::text_width(weight, px, &s[..next]) + ell_w > max_w {
+            break;
+        }
+        end = next;
+    }
+    let mut out = String::from(s[..end].trim_end());
+    out.push_str(ell);
+    out
 }
 
 fn draw_card(surf: &mut SurfaceMut<'_>, rect: Rect, c: &Palette) {

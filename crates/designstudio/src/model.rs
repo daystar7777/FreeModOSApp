@@ -465,14 +465,7 @@ pub struct Frame {
 
 impl Frame {
     pub fn short_label(&self) -> String {
-        let preview: String = self
-            .text
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(16)
-            .collect();
+        let preview = self.text.lines().next().unwrap_or("").trim();
         if preview.is_empty() {
             format!("#{} {}", self.id, self.kind.name())
         } else {
@@ -956,7 +949,7 @@ impl Publication {
                 x: 42,
                 y: 44,
                 w: 460,
-                h: 122,
+                h: 148,
                 text: String::new(),
                 style: TextStyle::Body,
                 align: TextAlign::Left,
@@ -967,15 +960,15 @@ impl Publication {
                 next_frame_id: None,
                 motif: ImageMotif::PlaceholderCross,
             },
-            // Crimson issue pill
+            // Crimson issue pill (generous width/height + clear vertical gap above #103)
             Frame {
                 id: 102,
                 kind: FrameKind::Shape,
                 x: 56,
                 y: 54,
-                w: 196,
-                h: 22,
-                text: String::from("ISSUE 05  |  EDITORIAL EDITION"),
+                w: 320,
+                h: 28,
+                text: String::from("ISSUE 05 | EDITORIAL EDITION"),
                 style: TextStyle::Caption,
                 align: TextAlign::Center,
                 fill: Some(Rgb::new(190, 18, 60)),
@@ -990,7 +983,7 @@ impl Publication {
                 id: 103,
                 kind: FrameKind::Text,
                 x: 56,
-                y: 82,
+                y: 92,
                 w: 432,
                 h: 42,
                 text: String::from("FREEMODOS DESIGN"),
@@ -1008,9 +1001,9 @@ impl Publication {
                 id: 104,
                 kind: FrameKind::Text,
                 x: 56,
-                y: 126,
+                y: 138,
                 w: 432,
-                h: 34,
+                h: 46,
                 text: String::from(
                     "Native Rust Desktop Publishing & Editorial Layout",
                 ),
@@ -1028,10 +1021,10 @@ impl Publication {
                 id: 105,
                 kind: FrameKind::ImagePlaceholder,
                 x: 42,
-                y: 180,
+                y: 204,
                 w: 460,
-                h: 288,
-                text: String::from("COVER FEATURE: PURE-INTEGER VECTOR PUBLISHING ARCHITECTURE"),
+                h: 256,
+                text: String::from("COVER FEATURE: PURE-INTEGER VECTOR DTP"),
                 style: TextStyle::Caption,
                 align: TextAlign::Left,
                 fill: Some(Rgb::new(238, 242, 248)),
@@ -1046,9 +1039,9 @@ impl Publication {
                 id: 106,
                 kind: FrameKind::PullQuote,
                 x: 42,
-                y: 484,
+                y: 474,
                 w: 460,
-                h: 112,
+                h: 124,
                 text: String::from(
                     "Print-grade multi-page spreads, linked text columns, master folios, and standards-compliant PDF 1.4 inside a 64 KiB bare-metal stack.",
                 ),
@@ -1066,7 +1059,7 @@ impl Publication {
                 id: 107,
                 kind: FrameKind::Rule,
                 x: 42,
-                y: 610,
+                y: 612,
                 w: 460,
                 h: 4,
                 text: String::new(),
@@ -1084,9 +1077,9 @@ impl Publication {
                 id: 108,
                 kind: FrameKind::Text,
                 x: 42,
-                y: 620,
+                y: 624,
                 w: 460,
-                h: 44,
+                h: 48,
                 text: String::from(
                     "INSIDE: 02 Feature Spread  |  03 Grid & Linked Flow  |  04 Spec Sheet",
                 ),

@@ -149,6 +149,33 @@ pub fn render(
 // Reusable Drawing Primitives
 // ===========================================================================
 
+fn ellipsize_to_width(weight: Weight, px: u16, text: &str, max_w: i32) -> String {
+    if max_w <= 0 || text.is_empty() {
+        return String::new();
+    }
+    if fonts::text_width(weight, px, text) <= max_w {
+        return String::from(text);
+    }
+    let ell = "...";
+    let ell_w = fonts::text_width(weight, px, ell);
+    if ell_w >= max_w {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        out.push(ch);
+        if fonts::text_width(weight, px, &out) + ell_w > max_w {
+            out.pop();
+            break;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push_str(ell);
+    out
+}
+
 fn draw_pill_btn(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
@@ -221,29 +248,37 @@ fn draw_input(
         }
     } else {
         let cpos = clamp_char_boundary(value, cursor_pos);
-        let cw = fonts::text_width(Weight::Regular, 12, &value[..cpos]);
-        let tw = fonts::text_width(Weight::Regular, 12, value);
-        let shift = if focused {
-            (cw - inner.width() + 10).max(0)
-        } else {
-            (tw - inner.width() + 6).max(0)
-        };
-        fonts::draw_text(
-            surf,
-            font,
-            Weight::Regular,
-            12,
-            inner.left - shift,
-            ty,
-            value,
-            pal.text,
-            inner,
-        );
         if focused {
+            let cw = fonts::text_width(Weight::Regular, 12, &value[..cpos]);
+            let shift = (cw - inner.width() + 10).max(0);
+            fonts::draw_text(
+                surf,
+                font,
+                Weight::Regular,
+                12,
+                inner.left - shift,
+                ty,
+                value,
+                pal.text,
+                inner,
+            );
             let cx = (inner.left + cw - shift).clamp(inner.left, inner.right - 2);
             surf.fill_rect(
                 Rect::from_xywh(cx, rect.top + 4, 2, rect.height() - 8),
                 pal.accent,
+            );
+        } else {
+            let disp = ellipsize_to_width(Weight::Regular, 12, value, inner.width());
+            fonts::draw_text(
+                surf,
+                font,
+                Weight::Regular,
+                12,
+                inner.left,
+                ty,
+                &disp,
+                pal.text,
+                inner,
             );
         }
     }
@@ -736,15 +771,22 @@ fn draw_mail_workspace(
             }
             let sender_x = r.left + if m.unread { 18 } else { 8 };
             let date_w = fonts::text_width(Weight::Regular, 12, &m.short_date);
+            let sender_weight = if m.unread { Weight::Bold } else { Weight::Regular };
             let sender_clip = Rect::new(sender_x, r.top + 4, r.right - date_w - 22, r.top + 22);
+            let sender_disp = ellipsize_to_width(
+                sender_weight,
+                12,
+                display_sender_name(&m.from),
+                sender_clip.width(),
+            );
             fonts::draw_text(
                 surf,
                 font,
-                if m.unread { Weight::Bold } else { Weight::Regular },
+                sender_weight,
                 12,
                 sender_x,
                 r.top + 4,
-                display_sender_name(&m.from),
+                &sender_disp,
                 pal.text,
                 sender_clip,
             );
@@ -774,20 +816,22 @@ fn draw_mail_workspace(
             }
 
             let subj_clip = Rect::new(r.left + 8, r.top + 22, r.right - 8, r.top + 39);
+            let subj_disp = ellipsize_to_width(sender_weight, 12, &m.subject, subj_clip.width());
             fonts::draw_text(
                 surf,
                 font,
-                if m.unread { Weight::Bold } else { Weight::Regular },
+                sender_weight,
                 12,
                 subj_clip.left,
                 subj_clip.top,
-                &m.subject,
+                &subj_disp,
                 if selected { pal.accent } else { pal.text },
                 subj_clip,
             );
 
             let snip = m.snippet();
             let snip_clip = Rect::new(r.left + 8, r.top + 39, r.right - 8, r.bottom - 2);
+            let snip_disp = ellipsize_to_width(Weight::Regular, 12, &snip, snip_clip.width());
             fonts::draw_text(
                 surf,
                 font,
@@ -795,7 +839,7 @@ fn draw_mail_workspace(
                 12,
                 snip_clip.left,
                 snip_clip.top,
-                &snip,
+                &snip_disp,
                 pal.muted,
                 snip_clip,
             );
@@ -872,6 +916,7 @@ fn draw_mail_reader(
 
     if let Some(m) = sel {
         let subj_clip = Rect::new(hcard.left + 10, hcard.top + 6, hcard.right - 10, hcard.top + 26);
+        let subj_disp = ellipsize_to_width(Weight::Bold, 14, &m.subject, subj_clip.width());
         fonts::draw_text(
             surf,
             font,
@@ -879,11 +924,17 @@ fn draw_mail_reader(
             14,
             subj_clip.left,
             subj_clip.top,
-            &m.subject,
+            &subj_disp,
             pal.text,
             subj_clip,
         );
-        let from_line = format!("From: {}", m.from);
+        let hdr_clip = Rect::new(hcard.left + 10, hcard.top + 26, hcard.right - 10, hcard.bottom - 2);
+        let from_line = ellipsize_to_width(
+            Weight::Regular,
+            12,
+            &format!("From: {}", m.from),
+            hdr_clip.width(),
+        );
         fonts::draw_text(
             surf,
             font,
@@ -893,9 +944,14 @@ fn draw_mail_reader(
             hcard.top + 29,
             &from_line,
             pal.text,
-            hcard,
+            hdr_clip,
         );
-        let to_date = format!("To: {}  |  {}", m.to, m.date);
+        let to_date = ellipsize_to_width(
+            Weight::Regular,
+            12,
+            &format!("To: {}  |  {}", m.to, m.date),
+            hdr_clip.width(),
+        );
         fonts::draw_text(
             surf,
             font,
@@ -905,7 +961,7 @@ fn draw_mail_reader(
             hcard.top + 49,
             &to_date,
             pal.muted,
-            hcard,
+            hdr_clip,
         );
 
         // Build full thread conversation text
@@ -1375,6 +1431,7 @@ fn draw_calendar_workspace(
             surf.fill_rounded_rect(chip, 3, pal.card_alt);
             surf.fill_rect(Rect::from_xywh(chip.left, chip.top, 3, chip.height()), dot_c);
             let tclip = Rect::new(chip.left + 5, chip.top, chip.right - 2, chip.bottom);
+            let chip_disp = ellipsize_to_width(Weight::Regular, 12, &evs[0].title, tclip.width());
             fonts::draw_text(
                 surf,
                 font,
@@ -1382,7 +1439,7 @@ fn draw_calendar_workspace(
                 12,
                 tclip.left,
                 tclip.top + 1,
-                &evs[0].title,
+                &chip_disp,
                 pal.text,
                 tclip,
             );
@@ -1465,6 +1522,7 @@ fn draw_calendar_workspace(
 
                 let line1 = format!("{}-{}  {}", ev.start_time, ev.end_time, ev.title);
                 let c1 = Rect::new(r.left + 10, r.top + 2, r.right - 6, r.top + 18);
+                let line1_disp = ellipsize_to_width(Weight::Bold, 12, &line1, c1.width());
                 fonts::draw_text(
                     surf,
                     font,
@@ -1472,11 +1530,12 @@ fn draw_calendar_workspace(
                     12,
                     c1.left,
                     c1.top,
-                    &line1,
+                    &line1_disp,
                     pal.text,
                     c1,
                 );
                 let c2 = Rect::new(r.left + 10, r.top + 18, r.right - 6, r.bottom - 1);
+                let loc_disp = ellipsize_to_width(Weight::Regular, 12, &ev.location, c2.width());
                 fonts::draw_text(
                     surf,
                     font,
@@ -1484,7 +1543,7 @@ fn draw_calendar_workspace(
                     12,
                     c2.left,
                     c2.top,
-                    &ev.location,
+                    &loc_disp,
                     pal.muted,
                     c2,
                 );
@@ -1742,22 +1801,25 @@ fn draw_contacts_workspace(
     );
     let tips = [
         "RFC 6350 compatible",
-        "Export to /home/contacts.vcf",
-        "Import .vcf from /home",
-        "One-click Email handoff",
-        "Direct Meeting scheduler",
+        "Export .vcf path:",
+        "  /home/contacts.vcf",
+        "Import .vcf (/home)",
+        "One-click Email send",
+        "Meeting scheduler",
     ];
+    let tip_clip = Rect::new(info.left + 8, info.top + 28, info.right - 8, info.bottom - 4);
     for (idx, t) in tips.iter().enumerate() {
+        let fitted = ellipsize_to_width(Weight::Regular, 12, t, tip_clip.width());
         fonts::draw_text(
             surf,
             font,
             Weight::Regular,
             12,
             info.left + 8,
-            info.top + 32 + idx as i32 * 22,
-            t,
+            info.top + 30 + idx as i32 * 20,
+            &fitted,
             pal.muted,
-            info,
+            tip_clip,
         );
     }
 
@@ -1839,6 +1901,7 @@ fn draw_contacts_workspace(
         );
 
         let nclip = Rect::new(av.right + 8, r.top + 5, r.right - 8, r.top + 22);
+        let name_disp = ellipsize_to_width(Weight::Bold, 12, &c.full_name, nclip.width());
         fonts::draw_text(
             surf,
             font,
@@ -1846,7 +1909,7 @@ fn draw_contacts_workspace(
             12,
             nclip.left,
             nclip.top,
-            &c.full_name,
+            &name_disp,
             pal.text,
             nclip,
         );
@@ -1858,6 +1921,7 @@ fn draw_contacts_workspace(
         } else {
             format!("{} · {}", c.role, c.organization)
         };
+        let sub_disp = ellipsize_to_width(Weight::Regular, 12, &sub, rclip.width());
         fonts::draw_text(
             surf,
             font,
@@ -1865,11 +1929,12 @@ fn draw_contacts_workspace(
             12,
             rclip.left,
             rclip.top,
-            &sub,
+            &sub_disp,
             pal.muted,
             rclip,
         );
         let eclip = Rect::new(av.right + 8, r.top + 39, r.right - 8, r.bottom - 2);
+        let email_disp = ellipsize_to_width(Weight::Regular, 12, &c.email, eclip.width());
         fonts::draw_text(
             surf,
             font,
@@ -1877,7 +1942,7 @@ fn draw_contacts_workspace(
             12,
             eclip.left,
             eclip.top,
-            &c.email,
+            &email_disp,
             pal.accent,
             eclip,
         );

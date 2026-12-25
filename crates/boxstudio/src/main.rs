@@ -875,22 +875,54 @@ mod tests {
                 panic!("Expected Elf64 parsed variant");
             }
         }
-        let fmp_path = std::path::Path::new(
-            "/Users/exa/work/FreeModOS/appstore-apps/dist/boxstudio/boxstudio-0.1.0.fmp",
-        );
-        if fmp_path.exists() {
-            let raw = std::fs::read(fmp_path).expect("read packaged boxstudio .fmp");
-            let head = &raw[..raw.len().min(65_536)];
-            let rep = inspect_bytes("boxstudio-0.1.0.fmp", head, raw.len() as u64);
-            assert_eq!(rep.kind, ImageKind::FmpkPackage);
-            if let crate::inspector::ParsedImage::Fmpk(info) = rep.parsed {
-                assert_eq!(info.pkg_id, "boxstudio");
-                assert_eq!(info.pkg_version, "0.1.0");
-                assert_eq!(info.pkg_entry, "bin/boxstudio.elf");
-                assert_eq!(info.file_count, 1);
-            } else {
-                panic!("Expected Fmpk parsed variant");
+        for ver in ["0.1.1", "0.1.0"] {
+            let fmp_name = format!("boxstudio-{ver}.fmp");
+            let fmp_path = std::path::Path::new(
+                "/Users/exa/work/FreeModOS/appstore-apps/dist/boxstudio",
+            )
+            .join(&fmp_name);
+            if fmp_path.exists() {
+                let raw = std::fs::read(&fmp_path).expect("read packaged boxstudio .fmp");
+                let head = &raw[..raw.len().min(65_536)];
+                let rep = inspect_bytes(&fmp_name, head, raw.len() as u64);
+                assert_eq!(rep.kind, ImageKind::FmpkPackage);
+                if let crate::inspector::ParsedImage::Fmpk(info) = rep.parsed {
+                    assert_eq!(info.pkg_id, "boxstudio");
+                    assert_eq!(info.pkg_version, ver);
+                    assert_eq!(info.pkg_entry, "bin/boxstudio.elf");
+                    assert_eq!(info.file_count, 1);
+                } else {
+                    panic!("Expected Fmpk parsed variant");
+                }
             }
         }
+    }
+
+    #[test]
+    fn hex_preview_8_bytes_per_row_and_soft_wrap_preview_never_clip() {
+        let qcow = make_sample_qcow2();
+        let hex_lines = crate::inspector::format_hex_preview(&qcow, 64);
+        assert_eq!(hex_lines.len(), 8);
+        assert_eq!(hex_lines[0], "0000: 51 46 49 FB 00 00 00 03 |QFI.....|");
+        for line in &hex_lines {
+            assert_eq!(line.len(), 40, "8-byte hex+ASCII row should be 40 chars: {line}");
+        }
+
+        let slim = VmProfile::template_for_tier(VmTier::Slim);
+        let script = export_qemu_script(&slim);
+        let max_cols = crate::engine::PREVIEW_WRAP_COLS;
+        assert_eq!(max_cols, 74);
+        let wrapped = crate::engine::wrap_preview_lines(&script, max_cols);
+        assert!(wrapped.len() > script.lines().count(), "Long QEMU lines should wrap");
+        assert!(wrapped.iter().any(|r| r.line_no.is_none()), "Continuation rows omit line numbers");
+        for row in &wrapped {
+            assert!(
+                row.text.chars().count() <= max_cols,
+                "Wrapped row exceeded {max_cols} cols: {}",
+                row.text
+            );
+        }
+        let rejoined: String = wrapped.iter().map(|r| r.text.trim()).collect::<Vec<_>>().join(" ");
+        assert!(rejoined.contains("OVMF_CODE.fd"));
     }
 }

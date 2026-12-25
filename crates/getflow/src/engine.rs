@@ -1928,6 +1928,7 @@ impl QueueState {
             self.dirty = true;
             self.status_msg = outcome.summary;
         }
+        self.ensure_valid_selection();
     }
 
     /// Runs checksum verification on the selected item, optionally using a freshly hashed local file digest.
@@ -2642,6 +2643,36 @@ mod tests {
             trace_lines: vec![String::from("Error: timed out")],
         });
         assert_eq!(st.selected_item().unwrap().status, DownloadStatus::Error);
+    }
+
+    #[test]
+    fn http_outcome_error_in_queued_filter_resyncs_selection() {
+        let mut st = QueueState::new(None);
+        st.set_filter(FilterTab::Queued);
+        let vis_before = st.visible_indices();
+        assert!(vis_before.len() >= 1);
+        let failed_id = st.selected_id.expect("queued item should be selected");
+        st.apply_http_outcome(HttpFetchOutcome {
+            ok: false,
+            http_status: 0,
+            bytes_received: 0,
+            content_length: None,
+            elapsed_ms: 1000,
+            sha256_hex: String::new(),
+            saved_path: String::new(),
+            saved_on_disk: false,
+            summary: String::from("Offline error"),
+            trace_lines: vec![String::from("Error: offline")],
+        });
+        let vis_after = st.visible_indices();
+        assert_eq!(vis_after.len(), vis_before.len() - 1);
+        if vis_after.is_empty() {
+            assert_eq!(st.selected_id, None);
+            assert!(st.selected_item().is_none());
+        } else {
+            assert_ne!(st.selected_id, Some(failed_id));
+            assert_eq!(st.selected_id, Some(st.items[vis_after[0]].id));
+        }
     }
 
     #[test]

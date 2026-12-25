@@ -9,8 +9,8 @@ use crate::export;
 use crate::geom::{
     make_circle, make_regular_polygon, make_rounded_rect, make_star, notch_polyline_by_bridges,
     point_in_polygon, point_to_polyline_dist, polygon_area, polygon_interior_point,
-    polygon_nested_inside, polyline_length_mm, ray_polygon_hit_range, BBox, BridgeRect, Pt,
-    MM_PER_INCH,
+    polygon_nested_inside, polyline_length_mm, ray_polygon_hit_range, rot_cos_sin, BBox,
+    BridgeRect, Pt, MM_PER_INCH,
 };
 use crate::stencil_font::{engrave_text_polylines, stencil_letter_loops};
 use crate::trace::{make_demo_trace_image, trace_image_to_contours};
@@ -300,9 +300,17 @@ impl StencilItem {
             }
             StencilKind::TracedPoly { pts } => {
                 if let Some(bb) = BBox::from_points(pts) {
-                    let c = bb.center();
-                    let rpts = pts.iter().map(|&p| p.rotate_around(c, self.rotation_deg)).collect();
-                    vec![(rpts, true)]
+                    if libm::fabsf(self.rotation_deg) < 1e-4 {
+                        vec![(pts.clone(), true)]
+                    } else {
+                        let c = bb.center();
+                        let (rc, rs) = rot_cos_sin(self.rotation_deg);
+                        let rpts = pts
+                            .iter()
+                            .map(|&p| p.rotate_around_cs(c, rc, rs))
+                            .collect();
+                        vec![(rpts, true)]
+                    }
                 } else {
                     Vec::new()
                 }
@@ -371,6 +379,51 @@ impl StencilItem {
     }
 
     pub fn bbox(&self) -> BBox {
+        // Fast analytic O(1) bounding boxes for common unrotated/radial primitives
+        match &self.kind {
+            StencilKind::Circle { cx, cy, r } => {
+                let rad = r.max(1.0);
+                return BBox {
+                    min_x: *cx - rad,
+                    min_y: *cy - rad,
+                    max_x: *cx + rad,
+                    max_y: *cy + rad,
+                };
+            }
+            StencilKind::Ring { cx, cy, r_outer, .. } => {
+                let rad = r_outer.max(1.0);
+                return BBox {
+                    min_x: *cx - rad,
+                    min_y: *cy - rad,
+                    max_x: *cx + rad,
+                    max_y: *cy + rad,
+                };
+            }
+            StencilKind::Rect { cx, cy, w, h, .. } if libm::fabsf(self.rotation_deg) < 1e-4 => {
+                let hw = (*w * 0.5).max(1.0);
+                let hh = (*h * 0.5).max(1.0);
+                return BBox {
+                    min_x: *cx - hw,
+                    min_y: *cy - hh,
+                    max_x: *cx + hw,
+                    max_y: *cy + hh,
+                };
+            }
+            StencilKind::Line { x1, y1, x2, y2 } if libm::fabsf(self.rotation_deg) < 1e-4 => {
+                return BBox {
+                    min_x: x1.min(*x2),
+                    min_y: y1.min(*y2),
+                    max_x: x1.max(*x2),
+                    max_y: y1.max(*y2),
+                };
+            }
+            StencilKind::TracedPoly { pts } if libm::fabsf(self.rotation_deg) < 1e-4 => {
+                if let Some(bb) = BBox::from_points(pts) {
+                    return bb;
+                }
+            }
+            _ => {}
+        }
         let mut acc: Option<BBox> = None;
         for (pts, _) in self.polylines() {
             if let Some(b) = BBox::from_points(&pts) {
@@ -581,6 +634,7 @@ pub struct StencilDoc {
 
     pub items: Vec<StencilItem>,
     pub selected: Option<u32>,
+    pub obj_scroll: usize,
     pub next_id: u32,
     pub report: IslandReport,
 
@@ -600,6 +654,10 @@ pub struct StencilDoc {
     pub cursor_mm: Pt,
     pub dirty: bool,
     pub status: String,
+    pub mat_rev: u64,
+
+    cached_weeding_box: Option<BBox>,
+    cached_toolpaths: [Vec<(Vec<Pt>, bool)>; 3],
 
     undo_stack: Vec<Snapshot>,
     redo_stack: Vec<Snapshot>,
@@ -623,6 +681,7 @@ impl StencilDoc {
 
             items: Vec::new(),
             selected: None,
+            obj_scroll: 0,
             next_id: 1,
             report: IslandReport::default(),
 
@@ -642,12 +701,31 @@ impl StencilDoc {
             cursor_mm: Pt::new(150.0, 150.0),
             dirty: false,
             status: String::new(),
+            mat_rev: 1,
+
+            cached_weeding_box: None,
+            cached_toolpaths: [Vec::new(), Vec::new(), Vec::new()],
 
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
         doc.load_botanical_starter();
         doc
+    }
+
+    #[inline]
+    pub fn cached_weeding_box(&self) -> Option<BBox> {
+        self.cached_weeding_box
+    }
+
+    #[inline]
+    pub fn cached_layer_toolpaths(&self, layer: OpLayer) -> &[(Vec<Pt>, bool)] {
+        match layer {
+            OpLayer::Cut => &self.cached_toolpaths[0],
+            OpLayer::Score => &self.cached_toolpaths[1],
+            OpLayer::Engrave => &self.cached_toolpaths[2],
+            OpLayer::Bridge => &[],
+        }
     }
 
     fn alloc_id(&mut self) -> u32 {
@@ -691,6 +769,7 @@ impl StencilDoc {
             weeding_box: core::mem::replace(&mut self.weeding_box, snap.weeding_box),
         });
         self.recompute_analysis();
+        self.clamp_obj_scroll();
         self.status = format!("Undo ({} islands)", self.report.floating_islands.len());
         true
     }
@@ -707,8 +786,31 @@ impl StencilDoc {
             weeding_box: core::mem::replace(&mut self.weeding_box, snap.weeding_box),
         });
         self.recompute_analysis();
+        self.clamp_obj_scroll();
         self.status = format!("Redo ({} islands)", self.report.floating_islands.len());
         true
+    }
+
+    pub fn clamp_obj_scroll(&mut self) {
+        let max_scroll = self.items.len().saturating_sub(crate::layout::MAX_VISIBLE_OBJECTS);
+        if self.obj_scroll > max_scroll {
+            self.obj_scroll = max_scroll;
+        }
+    }
+
+    pub fn scroll_objects(&mut self, delta: i32) -> bool {
+        let max_scroll = self.items.len().saturating_sub(crate::layout::MAX_VISIBLE_OBJECTS);
+        let next = if delta < 0 {
+            self.obj_scroll.saturating_sub((-delta) as usize)
+        } else {
+            self.obj_scroll.saturating_add(delta as usize).min(max_scroll)
+        };
+        if next != self.obj_scroll {
+            self.obj_scroll = next;
+            true
+        } else {
+            false
+        }
     }
 
     /// Load the preloaded **Botanical Badge & Stencil Emblem** starter project:
@@ -718,6 +820,7 @@ impl StencilDoc {
         self.items.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.obj_scroll = 0;
         self.next_id = 1;
         self.mirrored_htv = false;
         self.registration_marks = true;
@@ -840,6 +943,7 @@ impl StencilDoc {
         self.push_undo();
         self.items.clear();
         self.selected = None;
+        self.obj_scroll = 0;
         self.mirrored_htv = false;
         self.recompute_analysis();
         self.status = format!("New {}x{} mm blank cutting mat", self.mat_w_mm as i32, self.mat_h_mm as i32);
@@ -991,43 +1095,99 @@ impl StencilDoc {
     }
 
     /// Run geometric point-in-polygon Stencil Island Analyzer & real Cut Path Length/Time calculator!
+    /// Computes each visible item's polylines ONCE and caches weeding box + per-layer toolpaths
+    /// so cutting-mat rasterization performs zero redundant geometry generation.
     pub fn recompute_analysis(&mut self) {
         let mut rep = IslandReport::default();
 
-        // 1. Collect all closed Cut loops across visible Cut items
         struct CutLoop {
             shape_id: u32,
             pts: Vec<Pt>,
             bbox: BBox,
             area: f32,
         }
+
+        let bridges = self.active_bridges();
         let mut loops: Vec<CutLoop> = Vec::new();
-        if self.layer_visible[OpLayer::Cut.index()] {
-            for item in &self.items {
-                if item.layer != OpLayer::Cut {
+        let mut cut_paths: Vec<(Vec<Pt>, bool)> = Vec::new();
+        let mut score_paths: Vec<(Vec<Pt>, bool)> = Vec::new();
+        let mut engrave_paths: Vec<(Vec<Pt>, bool)> = Vec::new();
+        let mut weeding_acc: Option<BBox> = None;
+
+        // 1. Single pass over visible items: generate polylines ONCE for loops, weeding box, and toolpaths
+        for item in &self.items {
+            if item.layer == OpLayer::Bridge || !self.layer_visible[item.layer.index()] {
+                continue;
+            }
+            let polys = item.polylines();
+            for (pts, closed) in polys {
+                if self.weeding_box {
+                    if let Some(b) = BBox::from_points(&pts) {
+                        weeding_acc = Some(match weeding_acc {
+                            Some(cur) => cur.union(b),
+                            None => b,
+                        });
+                    }
+                }
+                if pts.len() < 2 {
                     continue;
                 }
-                for (pts, closed) in item.polylines() {
-                    if !closed || pts.len() < 3 {
-                        continue;
-                    }
-                    if let Some(bbox) = BBox::from_points(&pts) {
-                        let area = polygon_area(&pts);
-                        if area >= 2.0 {
-                            loops.push(CutLoop {
-                                shape_id: item.id,
-                                pts,
-                                bbox,
-                                area,
-                            });
+                match item.layer {
+                    OpLayer::Cut => {
+                        if closed && pts.len() >= 3 {
+                            if let Some(bbox) = BBox::from_points(&pts) {
+                                let area = polygon_area(&pts);
+                                if area >= 2.0 {
+                                    loops.push(CutLoop {
+                                        shape_id: item.id,
+                                        pts: pts.clone(),
+                                        bbox,
+                                        area,
+                                    });
+                                }
+                            }
+                        }
+                        if !bridges.is_empty() {
+                            cut_paths.extend(notch_polyline_by_bridges(&pts, closed, &bridges));
+                        } else {
+                            cut_paths.push((pts, closed));
                         }
                     }
+                    OpLayer::Score => score_paths.push((pts, closed)),
+                    OpLayer::Engrave => engrave_paths.push((pts, closed)),
+                    OpLayer::Bridge => {}
                 }
             }
         }
         rep.total_cut_loops = loops.len();
 
-        let bridges = self.active_bridges();
+        let weeding_box = if self.weeding_box {
+            weeding_acc.map(|b| {
+                let e = b.expand(8.0);
+                BBox {
+                    min_x: e.min_x.max(4.0),
+                    min_y: e.min_y.max(4.0),
+                    max_x: e.max_x.min(self.mat_w_mm - 4.0),
+                    max_y: e.max_y.min(self.mat_h_mm - 4.0),
+                }
+            })
+        } else {
+            None
+        };
+
+        if self.layer_visible[OpLayer::Cut.index()] {
+            if let Some(wb) = weeding_box {
+                cut_paths.push((
+                    vec![
+                        Pt::new(wb.min_x, wb.min_y),
+                        Pt::new(wb.max_x, wb.min_y),
+                        Pt::new(wb.max_x, wb.max_y),
+                        Pt::new(wb.min_x, wb.max_y),
+                    ],
+                    true,
+                ));
+            }
+        }
 
         // 2. For every Cut loop, detect immediate smallest enclosing Cut parent -> check Bridges!
         for i in 0..loops.len() {
@@ -1072,14 +1232,13 @@ impl StencilDoc {
         // 3. Exact path length (mm) & CNC laser/plotter time estimate (seconds)
         let mut pen = Pt::new(0.0, 0.0);
         let mut plunges = 0usize;
-        for (layer, feed_mm_min) in [
-            (OpLayer::Engrave, ENGRAVE_FEED_MM_MIN),
-            (OpLayer::Score, SCORE_FEED_MM_MIN),
-            (OpLayer::Cut, CUT_FEED_MM_MIN),
+        for (layer, feed_mm_min, paths) in [
+            (OpLayer::Engrave, ENGRAVE_FEED_MM_MIN, &engrave_paths),
+            (OpLayer::Score, SCORE_FEED_MM_MIN, &score_paths),
+            (OpLayer::Cut, CUT_FEED_MM_MIN, &cut_paths),
         ] {
-            let paths = self.toolpaths_for_layer(layer);
             let mut layer_len = 0.0f32;
-            for (pts, closed) in &paths {
+            for (pts, closed) in paths {
                 if pts.len() < 2 {
                     continue;
                 }
@@ -1100,7 +1259,10 @@ impl StencilDoc {
         rep.est_time_sec += rep.travel_length_mm / (RAPID_FEED_MM_MIN / 60.0);
         rep.est_time_sec += (plunges as f32) * 0.22;
 
+        self.cached_weeding_box = weeding_box;
+        self.cached_toolpaths = [cut_paths, score_paths, engrave_paths];
         self.report = rep;
+        self.mat_rev = self.mat_rev.wrapping_add(1);
     }
 
     /// Run explicit Island Check & update human-readable diagnostic status.
@@ -1268,6 +1430,7 @@ impl StencilDoc {
             }
         }
         self.recompute_analysis();
+        self.clamp_obj_scroll();
         self.status = format!(
             "Cleared {} bridge(s) — {} floating island(s) detected",
             removed,
@@ -1511,6 +1674,7 @@ impl StencilDoc {
         let removed = self.items.remove(pos);
         self.selected = self.items.last().map(|i| i.id);
         self.recompute_analysis();
+        self.clamp_obj_scroll();
         self.status = format!("Deleted {}", removed.name);
         true
     }
@@ -1631,6 +1795,7 @@ impl StencilDoc {
         }
         self.push_undo();
         self.items.clear();
+        self.obj_scroll = 0;
         self.layer_visible[OpLayer::Cut.index()] = true;
         let mut added = 0usize;
         for (idx, pts) in tr.contours.into_iter().enumerate() {

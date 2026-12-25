@@ -45,6 +45,7 @@ struct Colors {
     bit_on_fg: Color,
     bit_off_bg: Color,
     bit_dim_bg: Color,
+    bit_dim_fg: Color,
 }
 
 impl Colors {
@@ -81,6 +82,7 @@ impl Colors {
                 bit_on_fg: Color::rgb(125, 226, 255),
                 bit_off_bg: Color::rgb(18, 25, 38),
                 bit_dim_bg: Color::rgb(14, 19, 28),
+                bit_dim_fg: Color::rgb(96, 114, 140),
             }
         } else {
             Self {
@@ -109,6 +111,7 @@ impl Colors {
                 bit_on_fg: Color::rgb(16, 86, 160),
                 bit_off_bg: Color::rgb(238, 241, 246),
                 bit_dim_bg: Color::rgb(228, 230, 235),
+                bit_dim_fg: Color::rgb(148, 158, 172),
             }
         }
     }
@@ -203,10 +206,14 @@ fn draw_checkbox_pill(
     surf.fill_rounded_rect(rect, 6, bg);
     surf.draw_rounded_outline(rect, 6, border);
 
-    // Draw crisp checkbox square
-    let bx = rect.left + 8;
-    let by = rect.top + (rect.height() - 14) / 2;
-    let box_r = Rect::from_xywh(bx, by, 14, 14);
+    // Draw crisp checkbox square + label centered horizontally inside the pill
+    let label_w = fonts::text_width(Weight::Bold, 14, label);
+    let box_sz = 14;
+    let gap = 6;
+    let content_w = box_sz + gap + label_w;
+    let bx = rect.left + ((rect.width() - content_w) / 2).max(6);
+    let by = rect.top + (rect.height() - box_sz) / 2;
+    let box_r = Rect::from_xywh(bx, by, box_sz, box_sz);
     surf.fill_rounded_rect(box_r, 3, if checked { col.ok_fg } else { col.inset });
     surf.draw_rounded_outline(box_r, 3, if checked { col.ok_fg } else { col.muted });
     if checked {
@@ -222,10 +229,11 @@ fn draw_checkbox_pill(
         }
     }
 
-    let text_clip = Rect::new(bx + 20, rect.top, rect.right - 4, rect.bottom);
+    let text_x = bx + box_sz + gap;
+    let text_clip = Rect::new(text_x, rect.top, rect.right - 4, rect.bottom);
     let ty = rect.top + (rect.height() - FONT_H) / 2;
     let fg = if checked { col.ok_fg } else { col.text };
-    fonts::draw_text(surf, font, Weight::Bold, 14, bx + 20, ty, label, fg, text_clip);
+    fonts::draw_text(surf, font, Weight::Bold, 14, text_x, ty, label, fg, text_clip);
 }
 
 fn draw_topbar(
@@ -709,13 +717,13 @@ fn draw_programmer_view(
                 ix,
                 cell.top - 14,
                 &idx_str,
-                if enabled { col.muted } else { col.line },
+                if enabled { col.muted } else { col.bit_dim_fg },
                 iclip,
             );
         }
 
         let (bg, border, fg) = if !enabled {
-            (col.bit_dim_bg, col.line, col.line)
+            (col.bit_dim_bg, col.line, col.bit_dim_fg)
         } else if is_one {
             (
                 if hov { col.selection } else { col.bit_on_bg },

@@ -54,7 +54,7 @@ version = "0.1.0"
 
 [[package]]
 name = "mindstudio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "abi",
  "app-semantic",

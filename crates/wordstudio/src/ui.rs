@@ -6,6 +6,7 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use gui_core::{Color, Font8x16, Rect, SurfaceMut};
 use uitk::{
     coast::Icon,
@@ -164,6 +165,81 @@ pub fn render(
     draw_sidebar(surf, font, state, ptr, &pal);
     draw_paper_viewport(surf, font, state, &pal);
     draw_statusbar(surf, font, state, &pal);
+}
+
+fn ellipsize_to_width(weight: Weight, px: u16, text: &str, max_w: i32) -> String {
+    if max_w <= 0 || text.is_empty() {
+        return String::new();
+    }
+    if fonts::text_width(weight, px, text) <= max_w {
+        return String::from(text);
+    }
+    let ell = "...";
+    let ell_w = fonts::text_width(weight, px, ell);
+    if ell_w >= max_w {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        out.push(ch);
+        if fonts::text_width(weight, px, &out) + ell_w > max_w {
+            out.pop();
+            break;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push_str(ell);
+    out
+}
+
+fn wrap_cell_ranges(weight: Weight, px: u16, text: &str, max_w: i32) -> Vec<(usize, usize)> {
+    let max_w = max_w.max(20);
+    let mut lines = Vec::new();
+    if text.is_empty() {
+        lines.push((0, 0));
+        return lines;
+    }
+    let bytes = text.as_bytes();
+    let mut line_start = 0usize;
+    let mut pos = 0usize;
+    let mut last_space_after: Option<usize> = None;
+
+    while pos < bytes.len() {
+        let ch = text[pos..].chars().next().unwrap_or(' ');
+        let clen = ch.len_utf8();
+        if ch == '\n' {
+            lines.push((line_start, pos));
+            pos += clen;
+            line_start = pos;
+            last_space_after = None;
+            continue;
+        }
+        let next_pos = pos + clen;
+        if pos > line_start && fonts::text_width(weight, px, &text[line_start..next_pos]) > max_w {
+            if let Some(sp_end) = last_space_after {
+                if sp_end > line_start {
+                    lines.push((line_start, sp_end));
+                    line_start = sp_end;
+                    last_space_after = None;
+                    continue;
+                }
+            }
+            lines.push((line_start, pos));
+            line_start = pos;
+            last_space_after = None;
+            continue;
+        }
+        if ch == ' ' {
+            last_space_after = Some(next_pos);
+        }
+        pos = next_pos;
+    }
+    if line_start <= bytes.len() {
+        lines.push((line_start, bytes.len()));
+    }
+    lines
 }
 
 fn draw_pill_btn(
@@ -595,15 +671,17 @@ fn draw_sidebar(
                         pal.accent,
                         r,
                     );
-                    let tclip = Rect::new(r.left + 28 + indent, r.top + 2, r.right - 4, r.bottom - 2);
+                    let tclip = Rect::new(r.left + 28 + indent, r.top + 2, r.right - 6, r.bottom - 2);
+                    let w = if selected { Weight::Bold } else { Weight::Regular };
+                    let title_disp = ellipsize_to_width(w, 12, &item.title, tclip.width());
                     fonts::draw_text(
                         surf,
                         font,
-                        if selected { Weight::Bold } else { Weight::Regular },
+                        w,
                         12,
                         tclip.left,
                         r.top + 5,
-                        &item.title,
+                        &title_disp,
                         if selected { pal.accent } else { pal.text },
                         tclip,
                     );
@@ -669,15 +747,17 @@ fn draw_sidebar(
                         pal.accent,
                         badge_r,
                     );
-                    let nclip = Rect::new(badge_r.right + 5, r.top + 2, r.right - 4, r.bottom - 2);
+                    let nclip = Rect::new(badge_r.right + 5, r.top + 2, r.right - 6, r.bottom - 2);
+                    let w = if selected { Weight::Bold } else { Weight::Regular };
+                    let name_disp = ellipsize_to_width(w, 12, &ent.name, nclip.width());
                     fonts::draw_text(
                         surf,
                         font,
-                        if selected { Weight::Bold } else { Weight::Regular },
+                        w,
                         12,
                         nclip.left,
                         r.top + 5,
-                        &ent.name,
+                        &name_disp,
                         pal.text,
                         nclip,
                     );
@@ -1003,81 +1083,103 @@ fn draw_paper_viewport(
                 DocBlock::Table(tbl),
                 BlockLayoutKind::Table {
                     cols,
-                    col_w,
-                    row_h,
+                    col_widths,
+                    row_heights,
                     rows: _,
                 },
             ) => {
+                let mut ry = b_top;
                 for (r_idx, row) in tbl.rows.iter().enumerate() {
-                    let ry = b_top + (r_idx as i32) * *row_h;
-                    if ry + *row_h < vp.top || ry > vp.bottom {
+                    let row_h = row_heights.get(r_idx).copied().unwrap_or(28);
+                    if ry + row_h < vp.top || ry > vp.bottom {
+                        ry += row_h;
                         continue;
                     }
                     let is_hdr = tbl.header_row && r_idx == 0;
+                    let mut cx = content_x;
                     for c_idx in 0..*cols {
-                        let cx = content_x + (c_idx as i32) * *col_w;
-                        let cw = if c_idx + 1 == *cols {
-                            PAPER_CONTENT_W - (c_idx as i32) * *col_w
-                        } else {
-                            *col_w
-                        };
-                        let cell_r = Rect::from_xywh(cx, ry, cw, *row_h);
+                        let cw = col_widths.get(c_idx).copied().unwrap_or(PAPER_CONTENT_W / (*cols as i32).max(1));
+                        let cell_r = Rect::from_xywh(cx, ry, cw, row_h);
                         let cell_vis = cell_r.intersect(vp);
-                        if cell_vis.width() <= 0 || cell_vis.height() <= 0 {
-                            continue;
-                        }
-                        let is_active_cell = is_active_block
-                            && state.cursor.cell_row == r_idx
-                            && state.cursor.cell_col == c_idx;
-                        let bg = if is_active_cell {
-                            pal.tbl_active_cell
-                        } else if is_hdr {
-                            pal.tbl_hdr_bg
-                        } else if r_idx % 2 == 0 {
-                            pal.tbl_alt_bg
-                        } else {
-                            pal.paper_bg
-                        };
-                        surf.fill_rect(cell_vis, bg);
-                        surf.draw_rect_outline(
-                            cell_vis,
-                            if is_active_cell {
-                                pal.accent
+                        if cell_vis.width() > 0 && cell_vis.height() > 0 {
+                            let is_active_cell = is_active_block
+                                && state.cursor.cell_row == r_idx
+                                && state.cursor.cell_col == c_idx;
+                            let bg = if is_active_cell {
+                                pal.tbl_active_cell
+                            } else if is_hdr {
+                                pal.tbl_hdr_bg
+                            } else if r_idx % 2 == 0 {
+                                pal.tbl_alt_bg
                             } else {
-                                pal.tbl_border
-                            },
-                            if is_active_cell { 2 } else { 1 },
-                        );
-
-                        let txt = row.get(c_idx).map(|s| s.as_str()).unwrap_or("");
-                        let tclip =
-                            Rect::new(cx + 6, ry + 3, cx + cw - 5, ry + *row_h - 3).intersect(vp);
-                        if tclip.width() > 0 && tclip.height() > 0 {
-                            let w = if is_hdr { Weight::Bold } else { Weight::Regular };
-                            let ty = ry + (*row_h - 16) / 2;
-                            fonts::draw_text(
-                                surf,
-                                font,
-                                w,
-                                12,
-                                tclip.left,
-                                ty,
-                                txt,
-                                pal.paper_text,
-                                tclip,
+                                pal.paper_bg
+                            };
+                            surf.fill_rect(cell_vis, bg);
+                            surf.draw_rect_outline(
+                                cell_vis,
+                                if is_active_cell {
+                                    pal.accent
+                                } else {
+                                    pal.tbl_border
+                                },
+                                if is_active_cell { 2 } else { 1 },
                             );
-                            if is_active_cell && state.focus == FocusTarget::Editor {
+
+                            let txt = row.get(c_idx).map(|s| s.as_str()).unwrap_or("");
+                            let tclip =
+                                Rect::new(cx + 6, ry + 3, cx + cw - 5, ry + row_h - 3).intersect(vp);
+                            if tclip.width() > 0 && tclip.height() > 0 {
+                                let w = if is_hdr { Weight::Bold } else { Weight::Regular };
+                                let ranges = wrap_cell_ranges(w, 12, txt, tclip.width());
+                                let max_vis = ((row_h - 6) / 16).max(1) as usize;
+                                let shown = ranges.len().min(max_vis);
+                                let block_h = (shown as i32) * 16;
+                                let start_y = ry + ((row_h - block_h) / 2).max(3);
                                 let off = clamp_char_boundary(txt, state.cursor.offset);
-                                let cw_before = fonts::text_width(w, 12, &txt[..off]);
-                                let caret_x =
-                                    (tclip.left + cw_before).clamp(tclip.left, tclip.right - 2);
-                                surf.fill_rect(
-                                    Rect::from_xywh(caret_x, ry + 5, 2, *row_h - 10).intersect(vp),
-                                    pal.caret,
-                                );
+                                let mut caret_drawn = false;
+
+                                for (li, &(bs, be)) in ranges.iter().take(shown).enumerate() {
+                                    let ly = start_y + (li as i32) * 16;
+                                    let slice = txt[bs..be].trim_end();
+                                    let is_last_truncated = li + 1 == shown && ranges.len() > shown;
+                                    let disp = if is_last_truncated {
+                                        ellipsize_to_width(w, 12, &txt[bs..], tclip.width())
+                                    } else {
+                                        ellipsize_to_width(w, 12, slice, tclip.width())
+                                    };
+                                    fonts::draw_text(
+                                        surf,
+                                        font,
+                                        w,
+                                        12,
+                                        tclip.left,
+                                        ly,
+                                        &disp,
+                                        pal.paper_text,
+                                        tclip,
+                                    );
+                                    if is_active_cell
+                                        && state.focus == FocusTarget::Editor
+                                        && !caret_drawn
+                                        && (off <= be || li + 1 == shown)
+                                    {
+                                        let clamped = off.clamp(bs, be);
+                                        let cw_before =
+                                            fonts::text_width(w, 12, &txt[bs..clamped]);
+                                        let caret_x = (tclip.left + cw_before)
+                                            .clamp(tclip.left, tclip.right - 2);
+                                        surf.fill_rect(
+                                            Rect::from_xywh(caret_x, ly, 2, 15).intersect(vp),
+                                            pal.caret,
+                                        );
+                                        caret_drawn = true;
+                                    }
+                                }
                             }
                         }
+                        cx += cw;
                     }
+                    ry += row_h;
                 }
             }
             (DocBlock::PageBreak, BlockLayoutKind::PageBreak) => {

@@ -400,8 +400,8 @@ pub enum BlockLayoutKind {
     },
     Table {
         cols: usize,
-        col_w: i32,
-        row_h: i32,
+        col_widths: Vec<i32>,
+        row_heights: Vec<i32>,
         rows: usize,
     },
     PageBreak,
@@ -546,6 +546,37 @@ pub fn wrap_paragraph_lines(text: &str, font_px: u16, max_w: i32, start_y: i32, 
     lines
 }
 
+fn compute_table_col_widths(tbl: &TableBlock, cols: usize, total_w: i32) -> Vec<i32> {
+    let cols = cols.max(1);
+    let mut weights = alloc::vec![64i32; cols];
+    for row in &tbl.rows {
+        for (c_idx, w) in weights.iter_mut().enumerate() {
+            if let Some(cell) = row.get(c_idx) {
+                let est = (str_width_est(cell, 12) + 18).clamp(64, 280);
+                if est > *w {
+                    *w = est;
+                }
+            }
+        }
+    }
+    let sum_w: i32 = weights.iter().sum::<i32>().max(1);
+    let min_col = (total_w / (cols as i32)).min(60).max(24);
+    let mut widths = Vec::with_capacity(cols);
+    let mut used = 0i32;
+    for (i, &wt) in weights.iter().enumerate() {
+        if i + 1 == cols {
+            widths.push((total_w - used).max(min_col));
+        } else {
+            let rem_cols = (cols - 1 - i) as i32;
+            let max_this = (total_w - used - rem_cols * min_col).max(min_col);
+            let w = ((wt * total_w) / sum_w).clamp(min_col, max_this);
+            widths.push(w);
+            used += w;
+        }
+    }
+    widths
+}
+
 pub fn compute_paper_layout(doc: &Document) -> PaperLayout {
     let mut blocks = Vec::with_capacity(doc.blocks.len());
     let mut y = PAPER_TOP_PAD;
@@ -587,22 +618,38 @@ pub fn compute_paper_layout(doc: &Document) -> PaperLayout {
                 y += 8;
                 let top = y;
                 let cols = tbl.col_count().max(1);
-                let col_w = PAPER_CONTENT_W / (cols as i32);
-                let row_h = 28;
+                let col_widths = compute_table_col_widths(tbl, cols, PAPER_CONTENT_W);
                 let rows = tbl.row_count().max(1);
-                let h = (rows as i32) * row_h;
+                let mut row_heights = Vec::with_capacity(rows);
+                let mut total_h = 0i32;
+                for r_idx in 0..rows {
+                    let mut max_lines = 1usize;
+                    if let Some(row) = tbl.rows.get(r_idx) {
+                        for (c_idx, cw) in col_widths.iter().enumerate() {
+                            let txt = row.get(c_idx).map(|s| s.as_str()).unwrap_or("");
+                            if !txt.is_empty() {
+                                let wrapped =
+                                    wrap_paragraph_lines(txt, 12, (*cw - 12).max(24), 0, 16);
+                                max_lines = max_lines.max(wrapped.len().max(1));
+                            }
+                        }
+                    }
+                    let rh = ((max_lines as i32) * 16 + 12).max(28);
+                    row_heights.push(rh);
+                    total_h += rh;
+                }
                 blocks.push(BlockLayout {
                     block_idx: idx,
                     top,
-                    height: h,
+                    height: total_h,
                     kind: BlockLayoutKind::Table {
                         cols,
-                        col_w,
-                        row_h,
+                        col_widths,
+                        row_heights,
                         rows,
                     },
                 });
-                y = top + h + 10;
+                y = top + total_h + 10;
             }
             DocBlock::PageBreak => {
                 y += 8;
@@ -2423,29 +2470,55 @@ impl WordStudioState {
                 DocBlock::Table(t),
                 BlockLayoutKind::Table {
                     cols,
-                    col_w,
-                    row_h,
+                    col_widths,
+                    row_heights,
                     rows,
                 },
             ) => {
-                let r = ((doc_y - bl.top).max(0) / (*row_h).max(1)) as usize;
-                let c = ((px - content_left).max(0) / (*col_w).max(1)) as usize;
-                self.cursor.cell_row = r.min(rows.saturating_sub(1));
-                self.cursor.cell_col = c.min(cols.saturating_sub(1));
+                let mut r_found = rows.saturating_sub(1);
+                let mut ry = bl.top;
+                for (ri, &rh) in row_heights.iter().enumerate() {
+                    if doc_y < ry + rh {
+                        r_found = ri;
+                        break;
+                    }
+                    ry += rh;
+                }
+                let mut c_found = cols.saturating_sub(1);
+                let mut cx = content_left;
+                let mut cw_found = col_widths.last().copied().unwrap_or(PAPER_CONTENT_W);
+                for (ci, &cw) in col_widths.iter().enumerate() {
+                    if px < cx + cw {
+                        c_found = ci;
+                        cw_found = cw;
+                        break;
+                    }
+                    cx += cw;
+                }
+                self.cursor.cell_row = r_found.min(rows.saturating_sub(1));
+                self.cursor.cell_col = c_found.min(cols.saturating_sub(1));
                 let cell = t
                     .cell(self.cursor.cell_row, self.cursor.cell_col)
                     .unwrap_or("");
-                let cell_left = content_left + (self.cursor.cell_col as i32) * *col_w + 6;
-                let rel_x = (px - cell_left).max(0);
-                let mut acc = 0i32;
+                let lines = wrap_paragraph_lines(cell, 12, (cw_found - 12).max(24), 0, 16);
+                let rh_found = row_heights.get(self.cursor.cell_row).copied().unwrap_or(28);
+                let text_top = ry + ((rh_found - (lines.len() as i32) * 16) / 2).max(3);
+                let line_idx = (((doc_y - text_top).max(0)) / 16) as usize;
+                let target_line = lines.get(line_idx).or_else(|| lines.last());
+                let rel_x = (px - (cx + 6)).max(0);
                 let mut best_off = cell.len();
-                for (bi, ch) in cell.char_indices() {
-                    let cw = char_width_est(ch, 12);
-                    if rel_x < acc + cw / 2 {
-                        best_off = bi;
-                        break;
+                if let Some(ln) = target_line {
+                    let slice = &cell[ln.byte_start..ln.byte_end];
+                    best_off = ln.byte_end;
+                    let mut acc = 0i32;
+                    for (bi, ch) in slice.char_indices() {
+                        let cw = char_width_est(ch, 12);
+                        if rel_x < acc + cw / 2 {
+                            best_off = ln.byte_start + bi;
+                            break;
+                        }
+                        acc += cw;
                     }
-                    acc += cw;
                 }
                 self.cursor.offset = best_off;
             }

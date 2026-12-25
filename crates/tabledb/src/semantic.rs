@@ -35,7 +35,7 @@ pub const NODE_TABLE_ITEM_BASE: u32 = 30;
 // 40..49 : Sidebar Quick SQL Preset Buttons (4 presets)
 pub const NODE_PRESET_BASE: u32 = 40;
 
-// 50..59 : Sidebar Schema Inspector Column Labels (up to VISIBLE_SIDE_COLS = 6)
+// 50..59 : Sidebar Schema Inspector Column Labels (up to VISIBLE_SIDE_COLS = 7)
 pub const NODE_SIDE_COL_BASE: u32 = 50;
 
 // 60..69 : SQL Editor Input & Main Summary Panels
@@ -48,7 +48,7 @@ pub const NODE_FILE_PICKER_HDR: u32 = 65;
 
 // 70..84 : Dynamic Main Pane Items (Grid Rows, Schema Columns, or Discovered Files)
 pub const NODE_GRID_ROW_BASE: u32 = 70; // 70..=81 (up to 12 visible rows)
-pub const NODE_SCHEMA_COL_BASE: u32 = 70; // 70..=75 (Table Schema mode only)
+pub const NODE_SCHEMA_COL_BASE: u32 = 70; // 70..=76 (Table Schema mode only, up to 7 cols)
 pub const NODE_FILE_ITEM_BASE: u32 = 70; // 70..=78 (File Picker overlay only)
 
 // 90..95 : Status & Execution Readouts
@@ -704,10 +704,10 @@ mod tests {
         let h3 = build_semantic_tree(&st).fingerprint();
         assert_ne!(h2, h3);
 
-        // Verify initial launch semantic tree exact node count
+        // Verify initial launch semantic tree exact node count (apps exposes all 7 columns)
         let fresh = TableDbState::new(Vec::new());
         let initial_tree = build_semantic_tree(&fresh);
         initial_tree.assert_valid(WIN_W as i32, WIN_H as i32);
-        assert_eq!(initial_tree.len(), 37);
+        assert_eq!(initial_tree.len(), 38);
     }
 }

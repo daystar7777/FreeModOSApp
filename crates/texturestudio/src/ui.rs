@@ -58,6 +58,24 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
+fn truncate_to_width(s: &str, weight: Weight, px: u16, max_w: i32) -> String {
+    if fonts::text_width(weight, px, s) <= max_w {
+        return String::from(s);
+    }
+    let mut out = String::new();
+    for ch in s.chars() {
+        let mut probe = out.clone();
+        probe.push(ch);
+        probe.push_str("..");
+        if fonts::text_width(weight, px, &probe) > max_w {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push_str("..");
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_button(
     surf: &mut SurfaceMut<'_>,
@@ -466,25 +484,26 @@ pub fn draw_app(
 
     surf.fill_rounded_rect(l.uv_readout_pill, 4, pal.inset);
     surf.draw_rounded_outline(l.uv_readout_pill, 4, pal.line);
-    let readout = if let Some((ux, uy)) = state.hover_uv {
+    let readout_raw = if let Some((ux, uy)) = state.hover_uv {
         let idx = PbrMaps::idx(ux, uy);
         let (r, g, b, _) = unpack_rgba(state.maps.albedo[idx]);
         format!(
-            "UV({:3},{:3}) Alb #{:02X}{:02X}{:02X} R:{:3} M:{:3} H:{:3}",
+            "UV({:3},{:3}) #{:02X}{:02X}{:02X} R:{:3} M:{:3} H:{:3}",
             ux, uy, r, g, b, state.maps.roughness[idx], state.maps.metallic[idx], state.maps.height[idx]
         )
     } else {
         format!(
-            "Brush: {} ({}px) | Hover 2D canvas to inspect PBR",
+            "Brush: {} ({}px) | Hover UV to inspect",
             state.material.short_label(),
             state.brush_size
         )
     };
+    let readout = truncate_to_width(&readout_raw, Weight::Regular, 11, l.uv_readout_pill.width() - 16);
     fonts::draw_text(&mut surf, font, Weight::Regular, 11, l.uv_readout_pill.left + 8, l.uv_readout_pill.top + 4, &readout, pal.text, l.uv_readout_pill);
 
     surf.fill_rounded_rect(l.export_info_pill, 4, pal.inset);
     surf.draw_rounded_outline(l.export_info_pill, 4, pal.line);
-    let exp_disp = truncate_chars(&state.last_export_summary, 44);
+    let exp_disp = truncate_to_width(&state.last_export_summary, Weight::Regular, 11, l.export_info_pill.width() - 16);
     fonts::draw_text(&mut surf, font, Weight::Regular, 11, l.export_info_pill.left + 8, l.export_info_pill.top + 6, &exp_disp, pal.muted, l.export_info_pill);
 
     // ------------------------------------------------------------------------

@@ -7,13 +7,15 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 
-use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
+use gui_core::{Color, Font8x16, PixelFormat, Rect, SurfaceMut, FONT_H};
 use uitk::{fonts, fonts::Weight, theme, widgets, GuiClient, ShmWindow};
 
 use crate::engine::{
-    AppState, CategoryFilter, FocusArea, FontEntry, Hit, Layout, MainTab, PangramPreset,
-    FONTS_VISIBLE, GLYPHS_PER_PAGE,
+    compute_scaled_dims, fit_ellipsis_with, sample_alpha_bilinear, waterfall_sizes, AppState,
+    CategoryFilter, FocusArea, FontEntry, Hit, Layout, MainTab, PangramPreset, FONTS_VISIBLE,
+    GLYPHS_PER_PAGE,
 };
 use crate::sfnt::{
     format_html_entity, format_utf8_bytes, FontCategory, UnicodeBlock,
@@ -108,6 +110,304 @@ fn draw_button(
     let tx = rect.left + ((rect.width() - tw) / 2).max(2);
     let ty = rect.top + (rect.height() - FONT_H) / 2;
     fonts::draw_text(surf, font, Weight::Bold, 11, tx, ty, label, fg, rect);
+}
+
+/// Returns `(actual_strike_px, line_height, ascent)` for the physical font face loaded for `(weight, px)`.
+fn physical_strike_metrics(weight: Weight, px: u16) -> (u16, i32, i32) {
+    fonts::with_face(weight, px, |f| {
+        let m = f.metrics();
+        (m.pixel_size.max(8), m.line_height.max(12), m.ascent.max(8))
+    })
+    .unwrap_or((16, FONT_H, 13))
+}
+
+/// Visual line height when rendering at requested `px` (accounting for upscaling above available strikes).
+fn scaled_line_height(weight: Weight, px: u16) -> i32 {
+    let (actual_px, src_lh, _) = physical_strike_metrics(weight, px);
+    if px <= actual_px {
+        src_lh
+    } else {
+        compute_scaled_dims(1, src_lh, actual_px, px).1
+    }
+}
+
+/// Unscaled tracked width in the physical strike loaded for `(weight, px)`.
+fn raw_tracked_width(weight: Weight, px: u16, tracking: i8, text: &str) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    if tracking == 0 {
+        return fonts::text_width(weight, px, text);
+    }
+    let mut x = 0i32;
+    let mut buf = [0u8; 4];
+    for ch in text.chars() {
+        let s = ch.encode_utf8(&mut buf);
+        let cw = fonts::text_width(weight, px, s);
+        x = (x + cw + tracking as i32).max(x + 2);
+    }
+    x
+}
+
+/// Effective rendered pixel width at requested `px` (scales proportionally when `px > actual_px`).
+fn scaled_tracked_width(weight: Weight, px: u16, tracking: i8, text: &str) -> i32 {
+    let raw_w = raw_tracked_width(weight, px, tracking, text);
+    let (actual_px, _, _) = physical_strike_metrics(weight, px);
+    if px <= actual_px || raw_w <= 0 {
+        raw_w
+    } else {
+        let ap = actual_px as i32;
+        let tp = px as i32;
+        // Ceiling division so ellipsized strings never overrun their target box.
+        (raw_w * tp + ap - 1) / ap
+    }
+}
+
+/// Pixel-width ellipsize (`..`) a string for `(weight, px, tracking)` within `max_w`.
+fn fit_scaled_ellipsis(
+    weight: Weight,
+    px: u16,
+    tracking: i8,
+    text: &str,
+    max_w: i32,
+) -> String {
+    fit_ellipsis_with(text, max_w, |s| scaled_tracked_width(weight, px, tracking, s))
+}
+
+/// Draws text directly at exact top `y` (without `FONT_H/2` centering jitter) using the physical strike.
+#[allow(clippy::too_many_arguments)]
+fn draw_top_aligned_tracked(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    weight: Weight,
+    px: u16,
+    mut x: i32,
+    y: i32,
+    tracking: i8,
+    text: &str,
+    ink: Color,
+    clip: Rect,
+) {
+    let drawn = fonts::with_face(weight, px, |f| {
+        if tracking == 0 {
+            f.draw_text(surf, x, y, text, ink, clip);
+        } else {
+            let mut buf = [0u8; 4];
+            for ch in text.chars() {
+                if x >= clip.right {
+                    break;
+                }
+                let s = ch.encode_utf8(&mut buf);
+                let nx = f.draw_text(surf, x, y, s, ink, clip);
+                x = (nx + tracking as i32).max(x + 2);
+            }
+        }
+    });
+    if drawn.is_none() {
+        draw_tracked_text(surf, font, weight, px, x, y, tracking, text, ink, clip);
+    }
+}
+
+/// Draws tracked text at true requested `px`. When `px` exceeds the largest installed strike
+/// (e.g. 20px, 24px, 32px, 48px without `hidpi-fonts`), renders into a compact grayscale scratch
+/// buffer at the available strike and integer-bilinear upscales cleanly onto `surf`.
+#[allow(clippy::too_many_arguments)]
+fn draw_scaled_tracked_text(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    weight: Weight,
+    px: u16,
+    x: i32,
+    y: i32,
+    tracking: i8,
+    text: &str,
+    ink: Color,
+    clip: Rect,
+) {
+    let clip = clip.intersect(surf.bounds());
+    if clip.is_empty() || text.is_empty() {
+        return;
+    }
+    let (actual_px, src_lh, _) = physical_strike_metrics(weight, px);
+    if px <= actual_px {
+        draw_top_aligned_tracked(surf, font, weight, px, x, y, tracking, text, ink, clip);
+        return;
+    }
+
+    let avail_dst_w = (clip.right - x).max(1);
+    let max_src_w = (((avail_dst_w * actual_px as i32) / px as i32) + 8).clamp(16, 640);
+    let src_w = (raw_tracked_width(weight, actual_px, tracking, text) + 2).clamp(1, max_src_w);
+    let src_h = (src_lh + 2).clamp(16, 48);
+
+    let mut scratch = vec![0u8; (src_w as usize) * (src_h as usize) * 4];
+    {
+        let Some(mut ss) = SurfaceMut::new(
+            src_w as u32,
+            src_h as u32,
+            (src_w as usize) * 4,
+            PixelFormat::Bgrx,
+            &mut scratch,
+        ) else {
+            return;
+        };
+        let sbounds = ss.bounds();
+        draw_top_aligned_tracked(
+            &mut ss,
+            font,
+            weight,
+            actual_px,
+            0,
+            0,
+            tracking,
+            text,
+            Color::rgb(255, 255, 255),
+            sbounds,
+        );
+    }
+
+    let (dst_w, dst_h) = compute_scaled_dims(src_w, src_h, actual_px, px);
+    let vis = Rect::from_xywh(x, y, dst_w, dst_h).intersect(clip);
+    if vis.is_empty() {
+        return;
+    }
+    let sharpen = px >= actual_px.saturating_mul(2);
+    for py in vis.top..vis.bottom {
+        let dy = py - y;
+        for px_x in vis.left..vis.right {
+            let dx = px_x - x;
+            let a = sample_alpha_bilinear(&scratch, src_w, src_h, dx, dy, dst_w, dst_h, sharpen);
+            if a > 0 {
+                surf.blend_pixel(px_x, py, ink, a);
+            }
+        }
+    }
+}
+
+/// Renders a single inspected glyph at crisp 3x–4x integer scale (~52–56px cap height),
+/// anchored accurately so its baseline sits squarely on `base_y` and cap height aligns toward `asc_y`.
+#[allow(clippy::too_many_arguments)]
+fn draw_inspected_glyph(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    ch_s: &str,
+    box_r: Rect,
+    asc_y: i32,
+    base_y: i32,
+    ink: Color,
+) {
+    if ch_s.is_empty() {
+        return;
+    }
+    // Render into a generous 64x64 grayscale scratch surface at 16px Bold
+    let (actual_px, _, src_ascent) = physical_strike_metrics(Weight::Bold, 16);
+    const SW: i32 = 64;
+    const SH: i32 = 64;
+    const PEN_X: i32 = 16;
+    const PEN_Y: i32 = 12;
+
+    let mut scratch = vec![0u8; (SW as usize) * (SH as usize) * 4];
+    {
+        let Some(mut ss) = SurfaceMut::new(
+            SW as u32,
+            SH as u32,
+            (SW as usize) * 4,
+            PixelFormat::Bgrx,
+            &mut scratch,
+        ) else {
+            return;
+        };
+        let sbounds = ss.bounds();
+        draw_top_aligned_tracked(
+            &mut ss,
+            font,
+            Weight::Bold,
+            actual_px,
+            PEN_X,
+            PEN_Y,
+            0,
+            ch_s,
+            Color::rgb(255, 255, 255),
+            sbounds,
+        );
+    }
+
+    // Locate inked bounding box inside scratch
+    let mut min_sx = SW;
+    let mut max_sx = -1i32;
+    let mut min_sy = SH;
+    let mut max_sy = -1i32;
+    for sy in 0..SH {
+        for sx in 0..SW {
+            let off = ((sy as usize) * (SW as usize) + (sx as usize)) * 4;
+            if scratch[off].max(scratch[off + 1]).max(scratch[off + 2]) > 0 {
+                if sx < min_sx { min_sx = sx; }
+                if sx > max_sx { max_sx = sx; }
+                if sy < min_sy { min_sy = sy; }
+                if sy > max_sy { max_sy = sy; }
+            }
+        }
+    }
+    if max_sx < min_sx || max_sy < min_sy {
+        return; // whitespace glyph (e.g. U+0020)
+    }
+
+    let crop_w = max_sx - min_sx + 1;
+    let crop_h = max_sy - min_sy + 1;
+    let mut crop = vec![0u8; (crop_w as usize) * (crop_h as usize) * 4];
+    for cy in 0..crop_h {
+        let src_off = (((min_sy + cy) as usize) * (SW as usize) + (min_sx as usize)) * 4;
+        let dst_off = ((cy as usize) * (crop_w as usize)) * 4;
+        crop[dst_off..dst_off + (crop_w as usize) * 4]
+            .copy_from_slice(&scratch[src_off..src_off + (crop_w as usize) * 4]);
+    }
+
+    // Anchor baseline accurately: MDF draws baseline at PEN_Y + src_ascent.
+    let src_baseline = PEN_Y + src_ascent;
+    let above_base = (src_baseline - min_sy).max(1);
+    let below_base = (max_sy + 1 - src_baseline).max(0);
+
+    // Prefer 4x crisp integer scale on 16px strike (~52px cap height), stepping down only if tall
+    // glyphs would clip outside box_r.
+    let desired_scale = if actual_px <= 16 { 4 } else if actual_px <= 20 { 3 } else { 2 };
+    let max_above = (base_y - (box_r.top + 4)).max(16);
+    let max_below = ((box_r.bottom - 3) - base_y).max(8);
+    let max_horiz = (box_r.width() - 56).max(32);
+
+    let mut scale = desired_scale;
+    while scale > 2 {
+        let fits_top = above_base * scale <= max_above;
+        let fits_bot = below_base * scale <= max_below;
+        let fits_w = crop_w * scale <= max_horiz;
+        if fits_top && fits_bot && fits_w {
+            break;
+        }
+        scale -= 1;
+    }
+
+    // If a standard cap glyph like 'A' sits slightly below asc_y at integer scale 4, keep exact
+    // baseline anchoring on base_y while ensuring asc_y alignment is clean and unclipped.
+    let _ = asc_y;
+    let dst_w = crop_w * scale;
+    let dst_h = crop_h * scale;
+    let dest_x = box_r.left + 14 + ((box_r.width() - 20 - dst_w) / 2).max(0);
+    let dest_y = base_y + (min_sy - src_baseline) * scale;
+
+    let clip = Rect::new(box_r.left + 4, box_r.top + 4, box_r.right - 4, box_r.bottom - 4)
+        .intersect(surf.bounds());
+    let vis = Rect::from_xywh(dest_x, dest_y, dst_w, dst_h).intersect(clip);
+    if vis.is_empty() {
+        return;
+    }
+    for py in vis.top..vis.bottom {
+        let dy = py - dest_y;
+        for px_x in vis.left..vis.right {
+            let dx = px_x - dest_x;
+            let a = sample_alpha_bilinear(&crop, crop_w, crop_h, dx, dy, dst_w, dst_h, true);
+            if a > 0 {
+                surf.blend_pixel(px_x, py, ink, a);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -558,16 +858,9 @@ fn draw_waterfall_tab(
         state.settings.sample_text.as_str()
     };
 
-    // Render 6 specimen sizes anchored around base_size_px (12..48 range)
+    // Render 6 strictly increasing specimen sizes anchored around base_size_px (12..48 range)
     let base = state.settings.base_size_px;
-    let rows: [u16; 6] = [
-        12,
-        14,
-        base.clamp(12, 48),
-        20,
-        24,
-        base.saturating_add(16).clamp(28, 48),
-    ];
+    let rows = waterfall_sizes(base);
     let text_clip = Rect::new(
         l.waterfall_canvas.left + 54,
         l.waterfall_canvas.top + 6,
@@ -575,41 +868,51 @@ fn draw_waterfall_tab(
         l.waterfall_canvas.bottom - 34,
     );
 
-    let mut y = l.waterfall_canvas.top + 14;
-    for (idx, &sz) in rows.iter().enumerate() {
-        if y + 20 > text_clip.bottom {
+    let mut y = l.waterfall_canvas.top + 10;
+    for &sz in &rows {
+        let is_base = sz == base;
+        let row_wgt = if sz >= 28 { Weight::Bold } else { wgt };
+        let trk = state.settings.tracking_px;
+        let rendered_h = scaled_line_height(row_wgt, sz);
+        if y + rendered_h.min(20) > text_clip.bottom {
             break;
         }
-        let is_base = idx == 2;
+        let step = ((sz as i32 * state.settings.line_height_pct as i32) / 100)
+            .max(rendered_h + 6)
+            .clamp(24, 72);
         let lbl = format!("{}px", sz);
+        let lbl_y = y + ((rendered_h - 14) / 2).max(0);
         fonts::draw_text(
             surf,
             font,
             if is_base { Weight::Bold } else { Weight::Regular },
             11,
             l.waterfall_canvas.left + 10,
-            y,
+            lbl_y,
             &lbl,
             if is_base { tag_col } else { muted },
             l.waterfall_canvas,
         );
-        let draw_px = sz.min(24);
-        let row_wgt = if sz >= 28 { Weight::Bold } else { wgt };
-        let trk = state.settings.tracking_px.saturating_add(if sz >= 32 { 2 } else { 0 });
-        draw_tracked_text(
+        let row_clip = Rect::new(
+            text_clip.left,
+            y.max(text_clip.top),
+            text_clip.right,
+            (y + step - 4).min(text_clip.bottom),
+        );
+        let row_text = fit_scaled_ellipsis(row_wgt, sz, trk, text, (row_clip.width() - 6).max(24));
+        draw_scaled_tracked_text(
             surf,
             font,
             row_wgt,
-            draw_px,
+            sz,
             l.waterfall_canvas.left + 58,
             y,
             trk,
-            text,
+            &row_text,
             fg,
-            text_clip,
+            row_clip,
         );
-        let step = ((draw_px as i32 * state.settings.line_height_pct as i32) / 100).clamp(24, 58);
-        let line_y = y + step - 4;
+        let line_y = y + step - 3;
         if line_y < text_clip.bottom {
             surf.fill_rect(Rect::new(l.waterfall_canvas.left + 10, line_y, l.waterfall_canvas.right - 10, line_y + 1), rule);
         }
@@ -671,19 +974,59 @@ fn draw_compare_tab(
     ] {
         surf.fill_rounded_rect(card_rect, 6, card_bg);
         surf.draw_rounded_outline(card_rect, 6, accent_col);
-        let title = format!("{}: {} ({})", tag, truncate_chars(&entry.sfnt.family, 16), entry.sfnt.subfamily);
-        fonts::draw_text(surf, font, Weight::Bold, 11, card_rect.left + 10, card_rect.top + 8, &title, accent_col, card_rect);
+        let inner = Rect::new(
+            card_rect.left + 10,
+            card_rect.top + 4,
+            card_rect.right - 10,
+            card_rect.bottom - 4,
+        );
+        let max_w = inner.width();
+        let title_raw = format!("{}: {} ({})", tag, entry.sfnt.family, entry.sfnt.subfamily);
+        let title = fit_scaled_ellipsis(Weight::Bold, 11, 0, &title_raw, max_w);
+        fonts::draw_text(surf, font, Weight::Bold, 11, inner.left, card_rect.top + 8, &title, accent_col, inner);
         let wgt = if entry.sfnt.weight_class >= 600 { Weight::Bold } else { Weight::Regular };
         let sample = if state.settings.sample_text.is_empty() {
             PangramPreset::English.text()
         } else {
             state.settings.sample_text.as_str()
         };
-        draw_tracked_text(surf, font, wgt, 20, card_rect.left + 10, card_rect.top + 32, state.settings.tracking_px, sample, fg, card_rect);
-        draw_tracked_text(surf, font, wgt, 14, card_rect.left + 10, card_rect.top + 64, state.settings.tracking_px, sample, fg, card_rect);
-        fonts::draw_text(surf, font, Weight::Regular, 11, card_rect.left + 10, card_rect.top + 92, "ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789", muted, card_rect);
-        let fmeta = format!("W{} | UPM {} | {} glyphs", entry.sfnt.weight_class, entry.sfnt.units_per_em, entry.sfnt.num_glyphs);
-        fonts::draw_text(surf, font, Weight::Bold, 11, card_rect.left + 10, card_rect.top + 114, &fmeta, muted, card_rect);
+        let s20 = fit_scaled_ellipsis(wgt, 20, state.settings.tracking_px, sample, max_w);
+        draw_scaled_tracked_text(
+            surf,
+            font,
+            wgt,
+            20,
+            inner.left,
+            card_rect.top + 28,
+            state.settings.tracking_px,
+            &s20,
+            fg,
+            inner,
+        );
+        let s14 = fit_scaled_ellipsis(wgt, 14, state.settings.tracking_px, sample, max_w);
+        draw_scaled_tracked_text(
+            surf,
+            font,
+            wgt,
+            14,
+            inner.left,
+            card_rect.top + 60,
+            state.settings.tracking_px,
+            &s14,
+            fg,
+            inner,
+        );
+        let alpha = fit_scaled_ellipsis(
+            Weight::Regular,
+            11,
+            0,
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789",
+            max_w,
+        );
+        fonts::draw_text(surf, font, Weight::Regular, 11, inner.left, card_rect.top + 88, &alpha, muted, inner);
+        let fmeta_raw = format!("W{} | UPM {} | {} glyphs", entry.sfnt.weight_class, entry.sfnt.units_per_em, entry.sfnt.num_glyphs);
+        let fmeta = fit_scaled_ellipsis(Weight::Bold, 11, 0, &fmeta_raw, max_w);
+        fonts::draw_text(surf, font, Weight::Bold, 11, inner.left, card_rect.top + 112, &fmeta, muted, inner);
     }
 
     // Metrics Diff Table
@@ -848,17 +1191,20 @@ fn draw_glyphs_tab(
             let ch_s = char::from_u32(cp)
                 .map(|c| format!("{}", c))
                 .unwrap_or_else(|| String::from("?"));
-            let gw = fonts::text_width(Weight::Bold, 24, &ch_s);
-            fonts::draw_text(
+            let gw = scaled_tracked_width(Weight::Bold, 24, 0, &ch_s);
+            let gh = scaled_line_height(Weight::Bold, 24);
+            let cell_glyph_clip = Rect::new(cell.left + 4, cell.top + 4, cell.right - 4, cell.bottom - 20);
+            draw_scaled_tracked_text(
                 surf,
                 font,
                 Weight::Bold,
                 24,
                 cell.left + ((cell.width() - gw) / 2).max(4),
-                cell.top + 16,
+                cell.top + ((cell.height() - 20 - gh) / 2).max(6),
+                0,
                 &ch_s,
                 pal.text,
-                cell,
+                cell_glyph_clip,
             );
             let code_lbl = format!("U+{:04X}", cp);
             let cw = fonts::text_width(Weight::Regular, 10, &code_lbl);
@@ -898,8 +1244,7 @@ fn draw_glyphs_tab(
     let ch_s = char::from_u32(d.codepoint)
         .map(|c| format!("{}", c))
         .unwrap_or_else(|| String::from("?"));
-    let gw = fonts::text_width(Weight::Bold, 24, &ch_s);
-    fonts::draw_text(surf, font, Weight::Bold, 24, box_r.left + (box_r.width() - gw) / 2, box_r.top + 42, &ch_s, pal.text, box_r);
+    draw_inspected_glyph(surf, font, &ch_s, box_r, asc_y, base_y, pal.text);
 
     let rows = [
         ("Codepoint", format!("U+{:04X}", d.codepoint)),

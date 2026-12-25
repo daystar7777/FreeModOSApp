@@ -1,8 +1,8 @@
 //! VectorStudio Pro — Native FreeModOS `uitk` Studio UI, Illustrator-style Bezier handle
 //! overlay, live vector viewport, keyboard/pointer controller, and OS event loop.
 
-use alloc::{boxed::Box, format, string::String};
-use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
+use alloc::{boxed::Box, format, string::String, vec::Vec};
+use gui_core::{Color, Font8x16, PixelFormat, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
     desktop_theme,
@@ -38,6 +38,12 @@ pub struct App {
     hover: Option<UiTarget>,
     win_drag: Option<(i32, i32)>,
     semantic_hash: u64,
+    // Cached rasterized artboard pixels in window `PixelFormat` (invalidated ONLY when
+    // doc artboard content/size/theme/snap-grid changes — never on hover, focus, or tab switch!)
+    art_cache: Vec<u8>,
+    art_cache_w: u32,
+    art_cache_h: u32,
+    art_cache_key: Option<(u64, i32, i32, bool, bool, u32, u32, PixelFormat)>,
 }
 
 impl App {
@@ -52,6 +58,10 @@ impl App {
             hover: None,
             win_drag: None,
             semantic_hash: 0,
+            art_cache: Vec::new(),
+            art_cache_w: 0,
+            art_cache_h: 0,
+            art_cache_key: None,
         }
     }
 
@@ -159,6 +169,8 @@ impl App {
             UiTarget::AddLayer => self.doc.add_layer(),
             UiTarget::LayerVis(row) => self.doc.toggle_layer_visible(row),
             UiTarget::LayerRow(row) => self.doc.select_layer(row),
+            UiTarget::ShapeScrollUp => { self.doc.scroll_shapes(-1); }
+            UiTarget::ShapeScrollDown => { self.doc.scroll_shapes(1); }
             UiTarget::ShapeRow(row) => {
                 if let Some(sid) = semantic::shape_id_for_row(&self.doc, row) {
                     self.doc.select_shape(Some(sid));
@@ -527,72 +539,127 @@ impl App {
         );
     }
 
-    fn draw_viewport(&self, surf: &mut SurfaceMut<'_>) {
+    fn ensure_artboard_cache(&mut self, art_rect: Rect, xf: ViewXform, fmt: PixelFormat) {
+        let cw = art_rect.width().max(1) as u32;
+        let ch = art_rect.height().max(1) as u32;
+        let key = (
+            self.doc.artboard_rev,
+            self.doc.artboard_w,
+            self.doc.artboard_h,
+            self.doc.artboard_dark,
+            self.doc.snap_grid,
+            cw,
+            ch,
+            fmt,
+        );
+        if self.art_cache_key == Some(key)
+            && self.art_cache_w == cw
+            && self.art_cache_h == ch
+            && self.art_cache.len() == (cw as usize) * (ch as usize) * 4
+        {
+            return;
+        }
+
+        let need = (cw as usize) * (ch as usize) * 4;
+        if self.art_cache.len() != need {
+            self.art_cache.resize(need, 0);
+        }
+        self.art_cache_w = cw;
+        self.art_cache_h = ch;
+
+        let local_rect = Rect::from_xywh(0, 0, cw as i32, ch as i32);
+        let local_xf = ViewXform { ox: 0.0, oy: 0.0, scale: xf.scale };
+
+        if let Some(mut cache_surf) =
+            SurfaceMut::new(cw, ch, (cw as usize) * 4, fmt, &mut self.art_cache)
+        {
+            cache_surf.fill_rect(local_rect, self.doc.artboard_bg().to_gui_color());
+
+            // Optional Snap Grid dots inside artboard
+            if self.doc.snap_grid {
+                let dot_col = if self.doc.artboard_dark {
+                    Color::rgb(51, 65, 85)
+                } else {
+                    Color::rgb(203, 213, 225)
+                };
+                let mut gx = GRID_STEP;
+                while gx < self.doc.artboard_w as f32 {
+                    let mut gy = GRID_STEP;
+                    while gy < self.doc.artboard_h as f32 {
+                        let sp = local_xf.map(Pt::new(gx, gy));
+                        let sx = libm::roundf(sp.x) as i32;
+                        let sy = libm::roundf(sp.y) as i32;
+                        if local_rect.contains_point(sx, sy) {
+                            cache_surf.put_rgb(sx, sy, dot_col);
+                        }
+                        gy += GRID_STEP;
+                    }
+                    gx += GRID_STEP;
+                }
+            }
+
+            // Rasterize all visible vector layers onto cached artboard surface
+            for layer in &self.doc.layers {
+                if !layer.visible || layer.opacity == 0 {
+                    continue;
+                }
+                for shape in &layer.shapes {
+                    if let ShapeKind::Text { x, y, font_size, content } = &shape.kind {
+                        let rot = shape_rotation_affine(shape);
+                        let pos = local_xf.map(rot.apply(Pt::new(*x, *y)));
+                        let col = shape
+                            .style
+                            .fill
+                            .primary_color()
+                            .or(shape.style.stroke)
+                            .unwrap_or(ColorRgba::from_hex(0x0F172A));
+                        let px = libm::roundf((*font_size * local_xf.scale).clamp(12.0, 24.0)) as u16;
+                        let cell_top = libm::roundf(pos.y - (*font_size * local_xf.scale) * 0.78) as i32;
+                        fonts::draw_text(
+                            &mut cache_surf,
+                            &self.font,
+                            Weight::Bold,
+                            px,
+                            libm::roundf(pos.x) as i32,
+                            cell_top,
+                            content,
+                            col.to_gui_color(),
+                            local_rect,
+                        );
+                    } else {
+                        let mut canvas = SurfaceCanvas { surf: &mut cache_surf, clip: local_rect };
+                        rasterize_shape(&mut canvas, shape, layer.opacity, local_xf, false);
+                    }
+                }
+            }
+        }
+        self.art_cache_key = Some(key);
+    }
+
+    fn draw_viewport(&mut self, surf: &mut SurfaceMut<'_>) {
         // Dark studio surround
         surf.fill_rect(VIEWPORT_RECT, Color::rgb(16, 22, 34));
 
         let (art_rect, xf) = layout::artboard_viewport(self.doc.artboard_w, self.doc.artboard_h);
         surf.draw_drop_shadow(art_rect, 2, 8, VIEWPORT_RECT);
-        surf.fill_rect(art_rect, self.doc.artboard_bg().to_gui_color());
+
+        // Update cached artboard bitmap only when document content/settings changed, then fast-blit
+        self.ensure_artboard_cache(art_rect, xf, surf.format);
+        let clip = art_rect.intersect(surf.bounds());
+        if !clip.is_empty() {
+            let dst_stride = surf.stride;
+            let src_stride = (self.art_cache_w as usize) * 4;
+            let x_off = (clip.left - art_rect.left) as usize;
+            let copy_bytes = (clip.width() as usize) * 4;
+            for y in clip.top..clip.bottom {
+                let sy = (y - art_rect.top) as usize;
+                let src_start = sy * src_stride + x_off * 4;
+                let dst_start = (y as usize) * dst_stride + (clip.left as usize) * 4;
+                surf.data[dst_start..dst_start + copy_bytes]
+                    .copy_from_slice(&self.art_cache[src_start..src_start + copy_bytes]);
+            }
+        }
         surf.draw_rect_outline(art_rect, Color::rgb(71, 85, 105), 1);
-
-        // Optional Snap Grid dots inside artboard
-        if self.doc.snap_grid {
-            let dot_col = if self.doc.artboard_dark {
-                Color::rgb(51, 65, 85)
-            } else {
-                Color::rgb(203, 213, 225)
-            };
-            let mut gx = GRID_STEP;
-            while gx < self.doc.artboard_w as f32 {
-                let mut gy = GRID_STEP;
-                while gy < self.doc.artboard_h as f32 {
-                    let sp = xf.map(Pt::new(gx, gy));
-                    let sx = libm::roundf(sp.x) as i32;
-                    let sy = libm::roundf(sp.y) as i32;
-                    if art_rect.contains_point(sx, sy) {
-                        surf.put_rgb(sx, sy, dot_col);
-                    }
-                    gy += GRID_STEP;
-                }
-                gx += GRID_STEP;
-            }
-        }
-
-        // Rasterize all visible vector layers onto artboard (native uitk CJK/Latin font for Text!)
-        for layer in &self.doc.layers {
-            if !layer.visible || layer.opacity == 0 {
-                continue;
-            }
-            for shape in &layer.shapes {
-                if let ShapeKind::Text { x, y, font_size, content } = &shape.kind {
-                    let rot = shape_rotation_affine(shape);
-                    let pos = xf.map(rot.apply(Pt::new(*x, *y)));
-                    let col = shape
-                        .style
-                        .fill
-                        .primary_color()
-                        .or(shape.style.stroke)
-                        .unwrap_or(ColorRgba::from_hex(0x0F172A));
-                    let px = libm::roundf((*font_size * xf.scale).clamp(12.0, 24.0)) as u16;
-                    let cell_top = libm::roundf(pos.y - (*font_size * xf.scale) * 0.78) as i32;
-                    fonts::draw_text(
-                        surf,
-                        &self.font,
-                        Weight::Bold,
-                        px,
-                        libm::roundf(pos.x) as i32,
-                        cell_top,
-                        content,
-                        col.to_gui_color(),
-                        art_rect,
-                    );
-                } else {
-                    let mut canvas = SurfaceCanvas { surf, clip: art_rect };
-                    rasterize_shape(&mut canvas, shape, layer.opacity, xf, false);
-                }
-            }
-        }
 
         // Live drag creation preview
         if let Some(prev) = self.doc.preview_shape() {
@@ -754,12 +821,41 @@ impl App {
             );
         }
 
-        // Objects in active layer
-        fonts::draw_text(surf, &self.font, Weight::Bold, 12, 692, 238, "Objects (Active Layer)", c(p.muted), INSPECTOR_RECT);
+        // Objects in active layer (scrollable with ^ / v buttons)
+        let total_shapes = self.doc.active_layer_shape_count();
+        let max_scroll = self.doc.max_shape_scroll();
+        let scroll = self.doc.shape_scroll.min(max_scroll);
+        let obj_hdr = if total_shapes > MAX_VISIBLE_SHAPES {
+            let start = scroll + 1;
+            let end = (scroll + MAX_VISIBLE_SHAPES).min(total_shapes);
+            format!("Objects {start}-{end}/{total_shapes}")
+        } else {
+            format!("Objects ({total_shapes})")
+        };
+        let obj_hdr_clip = Rect::new(690, 234, 844, 256);
+        fonts::draw_text(surf, &self.font, Weight::Bold, 12, 692, 238, &obj_hdr, c(p.muted), obj_hdr_clip);
+        self.draw_pill(
+            surf,
+            layout::shape_scroll_up_rect(),
+            "^",
+            false,
+            scroll > 0,
+            self.hover == Some(UiTarget::ShapeScrollUp),
+            p,
+        );
+        self.draw_pill(
+            surf,
+            layout::shape_scroll_down_rect(),
+            "v",
+            false,
+            scroll < max_scroll,
+            self.hover == Some(UiTarget::ShapeScrollDown),
+            p,
+        );
         if let Some(layer) = self.doc.layers.get(self.doc.active_layer) {
-            let vis_shapes = layer.shapes.len().min(MAX_VISIBLE_SHAPES);
+            let vis_shapes = layer.shapes.len().saturating_sub(scroll).min(MAX_VISIBLE_SHAPES);
             for row in 0..vis_shapes {
-                let rev_idx = layer.shapes.len() - 1 - row;
+                let rev_idx = layer.shapes.len() - 1 - (scroll + row);
                 let sh = &layer.shapes[rev_idx];
                 let lbl = format!("{} : {}", sh.kind.type_name(), sh.name);
                 self.draw_pill(
@@ -948,6 +1044,8 @@ pub fn run_main(_args: &[u8]) -> i32 {
     loop {
         let mut redraw = false;
         for ev in client.drain_events() {
+            let prev_active = win.active;
+            let prev_focused = win.focused;
             client.apply_event_to_window(&mut win, &ev);
             if client.handle_caption_minimize(&win, &ev, false) {
                 continue;
@@ -958,12 +1056,17 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
-                UiEvent::ThemeChanged(_) | UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
+                UiEvent::ThemeChanged(_) => {
+                    redraw = true;
+                }
+                UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
                     if !win.focused {
                         app.win_drag = None;
                         app.doc.drag = None;
                     }
-                    redraw = true;
+                    if win.active != prev_active || win.focused != prev_focused {
+                        redraw = true;
+                    }
                 }
                 UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
@@ -973,17 +1076,56 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     redraw |= app.handle_key(k.vk, k.modifiers, k.input);
                 }
                 UiEvent::SemanticAct(act) => {
-                    let mutated = app_semantic::dispatch_semantic_act(
-                        act,
-                        &win,
-                        &mut client,
-                        |nid, action| {
-                            let app_ref = &mut *app;
-                            semantic::handle_semantic_act(&mut app_ref.doc, &mut app_ref.fs, nid, action)
-                        },
-                    );
-                    if mutated {
-                        redraw = true;
+                    if act.wid != win.wid {
+                        let _ = client.reply_semantic_act(
+                            act.act_id,
+                            act.wid,
+                            winproto::SEM_ACT_STATUS_NOT_FOUND,
+                            winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
+                        );
+                    } else {
+                        let arg_len = (act.arg_len as usize).min(act.arg.len());
+                        let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
+                        let parsed = match act.action {
+                            winproto::SEM_ACT_INVOKE => Some(app_semantic::SemanticAction::Invoke),
+                            winproto::SEM_ACT_SET_VALUE => Some(app_semantic::SemanticAction::SetValue(arg_str)),
+                            winproto::SEM_ACT_TOGGLE => Some(app_semantic::SemanticAction::Toggle),
+                            winproto::SEM_ACT_SELECT => Some(app_semantic::SemanticAction::Select),
+                            winproto::SEM_ACT_FOCUS => Some(app_semantic::SemanticAction::Focus),
+                            _ => None,
+                        };
+                        let outcome = match parsed {
+                            Some(a) => {
+                                let app_ref = &mut *app;
+                                semantic::handle_semantic_act(
+                                    &mut app_ref.doc,
+                                    &mut app_ref.fs,
+                                    act.node_id,
+                                    a,
+                                )
+                            }
+                            None => app_semantic::SemanticOutcome::Unsupported,
+                        };
+                        let (status, flags) = match outcome {
+                            app_semantic::SemanticOutcome::Ok => {
+                                app.draw(&mut client, &mut win);
+                                last_win_pos = (win.x, win.y);
+                                redraw = false;
+                                (
+                                    winproto::SEM_ACT_STATUS_OK,
+                                    winproto::SEM_ACT_RES_WIN32_NATIVE,
+                                )
+                            }
+                            app_semantic::SemanticOutcome::Unsupported => (
+                                winproto::SEM_ACT_STATUS_UNSUPPORTED,
+                                winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
+                            ),
+                            app_semantic::SemanticOutcome::NotFound => (
+                                winproto::SEM_ACT_STATUS_NOT_FOUND,
+                                winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
+                            ),
+                        };
+                        let _ = client.reply_semantic_act(act.act_id, act.wid, status, flags);
                     }
                 }
                 UiEvent::Pointer(p) => match p.kind {

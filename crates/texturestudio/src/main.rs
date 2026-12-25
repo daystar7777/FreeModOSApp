@@ -23,7 +23,7 @@ mod ui;
 mod app {
     use alloc::format;
 
-    use app_semantic::{dispatch_semantic_act, is_alt_f4};
+    use app_semantic::{is_alt_f4, SemanticAction, SemanticOutcome};
     use gui_core::Font8x16;
     use studio_io::NativeFs;
     use uitk::{vk_to_ascii, GuiClient, UiEvent};
@@ -227,6 +227,7 @@ mod app {
         loop {
             let mut redraw = false;
             for ev in client.drain_events() {
+                let (prev_active, prev_focused) = (win.active, win.focused);
                 client.apply_event_to_window(&mut win, &ev);
                 if client.handle_caption_minimize(&win, &ev, false) {
                     continue;
@@ -243,15 +244,61 @@ mod app {
                             drag = None;
                             hovered = None;
                         }
-                        redraw = true;
+                        if (win.active, win.focused) != (prev_active, prev_focused) {
+                            redraw = true;
+                        }
                     }
                     UiEvent::SemanticAct(act) => {
-                        let mutated =
-                            dispatch_semantic_act(act, &win, &mut client, |nid, action| {
-                                handle_semantic_act(&mut state, &l, &mut fs, nid, action)
-                            });
-                        if mutated {
-                            redraw = true;
+                        if act.wid != win.wid {
+                            let _ = client.reply_semantic_act(
+                                act.act_id,
+                                act.wid,
+                                winproto::SEM_ACT_STATUS_NOT_FOUND,
+                                winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
+                            );
+                        } else {
+                            let arg_len = (act.arg_len as usize).min(act.arg.len());
+                            let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
+                            let parsed = match act.action {
+                                winproto::SEM_ACT_INVOKE => Some(SemanticAction::Invoke),
+                                winproto::SEM_ACT_SET_VALUE => Some(SemanticAction::SetValue(arg_str)),
+                                winproto::SEM_ACT_TOGGLE => Some(SemanticAction::Toggle),
+                                winproto::SEM_ACT_SELECT => Some(SemanticAction::Select),
+                                winproto::SEM_ACT_FOCUS => Some(SemanticAction::Focus),
+                                _ => None,
+                            };
+                            let outcome = match parsed {
+                                Some(a) => handle_semantic_act(&mut state, &l, &mut fs, act.node_id, a),
+                                None => SemanticOutcome::Unsupported,
+                            };
+                            let (status, flags, mutated) = match outcome {
+                                SemanticOutcome::Ok => (
+                                    winproto::SEM_ACT_STATUS_OK,
+                                    winproto::SEM_ACT_RES_WIN32_NATIVE,
+                                    true,
+                                ),
+                                SemanticOutcome::Unsupported => (
+                                    winproto::SEM_ACT_STATUS_UNSUPPORTED,
+                                    winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
+                                    false,
+                                ),
+                                SemanticOutcome::NotFound => (
+                                    winproto::SEM_ACT_STATUS_NOT_FOUND,
+                                    winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
+                                    false,
+                                ),
+                            };
+                            if mutated {
+                                state.flush_preview_3d();
+                                draw_app(&mut client, &mut win, &font, &state, &l, hovered);
+                                last_win_pos = (win.x, win.y);
+                                build_semantic_tree(&state, &l).commit_if_changed(
+                                    &mut client,
+                                    &win,
+                                    &mut semantic_hash,
+                                );
+                            }
+                            let _ = client.reply_semantic_act(act.act_id, act.wid, status, flags);
                         }
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {

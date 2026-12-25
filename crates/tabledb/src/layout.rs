@@ -9,11 +9,11 @@ pub const WIN_X: i32 = 92;
 pub const WIN_Y: i32 = 48;
 
 pub const VISIBLE_TABLES: usize = 5;
-pub const VISIBLE_SIDE_COLS: usize = 6;
+pub const VISIBLE_SIDE_COLS: usize = 7;
 pub const PRESET_COUNT: usize = 4;
 pub const BROWSE_VISIBLE_ROWS: usize = 12;
 pub const SQL_VISIBLE_ROWS: usize = 9;
-pub const SCHEMA_VISIBLE_COLS: usize = 6;
+pub const SCHEMA_VISIBLE_COLS: usize = 7;
 pub const VISIBLE_FILES: usize = 9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,12 +139,12 @@ impl Layout {
     pub fn compute() -> Self {
         let mut table_rows = [Rect::default(); VISIBLE_TABLES];
         for (i, slot) in table_rows.iter_mut().enumerate() {
-            *slot = Rect::from_xywh(12, 128 + (i as i32) * 23, 210, 22);
+            *slot = Rect::from_xywh(12, 124 + (i as i32) * 22, 210, 21);
         }
 
         let mut side_col_rows = [Rect::default(); VISIBLE_SIDE_COLS];
         for (i, slot) in side_col_rows.iter_mut().enumerate() {
-            *slot = Rect::from_xywh(12, 278 + (i as i32) * 19, 210, 19);
+            *slot = Rect::from_xywh(12, 266 + (i as i32) * 17, 210, 17);
         }
 
         let mut preset_btns = [Rect::default(); PRESET_COUNT];
@@ -164,7 +164,7 @@ impl Layout {
 
         let mut schema_col_rows = [Rect::default(); SCHEMA_VISIBLE_COLS];
         for (i, slot) in schema_col_rows.iter_mut().enumerate() {
-            *slot = Rect::from_xywh(236, 157 + (i as i32) * 25, 594, 25);
+            *slot = Rect::from_xywh(236, 156 + (i as i32) * 22, 594, 22);
         }
 
         let mut file_rows = [Rect::default(); VISIBLE_FILES];
@@ -187,16 +187,16 @@ impl Layout {
             btn_clear_sql: Rect::from_xywh(446, 69, 98, 24),
             exec_badge: Rect::from_xywh(554, 69, 276, 24),
 
-            sidebar_tables_card: Rect::from_xywh(8, 104, 218, 144),
-            sidebar_tables_hdr: Rect::from_xywh(14, 108, 204, 18),
+            sidebar_tables_card: Rect::from_xywh(8, 102, 218, 136),
+            sidebar_tables_hdr: Rect::from_xywh(14, 106, 204, 16),
             table_rows,
 
-            sidebar_schema_card: Rect::from_xywh(8, 254, 218, 144),
-            sidebar_schema_hdr: Rect::from_xywh(14, 258, 204, 18),
+            sidebar_schema_card: Rect::from_xywh(8, 244, 218, 156),
+            sidebar_schema_hdr: Rect::from_xywh(14, 248, 204, 16),
             side_col_rows,
 
-            sidebar_presets_card: Rect::from_xywh(8, 404, 218, 142),
-            sidebar_presets_hdr: Rect::from_xywh(14, 408, 204, 18),
+            sidebar_presets_card: Rect::from_xywh(8, 406, 218, 140),
+            sidebar_presets_hdr: Rect::from_xywh(14, 410, 204, 16),
             preset_btns,
 
             main_pane: Rect::from_xywh(234, 104, 598, 442),
@@ -220,14 +220,14 @@ impl Layout {
             sql_col_hdr: Rect::from_xywh(235, 261, 596, 25),
             sql_rows,
 
-            schema_cols_card: Rect::from_xywh(234, 104, 598, 208),
+            schema_cols_card: Rect::from_xywh(234, 104, 598, 222),
             schema_summary: Rect::from_xywh(242, 108, 582, 22),
-            schema_col_hdr: Rect::from_xywh(235, 132, 596, 24),
+            schema_col_hdr: Rect::from_xywh(235, 132, 596, 23),
             schema_col_rows,
-            schema_ddl_card: Rect::from_xywh(234, 318, 296, 228),
-            schema_ddl_box: Rect::from_xywh(242, 344, 280, 194),
-            sqlite_info_card: Rect::from_xywh(536, 318, 296, 228),
-            sqlite_info_box: Rect::from_xywh(544, 344, 280, 194),
+            schema_ddl_card: Rect::from_xywh(234, 332, 296, 214),
+            schema_ddl_box: Rect::from_xywh(242, 356, 280, 182),
+            sqlite_info_card: Rect::from_xywh(536, 332, 296, 214),
+            sqlite_info_box: Rect::from_xywh(544, 356, 280, 182),
 
             file_hdr: Rect::from_xywh(242, 110, 368, 28),
             btn_file_rescan: Rect::from_xywh(618, 112, 92, 24),

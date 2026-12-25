@@ -1,6 +1,6 @@
 [package]
 name = "stencilstudio"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "StencilStudio Pro — MIT-licensed stencil design, automatic island/bridge checker, and plotter/laser cutting preparation studio for FreeModOS"

@@ -178,16 +178,16 @@ pub fn gap_up_rect() -> Rect { Rect::from_xywh(740, 324, 34, 22) }
 pub fn pad_down_rect() -> Rect { Rect::from_xywh(782, 324, 34, 22) }
 pub fn pad_up_rect() -> Rect { Rect::from_xywh(860, 324, 34, 22) }
 
-pub fn rad_down_rect() -> Rect { Rect::from_xywh(662, 354, 34, 22) }
-pub fn rad_up_rect() -> Rect { Rect::from_xywh(740, 354, 34, 22) }
-pub fn shadow_toggle_rect() -> Rect { Rect::from_xywh(782, 354, 54, 22) }
-pub fn bold_toggle_rect() -> Rect { Rect::from_xywh(840, 354, 54, 22) }
+pub fn rad_down_rect() -> Rect { Rect::from_xywh(662, 350, 34, 22) }
+pub fn rad_up_rect() -> Rect { Rect::from_xywh(740, 350, 34, 22) }
+pub fn shadow_toggle_rect() -> Rect { Rect::from_xywh(782, 350, 54, 22) }
+pub fn bold_toggle_rect() -> Rect { Rect::from_xywh(840, 350, 54, 22) }
 
-pub fn node_text_input_rect() -> Rect { Rect::from_xywh(662, 400, 232, 26) }
-pub fn file_path_design_rect() -> Rect { Rect::from_xywh(662, 452, 232, 26) }
-pub fn quick_save_json_rect() -> Rect { Rect::from_xywh(662, 488, 114, 26) }
-pub fn quick_export_html_rect() -> Rect { Rect::from_xywh(780, 488, 114, 26) }
-pub fn design_css_mini_rect() -> Rect { Rect::from_xywh(662, 522, 232, 46) }
+pub fn node_text_input_rect() -> Rect { Rect::from_xywh(662, 394, 232, 26) }
+pub fn file_path_design_rect() -> Rect { Rect::from_xywh(662, 442, 232, 26) }
+pub fn quick_save_json_rect() -> Rect { Rect::from_xywh(662, 476, 114, 26) }
+pub fn quick_export_html_rect() -> Rect { Rect::from_xywh(780, 476, 114, 26) }
+pub fn design_css_mini_rect() -> Rect { Rect::from_xywh(662, 512, 232, 56) }
 
 // ---- Tab 1: Prototype ----
 pub fn proto_toggle_big_rect() -> Rect { Rect::from_xywh(662, 110, 232, 28) }

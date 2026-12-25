@@ -554,8 +554,14 @@ pub fn handle_semantic_act(
         },
         ID_BTN_OPEN_HOME => match action {
             SemanticAction::Invoke | SemanticAction::Toggle => {
-                state.sidebar_tab = SidebarTab::Files;
-                state.sidebar_scroll = 0;
+                if state.sidebar_tab == SidebarTab::Files {
+                    state.sidebar_scroll = 0;
+                    state.set_status(String::from("Refreshed /home document list"), false);
+                } else {
+                    state.sidebar_tab = SidebarTab::Files;
+                    state.sidebar_scroll = 0;
+                    state.set_status(String::from("Opened /home Files browser"), false);
+                }
                 effects.refresh_home = true;
                 SemanticOutcome::Ok
             }
@@ -771,6 +777,7 @@ pub fn handle_semantic_act(
         },
         ID_BTN_REFRESH_FILES if state.sidebar_tab == SidebarTab::Files => match action {
             SemanticAction::Invoke => {
+                state.set_status(String::from("Refreshed /home document list"), false);
                 effects.refresh_home = true;
                 SemanticOutcome::Ok
             }

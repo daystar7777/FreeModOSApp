@@ -11,9 +11,9 @@ use crate::engine::{
     mask_secret, AppState, ProviderKind, Role, TransportMode, QUICK_PROMPTS, SYSTEM_PRESETS,
 };
 use crate::layout::{
-    parse_message_blocks, truncate_ellipsis, wrap_composer_with_caret, wrap_hard, EndpointField,
-    Hit, InspectorSubTab, Layout, MessageBlock, Tab, BODY_BOT, BODY_TOP, MAIN_LEFT, SIDEBAR_W,
-    WIN_W,
+    parse_message_blocks, truncate_ellipsis, wrap_composer_with_caret, wrap_inspector_line,
+    EndpointField, Hit, InspectorSubTab, Layout, MessageBlock, Tab, BODY_BOT, BODY_TOP, MAIN_LEFT,
+    SIDEBAR_W, WIN_W,
 };
 
 // Cohesive dark-glass AI client palette
@@ -1305,6 +1305,28 @@ fn draw_endpoints_tab(
     );
 }
 
+fn truncate_ellipsis_px(weight: Weight, px: u16, s: &str, max_w: i32) -> String {
+    if max_w <= 0 || fonts::text_width(weight, px, s) <= max_w {
+        return String::from(s);
+    }
+    let ell = "...";
+    let ell_w = fonts::text_width(weight, px, ell);
+    if ell_w >= max_w {
+        return String::from(ell);
+    }
+    let mut out = String::new();
+    for ch in s.chars() {
+        let mut cand = out.clone();
+        cand.push(ch);
+        if fonts::text_width(weight, px, &cand) + ell_w > max_w {
+            break;
+        }
+        out = cand;
+    }
+    out.push_str(ell);
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_labeled_input(
     surf: &mut SurfaceMut<'_>,
@@ -1339,11 +1361,27 @@ fn draw_labeled_input(
         return;
     }
 
+    if !focused {
+        let display = truncate_ellipsis_px(Weight::Regular, 12, text, inner.width());
+        fonts::draw_text(
+            surf,
+            font,
+            Weight::Regular,
+            12,
+            inner.left,
+            ty,
+            &display,
+            TEXT_PRIMARY,
+            inner,
+        );
+        return;
+    }
+
     // Horizontal pan so caret always stays visible on long URLs/prompts.
     let prefix: String = text.chars().take(cursor_char).collect();
     let caret_px = fonts::text_width(Weight::Regular, 12, &prefix);
     let avail = inner.width().max(24);
-    let scroll_x = if focused && caret_px > avail - 12 {
+    let scroll_x = if caret_px > avail - 12 {
         caret_px - (avail - 12)
     } else {
         0
@@ -1359,10 +1397,8 @@ fn draw_labeled_input(
         TEXT_PRIMARY,
         inner,
     );
-    if focused {
-        let cx = (inner.left + caret_px - scroll_x).clamp(inner.left, inner.right - 2);
-        surf.fill_rect(Rect::from_xywh(cx, rect.top + 6, 2, 16), ACCENT);
-    }
+    let cx = (inner.left + caret_px - scroll_x).clamp(inner.left, inner.right - 2);
+    surf.fill_rect(Rect::from_xywh(cx, rect.top + 6, 2, 16), ACCENT);
 }
 
 fn draw_inspector_tab(
@@ -1461,11 +1497,14 @@ fn draw_inspector_tab(
     surf.fill_rounded_rect(box_r, 8, BG_CODE);
     surf.draw_rounded_outline(box_r, 8, BORDER_STRONG);
 
+    let clip = Rect::new(box_r.left + 10, box_r.top + 8, box_r.right - 20, box_r.bottom - 8);
     let full_text = state.build_inspector_text();
     let mut lines: Vec<String> = Vec::new();
     for raw in full_text.split('\n') {
         let clean = raw.trim_end_matches('\r');
-        for w in wrap_hard(clean, 72) {
+        for w in wrap_inspector_line(clean, clip.width(), |s| {
+            fonts::text_width(Weight::Regular, 12, s)
+        }) {
             lines.push(w);
         }
     }
@@ -1477,7 +1516,6 @@ fn draw_inspector_tab(
         state.inspector_scroll_lines = max_scroll;
     }
 
-    let clip = Rect::new(box_r.left + 10, box_r.top + 8, box_r.right - 20, box_r.bottom - 8);
     let mut y = clip.top;
     for line in lines.iter().skip(state.inspector_scroll_lines).take(vis_lines) {
         let trimmed = line.trim_start();

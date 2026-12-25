@@ -14,8 +14,8 @@ pub const WIN_H: i32 = 600;
 
 pub const TITLEBAR_H: i32 = 32;
 pub const TOOLBAR_RECT: Rect = Rect::from_xywh(0, TITLEBAR_H, WIN_W, 36);
-pub const TOOL_RAIL_RECT: Rect = Rect::from_xywh(0, 68, 84, 338);
-pub const VIEWPORT_RECT: Rect = Rect::from_xywh(84, 68, 604, 338);
+pub const TOOL_RAIL_RECT: Rect = Rect::from_xywh(0, 68, 94, 338);
+pub const VIEWPORT_RECT: Rect = Rect::from_xywh(94, 68, 594, 338);
 pub const INSPECTOR_RECT: Rect = Rect::from_xywh(688, 68, WIN_W - 688, 338);
 pub const TIMELINE_RECT: Rect = Rect::from_xywh(0, 406, WIN_W, 168);
 pub const STATUS_RECT: Rect = Rect::from_xywh(0, WIN_H - 26, WIN_W, 26);
@@ -96,13 +96,13 @@ pub fn loop_rect() -> Rect { Rect::from_xywh(751, 37, 46, 26) }
 pub fn play_rect() -> Rect { Rect::from_xywh(800, 37, 94, 26) }
 
 // ============================================================================
-// Left Tool Rail (`x = 0..84`, `y = 68..406`)
+// Left Tool Rail (`x = 0..94`, `y = 68..406`)
 // ============================================================================
 
 pub fn tool_rect(idx: usize) -> Rect {
     let col = (idx % 2) as i32;
     let row = (idx / 2) as i32;
-    Rect::from_xywh(6 + col * 38, 74 + row * 30, 34, 26)
+    Rect::from_xywh(6 + col * 43, 74 + row * 30, 39, 26)
 }
 
 pub fn fill_toggle_rect() -> Rect {
@@ -112,13 +112,13 @@ pub fn fill_toggle_rect() -> Rect {
 pub fn swatch_rect(idx: usize) -> Rect {
     let col = (idx % 2) as i32;
     let row = (idx / 2) as i32;
-    Rect::from_xywh(6 + col * 38, 212 + row * 22, 34, 18)
+    Rect::from_xywh(6 + col * 43, 212 + row * 22, 39, 18)
 }
 
-pub fn stroke_down_rect() -> Rect { Rect::from_xywh(6, 320, 34, 24) }
-pub fn stroke_up_rect() -> Rect { Rect::from_xywh(44, 320, 34, 24) }
-pub fn star_mode_rect() -> Rect { Rect::from_xywh(6, 350, 72, 24) }
-pub fn add_shape_rect() -> Rect { Rect::from_xywh(6, 378, 72, 22) }
+pub fn stroke_down_rect() -> Rect { Rect::from_xywh(6, 320, 39, 24) }
+pub fn stroke_up_rect() -> Rect { Rect::from_xywh(49, 320, 39, 24) }
+pub fn star_mode_rect() -> Rect { Rect::from_xywh(6, 350, 82, 24) }
+pub fn add_shape_rect() -> Rect { Rect::from_xywh(6, 378, 82, 22) }
 
 // ============================================================================
 // Right Inspector (`x = 688..900`, `y = 68..406`)

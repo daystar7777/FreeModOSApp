@@ -114,29 +114,28 @@ pub fn play_rect() -> Rect { Rect::from_xywh(814, 37, 80, 26) }
 pub fn tool_rect(idx: usize) -> Rect {
     let col = (idx % 2) as i32;
     let row = (idx / 2) as i32;
-    Rect::from_xywh(6 + col * 50, 74 + row * 27, 46, 24)
+    Rect::from_xywh(6 + col * 50, 72 + row * 24, 46, 22)
 }
 
-pub fn pixel_perfect_rect() -> Rect {
-    tool_rect(9)
-}
+pub fn opts_divider_y() -> i32 { 199 }
 
-pub fn fill_shapes_rect() -> Rect { Rect::from_xywh(6, 212, 46, 22) }
-pub fn tool_mode_rect() -> Rect { Rect::from_xywh(56, 212, 46, 22) }
+pub fn pixel_perfect_rect() -> Rect { Rect::from_xywh(6, 209, 46, 22) }
+pub fn fill_shapes_rect() -> Rect { Rect::from_xywh(56, 209, 46, 22) }
+pub fn tool_mode_rect() -> Rect { Rect::from_xywh(6, 234, 96, 22) }
 
-pub fn fg_preview_rect() -> Rect { Rect::from_xywh(6, 240, 22, 22) }
-pub fn bg_preview_rect() -> Rect { Rect::from_xywh(30, 240, 22, 22) }
-pub fn swap_fg_bg_rect() -> Rect { Rect::from_xywh(56, 240, 46, 22) }
+pub fn fg_preview_rect() -> Rect { Rect::from_xywh(6, 264, 22, 21) }
+pub fn bg_preview_rect() -> Rect { Rect::from_xywh(30, 264, 22, 21) }
+pub fn swap_fg_bg_rect() -> Rect { Rect::from_xywh(56, 264, 46, 21) }
 
 pub fn swatch_rect(idx: usize) -> Rect {
     let col = (idx % 4) as i32;
     let row = (idx / 4) as i32;
-    Rect::from_xywh(6 + col * 24, 268 + row * 22, 22, 20)
+    Rect::from_xywh(6 + col * 24, 289 + row * 20, 22, 18)
 }
 
-pub fn import_pal_rect() -> Rect { Rect::from_xywh(6, 362, 46, 24) }
-pub fn export_hex_rect() -> Rect { Rect::from_xywh(56, 362, 46, 24) }
-pub fn export_pal_rect() -> Rect { Rect::from_xywh(6, 392, 96, 24) }
+pub fn import_pal_rect() -> Rect { Rect::from_xywh(6, 372, 46, 22) }
+pub fn export_hex_rect() -> Rect { Rect::from_xywh(56, 372, 46, 22) }
+pub fn export_pal_rect() -> Rect { Rect::from_xywh(6, 398, 96, 22) }
 
 // ============================================================================
 // Right Inspector (`x = 680..900`, `y = 68..424`)

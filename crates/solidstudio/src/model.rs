@@ -30,8 +30,8 @@ pub const MATERIALS: [CadMaterial; 8] = [
     CadMaterial { name: "Titanium Slate", short: "Slate", rgb: [118, 134, 156], specular: 50 },
     CadMaterial { name: "Machined Brass", short: "Brass", rgb: [218, 176, 74], specular: 72 },
     CadMaterial { name: "Copper Alloy", short: "Copper", rgb: [216, 124, 78], specular: 68 },
-    CadMaterial { name: "Emerald Alloy", short: "Emerld", rgb: [52, 194, 144], specular: 52 },
-    CadMaterial { name: "Crimson Polymer", short: "Crimsn", rgb: [222, 82, 96], specular: 38 },
+    CadMaterial { name: "Emerald Alloy", short: "Emerald", rgb: [52, 194, 144], specular: 52 },
+    CadMaterial { name: "Crimson Polymer", short: "Crimson", rgb: [222, 82, 96], specular: 38 },
     CadMaterial { name: "Ivory Ceramic", short: "Ivory", rgb: [224, 228, 236], specular: 44 },
 ];
 
@@ -848,13 +848,13 @@ impl CadScene {
         self.next_id += 1;
         let mat_idx = (id as usize) % MATERIALS.len();
         let mut part = SolidPart::default_primitive(id, kind, mat_idx);
-        // Slightly offset new primitives if scene already has parts near origin
+        // Offset new primitives cleanly clear of a 24x24 default part at origin (zero Z-fighting)
         if !self.parts.is_empty() {
             let offset_slot = (self.parts.len() % 6) as f32;
             let ang = offset_slot * (TAU / 6.0);
             let (s, c) = sin_cos_f32(ang);
-            part.pos[0] = (c * 24.0) as i32 as f32;
-            part.pos[2] = (s * 24.0) as i32 as f32;
+            part.pos[0] = (c * 36.0) as i32 as f32;
+            part.pos[2] = (s * 36.0) as i32 as f32;
         }
         self.parts.push(part);
         let idx = self.parts.len() - 1;

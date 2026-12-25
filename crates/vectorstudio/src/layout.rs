@@ -57,6 +57,8 @@ pub enum UiTarget {
     AddLayer,
     LayerVis(usize),
     LayerRow(usize),
+    ShapeScrollUp,
+    ShapeScrollDown,
     ShapeRow(usize),
     OpacityDown,
     OpacityUp,
@@ -151,6 +153,9 @@ pub fn layer_vis_rect(row: usize) -> Rect {
 pub fn layer_row_rect(row: usize) -> Rect {
     Rect::from_xywh(720, 132 + (row as i32) * 26, 174, 22)
 }
+
+pub fn shape_scroll_up_rect() -> Rect { Rect::from_xywh(846, 236, 22, 19) }
+pub fn shape_scroll_down_rect() -> Rect { Rect::from_xywh(872, 236, 22, 19) }
 
 pub fn shape_row_rect(row: usize) -> Rect {
     Rect::from_xywh(690, 258 + (row as i32) * 24, 204, 21)
@@ -254,6 +259,8 @@ pub fn hit_ui(
                 if layer_vis_rect(row).contains_point(x, y) { return Some(UiTarget::LayerVis(row)); }
                 if layer_row_rect(row).contains_point(x, y) { return Some(UiTarget::LayerRow(row)); }
             }
+            if shape_scroll_up_rect().contains_point(x, y) { return Some(UiTarget::ShapeScrollUp); }
+            if shape_scroll_down_rect().contains_point(x, y) { return Some(UiTarget::ShapeScrollDown); }
             for row in 0..visible_shapes.min(MAX_VISIBLE_SHAPES) {
                 if shape_row_rect(row).contains_point(x, y) { return Some(UiTarget::ShapeRow(row)); }
             }

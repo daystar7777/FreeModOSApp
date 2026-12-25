@@ -49,9 +49,11 @@ mod tests {
         catalog_to_json, find_recipe, Category, PackageKind, TierFilter, RECIPES, RECIPE_COUNT,
     };
     use crate::engine::{
-        build_egolite_omaha4_request, calc_pct, format_bytes_human, parse_cli_args,
-        parse_default_recipe_slot, parse_omaha4_response, parse_recipe_json_id,
-        read_embedded_default_slot, CliCommand, InstalledRecord, UpgetState, SLOT_LEN,
+        build_egolite_omaha4_request, calc_pct, format_bytes_human, format_meta_line_with,
+        format_sidebar_subtitle, middle_ellipsis_with, parse_cli_args, parse_default_recipe_slot,
+        parse_omaha4_response, parse_recipe_json_id, read_embedded_default_slot, tail_fit_with,
+        truncate_ellipsis_with, wrap_words_to_width_with, CliCommand, InstalledRecord, UpgetState,
+        SLOT_LEN,
     };
     use crate::sevenz::test_builders::build_copy_7z;
     use crate::sevenz::{extract_copy_7z_at, find_embedded_7z_offset};
@@ -550,5 +552,131 @@ mod tests {
             .expect("longname targz");
         assert_eq!(rep.files_extracted, 1);
         assert_eq!(sink.get_file(long_path).unwrap(), payload);
+    }
+
+    #[test]
+    fn text_layout_helpers_fit_all_25_recipes_without_overflow_or_utf8_panic() {
+        let mono_w = |s: &str| (s.chars().count() as i32) * 7;
+
+        // 1. UTF-8 safety with multi-byte chars (em-dash, middot, Hangul)
+        let utf8 = "UpGet — 공식 업스트림 설치기 · 한국어 테스트 문자열 1234567890";
+        for max_w in [0, 5, 14, 21, 50, 120, 400] {
+            let t = truncate_ellipsis_with(utf8, max_w, mono_w);
+            assert!(mono_w(&t) <= max_w, "truncate overflow for max_w={max_w}: {t}");
+            let m = middle_ellipsis_with(utf8, max_w, mono_w);
+            assert!(mono_w(&m) <= max_w, "middle overflow for max_w={max_w}: {m}");
+            let tf = tail_fit_with(utf8, max_w, mono_w);
+            assert!(mono_w(&tf) <= max_w, "tail overflow for max_w={max_w}: {tf}");
+        }
+
+        // 2. Middle ellipsis preserves BOTH domain and filename on long official URLs
+        let aside_url = "https://releases.aside.com/dev-updater/windows/2.0.2650.118/Aside-2.0.2650.118-win-x64.crx3";
+        let fit_url = middle_ellipsis_with(aside_url, 420, mono_w);
+        assert!(mono_w(&fit_url) <= 420);
+        assert!(fit_url.starts_with("https://releases.aside.com"));
+        assert!(fit_url.ends_with(".crx3"));
+        assert!(fit_url.contains("..."));
+
+        // 3. Every one of all 25 recipes fits sidebar, meta_line, URL, notes, consent, and status
+        for r in &RECIPES {
+            let sub = format_sidebar_subtitle(r.publisher, r.version);
+            assert!(
+                sub.contains(r.version),
+                "version must appear at start of subtitle for {}: {sub}",
+                r.id
+            );
+            let sub_fit = truncate_ellipsis_with(&sub, 232, mono_w);
+            assert!(mono_w(&sub_fit) <= 232);
+            assert!(
+                sub_fit.contains(r.version),
+                "version must survive sidebar ellipsization for {}: {sub_fit}",
+                r.id
+            );
+
+            let meta = format_meta_line_with(
+                r.publisher,
+                r.license,
+                r.version,
+                r.size_hint_mb,
+                r.pkg_kind.short_label(),
+                514,
+                mono_w,
+            );
+            assert!(mono_w(&meta) <= 514, "meta_line overflow for {}: {meta}", r.id);
+            assert!(
+                meta.contains(&format!("~{} MiB", r.size_hint_mb)),
+                "size clipped for {}: {meta}",
+                r.id
+            );
+            assert!(
+                meta.contains(r.pkg_kind.short_label()),
+                "pkg kind clipped for {}: {meta}",
+                r.id
+            );
+
+            let url_fit = middle_ellipsis_with(r.url, 420, mono_w);
+            assert!(mono_w(&url_fit) <= 420);
+
+            let note_lines = wrap_words_to_width_with(r.notes, 514, 2, |s| (s.chars().count() as i32) * 6);
+            assert!((1..=2).contains(&note_lines.len()));
+            for nl in &note_lines {
+                assert!((nl.chars().count() as i32) * 6 <= 514, "note overflow: {nl}");
+            }
+
+            let consent = format!("I agree to download directly from {} ({})", r.publisher, r.license);
+            let clines = wrap_words_to_width_with(&consent, 476, 2, |s| (s.chars().count() as i32) * 6);
+            assert!((1..=2).contains(&clines.len()));
+            for cl in &clines {
+                assert!((cl.chars().count() as i32) * 6 <= 476, "consent overflow: {cl}");
+            }
+        }
+
+        // 4. Activity log wrapping prevents right-edge clipping of [policy] line
+        let policy = "[policy] UpGet downloads directly from official vendor HTTPS URLs — never rehosts third-party binaries.";
+        let wrapped = wrap_words_to_width_with(policy, 502, 3, |s| (s.chars().count() as i32) * 6);
+        assert_eq!(wrapped.len(), 2);
+        assert!(wrapped[1].contains("third-party binaries."));
+    }
+
+    #[test]
+    fn right_pane_layout_preserves_descenders_and_card_separation() {
+        use crate::layout::*;
+        // Non-overlapping vertical stack of right-pane cards, all above STATUS_BAR
+        assert!(DETAIL_HEADER_CARD.bottom < DETAIL_SOURCE_CARD.top);
+        assert!(DETAIL_SOURCE_CARD.bottom < DETAIL_ACTION_CARD.top);
+        assert!(DETAIL_ACTION_CARD.bottom < DETAIL_LOG_CARD.top);
+        assert!(DETAIL_LOG_CARD.bottom < STATUS_BAR.top);
+
+        // Fix 1: 2-line wrapped consent checkbox clears line 2 descenders cleanly
+        assert!(CHK_CONSENT.height() >= 38);
+        let consent_clip_bottom = CHK_CONSENT.bottom - 2;
+        let line_y1 = CHK_CONSENT.top + 18;
+        assert!(
+            consent_clip_bottom - line_y1 >= 18,
+            "line 2 consent text needs >=18px below y1 inside consent_clip"
+        );
+        assert!(CHK_CONSENT.bottom < BTN_INSTALL_OFFICIAL.top);
+        assert!(BTN_INSTALL_OFFICIAL.bottom < BTN_LAUNCH.top);
+        assert!(BTN_LAUNCH.bottom <= DETAIL_ACTION_CARD.bottom - 4);
+
+        // Fix 2: 2-line notes inside DETAIL_SOURCE_CARD (ny0=199, ny1=215, pitch=16, 16px glyph cell)
+        let notes_line1_cell_bottom = 199 + 16 + 16; // 231
+        assert!(
+            BTN_INSTALL_DEP.top - notes_line1_cell_bottom >= 4,
+            "BTN_INSTALL_DEP must clear notes line 2 descenders by >=4px"
+        );
+        assert!(
+            DETAIL_SOURCE_CARD.bottom - notes_line1_cell_bottom >= 4,
+            "DETAIL_SOURCE_CARD bottom must clear notes line 2 descenders by >=4px"
+        );
+        assert!(LOCAL_PATH_INPUT.bottom <= DETAIL_SOURCE_CARD.bottom - 4);
+
+        // Log view well fits 6 lines at 15px pitch cleanly inside log_clip
+        let log_clip_bottom = LOG_VIEW_RECT.bottom - 2;
+        let last_log_cell_bottom = LOG_VIEW_RECT.top + 4 + 5 * 15 + 16;
+        assert!(
+            log_clip_bottom - last_log_cell_bottom >= 3,
+            "last log line must clear log_clip bottom by >=3px"
+        );
     }
 }

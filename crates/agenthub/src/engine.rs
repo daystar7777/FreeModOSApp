@@ -278,7 +278,7 @@ impl HubState {
             selected_mcp_idx: 0,
             status: String::from("Ready — Offline RAG active | 6 providers | Zero-Leak BYOK"),
             status_is_err: false,
-            last_live_summary: String::from("No live call yet (Live HTTP runs only on Send Live)"),
+            last_live_summary: String::from("Live HTTP: idle (Send Live)"),
         };
         st.recompute_tokens();
         st

@@ -288,7 +288,7 @@ fn draw_chat_tab(
         10,
         lay.token_card.left + 8,
         lay.token_card.top + 46,
-        &truncate_ellipsis(&state.last_live_summary, 30),
+        &truncate_px(Weight::Regular, 10, &state.last_live_summary, tclip.width()),
         TEXT_MUTED,
         tclip,
     );
@@ -416,7 +416,8 @@ fn draw_chat_messages(
         if y + 48 > vp.bottom - 6 {
             break;
         }
-        let lines = wrap_display_lines(&msg.content, 72, 4);
+        let msg_text_w = (vp.width() - 40).max(120);
+        let lines = wrap_display_lines(&msg.content, Weight::Regular, 12, msg_text_w, 4);
         let has_cites = !msg.citations.is_empty();
         let card_h = 26 + (lines.len() as i32) * 16 + if has_cites { 18 } else { 4 };
         let avail_h = (vp.bottom - 8 - y).max(40);
@@ -554,9 +555,6 @@ fn draw_rag_tab(
                 TEXT_MUTED,
                 clip,
             );
-        } else {
-            surf.fill_rounded_rect(r, 6, BG_INSET);
-            surf.draw_rounded_outline(r, 6, BORDER_SUBTLE);
         }
     }
 
@@ -689,6 +687,8 @@ fn draw_rag_tab(
         lay.rag_inspector.bottom - 6,
     );
     if let Some(doc) = state.rag_docs.get(state.rag_selected_doc) {
+        let raw_hdr = format!("Inspecting: [source:{}] — {}", doc.path, doc.title);
+        let fit_hdr = truncate_px(Weight::Bold, 12, &raw_hdr, iclip.width());
         fonts::draw_text(
             surf,
             font,
@@ -696,11 +696,11 @@ fn draw_rag_tab(
             12,
             lay.rag_inspector.left + 10,
             lay.rag_inspector.top + 8,
-            &format!("Inspecting: [source:{}] — {}", doc.path, doc.title),
+            &fit_hdr,
             ACCENT,
             iclip,
         );
-        let lines = wrap_display_lines(&doc.content, 74, 7);
+        let lines = wrap_display_lines(&doc.content, Weight::Regular, 11, iclip.width(), 7);
         let mut y = lay.rag_inspector.top + 30;
         for ln in lines {
             fonts::draw_text(
@@ -861,21 +861,28 @@ fn draw_agents_tab(
     );
     draw_btn_simple(surf, font, lay.btn_agent_next, "Next Page", ptr.hover == Some(Hit::AgentPageNext));
 
+    let launch_max_w = (lay.btn_agent_launch.width() - 12).max(40);
     let launch_lbl = state
         .selected_agent()
         .map(|a| {
             if a.installed {
                 format!("Launch {}", a.name)
             } else {
-                format!("Open Terminal ({})", a.pkg_name)
+                let full = format!("Open Terminal ({})", a.pkg_name);
+                if fonts::text_width(Weight::Bold, 12, &full) <= launch_max_w {
+                    full
+                } else {
+                    format!("Terminal: {}", a.pkg_name)
+                }
             }
         })
         .unwrap_or_else(|| String::from("One-Click Launch"));
+    let launch_fit = truncate_px(Weight::Bold, 12, &launch_lbl, launch_max_w);
     draw_pill(
         surf,
         font,
         lay.btn_agent_launch,
-        &truncate_ellipsis(&launch_lbl, 26),
+        &launch_fit,
         if ptr.hover == Some(Hit::AgentLaunch) { ACCENT_BLUE_HOVER } else { ACCENT_BLUE },
         ACCENT,
         TEXT_WHITE,
@@ -1548,25 +1555,95 @@ fn draw_masked_key_box(
     }
 }
 
-fn wrap_display_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+fn truncate_px(weight: Weight, px: u16, s: &str, max_w: i32) -> String {
+    if max_w <= 0 || s.is_empty() {
+        return String::new();
+    }
+    if fonts::text_width(weight, px, s) <= max_w {
+        return String::from(s);
+    }
+    let ell = "...";
+    let ell_w = fonts::text_width(weight, px, ell);
+    if ell_w >= max_w {
+        return String::new();
+    }
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if fonts::text_width(weight, px, &s[..next]) + ell_w > max_w {
+            break;
+        }
+        end = next;
+    }
+    let mut out = String::from(s[..end].trim_end());
+    out.push_str(ell);
+    out
+}
+
+/// Whitespace word-boundary line wrapper measured against actual rendered pixel width.
+fn wrap_display_lines(
+    text: &str,
+    weight: Weight,
+    px: u16,
+    max_w: i32,
+    max_lines: usize,
+) -> Vec<String> {
     let mut out = Vec::new();
+    if max_lines == 0 || max_w <= 0 {
+        out.push(String::new());
+        return out;
+    }
+    let measure = |s: &str| fonts::text_width(weight, px, s);
     for raw_ln in text.lines() {
         if out.len() >= max_lines {
             break;
         }
-        let mut cur = String::new();
-        let mut count = 0usize;
-        for ch in raw_ln.chars() {
-            if count >= max_chars {
-                out.push(cur);
-                cur = String::new();
-                count = 0;
-                if out.len() >= max_lines {
-                    break;
+        if raw_ln.trim().is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        // Preserve leading indentation (e.g. bullet lists or code snippets) on first wrapped line.
+        let indent_len = raw_ln.len() - raw_ln.trim_start_matches([' ', '\t']).len();
+        let mut cur = String::from(&raw_ln[..indent_len]);
+        let mut first_word = true;
+        for word in raw_ln[indent_len..].split_whitespace() {
+            if out.len() >= max_lines {
+                break;
+            }
+            let sep = if first_word || cur.trim().is_empty() { "" } else { " " };
+            first_word = false;
+            let mut cand = cur.clone();
+            cand.push_str(sep);
+            cand.push_str(word);
+            if measure(&cand) <= max_w {
+                cur = cand;
+            } else {
+                if !cur.trim().is_empty() {
+                    out.push(core::mem::take(&mut cur));
+                    if out.len() >= max_lines {
+                        return out;
+                    }
+                }
+                if measure(word) <= max_w {
+                    cur.push_str(word);
+                } else {
+                    // Single unbroken token exceeds box width: split cleanly at char boundaries.
+                    let mut chunk = String::new();
+                    for ch in word.chars() {
+                        let mut c2 = chunk.clone();
+                        c2.push(ch);
+                        if !chunk.is_empty() && measure(&c2) > max_w {
+                            out.push(chunk);
+                            if out.len() >= max_lines {
+                                return out;
+                            }
+                            chunk = String::new();
+                        }
+                        chunk.push(ch);
+                    }
+                    cur = chunk;
                 }
             }
-            cur.push(ch);
-            count += 1;
         }
         if !cur.is_empty() && out.len() < max_lines {
             out.push(cur);

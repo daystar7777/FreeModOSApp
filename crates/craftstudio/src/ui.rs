@@ -83,6 +83,33 @@ pub fn paint(
     draw_status_bar(surf, font, state, lay);
 }
 
+fn fit_text(weight: Weight, px: u16, text: &str, max_w: i32) -> String {
+    if max_w <= 0 || text.is_empty() {
+        return String::new();
+    }
+    if fonts::text_width(weight, px, text) <= max_w {
+        return String::from(text);
+    }
+    let ell = "...";
+    let ell_w = fonts::text_width(weight, px, ell);
+    if ell_w >= max_w {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        out.push(ch);
+        if fonts::text_width(weight, px, &out) + ell_w > max_w {
+            out.pop();
+            break;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push_str(ell);
+    out
+}
+
 fn draw_pill(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
@@ -96,11 +123,12 @@ fn draw_pill(
 ) {
     surf.fill_rounded_rect(r, 6, bg);
     surf.draw_rounded_outline(r, 6, border);
-    let tw = fonts::text_width(weight, px, label);
+    let disp = fit_text(weight, px, label, (r.width() - 8).max(0));
+    let tw = fonts::text_width(weight, px, &disp);
     let tx = r.left + ((r.width() - tw) / 2).max(4);
     let ty = r.top + (r.height() - FONT_H) / 2;
     let clip = Rect::new(r.left + 3, r.top, r.right - 3, r.bottom);
-    fonts::draw_text(surf, font, weight, px, tx, ty, label, fg, clip);
+    fonts::draw_text(surf, font, weight, px, tx, ty, &disp, fg, clip);
 }
 
 fn draw_input_box(
@@ -110,31 +138,46 @@ fn draw_input_box(
     value: &str,
     placeholder: &str,
     focused: bool,
+    cursor: usize,
 ) {
     surf.fill_rounded_rect(r, 6, BG_INSET);
     surf.draw_rounded_outline(r, 6, if focused { ACCENT } else { BORDER_SUBTLE });
     let clip = Rect::new(r.left + 8, r.top + 2, r.right - 8, r.bottom - 2);
     let ty = r.top + (r.height() - FONT_H) / 2;
     if value.is_empty() {
-        fonts::draw_text(surf, font, Weight::Regular, 12, r.left + 8, ty, placeholder, TEXT_MUTED, clip);
-    } else {
-        let max_ch = ((r.width() - 20) / 7).max(8) as usize;
-        let disp = if value.chars().count() > max_ch {
-            let skip = value.chars().count() - max_ch;
-            let mut tail = alloc::string::String::new();
-            for ch in value.chars().skip(skip) {
-                tail.push(ch);
-            }
-            tail
-        } else {
-            alloc::string::String::from(value)
-        };
-        fonts::draw_text(surf, font, Weight::Regular, 12, r.left + 8, ty, &disp, TEXT_PRIMARY, clip);
+        let ph = fit_text(Weight::Regular, 12, placeholder, clip.width());
+        fonts::draw_text(surf, font, Weight::Regular, 12, r.left + 8, ty, &ph, TEXT_MUTED, clip);
         if focused {
-            let tw = fonts::text_width(Weight::Regular, 12, &disp);
-            let cx = (r.left + 9 + tw).min(r.right - 6);
-            surf.fill_rect(Rect::from_xywh(cx, r.top + 5, 2, r.height() - 10), ACCENT);
+            surf.fill_rect(Rect::from_xywh(r.left + 9, r.top + 5, 2, r.height() - 10), ACCENT);
         }
+    } else if !focused {
+        let disp = fit_text(Weight::Regular, 12, value, clip.width());
+        fonts::draw_text(surf, font, Weight::Regular, 12, r.left + 8, ty, &disp, TEXT_PRIMARY, clip);
+    } else {
+        let max_w = (clip.width() - 4).max(16);
+        let cbyte = value
+            .char_indices()
+            .nth(cursor)
+            .map(|(i, _)| i)
+            .unwrap_or(value.len());
+        let before_w = fonts::text_width(Weight::Regular, 12, &value[..cbyte]);
+        let start = if before_w <= max_w {
+            0
+        } else {
+            let mut s = cbyte;
+            for (idx, _) in value[..cbyte].char_indices() {
+                if fonts::text_width(Weight::Regular, 12, &value[idx..cbyte]) <= max_w {
+                    s = idx;
+                    break;
+                }
+            }
+            s
+        };
+        let disp = &value[start..];
+        fonts::draw_text(surf, font, Weight::Regular, 12, r.left + 8, ty, disp, TEXT_PRIMARY, clip);
+        let caret_rel = fonts::text_width(Weight::Regular, 12, &value[start..cbyte]);
+        let cx = (r.left + 8 + caret_rel).clamp(r.left + 8, r.right - 6);
+        surf.fill_rect(Rect::from_xywh(cx, r.top + 5, 2, r.height() - 10), ACCENT);
     }
 }
 
@@ -415,20 +458,27 @@ fn draw_pipeline_tab(
         &state.pipeline.title,
         "Pipeline title...",
         state.focus == Some(FocusField::PipeTitle),
+        state.cursor,
     );
     surf.fill_rounded_rect(lay.lbl_stage_hint, 6, Color::rgb(20, 32, 50));
     surf.draw_rounded_outline(lay.lbl_stage_hint, 6, BORDER_SUBTLE);
-    let hint = truncate_ellipsis(state.active_stage.hint(), 34);
+    let hint_clip = Rect::new(
+        lay.lbl_stage_hint.left + 8,
+        lay.lbl_stage_hint.top,
+        lay.lbl_stage_hint.right - 6,
+        lay.lbl_stage_hint.bottom,
+    );
+    let hint = fit_text(Weight::Regular, 12, state.active_stage.hint(), hint_clip.width());
     fonts::draw_text(
         surf,
         font,
         Weight::Regular,
         12,
-        lay.lbl_stage_hint.left + 8,
+        hint_clip.left,
         lay.lbl_stage_hint.top + 5,
         &hint,
         AMBER,
-        lay.lbl_stage_hint,
+        hint_clip,
     );
 
     // Row 2: Prompt Spec
@@ -450,6 +500,7 @@ fn draw_pipeline_tab(
         &state.pipeline.prompt_spec,
         "Describe subject, lighting, framing...",
         state.focus == Some(FocusField::PromptSpec),
+        state.cursor,
     );
 
     // Row 3: Style & Negative
@@ -482,6 +533,7 @@ fn draw_pipeline_tab(
         &state.pipeline.style_modifiers,
         "Style modifiers...",
         state.focus == Some(FocusField::StyleModifiers),
+        state.cursor,
     );
     draw_input_box(
         surf,
@@ -490,6 +542,7 @@ fn draw_pipeline_tab(
         &state.pipeline.negative_prompt,
         "Negative exclusions...",
         state.focus == Some(FocusField::NegativePrompt),
+        state.cursor,
     );
 
     // Row 4: Target Medium pills
@@ -723,6 +776,7 @@ fn draw_blueprint_tab(
         &bp.inspect_path,
         "/home",
         state.focus == Some(FocusField::BpInspectPath),
+        state.cursor,
     );
     draw_pill(
         surf,
@@ -764,8 +818,8 @@ fn draw_blueprint_tab(
     fonts::draw_text(surf, font, Weight::Bold, 12, 463, 76, "CRATE ID", TEXT_MUTED, Rect::from_xywh(463, 74, 150, 16));
     fonts::draw_text(surf, font, Weight::Bold, 12, 635, 76, "PRIMARY FORMAT STACK", TEXT_MUTED, Rect::from_xywh(635, 74, 210, 16));
 
-    draw_input_box(surf, font, lay.in_bp_name, &bp.app_name, "App name...", state.focus == Some(FocusField::BpAppName));
-    draw_input_box(surf, font, lay.in_bp_crate, &bp.crate_id, "crate_id", state.focus == Some(FocusField::BpCrateId));
+    draw_input_box(surf, font, lay.in_bp_name, &bp.app_name, "App name...", state.focus == Some(FocusField::BpAppName), state.cursor);
+    draw_input_box(surf, font, lay.in_bp_crate, &bp.crate_id, "crate_id", state.focus == Some(FocusField::BpCrateId), state.cursor);
     let fmt_disp = truncate_ellipsis(bp.primary_format(), 26);
     draw_pill(
         surf,
@@ -832,7 +886,7 @@ fn draw_blueprint_tab(
 
     // Bottom info chips
     let sem_info = format!("fmos-bus plan: {} controls | 64 KiB stack safe", bp.semantic_controls.len());
-    let exp_info = format!("Exports: /home/craftstudio_blueprint.md + {}.rs", sanitize_crate_id(&bp.crate_id));
+    let exp_info = format!("Exports: blueprint.md + {}.rs", sanitize_crate_id(&bp.crate_id));
     draw_pill(surf, font, lay.lbl_bp_semantic, &sem_info, BG_CARD, BORDER_SUBTLE, TEXT_SECONDARY, Weight::Regular, 12);
     draw_pill(surf, font, lay.lbl_bp_exports, &exp_info, BG_CARD, BORDER_SUBTLE, EMERALD, Weight::Regular, 12);
 }
@@ -960,10 +1014,10 @@ fn draw_providers_tab(
     );
 
     fonts::draw_text(surf, font, Weight::Bold, 12, 235, 118, "ENDPOINT URL", TEXT_MUTED, Rect::from_xywh(235, 116, 260, 18));
-    draw_input_box(surf, font, lay.in_prov_url, &prof.endpoint_url, "https://...", state.focus == Some(FocusField::ProvUrl));
+    draw_input_box(surf, font, lay.in_prov_url, &prof.endpoint_url, "https://...", state.focus == Some(FocusField::ProvUrl), state.cursor);
 
     fonts::draw_text(surf, font, Weight::Bold, 12, 235, 168, "MODEL ID", TEXT_MUTED, Rect::from_xywh(235, 166, 260, 18));
-    draw_input_box(surf, font, lay.in_prov_model, &prof.model, "model identifier...", state.focus == Some(FocusField::ProvModel));
+    draw_input_box(surf, font, lay.in_prov_model, &prof.model, "model identifier...", state.focus == Some(FocusField::ProvModel), state.cursor);
 
     fonts::draw_text(surf, font, Weight::Bold, 12, 235, 218, "API KEY (STRICTLY MASKED — NEVER EXPOSED)", EMERALD, Rect::from_xywh(235, 216, 460, 18));
     // CRITICAL SECURITY: ALWAYS masked vector dots!

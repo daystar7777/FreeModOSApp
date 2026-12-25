@@ -12,7 +12,7 @@ use crate::graph::{
     GraphHistory, MaterialGraph, NodeKind, ParamField, PresetKind, NODE_W,
 };
 use crate::mgraph::{parse_mgraph_json, serialize_mgraph_json};
-use crate::pbr::{build_2d_preview, render_pbr_sphere, SPHERE_RENDER_SIZE};
+use crate::pbr::{build_2d_preview, render_pbr_sphere_with_lut, SphereLut, SPHERE_RENDER_SIZE};
 use crate::proc_eval::{evaluate_graph, PbrChannel, PbrMaps};
 
 pub const WIN_X: i32 = 58;
@@ -348,6 +348,7 @@ pub struct AppState {
     pub history: GraphHistory,
     pub active_preset: Option<PresetKind>,
     pub maps: PbrMaps,
+    pub sphere_lut: SphereLut,
     pub sphere_preview: RgbaImage,
     pub map2d_preview: RgbaImage,
     pub preview_channel: PbrChannel,
@@ -365,13 +366,15 @@ impl AppState {
         let graph = MaterialGraph::from_preset(PresetKind::RedBrickWall);
         let maps = evaluate_graph(&graph);
         let light_yaw_deg = 32;
-        let sphere_preview = render_pbr_sphere(&maps, SPHERE_RENDER_SIZE, light_yaw_deg);
+        let sphere_lut = SphereLut::new(SPHERE_RENDER_SIZE);
+        let sphere_preview = render_pbr_sphere_with_lut(&maps, &sphere_lut, light_yaw_deg);
         let map2d_preview = build_2d_preview(&maps, PbrChannel::Albedo, false, PREVIEW_2D_SIZE);
         Self {
             graph,
             history: GraphHistory::new(),
             active_preset: Some(PresetKind::RedBrickWall),
             maps,
+            sphere_lut,
             sphere_preview,
             map2d_preview,
             preview_channel: PbrChannel::Albedo,
@@ -387,7 +390,8 @@ impl AppState {
 
     pub fn reevaluate(&mut self) {
         self.maps = evaluate_graph(&self.graph);
-        self.sphere_preview = render_pbr_sphere(&self.maps, SPHERE_RENDER_SIZE, self.light_yaw_deg);
+        self.sphere_preview =
+            render_pbr_sphere_with_lut(&self.maps, &self.sphere_lut, self.light_yaw_deg);
         self.map2d_preview = build_2d_preview(
             &self.maps,
             self.preview_channel,
@@ -397,7 +401,8 @@ impl AppState {
     }
 
     pub fn refresh_sphere(&mut self) {
-        self.sphere_preview = render_pbr_sphere(&self.maps, SPHERE_RENDER_SIZE, self.light_yaw_deg);
+        self.sphere_preview =
+            render_pbr_sphere_with_lut(&self.maps, &self.sphere_lut, self.light_yaw_deg);
     }
 
     pub fn refresh_2d(&mut self) {

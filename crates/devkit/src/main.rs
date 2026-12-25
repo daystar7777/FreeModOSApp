@@ -529,7 +529,7 @@ mod app {
                 state.set_status("Restored saved DevKit workspace", false);
             }
         } else if self_ok {
-            state.set_status("Ready — DevKit Toolbox v0.2.0 (Self-check OK, Alt+1..8 tools)", false);
+            state.set_status("Ready — DevKit Toolbox v0.2.1 (Self-check OK, Alt+1..8 tools)", false);
         }
 
         // Allow desktop shell / terminal launch transition and initial theme events to settle

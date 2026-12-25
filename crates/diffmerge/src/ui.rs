@@ -918,14 +918,52 @@ fn draw_hunk_bar(
     }
 }
 
+fn fit_text(weight: Weight, px: u16, text: &str, max_w: i32) -> String {
+    if max_w <= 0 || text.is_empty() {
+        return String::new();
+    }
+    if fonts::text_width(weight, px, text) <= max_w {
+        return String::from(text);
+    }
+    let ell = "...";
+    let ell_w = fonts::text_width(weight, px, ell);
+    if ell_w >= max_w {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        out.push(ch);
+        if fonts::text_width(weight, px, &out) + ell_w > max_w {
+            out.pop();
+            break;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push_str(ell);
+    out
+}
+
 fn draw_statusbar(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, app: &DiffMergeApp) {
     let bar = layout::statusbar_rect();
     surf.fill_rect(bar, BG_STATUS);
     surf.fill_rect(Rect::new(bar.left, bar.top, bar.right, bar.top + 1), BORDER_DIM);
 
+    // Keyboard shortcuts hint on right (measure first so left clip adapts cleanly)
+    let hints = "N/P Hunk | L/R Merge | Tab View | W Space | Ctrl+S Save";
+    let w = fonts::text_width(Weight::Regular, 12, hints);
+    let hx = (bar.right - w - 10).max(380);
+
     // Status message on left
-    let left_clip = Rect::new(bar.left + 10, bar.top + 2, 520, bar.bottom - 2);
+    let left_clip = Rect::new(bar.left + 10, bar.top + 2, (hx - 12).max(bar.left + 80), bar.bottom - 2);
     surf.fill_circle(bar.left + 12, bar.top + 14, 3, VIOLET_LIGHT, bar);
+    let status_txt = fit_text(
+        Weight::Regular,
+        12,
+        &app.status_msg,
+        (left_clip.right - (bar.left + 21)).max(0),
+    );
     draw_text_clipped(
         surf,
         font,
@@ -933,15 +971,11 @@ fn draw_statusbar(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, app: &DiffMerg
         12,
         bar.left + 21,
         bar.top + 6,
-        &app.status_msg,
+        &status_txt,
         INK_CODE,
         left_clip,
     );
 
-    // Keyboard shortcuts hint on right
-    let hints = "N/P Hunk | L/R Merge | Tab View | W Space | Ctrl+S Save";
-    let w = fonts::text_width(Weight::Regular, 12, hints);
-    let hx = (bar.right - w - 10).max(526);
     draw_text_clipped(
         surf,
         font,
@@ -951,7 +985,7 @@ fn draw_statusbar(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, app: &DiffMerg
         bar.top + 6,
         hints,
         INK_DIM,
-        Rect::new(524, bar.top + 2, bar.right - 6, bar.bottom - 2),
+        Rect::new(hx - 2, bar.top + 2, bar.right - 6, bar.bottom - 2),
     );
 }
 

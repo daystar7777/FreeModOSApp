@@ -24,8 +24,10 @@ use crate::catalog::{
     category_count, find_recipe, Category, CompatTier, PackageKind, RunnerKind, TierFilter, RECIPES,
 };
 use crate::engine::{
-    format_bytes_human, parse_default_recipe_slot, read_embedded_default_slot, FocusField,
-    UpgetState, DOWNLOADS_DIR, UPSTREAM_ROOT, VISIBLE_LIST_ROWS,
+    format_bytes_human, format_meta_line_with, format_sidebar_subtitle, middle_ellipsis_with,
+    parse_default_recipe_slot, read_embedded_default_slot, tail_fit_with, truncate_ellipsis_with,
+    wrap_words_to_width_with, FocusField, UpgetState, DOWNLOADS_DIR, UPSTREAM_ROOT,
+    VISIBLE_LIST_ROWS,
 };
 use crate::layout::{self, HitTarget, WIN_H, WIN_W, WIN_X, WIN_Y};
 use crate::ops::{
@@ -37,6 +39,26 @@ use crate::semantic::{self, SemanticEffect, RUNTIME_IDS};
 #[inline]
 fn c(rgb: u32) -> Color {
     Color::from_xrgb_u32(rgb)
+}
+
+fn truncate_ellipsis(weight: Weight, size: u16, text: &str, max_w: i32) -> String {
+    truncate_ellipsis_with(text, max_w, |s| fonts::text_width(weight, size, s))
+}
+
+fn middle_ellipsis(weight: Weight, size: u16, text: &str, max_w: i32) -> String {
+    middle_ellipsis_with(text, max_w, |s| fonts::text_width(weight, size, s))
+}
+
+fn wrap_words_to_width(
+    weight: Weight,
+    size: u16,
+    text: &str,
+    max_w: i32,
+    max_lines: usize,
+) -> Vec<String> {
+    wrap_words_to_width_with(text, max_w, max_lines, |s| {
+        fonts::text_width(weight, size, s)
+    })
 }
 
 const COL_EMERALD_BG: Color = Color::rgb(16, 62, 48);
@@ -144,10 +166,18 @@ impl GuiApp {
     ) {
         surf.fill_rounded_rect(rect, 5, bg);
         surf.draw_rounded_outline(rect, 5, border);
-        let tw = fonts::text_width(Weight::Bold, 12, label);
+        let max_w = (rect.width() - 8).max(8);
+        let sz = if fonts::text_width(Weight::Bold, 12, label) <= max_w {
+            12
+        } else {
+            11
+        };
+        let fitted = truncate_ellipsis(Weight::Bold, sz, label, max_w);
+        let tw = fonts::text_width(Weight::Bold, sz, &fitted);
         let tx = rect.left + ((rect.width() - tw) / 2).max(4);
         let ty = rect.top + ((rect.height() - 14) / 2).max(2);
-        fonts::draw_text(surf, &self.font, Weight::Bold, 12, tx, ty, label, fg, rect);
+        let inner = Rect::new(rect.left + 3, rect.top + 1, rect.right - 3, rect.bottom - 1);
+        fonts::draw_text(surf, &self.font, Weight::Bold, sz, tx, ty, &fitted, fg, inner);
     }
 
     fn draw_header_bar(&self, surf: &mut SurfaceMut<'_>, p: &gui_core::appearance::Palette) {
@@ -224,16 +254,27 @@ impl GuiApp {
             4,
             if search_focused { COL_SKY_FG } else { c(p.line) },
         );
-        let search_txt = if self.state.search.is_empty() {
-            "Search 25 upstream apps..."
+        let search_max_w = (layout::SEARCH_INPUT.width() - 16).max(32);
+        let search_disp = if self.state.search.is_empty() {
+            truncate_ellipsis(Weight::Regular, 12, "Search 25 upstream apps...", search_max_w)
+        } else if search_focused {
+            tail_fit_with(&self.state.search, search_max_w, |s| {
+                fonts::text_width(Weight::Regular, 12, s)
+            })
         } else {
-            self.state.search.as_str()
+            truncate_ellipsis(Weight::Regular, 12, &self.state.search, search_max_w)
         };
         let search_col = if self.state.search.is_empty() {
             c(p.muted)
         } else {
             c(p.text)
         };
+        let search_clip = Rect::new(
+            layout::SEARCH_INPUT.left + 6,
+            layout::SEARCH_INPUT.top + 2,
+            layout::SEARCH_INPUT.right - 6,
+            layout::SEARCH_INPUT.bottom - 2,
+        );
         fonts::draw_text(
             surf,
             &self.font,
@@ -241,9 +282,9 @@ impl GuiApp {
             12,
             layout::SEARCH_INPUT.left + 8,
             layout::SEARCH_INPUT.top + 6,
-            search_txt,
+            &search_disp,
             search_col,
-            layout::SEARCH_INPUT,
+            search_clip,
         );
 
         let clr_bg = if self.hover == Some(HitTarget::ClearSearch) {
@@ -292,7 +333,9 @@ impl GuiApp {
             surf.fill_rounded_rect(rect, 5, bg);
             surf.draw_rounded_outline(rect, 5, border);
 
-            // Title
+            // Title & version-first subtitle cleanly ellipsized clear of right badges
+            let row_text_w = (rect.width() - 88).max(160);
+            let title_fit = truncate_ellipsis(Weight::Bold, 12, r.title, row_text_w);
             fonts::draw_text(
                 surf,
                 &self.font,
@@ -300,12 +343,12 @@ impl GuiApp {
                 12,
                 rect.left + 8,
                 rect.top + 4,
-                r.title,
+                &title_fit,
                 c(p.text),
-                Rect::from_xywh(rect.left + 6, rect.top + 2, 218, 18),
+                Rect::from_xywh(rect.left + 6, rect.top + 2, row_text_w + 4, 18),
             );
-            // Subtitle: Publisher + version
-            let sub = format!("{} | v{}", r.publisher, r.version);
+            let sub_raw = format_sidebar_subtitle(r.publisher, r.version);
+            let sub_fit = truncate_ellipsis(Weight::Regular, 11, &sub_raw, row_text_w);
             fonts::draw_text(
                 surf,
                 &self.font,
@@ -313,9 +356,9 @@ impl GuiApp {
                 11,
                 rect.left + 8,
                 rect.top + 22,
-                &sub,
+                &sub_fit,
                 c(p.muted),
-                Rect::from_xywh(rect.left + 6, rect.top + 20, 218, 18),
+                Rect::from_xywh(rect.left + 6, rect.top + 20, row_text_w + 4, 18),
             );
 
             // Tier badge
@@ -400,16 +443,17 @@ impl GuiApp {
         surf.fill_rounded_rect(layout::DETAIL_HEADER_CARD, 6, c(p.bar));
         surf.draw_rounded_outline(layout::DETAIL_HEADER_CARD, 6, c(p.line));
 
+        let title_fit = truncate_ellipsis(Weight::Bold, 15, r.title, 394);
         fonts::draw_text(
             surf,
             &self.font,
             Weight::Bold,
             15,
             364,
-            82,
-            r.title,
+            81,
+            &title_fit,
             c(p.text),
-            Rect::from_xywh(364, 80, 396, 22),
+            Rect::from_xywh(364, 79, 396, 22),
         );
 
         self.draw_button(
@@ -429,13 +473,14 @@ impl GuiApp {
             c(p.text),
         );
 
-        let meta_line = format!(
-            "{}  |  License: {}  |  v{}  |  ~{} MiB  |  {}",
+        let meta_line = format_meta_line_with(
             r.publisher,
             r.license,
             r.version,
             r.size_hint_mb,
-            r.pkg_kind.label()
+            r.pkg_kind.short_label(),
+            514,
+            |s| fonts::text_width(Weight::Regular, 11, s),
         );
         fonts::draw_text(
             surf,
@@ -443,37 +488,44 @@ impl GuiApp {
             Weight::Regular,
             11,
             364,
-            106,
+            105,
             &meta_line,
             c(p.muted),
-            Rect::from_xywh(364, 104, 514, 18),
+            Rect::from_xywh(364, 103, 514, 20),
         );
 
         // Tier + Installed + Non-affiliation banner
         let (t_bg, t_fg) = tier_colors(r.tier);
-        let tier_box = Rect::from_xywh(364, 128, 162, 22);
+        let tier_box = Rect::from_xywh(364, 126, 162, 22);
         surf.fill_rounded_rect(tier_box, 4, t_bg);
-        fonts::draw_text(surf, &self.font, Weight::Bold, 11, 372, 132, r.tier.label(), t_fg, tier_box);
+        let tier_fit = truncate_ellipsis(Weight::Bold, 11, r.tier.label(), tier_box.width() - 12);
+        fonts::draw_text(surf, &self.font, Weight::Bold, 11, 372, 130, &tier_fit, t_fg, tier_box);
 
-        let st_box = Rect::from_xywh(532, 128, 112, 22);
+        let st_box = Rect::from_xywh(532, 126, 112, 22);
         if installed {
             surf.fill_rounded_rect(st_box, 4, COL_EMERALD_BG);
-            fonts::draw_text(surf, &self.font, Weight::Bold, 11, 542, 132, "Installed", COL_EMERALD_FG, st_box);
+            fonts::draw_text(surf, &self.font, Weight::Bold, 11, 542, 130, "Installed", COL_EMERALD_FG, st_box);
         } else {
             surf.fill_rounded_rect(st_box, 4, c(p.surface));
-            fonts::draw_text(surf, &self.font, Weight::Bold, 11, 540, 132, "Not Installed", c(p.muted), st_box);
+            fonts::draw_text(surf, &self.font, Weight::Bold, 11, 540, 130, "Not Installed", c(p.muted), st_box);
         }
 
-        let notice_box = Rect::from_xywh(650, 128, 230, 22);
+        let notice_box = Rect::from_xywh(650, 126, 230, 22);
         surf.fill_rounded_rect(notice_box, 4, c(p.surface));
+        let notice_fit = truncate_ellipsis(
+            Weight::Regular,
+            10,
+            "Direct vendor HTTPS (no rehosting)",
+            notice_box.width() - 12,
+        );
         fonts::draw_text(
             surf,
             &self.font,
             Weight::Regular,
             10,
             656,
-            133,
-            "Direct vendor HTTPS (no rehosting)",
+            131,
+            &notice_fit,
             COL_SKY_FG,
             notice_box,
         );
@@ -482,60 +534,74 @@ impl GuiApp {
         surf.fill_rounded_rect(layout::DETAIL_SOURCE_CARD, 6, c(p.bar));
         surf.draw_rounded_outline(layout::DETAIL_SOURCE_CARD, 6, c(p.line));
 
+        let url_prefix = "Official URL: ";
+        let url_prefix_w = fonts::text_width(Weight::Bold, 11, url_prefix);
+        let url_fit = middle_ellipsis(Weight::Bold, 11, r.url, (514 - url_prefix_w).max(60));
+        let url_line = format!("{url_prefix}{url_fit}");
         fonts::draw_text(
             surf,
             &self.font,
             Weight::Bold,
             11,
             364,
-            170,
-            &format!("Official URL: {}", r.url),
+            165,
+            &url_line,
             COL_SKY_FG,
-            Rect::from_xywh(364, 168, 514, 18),
+            Rect::from_xywh(364, 164, 514, 20),
         );
 
-        let integrity_line = if r.sha256.is_empty() {
-            format!("Integrity: Rolling official HTTPS (TLS + file magic) | Entry: {}", r.entry)
+        let integrity_raw = if r.sha256.is_empty() {
+            format!(
+                "Integrity: Official HTTPS (TLS + magic) · Entry: {} ({})",
+                r.entry,
+                r.runner.label()
+            )
         } else {
             format!(
-                "SHA-256: {}... | Entry: {} ({})",
-                &r.sha256[..16.min(r.sha256.len())],
+                "SHA-256: {}.. · Entry: {} ({})",
+                &r.sha256[..12.min(r.sha256.len())],
                 r.entry,
                 r.runner.label()
             )
         };
+        let integrity_line = truncate_ellipsis(Weight::Regular, 11, &integrity_raw, 514);
         fonts::draw_text(
             surf,
             &self.font,
             Weight::Regular,
             11,
             364,
-            188,
+            182,
             &integrity_line,
             c(p.text),
-            Rect::from_xywh(364, 186, 514, 18),
+            Rect::from_xywh(364, 181, 514, 20),
         );
-        fonts::draw_text(
-            surf,
-            &self.font,
-            Weight::Regular,
-            10,
-            364,
-            206,
-            r.notes,
-            c(p.muted),
-            Rect::from_xywh(364, 204, 514, 16),
-        );
+        let note_lines = wrap_words_to_width(Weight::Regular, 10, r.notes, 514, 2);
+        for (i, nline) in note_lines.iter().enumerate() {
+            let ny = 199 + (i as i32) * 16;
+            fonts::draw_text(
+                surf,
+                &self.font,
+                Weight::Regular,
+                10,
+                364,
+                ny,
+                nline,
+                c(p.muted),
+                Rect::from_xywh(364, ny - 1, 514, 20),
+            );
+        }
 
         // Dependencies line + one-click Install Dependency button
         let missing_dep = self.state.missing_dependency();
-        let dep_txt = if r.deps.is_empty() {
+        let dep_raw = if r.deps.is_empty() {
             String::from("Dependencies: None (standalone)")
         } else if let Some(dep) = missing_dep {
             format!("Dependencies: Missing {dep} (required)")
         } else {
             format!("Dependencies: {} [OK]", r.deps.join(", "))
         };
+        let dep_txt = truncate_ellipsis(Weight::Bold, 11, &dep_raw, 338);
         let dep_col = if missing_dep.is_some() {
             COL_AMBER_FG
         } else {
@@ -547,10 +613,10 @@ impl GuiApp {
             Weight::Bold,
             11,
             364,
-            229,
+            240,
             &dep_txt,
             dep_col,
-            Rect::from_xywh(364, 226, 338, 20),
+            Rect::from_xywh(364, 236, 338, 24),
         );
 
         let dep_btn_txt = match missing_dep {
@@ -580,10 +646,10 @@ impl GuiApp {
             Weight::Regular,
             11,
             364,
-            260,
+            layout::LOCAL_PATH_INPUT.top + 5,
             "Local:",
             c(p.muted),
-            Rect::from_xywh(364, 254, 48, 26),
+            Rect::from_xywh(364, layout::LOCAL_PATH_INPUT.top, 48, layout::LOCAL_PATH_INPUT.height()),
         );
         let lp_focused = self.state.focus == FocusField::LocalPath;
         surf.fill_rounded_rect(layout::LOCAL_PATH_INPUT, 4, c(p.surface));
@@ -592,16 +658,30 @@ impl GuiApp {
             4,
             if lp_focused { COL_SKY_FG } else { c(p.line) },
         );
+        let lp_max_w = (layout::LOCAL_PATH_INPUT.width() - 16).max(60);
+        let lp_disp = if lp_focused {
+            tail_fit_with(&self.state.local_path, lp_max_w, |s| {
+                fonts::text_width(Weight::Regular, 11, s)
+            })
+        } else {
+            middle_ellipsis(Weight::Regular, 11, &self.state.local_path, lp_max_w)
+        };
+        let lp_clip = Rect::new(
+            layout::LOCAL_PATH_INPUT.left + 6,
+            layout::LOCAL_PATH_INPUT.top + 2,
+            layout::LOCAL_PATH_INPUT.right - 6,
+            layout::LOCAL_PATH_INPUT.bottom - 2,
+        );
         fonts::draw_text(
             surf,
             &self.font,
             Weight::Regular,
             11,
             layout::LOCAL_PATH_INPUT.left + 8,
-            layout::LOCAL_PATH_INPUT.top + 6,
-            &self.state.local_path,
+            layout::LOCAL_PATH_INPUT.top + 5,
+            &lp_disp,
             c(p.text),
-            layout::LOCAL_PATH_INPUT,
+            lp_clip,
         );
         self.draw_button(
             surf,
@@ -630,7 +710,7 @@ impl GuiApp {
             4,
             if consent { COL_EMERALD_FG } else { c(p.line) },
         );
-        let box_r = Rect::from_xywh(layout::CHK_CONSENT.left + 8, layout::CHK_CONSENT.top + 5, 16, 16);
+        let box_r = Rect::from_xywh(layout::CHK_CONSENT.left + 8, layout::CHK_CONSENT.top + 12, 16, 16);
         surf.fill_rounded_rect(box_r, 3, if consent { COL_EMERALD_FG } else { c(p.bar) });
         surf.draw_rounded_outline(box_r, 3, if consent { COL_EMERALD_FG } else { c(p.muted) });
         if consent {
@@ -640,17 +720,47 @@ impl GuiApp {
             "I agree to download directly from {} ({})",
             r.publisher, r.license
         );
-        fonts::draw_text(
-            surf,
-            &self.font,
-            Weight::Bold,
-            11,
-            layout::CHK_CONSENT.left + 32,
-            layout::CHK_CONSENT.top + 6,
-            &consent_txt,
-            if consent { COL_EMERALD_FG } else { c(p.text) },
-            layout::CHK_CONSENT,
+        let consent_fg = if consent { COL_EMERALD_FG } else { c(p.text) };
+        let consent_max_w = (layout::CHK_CONSENT.width() - 40).max(120);
+        let consent_clip = Rect::new(
+            layout::CHK_CONSENT.left + 30,
+            layout::CHK_CONSENT.top + 2,
+            layout::CHK_CONSENT.right - 6,
+            layout::CHK_CONSENT.bottom - 2,
         );
+        if fonts::text_width(Weight::Bold, 11, &consent_txt) <= consent_max_w {
+            fonts::draw_text(
+                surf,
+                &self.font,
+                Weight::Bold,
+                11,
+                layout::CHK_CONSENT.left + 32,
+                layout::CHK_CONSENT.top + 12,
+                &consent_txt,
+                consent_fg,
+                consent_clip,
+            );
+        } else {
+            let clines = wrap_words_to_width(Weight::Bold, 10, &consent_txt, consent_max_w, 2);
+            let start_y = if clines.len() <= 1 {
+                layout::CHK_CONSENT.top + 12
+            } else {
+                layout::CHK_CONSENT.top + 3
+            };
+            for (i, cline) in clines.iter().enumerate() {
+                fonts::draw_text(
+                    surf,
+                    &self.font,
+                    Weight::Bold,
+                    10,
+                    layout::CHK_CONSENT.left + 32,
+                    start_y + (i as i32) * 15,
+                    cline,
+                    consent_fg,
+                    consent_clip,
+                );
+            }
+        }
 
         // Primary actions
         let off_enabled = !self.state.busy && (r.pkg_kind == PackageKind::LocalOrPortal || consent);
@@ -759,20 +869,21 @@ impl GuiApp {
         surf.fill_rounded_rect(layout::DETAIL_LOG_CARD, 6, c(p.bar));
         surf.draw_rounded_outline(layout::DETAIL_LOG_CARD, 6, c(p.line));
 
-        let prog_hdr = format!(
+        let prog_hdr_raw = format!(
             "Progress: {}% — {}",
             self.state.progress_pct, self.state.progress_label
         );
+        let prog_hdr = truncate_ellipsis(Weight::Bold, 11, &prog_hdr_raw, 514);
         fonts::draw_text(
             surf,
             &self.font,
             Weight::Bold,
             11,
             364,
-            411,
+            layout::DETAIL_LOG_CARD.top + 5,
             &prog_hdr,
             c(p.text),
-            Rect::from_xywh(364, 409, 514, 18),
+            Rect::from_xywh(364, layout::DETAIL_LOG_CARD.top + 3, 514, 20),
         );
 
         // Progress bar track + fill
@@ -795,13 +906,19 @@ impl GuiApp {
             surf.fill_rounded_rect(fill_r, 3, bar_col);
         }
 
-        // Activity Log Well (last 7 lines)
+        // Activity Log Well (word-wrapped visual lines, last 6 fit cleanly inside LOG_VIEW_RECT)
         surf.fill_rounded_rect(layout::LOG_VIEW_RECT, 4, Color::rgb(11, 16, 26));
         surf.draw_rounded_outline(layout::LOG_VIEW_RECT, 4, c(p.line));
-        let max_lines = 7usize;
-        let skip = self.state.logs.len().saturating_sub(max_lines);
-        for (i, line) in self.state.logs[skip..].iter().enumerate() {
-            let ly = layout::LOG_VIEW_RECT.top + 4 + (i as i32) * 14;
+        let log_max_w = (layout::LOG_VIEW_RECT.width() - 12).max(120);
+        let log_clip = Rect::new(
+            layout::LOG_VIEW_RECT.left + 4,
+            layout::LOG_VIEW_RECT.top + 2,
+            layout::LOG_VIEW_RECT.right - 4,
+            layout::LOG_VIEW_RECT.bottom - 2,
+        );
+        let mut visual_lines: Vec<(String, Color)> = Vec::new();
+        let scan_start = self.state.logs.len().saturating_sub(10);
+        for line in &self.state.logs[scan_start..] {
             let col = if line.starts_with("[err]") {
                 COL_ROSE_FG
             } else if line.starts_with("[ok]") {
@@ -811,6 +928,14 @@ impl GuiApp {
             } else {
                 c(p.muted)
             };
+            for wline in wrap_words_to_width(Weight::Regular, 10, line, log_max_w, 3) {
+                visual_lines.push((wline, col));
+            }
+        }
+        let max_lines = 6usize;
+        let skip = visual_lines.len().saturating_sub(max_lines);
+        for (i, (wline, col)) in visual_lines[skip..].iter().enumerate() {
+            let ly = layout::LOG_VIEW_RECT.top + 4 + (i as i32) * 15;
             fonts::draw_text(
                 surf,
                 &self.font,
@@ -818,9 +943,9 @@ impl GuiApp {
                 10,
                 layout::LOG_VIEW_RECT.left + 6,
                 ly,
-                line,
-                col,
-                layout::LOG_VIEW_RECT,
+                wline,
+                *col,
+                log_clip,
             );
         }
     }
@@ -831,10 +956,23 @@ impl GuiApp {
             Rect::from_xywh(0, layout::STATUS_BAR.top, WIN_W, 1),
             c(p.line),
         );
-        let status = format!(
-            "UpGet ({}/25 installed)  |  {}  |  Up/Dn: Select  Space: Consent  Enter: Install  Alt+F4: Quit",
+        let hints = "Up/Dn:Sel  Space:Consent  Enter:Install  Alt+F4:Quit";
+        let hints_w = fonts::text_width(Weight::Regular, 11, hints);
+        let right_hints_x = (WIN_W - 10 - hints_w).max(260);
+        let left_bound_x = (right_hints_x - 14).max(80);
+        let left_max_w = (left_bound_x - 10).max(40);
+
+        let left_raw = format!(
+            "UpGet ({}/25) · {}",
             self.state.installed_count(),
             self.state.status_line
+        );
+        let left_fit = truncate_ellipsis(Weight::Regular, 11, &left_raw, left_max_w);
+        let left_clip = Rect::new(
+            10,
+            layout::STATUS_BAR.top + 1,
+            left_bound_x,
+            layout::STATUS_BAR.bottom,
         );
         fonts::draw_text(
             surf,
@@ -843,9 +981,32 @@ impl GuiApp {
             11,
             10,
             layout::STATUS_BAR.top + 7,
-            &status,
+            &left_fit,
             c(p.text),
-            layout::STATUS_BAR,
+            left_clip,
+        );
+
+        // Subtle separator between status message and right-aligned shortcut legend
+        surf.fill_rect(
+            Rect::from_xywh(right_hints_x - 8, layout::STATUS_BAR.top + 6, 1, 16),
+            c(p.line),
+        );
+        let right_clip = Rect::new(
+            right_hints_x,
+            layout::STATUS_BAR.top + 1,
+            WIN_W - 6,
+            layout::STATUS_BAR.bottom,
+        );
+        fonts::draw_text(
+            surf,
+            &self.font,
+            Weight::Regular,
+            11,
+            right_hints_x,
+            layout::STATUS_BAR.top + 7,
+            hints,
+            c(p.muted),
+            right_clip,
         );
     }
 

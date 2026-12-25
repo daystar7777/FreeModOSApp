@@ -10,7 +10,9 @@ use alloc::vec::Vec;
 use gui_core::Rect;
 use studio_io::{encode_png, FsBackend, RgbaImage};
 
-use crate::mesh3d::{build_obj_and_mtl, render_pbr_preview, Camera3D, MeshKind, PREVIEW_RES};
+use crate::mesh3d::{
+    build_obj_and_mtl, render_pbr_preview_cached, Camera3D, MeshKind, MeshLutCache, PREVIEW_RES,
+};
 use crate::pbr::{pack_rgba, Channel, MaterialPreset, PbrMaps, TEX_SIZE};
 
 pub const WIN_X: i32 = 62;
@@ -349,6 +351,7 @@ pub struct AppState {
     pub maps: PbrMaps,
     pub mesh: MeshKind,
     pub cam: Camera3D,
+    pub mesh_cache: MeshLutCache,
     pub preview_3d: RgbaImage,
     pub preview_3d_dirty: bool,
     pub channel: Channel,
@@ -372,11 +375,13 @@ impl AppState {
         let maps = PbrMaps::new_scifi_alloy_starter();
         let mesh = MeshKind::Sphere;
         let cam = Camera3D::default();
-        let preview_3d = render_pbr_preview(&maps, mesh, cam, PREVIEW_RES);
+        let mut mesh_cache = MeshLutCache::new(PREVIEW_RES);
+        let preview_3d = render_pbr_preview_cached(&maps, mesh, cam, &mut mesh_cache);
         Self {
             maps,
             mesh,
             cam,
+            mesh_cache,
             preview_3d,
             preview_3d_dirty: false,
             channel: Channel::AllPbr,
@@ -403,14 +408,16 @@ impl AppState {
         }
         #[cfg(not(target_os = "none"))]
         {
-            self.preview_3d = render_pbr_preview(&self.maps, self.mesh, self.cam, PREVIEW_RES);
+            self.preview_3d =
+                render_pbr_preview_cached(&self.maps, self.mesh, self.cam, &mut self.mesh_cache);
             self.preview_3d_dirty = false;
         }
     }
 
     pub fn flush_preview_3d(&mut self) {
         if self.preview_3d_dirty {
-            self.preview_3d = render_pbr_preview(&self.maps, self.mesh, self.cam, PREVIEW_RES);
+            self.preview_3d =
+                render_pbr_preview_cached(&self.maps, self.mesh, self.cam, &mut self.mesh_cache);
             self.preview_3d_dirty = false;
         }
     }

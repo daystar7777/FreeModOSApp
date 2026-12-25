@@ -88,7 +88,194 @@ fn fit_text(weight: Weight, px: u16, text: &str, max_w: i32) -> String {
             break;
         }
     }
+    while out.ends_with(' ') {
+        out.pop();
+    }
     out.push_str(ell);
+    out
+}
+
+/// Append `...` to the end of a line, trimming characters if needed so the result fits in `max_w`.
+fn fit_text_force_ellipsis(weight: Weight, px: u16, text: &str, max_w: i32) -> String {
+    if max_w <= 0 {
+        return String::new();
+    }
+    let ell = "...";
+    let ell_w = fonts::text_width(weight, px, ell);
+    if ell_w > max_w {
+        return String::new();
+    }
+    let mut out = String::from(text.trim_end());
+    while !out.is_empty() && fonts::text_width(weight, px, &out) + ell_w > max_w {
+        out.pop();
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push_str(ell);
+    out
+}
+
+/// Keep the trailing suffix of a single-line input fitting within `max_w` (for focused caret visibility).
+fn fit_text_tail(weight: Weight, px: u16, text: &str, max_w: i32) -> String {
+    if max_w <= 0 || text.is_empty() {
+        return String::new();
+    }
+    if fonts::text_width(weight, px, text) <= max_w {
+        return String::from(text);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut start = 0usize;
+    while start < chars.len() {
+        let s: String = chars[start..].iter().collect();
+        if fonts::text_width(weight, px, &s) <= max_w {
+            return s;
+        }
+        start += 1;
+    }
+    String::new()
+}
+
+/// Reconstruct continuous paragraphs from a linked frame's flow lines so screen-width
+/// re-wrapping flows seamlessly from line to line with zero dropped mid-sentence words.
+fn rejoin_flow_paragraphs(lines: &[String]) -> String {
+    let mut out = String::new();
+    let mut in_para = false;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if in_para {
+                out.push_str("\n\n");
+                in_para = false;
+            }
+            continue;
+        }
+        if in_para {
+            out.push(' ');
+        }
+        out.push_str(trimmed);
+        in_para = true;
+    }
+    out
+}
+
+/// Word-wrap paragraph text to the ACTUAL rendered screen pixel width `max_w`.
+/// Never truncates intermediate lines; only appends `...` on the very last visible line
+/// when vertical overflow prevents the remaining text from fitting inside `max_lines`.
+fn wrap_frame_pixels(
+    weight: Weight,
+    px: u16,
+    text: &str,
+    max_w: i32,
+    max_lines: usize,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if max_w <= 12 || max_lines == 0 || text.is_empty() {
+        return out;
+    }
+
+    let mut overflowed = false;
+    for para in text.split('\n') {
+        if para.trim().is_empty() {
+            if out.len() < max_lines {
+                if !out.is_empty() {
+                    out.push(String::new());
+                }
+            } else {
+                // Only mark overflow if subsequent non-empty text actually follows
+            }
+            continue;
+        }
+        if out.len() >= max_lines {
+            overflowed = true;
+            break;
+        }
+        let mut cur = String::new();
+        for word in para.split_whitespace() {
+            let cand = if cur.is_empty() {
+                String::from(word)
+            } else {
+                format!("{cur} {word}")
+            };
+            if fonts::text_width(weight, px, &cand) <= max_w {
+                cur = cand;
+            } else if !cur.is_empty() {
+                out.push(cur);
+                if out.len() >= max_lines {
+                    overflowed = true;
+                    cur = String::new();
+                    break;
+                }
+                if fonts::text_width(weight, px, word) <= max_w {
+                    cur = String::from(word);
+                } else {
+                    // Hard-wrap an overlong single token across char boundaries
+                    cur = String::new();
+                    for ch in word.chars() {
+                        cur.push(ch);
+                        if fonts::text_width(weight, px, &cur) > max_w {
+                            cur.pop();
+                            if !cur.is_empty() {
+                                out.push(cur);
+                                if out.len() >= max_lines {
+                                    overflowed = true;
+                                    cur = String::new();
+                                    break;
+                                }
+                                cur = String::new();
+                                cur.push(ch);
+                            }
+                        }
+                    }
+                    if overflowed {
+                        break;
+                    }
+                }
+            } else {
+                // Single word exceeds `max_w` on an empty line
+                for ch in word.chars() {
+                    cur.push(ch);
+                    if fonts::text_width(weight, px, &cur) > max_w {
+                        cur.pop();
+                        if !cur.is_empty() {
+                            out.push(cur);
+                            if out.len() >= max_lines {
+                                overflowed = true;
+                                cur = String::new();
+                                break;
+                            }
+                            cur = String::new();
+                            cur.push(ch);
+                        }
+                    }
+                }
+                if overflowed {
+                    break;
+                }
+            }
+        }
+        if overflowed {
+            break;
+        }
+        if !cur.is_empty() {
+            if out.len() < max_lines {
+                out.push(cur);
+            } else {
+                overflowed = true;
+                break;
+            }
+        }
+    }
+
+    // Remove trailing blank line if we overflowed right after a paragraph break
+    if overflowed {
+        while out.len() > 1 && out.last().is_some_and(|s| s.is_empty()) {
+            out.pop();
+        }
+        if let Some(last) = out.last_mut() {
+            *last = fit_text_force_ellipsis(weight, px, last, max_w);
+        }
+    }
     out
 }
 
@@ -352,9 +539,14 @@ fn paint_page_sheet(
     // Master Page Header, Accent Rule, Footer & Auto Folio
     if pub_doc.master.enabled {
         let (mx, _, mw, _) = pub_doc.guides.margin_box(pw, ph, is_left);
-        let hr = Layout::map_pt_rect(dst, pw, ph, mx, 31, mw, 2);
+        let hr = Layout::map_pt_rect(dst, pw, ph, mx, 36, mw, 2);
+        let rule_y = if miniature {
+            hr.top
+        } else {
+            hr.top.max(dst.top + FONT_H + 2)
+        };
         surf.fill_rect(
-            Rect::new(hr.left, hr.top, hr.right, hr.top + 1).intersect(clip),
+            Rect::new(hr.left, rule_y, hr.right, rule_y + 1).intersect(clip),
             pub_doc.master.accent_color.to_gui(),
         );
         let fr = Layout::map_pt_rect(dst, pw, ph, mx, ph - 32, mw, 2);
@@ -363,20 +555,20 @@ fn paint_page_sheet(
             Color::rgb(203, 213, 225),
         );
         if !miniature {
-            let hdr_r = Layout::map_pt_rect(dst, pw, ph, mx, 10, mw, 18);
-            let ftr_r = Layout::map_pt_rect(dst, pw, ph, mx, ph - 28, mw, 18);
+            let hdr_y = (rule_y - FONT_H - 1).max(dst.top + 1);
+            let ftr_y = (fr.top + 2).min(dst.bottom - FONT_H);
             let folio = pub_doc.master.folio_label(page_idx);
             let tc = pub_doc.master.text_color.to_gui();
             let ac = pub_doc.master.accent_color.to_gui();
 
-            let htxt = fit_text(Weight::Bold, 12, &pub_doc.master.header_text, hdr_r.width() - 28);
+            let htxt = fit_text(Weight::Bold, 12, &pub_doc.master.header_text, hr.width() - 28);
             fonts::draw_text(
                 surf,
                 font,
                 Weight::Bold,
                 12,
-                hdr_r.left,
-                hdr_r.top,
+                hr.left,
+                hdr_y,
                 &htxt,
                 tc,
                 clip,
@@ -388,22 +580,22 @@ fn paint_page_sheet(
                     font,
                     Weight::Bold,
                     12,
-                    (hdr_r.right - fw).max(hdr_r.left),
-                    hdr_r.top,
+                    (hr.right - fw).max(hr.left),
+                    hdr_y,
                     &folio,
                     ac,
                     clip,
                 );
             }
 
-            let ftxt = fit_text(Weight::Regular, 12, &pub_doc.master.footer_text, ftr_r.width() - 44);
+            let ftxt = fit_text(Weight::Regular, 12, &pub_doc.master.footer_text, fr.width() - 44);
             fonts::draw_text(
                 surf,
                 font,
                 Weight::Regular,
                 12,
-                ftr_r.left,
-                ftr_r.top,
+                fr.left,
+                ftr_y,
                 &ftxt,
                 tc,
                 clip,
@@ -416,8 +608,8 @@ fn paint_page_sheet(
                     font,
                     Weight::Bold,
                     12,
-                    (ftr_r.right - fw).max(ftr_r.left),
-                    ftr_r.top,
+                    (fr.right - fw).max(fr.left),
+                    ftr_y,
                     &pf,
                     ac,
                     clip,
@@ -489,7 +681,7 @@ fn paint_frame(
             }
             if !miniature {
                 if let Some(fl) = flow {
-                    paint_frame_lines(surf, font, frame, &fl.lines, fr, fclip, page_px_w, page_pt_w, true);
+                    paint_frame_lines(surf, font, frame, fl, fr, fclip, page_px_w, page_pt_w, true);
                 }
             }
         }
@@ -503,7 +695,7 @@ fn paint_frame(
             if !miniature {
                 if let Some(fl) = flow {
                     let inner = Rect::new(fr.left + 8, fr.top + 4, fr.right - 4, fr.bottom - 4);
-                    paint_frame_lines(surf, font, frame, &fl.lines, inner, fclip, page_px_w, page_pt_w, false);
+                    paint_frame_lines(surf, font, frame, fl, inner, fclip, page_px_w, page_pt_w, false);
                 }
             }
         }
@@ -632,7 +824,7 @@ fn paint_frame(
                 }
             } else {
                 if let Some(fl) = flow {
-                    paint_frame_lines(surf, font, frame, &fl.lines, fr, fclip, page_px_w, page_pt_w, false);
+                    paint_frame_lines(surf, font, frame, fl, fr, fclip, page_px_w, page_pt_w, false);
                     // Draw linked text flow port badges (teal incoming/outgoing, red [+] overset!)
                     if fl.linked_from.is_some() {
                         let in_r = Rect::from_xywh(fr.left + 1, fr.top + 1, 9, 9).intersect(fclip);
@@ -657,7 +849,7 @@ fn paint_frame_lines(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
     frame: &Frame,
-    lines: &[String],
+    flow: &ResolvedFrameFlow,
     fr: Rect,
     fclip: Rect,
     page_px_w: i32,
@@ -670,29 +862,65 @@ fn paint_frame_lines(
     } else {
         Weight::Regular
     };
-    let lh = ((frame.style.leading_pt() * page_px_w) / page_pt_w.max(1)).max(11);
+    let min_lh = match scaled_px {
+        0..=12 => 13,
+        13..=14 => 15,
+        15..=16 => 17,
+        _ => (scaled_px as i32) + 2,
+    };
+    let lh = ((frame.style.leading_pt() * page_px_w) / page_pt_w.max(1)).max(min_lh);
     let fg = frame.text_color.to_gui();
     let pad = 4;
     let avail_w = (fr.width() - pad * 2).max(12);
-    let total_h = (lines.len() as i32) * lh;
-    let mut cy = if vcenter {
-        fr.top + ((fr.height() - total_h) / 2).max(2)
+    let inner_clip = Rect::new(fr.left + pad, fr.top, fr.right - pad, fr.bottom).intersect(fclip);
+    if inner_clip.is_empty() {
+        return;
+    }
+
+    // Re-wrap frame text directly to the ACTUAL rendered screen pixel width (`avail_w`)
+    // so paragraphs flow naturally from line to line with zero dropped mid-sentence words!
+    let top_pad = if vcenter {
+        0
+    } else if scaled_px >= 16 {
+        4
     } else {
-        fr.top + 3
+        2
     };
-    for line in lines {
+    let avail_h = (fr.height() - top_pad - 2).max(lh);
+    let max_lines = (avail_h / lh).max(1) as usize;
+
+    let linked = flow.linked_from.is_some() || flow.linked_to.is_some();
+    let wrapped = if linked {
+        let joined = rejoin_flow_paragraphs(&flow.lines);
+        wrap_frame_pixels(w, scaled_px, &joined, avail_w, max_lines)
+    } else {
+        wrap_frame_pixels(w, scaled_px, &frame.text, avail_w, max_lines)
+    };
+
+    if wrapped.is_empty() {
+        return;
+    }
+
+    let n = wrapped.len() as i32;
+    let block_h = if n <= 1 { FONT_H } else { (n - 1) * lh + FONT_H };
+    let mut cy = if vcenter {
+        fr.top + (fr.height() - block_h) / 2
+    } else {
+        fr.top + top_pad
+    };
+
+    for line in &wrapped {
         if cy + 8 > fr.bottom {
             break;
         }
         if !line.is_empty() {
-            let fitted = fit_text(w, scaled_px, line, avail_w);
-            let tw = fonts::text_width(w, scaled_px, &fitted);
+            let tw = fonts::text_width(w, scaled_px, line);
             let tx = match frame.align {
                 TextAlign::Left => fr.left + pad,
                 TextAlign::Center => fr.left + pad + ((avail_w - tw) / 2).max(0),
                 TextAlign::Right => fr.left + pad + (avail_w - tw).max(0),
             };
-            fonts::draw_text(surf, font, w, scaled_px, tx, cy, &fitted, fg, fclip);
+            fonts::draw_text(surf, font, w, scaled_px, tx, cy, line, fg, inner_clip);
         }
         cy += lh;
     }
@@ -1106,15 +1334,45 @@ fn paint_input_box(
     surf.draw_rounded_outline(rect, 5, border);
 
     let clip = Rect::new(rect.left + 6, rect.top + 4, rect.right - 6, rect.bottom - 4);
+    let max_lines = ((clip.height() / 15).max(1)) as usize;
     if text.is_empty() && !focused {
-        fonts::draw_text(surf, font, Weight::Regular, 12, clip.left, clip.top, placeholder, TEXT_MUTED, clip);
+        let ty = if max_lines == 1 {
+            rect.top + (rect.height() - FONT_H) / 2
+        } else {
+            clip.top
+        };
+        let ph = fit_text(Weight::Regular, 12, placeholder, clip.width());
+        fonts::draw_text(surf, font, Weight::Regular, 12, clip.left, ty, &ph, TEXT_MUTED, clip);
         return;
     }
-    let mut shown = String::from(text);
-    if focused {
-        shown.push('|');
+
+    if max_lines == 1 {
+        let ty = rect.top + (rect.height() - FONT_H) / 2;
+        let line = if focused {
+            let shown = format!("{text}|");
+            fit_text_tail(Weight::Regular, 12, &shown, clip.width())
+        } else {
+            fit_text(Weight::Regular, 12, text, clip.width())
+        };
+        fonts::draw_text(surf, font, Weight::Regular, 12, clip.left, ty, &line, TEXT_PRIMARY, clip);
+        return;
     }
-    let max_lines = ((clip.height() / 15).max(1)) as usize;
+
+    if !focused {
+        let lines = wrap_frame_pixels(Weight::Regular, 12, text, clip.width(), max_lines);
+        let mut y = clip.top;
+        for line in &lines {
+            if y + 10 > clip.bottom {
+                break;
+            }
+            fonts::draw_text(surf, font, Weight::Regular, 12, clip.left, y, line, TEXT_PRIMARY, clip);
+            y += 15;
+        }
+        return;
+    }
+
+    let mut shown = String::from(text);
+    shown.push('|');
     let lines = wrap_ui_lines(Weight::Regular, 12, &shown, clip.width(), max_lines + 4);
     let skip = lines.len().saturating_sub(max_lines);
     let mut y = clip.top;
@@ -1175,17 +1433,19 @@ fn paint_inspector(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, eng: &DesignE
                         },
                     );
                     surf.draw_rounded_outline(row, 4, if sel { ACCENT_CRIMSON } else { BORDER_SUBTLE });
-                    let lbl = fit_text(Weight::Regular, 12, &f.short_label(), row.width() - 10);
+                    let weight = if sel { Weight::Bold } else { Weight::Regular };
+                    let rclip = Rect::new(row.left + 4, row.top + 1, row.right - 4, row.bottom - 1);
+                    let lbl = fit_text(weight, 12, &f.short_label(), rclip.width() - 4);
                     fonts::draw_text(
                         surf,
                         font,
-                        if sel { Weight::Bold } else { Weight::Regular },
+                        weight,
                         12,
                         row.left + 6,
                         row.top + 3,
                         &lbl,
                         if sel { TEXT_PRIMARY } else { TEXT_SECONDARY },
-                        row,
+                        rclip,
                     );
                 }
             }

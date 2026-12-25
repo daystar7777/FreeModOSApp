@@ -6,6 +6,24 @@ use core::f32::consts::PI;
 
 pub const MM_PER_INCH: f32 = 25.4;
 
+/// Fast `(cos(deg), sin(deg))` with zero-trig fast paths for axis-aligned angles (`0, ±90, ±180`).
+#[inline]
+pub fn rot_cos_sin(deg: f32) -> (f32, f32) {
+    let a = deg % 360.0;
+    if libm::fabsf(a) < 1e-4 {
+        (1.0, 0.0)
+    } else if libm::fabsf(a - 90.0) < 1e-4 || libm::fabsf(a + 270.0) < 1e-4 {
+        (0.0, 1.0)
+    } else if libm::fabsf(a + 90.0) < 1e-4 || libm::fabsf(a - 270.0) < 1e-4 {
+        (0.0, -1.0)
+    } else if libm::fabsf(a - 180.0) < 1e-4 || libm::fabsf(a + 180.0) < 1e-4 {
+        (-1.0, 0.0)
+    } else {
+        let rad = deg * (PI / 180.0);
+        (libm::cosf(rad), libm::sinf(rad))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pt {
     pub x: f32,
@@ -37,9 +55,14 @@ impl Pt {
         if libm::fabsf(deg) < 1e-4 {
             return self;
         }
-        let rad = deg * (PI / 180.0);
-        let c = libm::cosf(rad);
-        let s = libm::sinf(rad);
+        let (c, s) = rot_cos_sin(deg);
+        let dx = self.x - center.x;
+        let dy = self.y - center.y;
+        Self::new(center.x + dx * c - dy * s, center.y + dx * s + dy * c)
+    }
+
+    #[inline]
+    pub fn rotate_around_cs(self, center: Self, c: f32, s: f32) -> Self {
         let dx = self.x - center.x;
         let dy = self.y - center.y;
         Self::new(center.x + dx * c - dy * s, center.y + dx * s + dy * c)
@@ -363,30 +386,31 @@ impl BridgeRect {
     pub fn corners(self) -> [Pt; 4] {
         let hl = self.length * 0.5;
         let hw = self.width * 0.5;
-        let c = Pt::new(self.cx, self.cy);
+        let (c, s) = rot_cos_sin(self.angle_deg);
+        let center = Pt::new(self.cx, self.cy);
         [
-            Pt::new(self.cx - hl, self.cy - hw).rotate_around(c, self.angle_deg),
-            Pt::new(self.cx + hl, self.cy - hw).rotate_around(c, self.angle_deg),
-            Pt::new(self.cx + hl, self.cy + hw).rotate_around(c, self.angle_deg),
-            Pt::new(self.cx - hl, self.cy + hw).rotate_around(c, self.angle_deg),
+            Pt::new(self.cx - hl, self.cy - hw).rotate_around_cs(center, c, s),
+            Pt::new(self.cx + hl, self.cy - hw).rotate_around_cs(center, c, s),
+            Pt::new(self.cx + hl, self.cy + hw).rotate_around_cs(center, c, s),
+            Pt::new(self.cx - hl, self.cy + hw).rotate_around_cs(center, c, s),
         ]
     }
 
     pub fn endpoints(self) -> (Pt, Pt) {
         let hl = self.length * 0.5;
-        let c = Pt::new(self.cx, self.cy);
+        let (c, s) = rot_cos_sin(self.angle_deg);
+        let center = Pt::new(self.cx, self.cy);
         (
-            Pt::new(self.cx - hl, self.cy).rotate_around(c, self.angle_deg),
-            Pt::new(self.cx + hl, self.cy).rotate_around(c, self.angle_deg),
+            Pt::new(self.cx - hl, self.cy).rotate_around_cs(center, c, s),
+            Pt::new(self.cx + hl, self.cy).rotate_around_cs(center, c, s),
         )
     }
 
     /// Transform world point into bridge local coordinates (`[-hl..hl] x [-hw..hw]`).
+    #[allow(dead_code)]
     #[inline]
     pub fn to_local(self, p: Pt) -> Pt {
-        let rad = -self.angle_deg * (PI / 180.0);
-        let c = libm::cosf(rad);
-        let s = libm::sinf(rad);
+        let (c, s) = rot_cos_sin(-self.angle_deg);
         let dx = p.x - self.cx;
         let dy = p.y - self.cy;
         Pt::new(dx * c - dy * s, dx * s + dy * c)
@@ -415,47 +439,113 @@ impl BridgeRect {
 
     /// Liang-Barsky clip of segment `[a, b]` against this bridge rectangle.
     /// Returns `Some((t0, t1))` with `0 <= t0 < t1 <= 1` for the portion INSIDE the bridge.
+    #[allow(dead_code)]
     pub fn clip_segment_inside(self, a: Pt, b: Pt) -> Option<(f32, f32)> {
-        let la = self.to_local(a);
-        let lb = self.to_local(b);
-        let hl = self.length * 0.5;
-        let hw = self.width * 0.5;
-        let dx = lb.x - la.x;
-        let dy = lb.y - la.y;
+        let (c, s) = rot_cos_sin(-self.angle_deg);
+        clip_segment_inside_cs(self.cx, self.cy, self.length * 0.5, self.width * 0.5, c, s, a, b)
+    }
+}
 
-        let mut t0 = 0.0f32;
-        let mut t1 = 1.0f32;
-        let p = [-dx, dx, -dy, dy];
-        let q = [la.x + hl, hl - la.x, la.y + hw, hw - la.y];
-        for i in 0..4 {
-            if libm::fabsf(p[i]) < 1e-7 {
-                if q[i] < 0.0 {
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn clip_segment_inside_cs(
+    cx: f32,
+    cy: f32,
+    hl: f32,
+    hw: f32,
+    c: f32,
+    s: f32,
+    a: Pt,
+    b: Pt,
+) -> Option<(f32, f32)> {
+    let dax = a.x - cx;
+    let day = a.y - cy;
+    let la = Pt::new(dax * c - day * s, dax * s + day * c);
+    let dbx = b.x - cx;
+    let dby = b.y - cy;
+    let lb = Pt::new(dbx * c - dby * s, dbx * s + dby * c);
+    let dx = lb.x - la.x;
+    let dy = lb.y - la.y;
+
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    let p = [-dx, dx, -dy, dy];
+    let q = [la.x + hl, hl - la.x, la.y + hw, hw - la.y];
+    for i in 0..4 {
+        if libm::fabsf(p[i]) < 1e-7 {
+            if q[i] < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q[i] / p[i];
+            if p[i] < 0.0 {
+                if r > t1 {
                     return None;
                 }
+                if r > t0 {
+                    t0 = r;
+                }
             } else {
-                let r = q[i] / p[i];
-                if p[i] < 0.0 {
-                    if r > t1 {
-                        return None;
-                    }
-                    if r > t0 {
-                        t0 = r;
-                    }
-                } else {
-                    if r < t0 {
-                        return None;
-                    }
-                    if r < t1 {
-                        t1 = r;
-                    }
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
                 }
             }
         }
-        if t1 > t0 + 1e-4 {
-            Some((t0, t1))
-        } else {
-            None
+    }
+    if t1 > t0 + 1e-4 {
+        Some((t0, t1))
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PreparedBridge {
+    cx: f32,
+    cy: f32,
+    hl: f32,
+    hw: f32,
+    cos_neg: f32,
+    sin_neg: f32,
+    bb: BBox,
+}
+
+impl PreparedBridge {
+    fn from_bridge(br: BridgeRect) -> Self {
+        let (cos_neg, sin_neg) = rot_cos_sin(-br.angle_deg);
+        let hl = br.length * 0.5;
+        let hw = br.width * 0.5;
+        let ex = hl * libm::fabsf(cos_neg) + hw * libm::fabsf(sin_neg) + 0.1;
+        let ey = hl * libm::fabsf(sin_neg) + hw * libm::fabsf(cos_neg) + 0.1;
+        Self {
+            cx: br.cx,
+            cy: br.cy,
+            hl,
+            hw,
+            cos_neg,
+            sin_neg,
+            bb: BBox {
+                min_x: br.cx - ex,
+                min_y: br.cy - ey,
+                max_x: br.cx + ex,
+                max_y: br.cy + ey,
+            },
         }
+    }
+
+    #[inline]
+    fn clip_segment_inside(self, a: Pt, b: Pt) -> Option<(f32, f32)> {
+        if a.x.max(b.x) < self.bb.min_x
+            || a.x.min(b.x) > self.bb.max_x
+            || a.y.max(b.y) < self.bb.min_y
+            || a.y.min(b.y) > self.bb.max_y
+        {
+            return None;
+        }
+        clip_segment_inside_cs(self.cx, self.cy, self.hl, self.hw, self.cos_neg, self.sin_neg, a, b)
     }
 }
 
@@ -473,13 +563,19 @@ pub fn notch_polyline_by_bridges(
         return vec![(pts.to_vec(), closed)];
     }
 
+    let pbridges: Vec<PreparedBridge> = bridges
+        .iter()
+        .copied()
+        .map(PreparedBridge::from_bridge)
+        .collect();
+
     // Fast check: does any segment actually intersect any bridge?
     let seg_count = if closed { pts.len() } else { pts.len() - 1 };
     let mut any_hit = false;
     for i in 0..seg_count {
         let a = pts[i];
         let b = pts[(i + 1) % pts.len()];
-        if bridges.iter().any(|br| br.clip_segment_inside(a, b).is_some()) {
+        if pbridges.iter().any(|br| br.clip_segment_inside(a, b).is_some()) {
             any_hit = true;
             break;
         }
@@ -496,7 +592,7 @@ pub fn notch_polyline_by_bridges(
         let a = pts[i];
         let b = pts[(i + 1) % pts.len()];
         let mut keep: Vec<(f32, f32)> = vec![(0.0, 1.0)];
-        for br in bridges {
+        for br in &pbridges {
             if let Some((c0, c1)) = br.clip_segment_inside(a, b) {
                 let mut next = Vec::with_capacity(keep.len() + 1);
                 for (k0, k1) in keep {
@@ -521,11 +617,11 @@ pub fn notch_polyline_by_bridges(
         for (k0, k1) in keep {
             let p0 = Pt::new(a.x + (b.x - a.x) * k0, a.y + (b.y - a.y) * k0);
             let p1 = Pt::new(a.x + (b.x - a.x) * k1, a.y + (b.y - a.y) * k1);
-            if p0.dist(p1) < 0.05 {
+            if p0.dist_sq(p1) < 0.0025 {
                 continue;
             }
             if let Some(&last) = cur.last() {
-                if last.dist(p0) < 0.15 {
+                if last.dist_sq(p0) < 0.0225 {
                     cur.push(p1);
                     continue;
                 } else {
@@ -548,7 +644,7 @@ pub fn notch_polyline_by_bridges(
     if closed && out.len() >= 2 {
         let first_pt = out[0].0[0];
         let last_pt = *out.last().unwrap().0.last().unwrap();
-        if first_pt.dist(last_pt) < 0.15 {
+        if first_pt.dist_sq(last_pt) < 0.0225 {
             let mut last_chain = out.pop().unwrap().0;
             let first_chain = out.remove(0).0;
             last_chain.extend_from_slice(&first_chain[1..]);
@@ -611,63 +707,111 @@ pub fn polyline_length_mm(pts: &[Pt], closed: bool) -> f32 {
 }
 
 /// Generate a regular rounded rectangle polygon centered at `(cx, cy)`.
+/// Uses a precomputed 7-point quarter-circle lookup table and hoisted rotation (`<= 2` trig ops total).
 pub fn make_rounded_rect(cx: f32, cy: f32, w: f32, h: f32, r: f32, rot_deg: f32) -> Vec<Pt> {
+    const Q_COS: [f32; 7] = [
+        1.0,
+        0.965_925_8,
+        0.866_025_4,
+        0.707_106_77,
+        0.5,
+        0.258_819_04,
+        0.0,
+    ];
+    const Q_SIN: [f32; 7] = [
+        0.0,
+        0.258_819_04,
+        0.5,
+        0.707_106_77,
+        0.866_025_4,
+        0.965_925_8,
+        1.0,
+    ];
+
     let hw = (w * 0.5).max(1.0);
     let hh = (h * 0.5).max(1.0);
     let cr = r.clamp(0.0, hw.min(hh) * 0.95);
     let center = Pt::new(cx, cy);
-    let mut pts = Vec::with_capacity(32);
+    let has_rot = libm::fabsf(rot_deg) >= 1e-4;
+    let (rc, rs) = if has_rot { rot_cos_sin(rot_deg) } else { (1.0, 0.0) };
+    let emit = |px: f32, py: f32| -> Pt {
+        if has_rot {
+            Pt::new(px, py).rotate_around_cs(center, rc, rs)
+        } else {
+            Pt::new(px, py)
+        }
+    };
+
     if cr < 0.5 {
-        for p in [
-            Pt::new(cx - hw, cy - hh),
-            Pt::new(cx + hw, cy - hh),
-            Pt::new(cx + hw, cy + hh),
-            Pt::new(cx - hw, cy + hh),
-        ] {
-            pts.push(p.rotate_around(center, rot_deg));
-        }
-        return pts;
+        return vec![
+            emit(cx - hw, cy - hh),
+            emit(cx + hw, cy - hh),
+            emit(cx + hw, cy + hh),
+            emit(cx - hw, cy + hh),
+        ];
     }
-    let segs = 6usize;
-    let corners = [
-        (cx + hw - cr, cy - hh + cr, -PI * 0.5, 0.0),
-        (cx + hw - cr, cy + hh - cr, 0.0, PI * 0.5),
-        (cx - hw + cr, cy + hh - cr, PI * 0.5, PI),
-        (cx - hw + cr, cy - hh + cr, PI, PI * 1.5),
-    ];
-    for (kx, ky, a0, a1) in corners {
-        for s in 0..=segs {
-            let t = (s as f32) / (segs as f32);
-            let a = a0 + (a1 - a0) * t;
-            pts.push(Pt::new(kx + libm::cosf(a) * cr, ky + libm::sinf(a) * cr).rotate_around(center, rot_deg));
-        }
+
+    let mut pts = Vec::with_capacity(28);
+    let rx = cx + hw - cr;
+    let lx = cx - hw + cr;
+    let ty = cy - hh + cr;
+    let by = cy + hh - cr;
+    // Top-right (-PI/2 .. 0): (sin, -cos)
+    for s in 0..=6 {
+        pts.push(emit(rx + Q_SIN[s] * cr, ty - Q_COS[s] * cr));
+    }
+    // Bottom-right (0 .. PI/2): (cos, sin)
+    for s in 0..=6 {
+        pts.push(emit(rx + Q_COS[s] * cr, by + Q_SIN[s] * cr));
+    }
+    // Bottom-left (PI/2 .. PI): (-sin, cos)
+    for s in 0..=6 {
+        pts.push(emit(lx - Q_SIN[s] * cr, by + Q_COS[s] * cr));
+    }
+    // Top-left (PI .. 3*PI/2): (-cos, -sin)
+    for s in 0..=6 {
+        pts.push(emit(lx - Q_COS[s] * cr, ty - Q_SIN[s] * cr));
     }
     pts
 }
 
-/// Generate a smooth circle polygon centered at `(cx, cy)`.
+/// Generate a smooth circle polygon centered at `(cx, cy)` using trigonometric recurrence (2 trig ops).
 pub fn make_circle(cx: f32, cy: f32, r: f32, segments: usize) -> Vec<Pt> {
     let n = segments.clamp(12, 64);
     let rad = r.max(1.0);
+    let step = 2.0 * PI / (n as f32);
+    let cd = libm::cosf(step);
+    let sd = libm::sinf(step);
+    let mut c = 1.0f32;
+    let mut s = 0.0f32;
     let mut pts = Vec::with_capacity(n);
-    for i in 0..n {
-        let a = (i as f32) * (2.0 * PI / (n as f32));
-        pts.push(Pt::new(cx + libm::cosf(a) * rad, cy + libm::sinf(a) * rad));
+    for _ in 0..n {
+        pts.push(Pt::new(cx + c * rad, cy + s * rad));
+        let nc = c * cd - s * sd;
+        let ns = s * cd + c * sd;
+        c = nc;
+        s = ns;
     }
     pts
 }
 
-/// Generate a 5-point star polygon centered at `(cx, cy)`.
+/// Generate a star polygon centered at `(cx, cy)` using trigonometric recurrence (<= 4 trig ops).
 pub fn make_star(cx: f32, cy: f32, r_outer: f32, r_inner: f32, points: usize, rot_deg: f32) -> Vec<Pt> {
     let n = points.clamp(3, 12);
     let ro = r_outer.max(2.0);
     let ri = r_inner.clamp(1.0, ro * 0.9);
-    let base = (rot_deg - 90.0) * (PI / 180.0);
+    let (mut c, mut s) = rot_cos_sin(rot_deg - 90.0);
+    let step = PI / (n as f32);
+    let cd = libm::cosf(step);
+    let sd = libm::sinf(step);
     let mut pts = Vec::with_capacity(n * 2);
     for i in 0..(n * 2) {
-        let a = base + (i as f32) * (PI / (n as f32));
         let r = if i % 2 == 0 { ro } else { ri };
-        pts.push(Pt::new(cx + libm::cosf(a) * r, cy + libm::sinf(a) * r));
+        pts.push(Pt::new(cx + c * r, cy + s * r));
+        let nc = c * cd - s * sd;
+        let ns = s * cd + c * sd;
+        c = nc;
+        s = ns;
     }
     pts
 }
@@ -676,11 +820,17 @@ pub fn make_star(cx: f32, cy: f32, r_outer: f32, r_inner: f32, points: usize, ro
 pub fn make_regular_polygon(cx: f32, cy: f32, radius: f32, sides: usize, rot_deg: f32) -> Vec<Pt> {
     let n = sides.clamp(3, 32);
     let r = radius.max(2.0);
-    let base = (rot_deg - 90.0) * (PI / 180.0);
+    let (mut c, mut s) = rot_cos_sin(rot_deg - 90.0);
+    let step = 2.0 * PI / (n as f32);
+    let cd = libm::cosf(step);
+    let sd = libm::sinf(step);
     let mut pts = Vec::with_capacity(n);
-    for i in 0..n {
-        let a = base + (i as f32) * (2.0 * PI / (n as f32));
-        pts.push(Pt::new(cx + libm::cosf(a) * r, cy + libm::sinf(a) * r));
+    for _ in 0..n {
+        pts.push(Pt::new(cx + c * r, cy + s * r));
+        let nc = c * cd - s * sd;
+        let ns = s * cd + c * sd;
+        c = nc;
+        s = ns;
     }
     pts
 }

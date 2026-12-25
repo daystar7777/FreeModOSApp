@@ -18,7 +18,9 @@ use crate::engine::{
     FocusTarget, HitTarget, MindStudioState, ProgressBtn, Ribbon1Btn, Ribbon2Btn, UiLayout,
     MAX_VIS_OUTLINE,
 };
-use crate::layout::{eval_cubic_bezier_i32, world_rect_to_screen, world_to_screen, EdgeKind};
+use crate::layout::{
+    eval_cubic_bezier_i32, screen_fold_badge_rect, screen_node_rect, world_to_screen, EdgeKind,
+};
 use crate::model::{LayoutMode, Priority, ThemeId, ThemePalette};
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -92,6 +94,84 @@ fn draw_pill(
     fonts::draw_text(surf, font, weight, 12, tx, ty, label, fg, rect);
 }
 
+fn truncate_text_ellipsis(weight: Weight, px: u16, text: &str, max_w: i32) -> String {
+    if max_w <= 0 || text.is_empty() {
+        return String::new();
+    }
+    if fonts::text_width(weight, px, text) <= max_w {
+        return String::from(text);
+    }
+    let ell = "…";
+    let ell_w = fonts::text_width(weight, px, ell);
+    if ell_w >= max_w {
+        return String::new();
+    }
+    let mut end_byte = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let next = idx + ch.len_utf8();
+        if fonts::text_width(weight, px, &text[..next]) + ell_w > max_w {
+            break;
+        }
+        end_byte = next;
+    }
+    let mut out = String::from(text[..end_byte].trim_end());
+    out.push_str(ell);
+    out
+}
+
+/// Filename-focused middle ellipsis for path inputs when unfocused so the tail filename stays clear.
+fn truncate_path_middle(weight: Weight, px: u16, path: &str, max_w: i32) -> String {
+    if max_w <= 0 || path.is_empty() {
+        return String::new();
+    }
+    if fonts::text_width(weight, px, path) <= max_w {
+        return String::from(path);
+    }
+    let ell = "…";
+    // Prefer preserving the `/filename` suffix plus as much leading directory prefix as fits.
+    if let Some(slash_idx) = path.rfind('/') {
+        let tail = &path[slash_idx..]; // includes leading '/'
+        let min_cand = format!("{ell}{tail}");
+        if fonts::text_width(weight, px, &min_cand) <= max_w {
+            let head_src = &path[..slash_idx];
+            let mut best_end = 0usize;
+            for (idx, ch) in head_src.char_indices() {
+                let next = idx + ch.len_utf8();
+                let cand = format!("{}{ell}{tail}", &head_src[..next]);
+                if fonts::text_width(weight, px, &cand) > max_w {
+                    break;
+                }
+                best_end = next;
+            }
+            return format!("{}{ell}{tail}", &head_src[..best_end]);
+        }
+    }
+    // Fallback balanced middle-ellipsis if filename itself is wider than the box.
+    let chars: Vec<char> = path.chars().collect();
+    let n = chars.len();
+    let mut tail_len = (n / 2).max(1);
+    while tail_len > 1 {
+        let suffix: String = chars[n - tail_len..].iter().collect();
+        let cand = format!("{ell}{suffix}");
+        if fonts::text_width(weight, px, &cand) <= max_w {
+            break;
+        }
+        tail_len -= 1;
+    }
+    let suffix: String = chars[n - tail_len..].iter().collect();
+    let mut head_len = 0usize;
+    while head_len + tail_len < n {
+        let prefix: String = chars[..head_len + 1].iter().collect();
+        let cand = format!("{prefix}{ell}{suffix}");
+        if fonts::text_width(weight, px, &cand) > max_w {
+            break;
+        }
+        head_len += 1;
+    }
+    let prefix: String = chars[..head_len].iter().collect();
+    format!("{prefix}{ell}{suffix}")
+}
+
 fn draw_input(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
@@ -108,14 +188,24 @@ fn draw_input(
         ThemePalette::col(if focused { pal.accent } else { pal.border }),
     );
     let inner = Rect::new(rect.left + 6, rect.top + 2, rect.right - 6, rect.bottom - 2);
-    let (txt, col) = if value.is_empty() {
+    let (raw_txt, col) = if value.is_empty() {
         (placeholder, ThemePalette::col(pal.muted))
     } else {
         (value, ThemePalette::col(pal.text))
     };
     let ty = rect.top + ((rect.height() - 16) / 2).max(1);
-    let pen_x = fonts::draw_text(surf, font, Weight::Regular, 12, inner.left, ty, txt, col, inner);
     if focused {
+        // Keep trailing end visible while editing so the caret is never clipped.
+        let mut display = raw_txt;
+        let max_w = (inner.width() - 4).max(8);
+        if !value.is_empty() {
+            while !display.is_empty() && fonts::text_width(Weight::Regular, 12, display) > max_w {
+                let mut it = display.chars();
+                let _ = it.next();
+                display = it.as_str();
+            }
+        }
+        let pen_x = fonts::draw_text(surf, font, Weight::Regular, 12, inner.left, ty, display, col, inner);
         let cx = if value.is_empty() {
             inner.left
         } else {
@@ -125,6 +215,13 @@ fn draw_input(
             Rect::from_xywh(cx, rect.top + 4, 2, (rect.height() - 8).max(8)),
             ThemePalette::col(pal.accent),
         );
+    } else {
+        let fitted = if raw_txt.starts_with('/') {
+            truncate_path_middle(Weight::Regular, 12, raw_txt, inner.width())
+        } else {
+            truncate_text_ellipsis(Weight::Regular, 12, raw_txt, inner.width())
+        };
+        fonts::draw_text(surf, font, Weight::Regular, 12, inner.left, ty, &fitted, col, inner);
     }
 }
 
@@ -246,7 +343,7 @@ fn draw_ribbon2(
         (Ribbon2Btn::Delete, "Del", false, !sel_is_root),
         (Ribbon2Btn::MoveUp, "Up", false, !sel_is_root),
         (Ribbon2Btn::MoveDown, "Dn", false, !sel_is_root),
-        (Ribbon2Btn::ZoomOut, "-", false, state.zoom_pct > 40),
+        (Ribbon2Btn::ZoomOut, "-", false, state.zoom_pct > 25),
         (Ribbon2Btn::Fit, "Fit", false, true),
         (Ribbon2Btn::ZoomIn, "+", false, state.zoom_pct < 200),
     ];
@@ -604,7 +701,7 @@ fn draw_canvas(
         let Some(node) = state.map.node(ng.id) else {
             continue;
         };
-        let sr = world_rect_to_screen(ng.rect, vp, state.pan_x, state.pan_y, state.zoom_pct);
+        let sr = screen_node_rect(ng, vp, state.pan_x, state.pan_y, state.zoom_pct);
         let vis = sr.intersect(clip);
         if vis.is_empty() {
             continue;
@@ -636,99 +733,123 @@ fn draw_canvas(
             surf.draw_rounded_outline(halo, 8, ThemePalette::col(pal.search_ring));
         }
 
-        let rad = if ng.depth == 0 { 9 } else { 6 };
+        let rad = if ng.depth == 0 { 8 } else { 6 };
         surf.fill_rounded_rect(vis, rad, fill);
         surf.draw_rounded_outline(vis, rad, if is_sel { ThemePalette::col(pal.accent) } else { bcol });
 
         // Left branch color accent bar
         if vis.width() > 10 && vis.height() > 8 {
             surf.fill_rect(
-                Rect::from_xywh(vis.left + 2, vis.top + 4, 3, (vis.height() - 8).max(2)),
+                Rect::from_xywh(vis.left + 2, vis.top + 4, 2, (vis.height() - 8).max(2)),
                 bcol,
             );
         }
 
         // Progress bar along bottom of node
-        if node.progress > 0 && vis.width() > 16 && vis.height() > 14 {
+        if node.progress > 0 && vis.width() > 16 && vis.height() > 16 {
             let track_w = (vis.width() - 12).max(4);
             let fill_w = (track_w * node.progress as i32) / 100;
             surf.fill_rect(
-                Rect::from_xywh(vis.left + 6, vis.bottom - 5, track_w, 2),
+                Rect::from_xywh(vis.left + 6, vis.bottom - 4, track_w, 2),
                 ThemePalette::col(pal.border),
             );
             if fill_w > 0 {
                 surf.fill_rect(
-                    Rect::from_xywh(vis.left + 6, vis.bottom - 5, fill_w, 2),
+                    Rect::from_xywh(vis.left + 6, vis.bottom - 4, fill_w, 2),
                     bcol,
                 );
             }
         }
 
-        // Priority pill & label text
-        let mut text_x = sr.left + 9;
-        if node.priority != Priority::None && sr.width() >= 66 {
-            let pr = Rect::from_xywh(sr.left + 7, sr.top + (sr.height() - 14) / 2, 20, 14)
-                .intersect(clip);
-            if !pr.is_empty() {
-                surf.fill_rounded_rect(pr, 3, ThemePalette::col(node.priority.badge_xrgb()));
-                fonts::draw_text(
-                    surf,
-                    font,
-                    Weight::Bold,
-                    10,
-                    pr.left + 2,
-                    pr.top - 1,
-                    node.priority.as_str(),
-                    Color::rgb(255, 255, 255),
-                    pr,
-                );
+        // Priority pill (full badge on wider pills, compact colored dot on narrower pills)
+        let mut text_x = sr.left + 7;
+        if node.priority != Priority::None {
+            let pcol = ThemePalette::col(node.priority.badge_xrgb());
+            if sr.width() >= 76 {
+                let pr = Rect::from_xywh(sr.left + 6, sr.top + (sr.height() - 14) / 2, 20, 14)
+                    .intersect(clip);
+                if !pr.is_empty() {
+                    surf.fill_rounded_rect(pr, 3, pcol);
+                    let pstr = node.priority.as_str();
+                    let pw = fonts::text_width(Weight::Bold, 12, pstr);
+                    fonts::draw_text(
+                        surf,
+                        font,
+                        Weight::Bold,
+                        12,
+                        pr.left + ((pr.width() - pw) / 2).max(1),
+                        pr.top + (pr.height() - 16) / 2,
+                        pstr,
+                        Color::rgb(255, 255, 255),
+                        pr,
+                    );
+                }
+                text_x = sr.left + 29;
+            } else if sr.width() >= 20 {
+                let cy = (sr.top + sr.bottom) / 2;
+                surf.fill_circle(sr.left + 9, cy, 3, pcol, vis);
+                text_x = sr.left + 15;
             }
-            text_x = sr.left + 31;
         }
 
-        let label_clip = Rect::new(text_x, vis.top + 1, (sr.right - 6).min(clip.right), vis.bottom - 1);
-        if !label_clip.is_empty() {
+        let max_label_w = (sr.right - 6) - text_x;
+        let label_clip = Rect::new(text_x, vis.top + 1, (sr.right - 5).min(clip.right), vis.bottom - 1);
+        if max_label_w > 4 && !label_clip.is_empty() {
             let weight = if ng.depth <= 1 {
                 Weight::Bold
             } else {
                 Weight::Regular
             };
-            let px = if ng.depth == 0 { 13 } else { 11 };
-            let ty = sr.top + ((sr.height() - 16) / 2).max(0);
-            fonts::draw_text(surf, font, weight, px, text_x, ty, &node.label, text_col, label_clip);
+            let px = if ng.depth == 0 && sr.height() >= 26 { 14 } else { 12 };
+            let fitted = truncate_text_ellipsis(weight, px, &node.label, max_label_w);
+            let prog_nudge = if node.progress > 0 && sr.height() <= 24 { 1 } else { 0 };
+            let ty = sr.top + (sr.height() - 16) / 2 - prog_nudge;
+            fonts::draw_text(surf, font, weight, px, text_x, ty, &fitted, text_col, label_clip);
         }
 
-        // Fold pill badge when node has children
+        // Fold pill badge cleanly offset outside the node pill (zero border overlap, exact count)
         if ng.has_children {
-            let (fx, fy) =
-                world_to_screen(ng.fold_cx, ng.fold_cy, vp, state.pan_x, state.pan_y, state.zoom_pct);
-            if clip.contains_point(fx, fy) {
+            let ftxt = if node.collapsed {
+                format!("+{}", ng.hidden_count)
+            } else {
+                String::from("-")
+            };
+            let tw = fonts::text_width(Weight::Bold, 12, &ftxt);
+            let bw = if node.collapsed { (tw + 8).max(20) } else { 15 };
+            let bh = 15;
+            let br = screen_fold_badge_rect(ng, sr, bw, bh);
+            let bvis = br.intersect(clip);
+            if bvis.width() >= bw - 2 && bvis.height() >= bh - 2 {
                 let fcol = if node.collapsed {
                     bcol
                 } else {
                     ThemePalette::col(pal.panel_hdr)
-                };
-                surf.fill_circle(fx, fy, 7, fcol, clip);
-                let ftxt = if node.collapsed {
-                    format!("{}", ng.hidden_count.min(9))
-                } else {
-                    String::from("-")
                 };
                 let ffg = if node.collapsed {
                     ThemePalette::col(pal.btn_active_fg)
                 } else {
                     ThemePalette::col(pal.text)
                 };
+                surf.fill_rounded_rect(bvis, 7, fcol);
+                surf.draw_rounded_outline(
+                    bvis,
+                    7,
+                    if node.collapsed {
+                        ThemePalette::col(pal.canvas_bg)
+                    } else {
+                        ThemePalette::col(pal.border)
+                    },
+                );
                 fonts::draw_text(
                     surf,
                     font,
                     Weight::Bold,
-                    10,
-                    fx - 3,
-                    fy - 8,
+                    12,
+                    bvis.left + ((bvis.width() - tw) / 2).max(1),
+                    bvis.top + (bvis.height() - 16) / 2,
                     &ftxt,
                     ffg,
-                    clip,
+                    bvis,
                 );
             }
         }
@@ -768,26 +889,81 @@ fn draw_canvas(
     );
 }
 
-fn wrap_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+/// Whitespace word-boundary wrapper measured in actual rendered pixel width.
+fn wrap_lines(text: &str, max_px: i32, max_lines: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
+    if max_lines == 0 || max_px <= 0 {
+        return lines;
+    }
+    let measure = |s: &str| fonts::text_width(Weight::Regular, 12, s);
     for para in text.split('\n') {
-        let mut cur = String::new();
-        let mut count = 0usize;
-        for ch in para.chars() {
-            if count >= max_chars {
-                lines.push(cur);
-                if lines.len() >= max_lines {
-                    return lines;
-                }
-                cur = String::new();
-                count = 0;
-            }
-            cur.push(ch);
-            count += 1;
-        }
-        lines.push(cur);
         if lines.len() >= max_lines {
-            return lines;
+            break;
+        }
+        if para.trim().is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        for word in para.split_whitespace() {
+            if lines.len() >= max_lines {
+                break;
+            }
+            if cur.is_empty() {
+                if measure(word) <= max_px {
+                    cur.push_str(word);
+                } else {
+                    // Single token wider than the full box: split cleanly at char boundaries.
+                    let mut chunk = String::new();
+                    for ch in word.chars() {
+                        let mut cand = chunk.clone();
+                        cand.push(ch);
+                        if !chunk.is_empty() && measure(&cand) > max_px {
+                            lines.push(chunk);
+                            if lines.len() >= max_lines {
+                                return lines;
+                            }
+                            chunk = String::new();
+                        }
+                        chunk.push(ch);
+                    }
+                    cur = chunk;
+                }
+            } else {
+                let mut cand = cur.clone();
+                cand.push(' ');
+                cand.push_str(word);
+                if measure(&cand) <= max_px {
+                    cur = cand;
+                } else {
+                    lines.push(cur);
+                    if lines.len() >= max_lines {
+                        return lines;
+                    }
+                    cur = String::new();
+                    if measure(word) <= max_px {
+                        cur.push_str(word);
+                    } else {
+                        let mut chunk = String::new();
+                        for ch in word.chars() {
+                            let mut c2 = chunk.clone();
+                            c2.push(ch);
+                            if !chunk.is_empty() && measure(&c2) > max_px {
+                                lines.push(chunk);
+                                if lines.len() >= max_lines {
+                                    return lines;
+                                }
+                                chunk = String::new();
+                            }
+                            chunk.push(ch);
+                        }
+                        cur = chunk;
+                    }
+                }
+            }
+        }
+        if !cur.is_empty() && lines.len() < max_lines {
+            lines.push(cur);
         }
     }
     lines
@@ -866,12 +1042,12 @@ fn draw_inspector(
             inner_nr,
         );
     } else {
-        for (li, line) in wrap_lines(note_txt, 26, 5).iter().enumerate() {
+        for (li, line) in wrap_lines(note_txt, inner_nr.width(), 5).iter().enumerate() {
             fonts::draw_text(
                 surf,
                 font,
                 Weight::Regular,
-                11,
+                12,
                 inner_nr.left,
                 inner_nr.top + (li as i32) * 15,
                 line,

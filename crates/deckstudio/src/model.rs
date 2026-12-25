@@ -669,8 +669,8 @@ impl Deck {
                     id: deck.alloc_id(),
                     x: 72,
                     y: 78,
-                    w: 224,
-                    h: 36,
+                    w: 300,
+                    h: 42,
                     kind: ElementKind::Shape {
                         shape: ShapeKind::RoundRect,
                         fill: pal.accent2,
@@ -686,7 +686,7 @@ impl Deck {
                     x: 72,
                     y: 146,
                     w: 816,
-                    h: 112,
+                    h: 76,
                     kind: ElementKind::TextBox {
                         text: String::from("FreeModOS Studio Deck"),
                         role: TextRole::Title,
@@ -700,7 +700,7 @@ impl Deck {
                 SlideElement {
                     id: deck.alloc_id(),
                     x: 72,
-                    y: 266,
+                    y: 242,
                     w: 760,
                     h: 72,
                     kind: ElementKind::TextBox {
@@ -718,9 +718,9 @@ impl Deck {
                 SlideElement {
                     id: deck.alloc_id(),
                     x: 72,
-                    y: 382,
-                    w: 320,
-                    h: 76,
+                    y: 378,
+                    w: 388,
+                    h: 86,
                     kind: ElementKind::Shape {
                         shape: ShapeKind::RoundRect,
                         fill: pal.surface,
@@ -733,8 +733,8 @@ impl Deck {
                 },
                 SlideElement {
                     id: deck.alloc_id(),
-                    x: 420,
-                    y: 398,
+                    x: 486,
+                    y: 399,
                     w: 116,
                     h: 44,
                     kind: ElementKind::Shape {
@@ -1071,7 +1071,7 @@ impl Deck {
                     x: 72,
                     y: 160,
                     w: 816,
-                    h: 100,
+                    h: 76,
                     kind: ElementKind::TextBox {
                         text: format!("Slide {slide_num} Headline"),
                         role: TextRole::Title,
@@ -1085,7 +1085,7 @@ impl Deck {
                 SlideElement {
                     id: self.alloc_id(),
                     x: 72,
-                    y: 274,
+                    y: 252,
                     w: 760,
                     h: 72,
                     kind: ElementKind::TextBox {

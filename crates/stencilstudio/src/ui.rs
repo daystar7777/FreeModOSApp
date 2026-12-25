@@ -2,7 +2,7 @@
 //! live island/bridge warning overlay, keyboard/pointer controller, and OS event loop.
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
-use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
+use gui_core::{Color, Font8x16, PixelFormat, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
     desktop_theme,
@@ -12,14 +12,18 @@ use uitk::{
 use winproto::{
     CLIENT_FLAG_NONE, CURSOR_ARROW, CURSOR_CROSS, CURSOR_HAND, CURSOR_IBEAM, CURSOR_SIZEALL,
     KEY_FLAG_DOWN, MK_LBUTTON, MOD_CTRL, POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP,
-    VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP, WS_VISIBLE,
+    POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
+    VK_UP, WS_VISIBLE,
 };
 
 use crate::engine::{FocusField, InspectorTab, OpLayer, StencilDoc, Tool, UnitMode};
-use crate::geom::{point_to_segment_dist_sq, BBox, Pt, MM_PER_INCH};
+use crate::geom::{Pt, MM_PER_INCH};
 use crate::layout::{
     self, MatView, UiTarget, INSPECTOR_RECT, MAX_VISIBLE_FILES, STATUS_RECT,
     TOOLBAR_RECT, TOOL_RAIL_RECT, VIEWPORT_RECT, WIN_H, WIN_W, WIN_X, WIN_Y,
+};
+use crate::raster::{
+    ceil_f32_i32, draw_aa_segment, draw_polyline, fill_polygon_alpha, floor_f32_i32, round_f32_i32,
 };
 use crate::semantic;
 
@@ -34,167 +38,67 @@ fn op_color(layer: OpLayer) -> Color {
     Color::rgb(r, g, b)
 }
 
-// ============================================================================
-// Crisp Anti-Aliased Vector Stroke & Fill Helpers onto `SurfaceMut`
-// ============================================================================
-
-fn draw_aa_segment(
-    surf: &mut SurfaceMut<'_>,
-    clip: Rect,
-    a: Pt,
-    b: Pt,
-    width: f32,
-    col: Color,
-    alpha_max: u8,
-) {
-    let half_w = (width * 0.5).max(0.5);
-    let pad = half_w + 1.0;
-    let (top, bot) = if a.y <= b.y { (a, b) } else { (b, a) };
-    let y0 = (libm::floorf(top.y - pad) as i32).max(clip.top);
-    let y1 = (libm::ceilf(bot.y + pad) as i32).min(clip.bottom - 1);
-    if y0 > y1 {
-        return;
+/// Word-wrap `text` onto at most two pixel-fitted lines at `12px Regular`, truncating
+/// the second line with `..` only if it still exceeds `max_w`.
+fn wrap_two_lines(text: &str, max_w: i32) -> (String, String) {
+    if fonts::text_width(Weight::Regular, 12, text) <= max_w {
+        return (String::from(text), String::new());
     }
-    let dy = bot.y - top.y;
-    let min_x = a.x.min(b.x);
-    let max_x = a.x.max(b.x);
-    let outer = half_w + 0.55;
-    let outer_sq = outer * outer;
-
-    for y in y0..=y1 {
-        let py = (y as f32) + 0.5;
-        let (rx0, rx1) = if dy < 0.5 {
-            (min_x - pad, max_x + pad)
+    let mut line1 = String::new();
+    let mut line2 = String::new();
+    let mut on_second = false;
+    for word in text.split_whitespace() {
+        if !on_second {
+            let cand = if line1.is_empty() {
+                String::from(word)
+            } else {
+                format!("{line1} {word}")
+            };
+            if fonts::text_width(Weight::Regular, 12, &cand) <= max_w || line1.is_empty() {
+                line1 = cand;
+            } else {
+                on_second = true;
+                line2.push_str(word);
+            }
         } else {
-            let t0 = ((py - pad - top.y) / dy).clamp(0.0, 1.0);
-            let t1 = ((py + pad - top.y) / dy).clamp(0.0, 1.0);
-            let xa = top.x + (bot.x - top.x) * t0;
-            let xb = top.x + (bot.x - top.x) * t1;
-            (xa.min(xb) - pad, xa.max(xb) + pad)
-        };
-        let x0 = (libm::floorf(rx0) as i32).max(clip.left);
-        let x1 = (libm::ceilf(rx1) as i32).min(clip.right - 1);
-        for x in x0..=x1 {
-            let d2 = point_to_segment_dist_sq(Pt::new((x as f32) + 0.5, py), a, b);
-            if d2 >= outer_sq {
-                continue;
+            line2.push(' ');
+            line2.push_str(word);
+        }
+    }
+    if fonts::text_width(Weight::Regular, 12, &line2) > max_w {
+        let mut trunc = String::new();
+        for ch in line2.chars() {
+            let mut probe = trunc.clone();
+            probe.push(ch);
+            probe.push_str("..");
+            if fonts::text_width(Weight::Regular, 12, &probe) > max_w {
+                break;
             }
-            let cov = (outer - libm::sqrtf(d2)).clamp(0.0, 1.0);
-            let al = libm::roundf((alpha_max as f32) * cov).clamp(0.0, 255.0) as u8;
-            if al > 0 {
-                surf.blend_pixel(x, y, col, al);
-            }
+            trunc.push(ch);
         }
+        trunc.push_str("..");
+        line2 = trunc;
     }
-}
-
-fn draw_dashed_segment(
-    surf: &mut SurfaceMut<'_>,
-    clip: Rect,
-    a: Pt,
-    b: Pt,
-    dash_px: f32,
-    gap_px: f32,
-    width: f32,
-    col: Color,
-    alpha: u8,
-) {
-    let dist = a.dist(b);
-    if dist < 0.5 {
-        return;
-    }
-    let ux = (b.x - a.x) / dist;
-    let uy = (b.y - a.y) / dist;
-    let step = (dash_px + gap_px).max(2.0);
-    let mut t = 0.0f32;
-    while t < dist {
-        let t1 = (t + dash_px).min(dist);
-        let p0 = Pt::new(a.x + ux * t, a.y + uy * t);
-        let p1 = Pt::new(a.x + ux * t1, a.y + uy * t1);
-        draw_aa_segment(surf, clip, p0, p1, width, col, alpha);
-        t += step;
-    }
-}
-
-fn draw_polyline(
-    surf: &mut SurfaceMut<'_>,
-    clip: Rect,
-    view: MatView,
-    pts: &[Pt],
-    closed: bool,
-    width: f32,
-    col: Color,
-    alpha: u8,
-    dashed: bool,
-) {
-    if pts.len() < 2 {
-        return;
-    }
-    let segs = if closed { pts.len() } else { pts.len() - 1 };
-    for i in 0..segs {
-        let a = view.to_screen(pts[i]);
-        let b = view.to_screen(pts[(i + 1) % pts.len()]);
-        if dashed {
-            draw_dashed_segment(surf, clip, a, b, 5.0, 3.5, width, col, alpha);
-        } else {
-            draw_aa_segment(surf, clip, a, b, width, col, alpha);
-        }
-    }
-}
-
-fn fill_polygon_alpha(
-    surf: &mut SurfaceMut<'_>,
-    clip: Rect,
-    view: MatView,
-    pts: &[Pt],
-    col: Color,
-    alpha: u8,
-) {
-    if pts.len() < 3 || alpha == 0 {
-        return;
-    }
-    let spts: Vec<Pt> = pts.iter().map(|&p| view.to_screen(p)).collect();
-    let Some(bb) = BBox::from_points(&spts) else {
-        return;
-    };
-    let y0 = (libm::floorf(bb.min_y) as i32).max(clip.top);
-    let y1 = (libm::ceilf(bb.max_y) as i32).min(clip.bottom - 1);
-    if y0 > y1 {
-        return;
-    }
-    let mut xs: Vec<f32> = Vec::with_capacity(16);
-    let n = spts.len();
-    for y in y0..=y1 {
-        let sy = (y as f32) + 0.5;
-        xs.clear();
-        let mut j = n - 1;
-        for i in 0..n {
-            let a = spts[i];
-            let b = spts[j];
-            if (a.y <= sy && b.y > sy) || (b.y <= sy && a.y > sy) {
-                xs.push(a.x + (sy - a.y) * (b.x - a.x) / (b.y - a.y));
-            }
-            j = i;
-        }
-        if xs.len() < 2 {
-            continue;
-        }
-        xs.sort_by(|u, v| u.total_cmp(v));
-        let mut k = 0;
-        while k + 1 < xs.len() {
-            let x0 = (libm::floorf(xs[k]) as i32).max(clip.left);
-            let x1 = (libm::ceilf(xs[k + 1]) as i32).min(clip.right - 1);
-            for x in x0..=x1 {
-                surf.blend_pixel(x, y, col, alpha);
-            }
-            k += 2;
-        }
-    }
+    (line1, line2)
 }
 
 // ============================================================================
-// Main Application Controller
+// Main Application Controller & Cutting Mat Bitmap Cache
 // ============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MatCacheKey {
+    mat_rev: u64,
+    mat_w_bits: u32,
+    mat_h_bits: u32,
+    units: UnitMode,
+    mirrored_htv: bool,
+    registration_marks: bool,
+    weeding_box: bool,
+    snap_grid: bool,
+    layer_visible: [bool; 4],
+    fmt: PixelFormat,
+}
 
 pub struct App {
     doc: StencilDoc,
@@ -203,6 +107,11 @@ pub struct App {
     hover: Option<UiTarget>,
     win_drag: Option<(i32, i32)>,
     semantic_hash: u64,
+    // Cached rendered cutting-mat viewport bitmap (`VIEWPORT_RECT` in window `PixelFormat`).
+    // Invalidated ONLY when doc/mirror/view/grid/layer state changes — never on inspector
+    // tab switches, button hover, selection changes, or object-list scrolling!
+    mat_cache: Vec<u8>,
+    mat_cache_key: Option<MatCacheKey>,
 }
 
 impl App {
@@ -217,6 +126,8 @@ impl App {
             hover: None,
             win_drag: None,
             semantic_hash: 0,
+            mat_cache: Vec::new(),
+            mat_cache_key: None,
         }
     }
 
@@ -338,6 +249,8 @@ impl App {
                 self.doc.refresh_home_files(&self.fs);
             }
             UiTarget::LayerVis(i) => self.doc.toggle_layer_visible(OpLayer::from_index(i)),
+            UiTarget::ObjScrollUp => { self.doc.scroll_objects(-3); }
+            UiTarget::ObjScrollDown => { self.doc.scroll_objects(3); }
             UiTarget::ObjectRow(row) => {
                 if let Some(id) = semantic::item_id_for_row(&self.doc, row) {
                     self.doc.selected = Some(id);
@@ -745,138 +658,299 @@ impl App {
         self.draw_pill(surf, layout::clear_bridges_rect(), "Clr Brdg", false, true, self.hover == Some(UiTarget::ClearBridges), p);
     }
 
-    fn draw_cutting_mat(&self, surf: &mut SurfaceMut<'_>) {
-        // Dark workbench surround
-        surf.fill_rect(VIEWPORT_RECT, Color::rgb(13, 20, 31));
-
-        let (mat_rect, view) = layout::mat_viewport(self.doc.mat_w_mm, self.doc.mat_h_mm);
-        surf.draw_drop_shadow(mat_rect, 2, 8, VIEWPORT_RECT);
-
-        // Self-healing teal-slate cutting mat surface
-        surf.fill_rect(mat_rect, Color::rgb(16, 40, 52));
-        surf.draw_rect_outline(mat_rect, Color::rgb(45, 118, 128), 1);
-
-        // Cutting mat grid (minor + major lines + mm/in rulers!)
-        let (minor_mm, major_mm, step_label) = match self.doc.units {
-            UnitMode::Mm => (10.0f32, 50.0f32, 50.0f32),
-            UnitMode::Inch => (MM_PER_INCH * 0.5, MM_PER_INCH, MM_PER_INCH * 2.0),
+    fn ensure_mat_cache(&mut self, mat_rect: Rect, view: MatView, fmt: PixelFormat) {
+        let vw = VIEWPORT_RECT.width().max(1) as u32;
+        let vh = VIEWPORT_RECT.height().max(1) as u32;
+        let need = (vw as usize) * (vh as usize) * 4;
+        let key = MatCacheKey {
+            mat_rev: self.doc.mat_rev,
+            mat_w_bits: self.doc.mat_w_mm.to_bits(),
+            mat_h_bits: self.doc.mat_h_mm.to_bits(),
+            units: self.doc.units,
+            mirrored_htv: self.doc.mirrored_htv,
+            registration_marks: self.doc.registration_marks,
+            weeding_box: self.doc.weeding_box,
+            snap_grid: self.doc.snap_grid,
+            layer_visible: self.doc.layer_visible,
+            fmt,
         };
-        let minor_col = Color::rgb(24, 58, 72);
-        let major_col = Color::rgb(35, 84, 98);
-        let ruler_ink = Color::rgb(148, 184, 198);
+        if self.mat_cache_key == Some(key) && self.mat_cache.len() == need {
+            return;
+        }
+        if self.mat_cache.len() != need {
+            self.mat_cache.resize(need, 0);
+        }
 
-        let mut gx = minor_mm;
-        while gx < self.doc.mat_w_mm - 0.5 {
-            let sx = libm::roundf(view.ox + gx * view.px_per_mm) as i32;
-            let is_major = libm::fabsf((gx / major_mm) - libm::roundf(gx / major_mm)) < 0.05;
-            if sx > mat_rect.left && sx < mat_rect.right {
-                surf.fill_rect(
-                    Rect::new(sx, mat_rect.top + 1, sx + 1, mat_rect.bottom - 1),
-                    if is_major { major_col } else { minor_col },
+        let off_x = VIEWPORT_RECT.left;
+        let off_y = VIEWPORT_RECT.top;
+        let local_vp = Rect::from_xywh(0, 0, vw as i32, vh as i32);
+        let local_mat = Rect::new(
+            mat_rect.left - off_x,
+            mat_rect.top - off_y,
+            mat_rect.right - off_x,
+            mat_rect.bottom - off_y,
+        );
+        let local_view = MatView {
+            ox: view.ox - (off_x as f32),
+            oy: view.oy - (off_y as f32),
+            px_per_mm: view.px_per_mm,
+        };
+
+        if let Some(mut cache_surf) =
+            SurfaceMut::new(vw, vh, (vw as usize) * 4, fmt, &mut self.mat_cache)
+        {
+            // Dark workbench surround + cutting-mat drop shadow
+            cache_surf.fill_rect(local_vp, Color::rgb(13, 20, 31));
+            cache_surf.draw_drop_shadow(local_mat, 2, 8, local_vp);
+
+            // Self-healing teal-slate cutting mat surface
+            cache_surf.fill_rect(local_mat, Color::rgb(16, 40, 52));
+            cache_surf.draw_rect_outline(local_mat, Color::rgb(45, 118, 128), 1);
+
+            // Pure-integer Q16 cutting mat grid (minor + major lines, zero per-line float div/roundf)
+            let (minor_mm, major_every, step_label) = match self.doc.units {
+                UnitMode::Mm => (10.0f32, 5usize, 50.0f32),
+                UnitMode::Inch => (MM_PER_INCH * 0.5, 2usize, MM_PER_INCH * 2.0),
+            };
+            let minor_col = Color::rgb(24, 58, 72);
+            let major_col = Color::rgb(35, 84, 98);
+            let ruler_ink = Color::rgb(148, 184, 198);
+
+            let step_px_q16 = round_f32_i32(minor_mm * local_view.px_per_mm * 65536.0) as i64;
+            let nx_steps = floor_f32_i32((self.doc.mat_w_mm - 0.5) / minor_mm).max(0) as usize;
+            for idx in 1..=nx_steps {
+                let sx = local_mat.left + (((idx as i64 * step_px_q16 + 32768) >> 16) as i32);
+                if sx > local_mat.left && sx < local_mat.right {
+                    let is_major = idx % major_every == 0;
+                    cache_surf.fill_rect(
+                        Rect::new(sx, local_mat.top + 1, sx + 1, local_mat.bottom - 1),
+                        if is_major { major_col } else { minor_col },
+                    );
+                }
+            }
+            let ny_steps = floor_f32_i32((self.doc.mat_h_mm - 0.5) / minor_mm).max(0) as usize;
+            for idx in 1..=ny_steps {
+                let sy = local_mat.top + (((idx as i64 * step_px_q16 + 32768) >> 16) as i32);
+                if sy > local_mat.top && sy < local_mat.bottom {
+                    let is_major = idx % major_every == 0;
+                    cache_surf.fill_rect(
+                        Rect::new(local_mat.left + 1, sy, local_mat.right - 1, sy + 1),
+                        if is_major { major_col } else { minor_col },
+                    );
+                }
+            }
+
+            // Top & Left Ruler Ticks
+            let mut rx = 0.0f32;
+            while rx <= self.doc.mat_w_mm + 0.5 {
+                let sx = round_f32_i32(local_view.ox + rx * local_view.px_per_mm);
+                let lbl = match self.doc.units {
+                    UnitMode::Mm => format!("{}", round_f32_i32(rx)),
+                    UnitMode::Inch => format!("{}\"", round_f32_i32(rx / MM_PER_INCH)),
+                };
+                fonts::draw_text(
+                    &mut cache_surf,
+                    &self.font,
+                    Weight::Regular,
+                    12,
+                    sx - 6,
+                    local_mat.top - 16,
+                    &lbl,
+                    ruler_ink,
+                    local_vp,
+                );
+                rx += step_label;
+            }
+            let mut ry = 0.0f32;
+            while ry <= self.doc.mat_h_mm + 0.5 {
+                let sy = round_f32_i32(local_view.oy + ry * local_view.px_per_mm);
+                let lbl = match self.doc.units {
+                    UnitMode::Mm => format!("{}", round_f32_i32(ry)),
+                    UnitMode::Inch => format!("{}\"", round_f32_i32(ry / MM_PER_INCH)),
+                };
+                fonts::draw_text(
+                    &mut cache_surf,
+                    &self.font,
+                    Weight::Regular,
+                    12,
+                    local_mat.left - 26,
+                    sy - 6,
+                    &lbl,
+                    ruler_ink,
+                    local_vp,
+                );
+                ry += step_label;
+            }
+
+            // HTV Mirror badge if active — top-center of cutting mat, clear of all corner registration marks
+            if self.doc.mirrored_htv {
+                let bw = 92;
+                let badge = Rect::from_xywh(
+                    local_mat.left + (local_mat.width() - bw) / 2,
+                    local_mat.top + 4,
+                    bw,
+                    18,
+                );
+                cache_surf.fill_rounded_rect(badge, 3, Color::rgb(124, 58, 237));
+                let lbl = "HTV MIRROR";
+                let tw = fonts::text_width(Weight::Bold, 12, lbl);
+                fonts::draw_text(
+                    &mut cache_surf,
+                    &self.font,
+                    Weight::Bold,
+                    12,
+                    badge.left + ((badge.width() - tw) / 2).max(2),
+                    badge.top + 1,
+                    lbl,
+                    Color::rgb(255, 255, 255),
+                    badge,
                 );
             }
-            gx += minor_mm;
-        }
-        let mut gy = minor_mm;
-        while gy < self.doc.mat_h_mm - 0.5 {
-            let sy = libm::roundf(view.oy + gy * view.px_per_mm) as i32;
-            let is_major = libm::fabsf((gy / major_mm) - libm::roundf(gy / major_mm)) < 0.05;
-            if sy > mat_rect.top && sy < mat_rect.bottom {
-                surf.fill_rect(
-                    Rect::new(mat_rect.left + 1, sy, mat_rect.right - 1, sy + 1),
-                    if is_major { major_col } else { minor_col },
+
+            // 1. Corner Registration Marks
+            for (a, b) in self.doc.registration_mark_segments() {
+                draw_aa_segment(
+                    &mut cache_surf,
+                    local_mat,
+                    local_view.to_screen(a),
+                    local_view.to_screen(b),
+                    1.6,
+                    Color::rgb(226, 232, 240),
+                    215,
                 );
             }
-            gy += minor_mm;
-        }
 
-        // Top & Left Ruler Ticks
-        let mut rx = 0.0f32;
-        while rx <= self.doc.mat_w_mm + 0.5 {
-            let sx = libm::roundf(view.ox + rx * view.px_per_mm) as i32;
-            let lbl = match self.doc.units {
-                UnitMode::Mm => format!("{}", libm::roundf(rx) as i32),
-                UnitMode::Inch => format!("{:.0}\"", rx / MM_PER_INCH),
-            };
-            fonts::draw_text(surf, &self.font, Weight::Regular, 12, sx - 6, mat_rect.top - 16, &lbl, ruler_ink, VIEWPORT_RECT);
-            rx += step_label;
-        }
-        let mut ry = 0.0f32;
-        while ry <= self.doc.mat_h_mm + 0.5 {
-            let sy = libm::roundf(view.oy + ry * view.px_per_mm) as i32;
-            let lbl = match self.doc.units {
-                UnitMode::Mm => format!("{}", libm::roundf(ry) as i32),
-                UnitMode::Inch => format!("{:.0}\"", ry / MM_PER_INCH),
-            };
-            fonts::draw_text(surf, &self.font, Weight::Regular, 12, mat_rect.left - 26, sy - 6, &lbl, ruler_ink, VIEWPORT_RECT);
-            ry += step_label;
-        }
+            // 2. Weeding Box Border (dashed rose-red around artwork)
+            if let Some(wb) = self.doc.cached_weeding_box() {
+                let wpts = [
+                    Pt::new(wb.min_x, wb.min_y),
+                    Pt::new(wb.max_x, wb.min_y),
+                    Pt::new(wb.max_x, wb.max_y),
+                    Pt::new(wb.min_x, wb.max_y),
+                ];
+                draw_polyline(
+                    &mut cache_surf,
+                    local_mat,
+                    local_view,
+                    &wpts,
+                    true,
+                    1.4,
+                    Color::rgb(248, 113, 113),
+                    180,
+                    true,
+                );
+            }
 
-        // HTV Mirror badge if active
-        if self.doc.mirrored_htv {
-            let badge = Rect::from_xywh(mat_rect.right - 98, mat_rect.top + 6, 92, 18);
-            surf.fill_rounded_rect(badge, 3, Color::rgb(124, 58, 237));
-            fonts::draw_text(surf, &self.font, Weight::Bold, 12, badge.left + 6, badge.top + 1, "HTV MIRROR", Color::rgb(255, 255, 255), badge);
-        }
+            // 3. Draw Engrave (amber), Score (blue dashed), Cut (red, live bridge-notched!)
+            // Uses precomputed toolpaths from `recompute_analysis()` (zero geometry regeneration!)
+            for (layer, width, dashed) in [
+                (OpLayer::Engrave, 1.6, false),
+                (OpLayer::Score, 1.6, true),
+                (OpLayer::Cut, 2.0, false),
+            ] {
+                let col = op_color(layer);
+                for (pts, closed) in self.doc.cached_layer_toolpaths(layer) {
+                    draw_polyline(
+                        &mut cache_surf,
+                        local_mat,
+                        local_view,
+                        pts,
+                        *closed,
+                        width,
+                        col,
+                        245,
+                        dashed,
+                    );
+                }
+            }
 
-        // 1. Corner Registration Marks
-        for (a, b) in self.doc.registration_mark_segments() {
-            draw_aa_segment(
-                surf,
-                mat_rect,
-                view.to_screen(a),
-                view.to_screen(b),
-                1.6,
-                Color::rgb(226, 232, 240),
-                215,
-            );
-        }
+            // 4. Draw Bridge bars (emerald translucent fill + crisp emerald border!)
+            let br_col = op_color(OpLayer::Bridge);
+            for br in self.doc.active_bridges() {
+                let corners = br.corners();
+                fill_polygon_alpha(&mut cache_surf, local_mat, local_view, &corners, br_col, 115);
+                draw_polyline(
+                    &mut cache_surf,
+                    local_mat,
+                    local_view,
+                    &corners,
+                    true,
+                    1.8,
+                    Color::rgb(52, 211, 153),
+                    245,
+                    false,
+                );
+            }
 
-        // 2. Weeding Box Border (dashed rose-red around artwork)
-        if let Some(wb) = self.doc.weeding_box_rect() {
-            let wpts = [
-                Pt::new(wb.min_x, wb.min_y),
-                Pt::new(wb.max_x, wb.min_y),
-                Pt::new(wb.max_x, wb.max_y),
-                Pt::new(wb.min_x, wb.max_y),
-            ];
-            draw_polyline(surf, mat_rect, view, &wpts, true, 1.4, Color::rgb(248, 113, 113), 180, true);
+            // 5. WARNING ORANGE Floating Island Highlight + Halo!
+            let warn_col = Color::rgb(249, 115, 22);
+            let warn_glow = Color::rgb(251, 146, 60);
+            for isl in &self.doc.report.floating_islands {
+                fill_polygon_alpha(
+                    &mut cache_surf,
+                    local_mat,
+                    local_view,
+                    &isl.island_pts,
+                    warn_col,
+                    55,
+                );
+                draw_polyline(
+                    &mut cache_surf,
+                    local_mat,
+                    local_view,
+                    &isl.island_pts,
+                    true,
+                    3.4,
+                    warn_glow,
+                    245,
+                    false,
+                );
+                let sc = local_view.to_screen(isl.center);
+                let tag = Rect::from_xywh(
+                    round_f32_i32(sc.x) - 34,
+                    round_f32_i32(sc.y) - 9,
+                    68,
+                    18,
+                );
+                cache_surf.fill_rounded_rect(tag, 3, Color::rgb(194, 65, 12));
+                cache_surf.draw_rounded_outline(tag, 3, warn_glow);
+                fonts::draw_text(
+                    &mut cache_surf,
+                    &self.font,
+                    Weight::Bold,
+                    12,
+                    tag.left + 8,
+                    tag.top + 1,
+                    "ISLAND!",
+                    Color::rgb(255, 255, 255),
+                    tag,
+                );
+            }
         }
+        self.mat_cache_key = Some(key);
+    }
 
-        // 3. Draw Engrave (amber), Score (blue dashed), Cut (red, live bridge-notched!)
-        for (layer, width, dashed) in [
-            (OpLayer::Engrave, 1.6, false),
-            (OpLayer::Score, 1.6, true),
-            (OpLayer::Cut, 2.0, false),
-        ] {
-            let col = op_color(layer);
-            for (pts, closed) in self.doc.toolpaths_for_layer(layer) {
-                draw_polyline(surf, mat_rect, view, &pts, closed, width, col, 245, dashed);
+    fn draw_cutting_mat(&mut self, surf: &mut SurfaceMut<'_>) {
+        let (mat_rect, view) = layout::mat_viewport(self.doc.mat_w_mm, self.doc.mat_h_mm);
+        self.ensure_mat_cache(mat_rect, view, surf.format);
+
+        // Fast row-by-row blit of cached cutting-mat viewport bitmap
+        let clip = VIEWPORT_RECT.intersect(surf.bounds());
+        if !clip.is_empty() {
+            let dst_stride = surf.stride;
+            let src_stride = (VIEWPORT_RECT.width() as usize) * 4;
+            let x_off = (clip.left - VIEWPORT_RECT.left) as usize;
+            let copy_bytes = (clip.width() as usize) * 4;
+            for y in clip.top..clip.bottom {
+                let sy = (y - VIEWPORT_RECT.top) as usize;
+                let src_start = sy * src_stride + x_off * 4;
+                let dst_start = (y as usize) * dst_stride + (clip.left as usize) * 4;
+                surf.data[dst_start..dst_start + copy_bytes]
+                    .copy_from_slice(&self.mat_cache[src_start..src_start + copy_bytes]);
             }
         }
 
-        // 4. Draw Bridge bars (emerald translucent fill + crisp emerald border!)
-        let br_col = op_color(OpLayer::Bridge);
-        for br in self.doc.active_bridges() {
-            let corners = br.corners();
-            fill_polygon_alpha(surf, mat_rect, view, &corners, br_col, 115);
-            draw_polyline(surf, mat_rect, view, &corners, true, 1.8, Color::rgb(52, 211, 153), 245, false);
-        }
-
-        // 5. WARNING ORANGE Floating Island Highlight + Halo!
-        let warn_col = Color::rgb(249, 115, 22);
-        let warn_glow = Color::rgb(251, 146, 60);
-        for isl in &self.doc.report.floating_islands {
-            fill_polygon_alpha(surf, mat_rect, view, &isl.island_pts, warn_col, 55);
-            draw_polyline(surf, mat_rect, view, &isl.island_pts, true, 3.4, warn_glow, 245, false);
-            let sc = view.to_screen(isl.center);
-            let tag = Rect::from_xywh(libm::roundf(sc.x) as i32 - 34, libm::roundf(sc.y) as i32 - 9, 68, 18);
-            surf.fill_rounded_rect(tag, 3, Color::rgb(194, 65, 12));
-            surf.draw_rounded_outline(tag, 3, warn_glow);
-            fonts::draw_text(surf, &self.font, Weight::Bold, 12, tag.left + 8, tag.top + 1, "ISLAND!", Color::rgb(255, 255, 255), tag);
-        }
-
-        // 6. Live Drag Creation Preview
+        // Lightweight Overlay 1: Live Drag Creation Preview
         if let Some(prev) = self.doc.preview_drag_item() {
             let col = op_color(prev.layer);
             for (pts, closed) in prev.polylines() {
@@ -884,16 +958,16 @@ impl App {
             }
         }
 
-        // 7. Cyan Selection Bounding Box
+        // Lightweight Overlay 2: Cyan Selection Bounding Box
         if let Some(it) = self.doc.selected_item() {
             let bb = it.bbox();
             let p0 = view.to_screen(Pt::new(bb.min_x, bb.min_y));
             let p1 = view.to_screen(Pt::new(bb.max_x, bb.max_y));
             let sr = Rect::new(
-                (libm::floorf(p0.x) as i32 - 3).max(VIEWPORT_RECT.left),
-                (libm::floorf(p0.y) as i32 - 3).max(VIEWPORT_RECT.top),
-                (libm::ceilf(p1.x) as i32 + 3).min(VIEWPORT_RECT.right),
-                (libm::ceilf(p1.y) as i32 + 3).min(VIEWPORT_RECT.bottom),
+                (floor_f32_i32(p0.x) - 3).max(VIEWPORT_RECT.left),
+                (floor_f32_i32(p0.y) - 3).max(VIEWPORT_RECT.top),
+                (ceil_f32_i32(p1.x) + 3).min(VIEWPORT_RECT.right),
+                (ceil_f32_i32(p1.y) + 3).min(VIEWPORT_RECT.bottom),
             );
             let cyan = Color::rgb(56, 189, 248);
             surf.draw_rect_outline(sr, cyan, 1);
@@ -954,11 +1028,35 @@ impl App {
             self.draw_pill(surf, layout::layer_vis_rect(i), &lbl, self.doc.layer_visible[i], true, self.hover == Some(UiTarget::LayerVis(i)), p);
         }
 
-        let obj_hdr = format!("Objects ({})", self.doc.items.len());
-        fonts::draw_text(surf, &self.font, Weight::Bold, 12, 658, 223, &obj_hdr, c(p.muted), INSPECTOR_RECT);
+        let start = semantic::obj_scroll_start(&self.doc);
         let vis = semantic::visible_object_count(&self.doc);
+        let total = self.doc.items.len();
+        let obj_hdr = if total > crate::layout::MAX_VISIBLE_OBJECTS {
+            format!("Objects ({}) {}-{}", total, start + 1, start + vis)
+        } else {
+            format!("Objects ({})", total)
+        };
+        fonts::draw_text(surf, &self.font, Weight::Bold, 12, 658, 222, &obj_hdr, c(p.muted), INSPECTOR_RECT);
+        self.draw_pill(
+            surf,
+            layout::obj_scroll_up_rect(),
+            "^",
+            false,
+            start > 0,
+            self.hover == Some(UiTarget::ObjScrollUp),
+            p,
+        );
+        self.draw_pill(
+            surf,
+            layout::obj_scroll_down_rect(),
+            "v",
+            false,
+            start + vis < total,
+            self.hover == Some(UiTarget::ObjScrollDown),
+            p,
+        );
         for row in 0..vis {
-            let rev = self.doc.items.len() - 1 - row;
+            let rev = total - 1 - (start + row);
             let it = &self.doc.items[rev];
             let is_isl = self.doc.report.floating_islands.iter().any(|f| f.shape_id == it.id);
             let lbl = if is_isl {
@@ -1031,7 +1129,13 @@ impl App {
         let ts = layout::trace_summary_rect();
         surf.fill_rounded_rect(ts, 4, c(p.surface));
         surf.draw_rounded_outline(ts, 4, c(p.line));
-        fonts::draw_text(surf, &self.font, Weight::Regular, 12, ts.left + 6, ts.top + 10, &self.doc.last_trace_summary, c(p.text), ts);
+        let (l1, l2) = wrap_two_lines(&self.doc.last_trace_summary, ts.width() - 12);
+        if l2.is_empty() {
+            fonts::draw_text(surf, &self.font, Weight::Regular, 12, ts.left + 6, ts.top + 10, &l1, c(p.text), ts);
+        } else {
+            fonts::draw_text(surf, &self.font, Weight::Regular, 12, ts.left + 6, ts.top + 2, &l1, c(p.text), ts);
+            fonts::draw_text(surf, &self.font, Weight::Regular, 12, ts.left + 6, ts.top + 18, &l2, c(p.text), ts);
+        }
 
         let hdr = format!("/home Images ({})", self.doc.home_images.len());
         fonts::draw_text(surf, &self.font, Weight::Bold, 12, 658, 288, &hdr, c(p.muted), INSPECTOR_RECT);
@@ -1140,6 +1244,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     loop {
         let mut redraw = false;
         for ev in client.drain_events() {
+            let (prev_active, prev_focused) = (win.active, win.focused);
             client.apply_event_to_window(&mut win, &ev);
             if client.handle_caption_minimize(&win, &ev, false) {
                 continue;
@@ -1150,12 +1255,17 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
-                UiEvent::ThemeChanged(_) | UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
+                UiEvent::ThemeChanged(_) => {
+                    redraw = true;
+                }
+                UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
                     if !win.focused {
                         app.win_drag = None;
                         app.doc.drag = None;
                     }
-                    redraw = true;
+                    if (win.active, win.focused) != (prev_active, prev_focused) {
+                        redraw = true;
+                    }
                 }
                 UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
@@ -1165,17 +1275,54 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     redraw |= app.handle_key(k.vk, k.modifiers, k.input);
                 }
                 UiEvent::SemanticAct(act) => {
-                    let mutated = app_semantic::dispatch_semantic_act(
-                        act,
-                        &win,
-                        &mut client,
-                        |nid, action| {
-                            let app_ref = &mut *app;
-                            semantic::handle_semantic_act(&mut app_ref.doc, &mut app_ref.fs, nid, action)
-                        },
-                    );
-                    if mutated {
-                        redraw = true;
+                    if act.wid != win.wid {
+                        let _ = client.reply_semantic_act(
+                            act.act_id,
+                            act.wid,
+                            winproto::SEM_ACT_STATUS_NOT_FOUND,
+                            winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
+                        );
+                    } else {
+                        let arg_len = (act.arg_len as usize).min(act.arg.len());
+                        let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
+                        let parsed = match act.action {
+                            winproto::SEM_ACT_INVOKE => Some(app_semantic::SemanticAction::Invoke),
+                            winproto::SEM_ACT_SET_VALUE => Some(app_semantic::SemanticAction::SetValue(arg_str)),
+                            winproto::SEM_ACT_TOGGLE => Some(app_semantic::SemanticAction::Toggle),
+                            winproto::SEM_ACT_SELECT => Some(app_semantic::SemanticAction::Select),
+                            winproto::SEM_ACT_FOCUS => Some(app_semantic::SemanticAction::Focus),
+                            _ => None,
+                        };
+                        let outcome = match parsed {
+                            Some(a) => {
+                                let app_ref = &mut *app;
+                                semantic::handle_semantic_act(&mut app_ref.doc, &mut app_ref.fs, act.node_id, a)
+                            }
+                            None => app_semantic::SemanticOutcome::Unsupported,
+                        };
+                        let (status, flags, mutated) = match outcome {
+                            app_semantic::SemanticOutcome::Ok => (
+                                winproto::SEM_ACT_STATUS_OK,
+                                winproto::SEM_ACT_RES_WIN32_NATIVE,
+                                true,
+                            ),
+                            app_semantic::SemanticOutcome::Unsupported => (
+                                winproto::SEM_ACT_STATUS_UNSUPPORTED,
+                                winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
+                                false,
+                            ),
+                            app_semantic::SemanticOutcome::NotFound => (
+                                winproto::SEM_ACT_STATUS_NOT_FOUND,
+                                winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
+                                false,
+                            ),
+                        };
+                        if mutated {
+                            app.draw(&mut client, &mut win);
+                            last_win_pos = (win.x, win.y);
+                            redraw = false;
+                        }
+                        let _ = client.reply_semantic_act(act.act_id, act.wid, status, flags);
                     }
                 }
                 UiEvent::Pointer(p) => match p.kind {
@@ -1252,6 +1399,14 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             redraw |= app.doc.finish_mat_drag();
                         }
                         let _ = client.set_cursor(app.cursor_for_pos(p.x, p.y));
+                    }
+                    POINTER_KIND_WHEEL => {
+                        if app.doc.inspector_tab == InspectorTab::Stencil
+                            && layout::object_list_rect().contains_point(p.x, p.y)
+                            && p.wheel != 0
+                        {
+                            redraw |= app.doc.scroll_objects(if p.wheel > 0 { -1 } else { 1 });
+                        }
                     }
                     _ => {}
                 },

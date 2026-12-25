@@ -300,7 +300,7 @@ impl Layout {
     }
 
     pub fn deg_checkbox_rect() -> Rect {
-        Rect::from_xywh(486, 37, 98, 28)
+        Rect::from_xywh(510, 37, 76, 28)
     }
 
     pub fn copy_result_rect() -> Rect {

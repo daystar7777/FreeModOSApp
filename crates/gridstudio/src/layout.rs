@@ -12,6 +12,7 @@ pub const COL_HDR_H: i32 = 24;
 pub const ROW_H: i32 = 24;
 pub const SCROLLBAR_W: i32 = 14;
 pub const VISIBLE_ROWS: usize = 17;
+pub const MAX_VISIBLE_COLS: usize = 8;
 pub const MAX_VISIBLE_SHEETS: usize = 6;
 pub const MAX_VISIBLE_FILES: usize = 10;
 
@@ -70,7 +71,7 @@ pub enum Hit {
 pub struct Layout {
     pub sidebar_open: bool,
     pub visible_cols: usize,
-    pub col_w: i32,
+    pub col_widths: [i32; MAX_VISIBLE_COLS],
 
     pub toolbar: Rect,
     pub btn_new: Rect,
@@ -160,16 +161,21 @@ impl Layout {
 
         let body_top = 100;
         let body_bot = 546;
-        let (grid_right, visible_cols, col_w) = if sidebar_open {
-            (638, 6usize, 96i32)
+        let (grid_right, visible_cols, col_widths) = if sidebar_open {
+            // Column A (125px) fits all starter metric labels, Column C (103px) fits
+            // "Leader / Note" without truncation, and B/D/E/F fit all starter values
+            // (125 + 84 + 103 + 88 + 88 + 88 = 576px, matching prior 6 * 96px).
+            (638, 6usize, [125, 84, 103, 88, 88, 88, 0, 0])
         } else {
-            (WIN_W - 8, 8usize, 104i32)
+            // Column A widened to 132px; Columns B-H are 100px each (132 + 7 * 100 = 832px).
+            (WIN_W - 8, 8usize, [132, 100, 100, 100, 100, 100, 100, 100])
         };
+        let total_grid_w: i32 = col_widths[..visible_cols].iter().sum();
         let grid_panel = Rect::new(8, body_top, grid_right, body_bot);
         let grid_cells = Rect::new(
             grid_panel.left + ROW_HDR_W,
             grid_panel.top + COL_HDR_H,
-            grid_panel.left + ROW_HDR_W + (visible_cols as i32) * col_w,
+            grid_panel.left + ROW_HDR_W + total_grid_w,
             grid_panel.top + COL_HDR_H + (VISIBLE_ROWS as i32) * ROW_H,
         );
         let vscroll_track = Rect::new(
@@ -219,7 +225,7 @@ impl Layout {
         Self {
             sidebar_open,
             visible_cols,
-            col_w,
+            col_widths,
             toolbar,
             btn_new,
             btn_open,
@@ -264,22 +270,43 @@ impl Layout {
         }
     }
 
+    pub fn col_x_and_w(&self, vis_col: usize) -> (i32, i32) {
+        let mut x = self.grid_cells.left;
+        let clamped = vis_col.min(self.visible_cols);
+        for c in 0..clamped {
+            x += self.col_widths[c];
+        }
+        let w = if vis_col < self.visible_cols {
+            self.col_widths[vis_col]
+        } else {
+            self.col_widths[self.visible_cols.saturating_sub(1)]
+        };
+        (x, w)
+    }
+
+    pub fn col_at_x(&self, x: i32) -> Option<usize> {
+        if x < self.grid_cells.left || x >= self.grid_cells.right {
+            return None;
+        }
+        let mut cur = self.grid_cells.left;
+        for vc in 0..self.visible_cols {
+            let next = cur + self.col_widths[vc];
+            if x < next {
+                return Some(vc);
+            }
+            cur = next;
+        }
+        None
+    }
+
     pub fn cell_rect(&self, vis_col: usize, vis_row: usize) -> Rect {
-        Rect::from_xywh(
-            self.grid_cells.left + (vis_col as i32) * self.col_w,
-            self.grid_cells.top + (vis_row as i32) * ROW_H,
-            self.col_w,
-            ROW_H,
-        )
+        let (x, w) = self.col_x_and_w(vis_col);
+        Rect::from_xywh(x, self.grid_cells.top + (vis_row as i32) * ROW_H, w, ROW_H)
     }
 
     pub fn col_header_rect(&self, vis_col: usize) -> Rect {
-        Rect::from_xywh(
-            self.grid_cells.left + (vis_col as i32) * self.col_w,
-            self.grid_panel.top,
-            self.col_w,
-            COL_HDR_H,
-        )
+        let (x, w) = self.col_x_and_w(vis_col);
+        Rect::from_xywh(x, self.grid_panel.top, w, COL_HDR_H)
     }
 
     pub fn hit_test(
@@ -369,15 +396,59 @@ impl Layout {
             }
         }
         if self.grid_cells.contains_point(x, y) {
-            let vc = ((x - self.grid_cells.left) / self.col_w) as usize;
-            let vr = ((y - self.grid_cells.top) / ROW_H) as usize;
-            if vc < self.visible_cols && vr < VISIBLE_ROWS {
-                return Some(Hit::GridCell {
-                    vis_col: vc,
-                    vis_row: vr,
-                });
+            if let Some(vc) = self.col_at_x(x) {
+                let vr = ((y - self.grid_cells.top) / ROW_H) as usize;
+                if vr < VISIBLE_ROWS {
+                    return Some(Hit::GridCell {
+                        vis_col: vc,
+                        vis_row: vr,
+                    });
+                }
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_column_widths_preserve_total_width_and_hit_test_matches() {
+        for sidebar_open in [true, false] {
+            let lay = Layout::compute(sidebar_open);
+            let expected_total = if sidebar_open { 576 } else { 832 };
+            assert_eq!(lay.grid_cells.width(), expected_total);
+            assert!(lay.col_header_rect(0).width() >= 125);
+            assert!(lay.col_header_rect(2).width() >= 100);
+            if sidebar_open {
+                assert_eq!(&lay.col_widths[..6], &[125, 84, 103, 88, 88, 88]);
+            }
+
+            let mut expected_x = lay.grid_cells.left;
+            for vc in 0..lay.visible_cols {
+                let hdr = lay.col_header_rect(vc);
+                let cell = lay.cell_rect(vc, 2);
+                assert_eq!(hdr.left, expected_x);
+                assert_eq!(cell.left, expected_x);
+                assert_eq!(hdr.width(), cell.width());
+                expected_x = hdr.right;
+
+                assert_eq!(
+                    lay.hit_test(hdr.left + 4, hdr.top + 4, SideTab::Chart, 2, 0),
+                    Some(Hit::ColHeader(vc))
+                );
+                assert_eq!(
+                    lay.hit_test(cell.left + 4, cell.top + 4, SideTab::Chart, 2, 0),
+                    Some(Hit::GridCell { vis_col: vc, vis_row: 2 })
+                );
+                assert_eq!(
+                    lay.hit_test(cell.right - 2, cell.top + 4, SideTab::Chart, 2, 0),
+                    Some(Hit::GridCell { vis_col: vc, vis_row: 2 })
+                );
+            }
+            assert_eq!(expected_x, lay.grid_cells.right);
+        }
     }
 }

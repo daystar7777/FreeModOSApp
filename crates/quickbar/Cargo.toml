@@ -1,6 +1,6 @@
 [package]
 name = "quickbar"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "QuickBar — native FreeModOS uitk Raycast-style instant command launcher, fixed-point calculator, unit & color converter, and workflow palette"

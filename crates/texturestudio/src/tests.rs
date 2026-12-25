@@ -343,3 +343,109 @@ fn write_verified_interop_artifacts_to_tmp() {
     assert!(fs::read_to_string(dir.join("mat.obj")).unwrap().contains("mtllib mat.mtl"));
     assert!(fs::read_to_string(dir.join("mat.mtl")).unwrap().contains("map_Kd mat_albedo.png"));
 }
+
+#[test]
+fn pure_integer_q12_mesh_lut_cache_all_4_meshes_fast_and_non_blank() {
+    use std::time::Instant;
+
+    use crate::math::{asin_turns_q12, atan2_turns_q12, cos_q12, deg_to_turns_q12, sin_q12, Q12};
+    use crate::mesh3d::{render_pbr_preview_cached, LightRig, MeshLutCache, PREVIEW_RES};
+
+    // 1. Verify Q12 trig & inverse-trig helpers stay tight vs f64 reference
+    for deg in (0..360).step_by(15) {
+        let ph = deg_to_turns_q12(deg);
+        let rad = (deg as f64) * core::f64::consts::PI / 180.0;
+        let s_err = (sin_q12(ph) as f64 / Q12 as f64 - rad.sin()).abs();
+        let c_err = (cos_q12(ph) as f64 / Q12 as f64 - rad.cos()).abs();
+        assert!(s_err < 0.005, "sin_q12 err {s_err} at {deg} deg");
+        assert!(c_err < 0.005, "cos_q12 err {c_err} at {deg} deg");
+    }
+    for &(y, x) in &[(4096i32, 4096i32), (4096, -4096), (-4096, 4096), (-4096, -4096), (1200, 3900)] {
+        let got = (atan2_turns_q12(y, x) as f64 / Q12 as f64) * core::f64::consts::TAU;
+        let exp = (y as f64).atan2(x as f64);
+        assert!((got - exp).abs() < 0.02, "atan2_turns_q12 mismatch for ({y},{x}): got {got} exp {exp}");
+    }
+    for &s in &[-4096i32, -2048, 0, 2048, 4096] {
+        let got = (asin_turns_q12(s) as f64 / Q12 as f64) * core::f64::consts::TAU;
+        let exp = (s as f64 / Q12 as f64).asin();
+        assert!((got - exp).abs() < 0.02, "asin_turns_q12 mismatch for {s}: got {got} exp {exp}");
+    }
+
+    // 2. Verify all 4 meshes build LUTs, cache properly, and shade cleanly & quickly
+    let maps = PbrMaps::new_scifi_alloy_starter();
+    let cam = Camera3D::default();
+    let mut cache = MeshLutCache::new(PREVIEW_RES);
+
+    let t0 = Instant::now();
+    let mut cold_renders = Vec::new();
+    for &mesh in &MeshKind::ALL {
+        assert!(cache.get_cached(mesh, cam.yaw_deg, cam.pitch_deg).is_none());
+        let img = render_pbr_preview_cached(&maps, mesh, cam, &mut cache);
+        assert_eq!((img.width as usize, img.height as usize), (PREVIEW_RES, PREVIEW_RES));
+
+        let lut = cache.get_cached(mesh, cam.yaw_deg, cam.pitch_deg).expect("LUT must now be cached");
+        let hits = lut.pixels.iter().filter(|p| p.hit != 0).count();
+        assert!(
+            hits > (PREVIEW_RES * PREVIEW_RES) / 8,
+            "mesh {:?} hit coverage too low ({hits}/{})",
+            mesh,
+            PREVIEW_RES * PREVIEW_RES
+        );
+
+        let mut min_luma = 255u32;
+        let mut max_luma = 0u32;
+        let mut non_bg_pixels = 0usize;
+        for (px, mp) in img.pixels.iter().zip(lut.pixels.iter()) {
+            let (r, g, b, a) = unpack_rgba(*px);
+            assert_eq!(a, 255);
+            let luma = (r as u32 * 3 + g as u32 * 6 + b as u32) / 10;
+            min_luma = min_luma.min(luma);
+            max_luma = max_luma.max(luma);
+            if mp.hit != 0 && luma > 25 {
+                non_bg_pixels += 1;
+            }
+        }
+        assert!(
+            max_luma - min_luma > 90 && non_bg_pixels > hits / 2,
+            "mesh {:?} lacks non-blank PBR shading (min={min_luma}, max={max_luma}, lit={non_bg_pixels}/{hits})",
+            mesh
+        );
+        cold_renders.push((mesh, img));
+    }
+    let cold_elapsed = t0.elapsed();
+    assert!(
+        cold_elapsed.as_millis() < 500,
+        "cold build + shade of all 4 meshes took too long on host: {:?}",
+        cold_elapsed
+    );
+
+    // 3. Cached re-renders across all 4 meshes & light rigs must match deterministically & reuse LUTs
+    let t1 = Instant::now();
+    for &(mesh, ref expected) in &cold_renders {
+        assert!(cache.get_cached(mesh, cam.yaw_deg, cam.pitch_deg).is_some());
+        let again = render_pbr_preview_cached(&maps, mesh, cam, &mut cache);
+        assert_eq!(again.pixels, expected.pixels, "cached render mismatch for {:?}", mesh);
+
+        let mut warm_cam = cam;
+        warm_cam.rig = LightRig::WarmKey;
+        let warm = render_pbr_preview_cached(&maps, mesh, warm_cam, &mut cache);
+        assert_ne!(warm.pixels, expected.pixels, "rig change must affect shaded pixels for {:?}", mesh);
+    }
+    let cached_elapsed = t1.elapsed();
+    assert!(
+        cached_elapsed.as_millis() < 250,
+        "cached re-render of 8 frames took too long on host: {:?}",
+        cached_elapsed
+    );
+
+    // 4. All 4 meshes remain visually distinct
+    for i in 0..cold_renders.len() {
+        for j in (i + 1)..cold_renders.len() {
+            assert_ne!(
+                cold_renders[i].1.pixels, cold_renders[j].1.pixels,
+                "meshes {:?} and {:?} must render distinctly",
+                cold_renders[i].0, cold_renders[j].0
+            );
+        }
+    }
+}

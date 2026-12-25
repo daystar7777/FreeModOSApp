@@ -79,7 +79,7 @@ impl CadTool {
         match self {
             Self::Select => "Sel (S)",
             Self::Line => "Line (L)",
-            Self::Polyline => "Pline(P)",
+            Self::Polyline => "Pline (P)",
             Self::Circle => "Circ (C)",
             Self::Arc => "Arc (A)",
             Self::Rect => "Rect (R)",
@@ -327,63 +327,63 @@ impl CadDoc {
 
         // --- A4 Sheet Outer Frame & ISO Title Block (Layer "0" + "ANNOTATIONS") ---
         self.push_raw("0", EntityKind::Rect { x: 5.0, y: 5.0, w: 287.0, h: 200.0 });
-        self.push_raw("0", EntityKind::Rect { x: 182.0, y: 5.0, w: 110.0, h: 32.0 });
-        self.push_raw("0", EntityKind::Line { p1: Pt::new(182.0, 21.0), p2: Pt::new(292.0, 21.0) });
+        self.push_raw("0", EntityKind::Rect { x: 164.0, y: 5.0, w: 128.0, h: 32.0 });
+        self.push_raw("0", EntityKind::Line { p1: Pt::new(164.0, 21.0), p2: Pt::new(292.0, 21.0) });
         self.push_raw("0", EntityKind::Line { p1: Pt::new(236.0, 5.0), p2: Pt::new(236.0, 21.0) });
         self.push_raw("ANNOTATIONS", EntityKind::Text {
-            pos: Pt::new(186.0, 27.0),
-            height: 4.0,
+            pos: Pt::new(168.0, 26.5),
+            height: 3.6,
             rotation_deg: 0.0,
             content: String::from("CADSTUDIO PRO - BRACKET & BAY"),
         });
         self.push_raw("ANNOTATIONS", EntityKind::Text {
-            pos: Pt::new(186.0, 11.0),
-            height: 3.2,
+            pos: Pt::new(168.0, 10.5),
+            height: 3.0,
             rotation_deg: 0.0,
             content: String::from("UNITS: MM  SCALE 1:1"),
         });
         self.push_raw("ANNOTATIONS", EntityKind::Text {
-            pos: Pt::new(240.0, 11.0),
-            height: 3.2,
+            pos: Pt::new(240.0, 10.5),
+            height: 3.0,
             rotation_deg: 0.0,
             content: String::from("DWG-001  REV A"),
         });
 
         // Vertical divider between Fig.1 Mechanical Bracket and Fig.2 Floor Plan
         self.push_raw("CENTERLINES", EntityKind::Line {
-            p1: Pt::new(162.0, 42.0),
-            p2: Pt::new(162.0, 198.0),
+            p1: Pt::new(158.0, 42.0),
+            p2: Pt::new(158.0, 198.0),
         });
 
         // ====================================================================
-        // FIG.1: PRECISION MECHANICAL MOUNTING BRACKET (x=25..145, y=60..160)
+        // FIG.1: PRECISION MECHANICAL MOUNTING BRACKET (x=31..151, y=60..160)
         // ====================================================================
         // Chamfered 8-vertex closed LWPOLYLINE outer flange silhouette (120 x 100 mm)
         let bracket_id = self.push_raw("0", EntityKind::LwPolyline {
             points: vec![
-                Pt::new(35.0, 60.0),
-                Pt::new(135.0, 60.0),
-                Pt::new(145.0, 70.0),
-                Pt::new(145.0, 150.0),
-                Pt::new(135.0, 160.0),
-                Pt::new(35.0, 160.0),
-                Pt::new(25.0, 150.0),
-                Pt::new(25.0, 70.0),
+                Pt::new(41.0, 60.0),
+                Pt::new(141.0, 60.0),
+                Pt::new(151.0, 70.0),
+                Pt::new(151.0, 150.0),
+                Pt::new(141.0, 160.0),
+                Pt::new(41.0, 160.0),
+                Pt::new(31.0, 150.0),
+                Pt::new(31.0, 70.0),
             ],
             closed: true,
         });
 
-        // Main central machined bore (center = (85, 110), D=44mm -> R=22mm) + outer boss R=30mm
-        let bore_c = Pt::new(85.0, 110.0);
+        // Main central machined bore (center = (91, 110), D=44mm -> R=22mm) + outer boss R=30mm
+        let bore_c = Pt::new(91.0, 110.0);
         self.push_raw("0", EntityKind::Circle { center: bore_c, radius: 22.0 });
         self.push_raw("0", EntityKind::Circle { center: bore_c, radius: 30.0 });
 
         // 4x corner M8 bolt holes (R=5.0mm, pitch 90 x 70 mm)
         let bolt_centers = [
-            Pt::new(40.0, 75.0),
-            Pt::new(130.0, 75.0),
-            Pt::new(130.0, 145.0),
-            Pt::new(40.0, 145.0),
+            Pt::new(46.0, 75.0),
+            Pt::new(136.0, 75.0),
+            Pt::new(136.0, 145.0),
+            Pt::new(46.0, 145.0),
         ];
         for bc in bolt_centers {
             self.push_raw("0", EntityKind::Circle { center: bc, radius: 5.0 });
@@ -400,7 +400,7 @@ impl CadDoc {
 
         // Top relief notch arc on upper flange
         self.push_raw("0", EntityKind::Arc {
-            center: Pt::new(85.0, 160.0),
+            center: Pt::new(91.0, 160.0),
             radius: 12.0,
             start_deg: 180.0,
             end_deg: 360.0,
@@ -408,130 +408,130 @@ impl CadDoc {
 
         // Main bore primary centerlines & bolt pitch circle
         self.push_raw("CENTERLINES", EntityKind::Line {
-            p1: Pt::new(18.0, 110.0),
-            p2: Pt::new(152.0, 110.0),
+            p1: Pt::new(25.0, 110.0),
+            p2: Pt::new(155.0, 110.0),
         });
         self.push_raw("CENTERLINES", EntityKind::Line {
-            p1: Pt::new(85.0, 52.0),
-            p2: Pt::new(85.0, 168.0),
+            p1: Pt::new(91.0, 52.0),
+            p2: Pt::new(91.0, 168.0),
         });
         self.push_raw("CENTERLINES", EntityKind::Circle { center: bore_c, radius: 38.0 });
 
         // Linear CAD Dimensions for Bracket
         self.push_raw("DIMENSIONS", EntityKind::Dimension {
-            p1: Pt::new(25.0, 60.0),
-            p2: Pt::new(145.0, 60.0),
-            offset: -18.0,
+            p1: Pt::new(31.0, 60.0),
+            p2: Pt::new(151.0, 60.0),
+            offset: -14.0,
             label_override: None, // auto "120.0 mm"
         });
         self.push_raw("DIMENSIONS", EntityKind::Dimension {
-            p1: Pt::new(25.0, 60.0),
-            p2: Pt::new(25.0, 160.0),
-            offset: 13.0,
-            label_override: None, // auto "100.0 mm"
+            p1: Pt::new(31.0, 60.0),
+            p2: Pt::new(31.0, 160.0),
+            offset: 11.5,
+            label_override: None, // auto "100.0 mm" (at x=19.5, strictly inside x=5..292)
         });
         self.push_raw("DIMENSIONS", EntityKind::Dimension {
-            p1: Pt::new(40.0, 145.0),
-            p2: Pt::new(130.0, 145.0),
-            offset: 26.0,
+            p1: Pt::new(46.0, 145.0),
+            p2: Pt::new(136.0, 145.0),
+            offset: 25.0,
             label_override: Some(String::from("PITCH 90.0 mm")),
         });
 
         // Mechanical annotations
         self.push_raw("ANNOTATIONS", EntityKind::Text {
-            pos: Pt::new(26.0, 186.0),
-            height: 4.5,
+            pos: Pt::new(31.0, 192.0),
+            height: 4.2,
             rotation_deg: 0.0,
             content: String::from("FIG.1 MECHANICAL BRACKET"),
         });
         self.push_raw("ANNOTATIONS", EntityKind::Text {
-            pos: Pt::new(62.0, 108.0),
-            height: 3.4,
+            pos: Pt::new(79.0, 114.0),
+            height: 3.1,
             rotation_deg: 0.0,
             content: String::from("BORE D44"),
         });
         self.push_raw("ANNOTATIONS", EntityKind::Text {
-            pos: Pt::new(34.0, 48.0),
-            height: 3.2,
+            pos: Pt::new(31.0, 22.0),
+            height: 3.1,
             rotation_deg: 0.0,
             content: String::from("4x M8 THRU  MAT: AL-6061"),
         });
 
         // ====================================================================
-        // FIG.2: ARCHITECTURAL WORKSHOP BAY FLOOR PLAN (x=176..280, y=58..172)
+        // FIG.2: ARCHITECTURAL WORKSHOP BAY FLOOR PLAN (x=162..266, y=58..172)
         // ====================================================================
         // Outer structural bay perimeter (104 x 114 mm at 1:50 = 5.2 x 5.7 m)
-        self.push_raw("WALLS", EntityKind::Rect { x: 176.0, y: 58.0, w: 104.0, h: 114.0 });
+        self.push_raw("WALLS", EntityKind::Rect { x: 162.0, y: 58.0, w: 104.0, h: 114.0 });
         // Inner wall thickness lines (open LWPOLYLINE interior partition wall)
         self.push_raw("WALLS", EntityKind::LwPolyline {
             points: vec![
-                Pt::new(176.0, 118.0),
-                Pt::new(224.0, 118.0),
-                Pt::new(224.0, 172.0),
+                Pt::new(162.0, 118.0),
+                Pt::new(210.0, 118.0),
+                Pt::new(210.0, 172.0),
             ],
             closed: false,
         });
         // CNC enclosure lower partition + door opening gap
         self.push_raw("WALLS", EntityKind::Line {
-            p1: Pt::new(244.0, 118.0),
-            p2: Pt::new(280.0, 118.0),
+            p1: Pt::new(230.0, 118.0),
+            p2: Pt::new(266.0, 118.0),
         });
-        // Door leaf & 90-degree swing arc (hinge at (224, 118), R=20mm)
+        // Door leaf & 90-degree swing arc (hinge at (210, 118), R=20mm)
         self.push_raw("WALLS", EntityKind::Line {
-            p1: Pt::new(224.0, 118.0),
-            p2: Pt::new(224.0, 98.0),
+            p1: Pt::new(210.0, 118.0),
+            p2: Pt::new(210.0, 98.0),
         });
         self.push_raw("WALLS", EntityKind::Arc {
-            center: Pt::new(224.0, 118.0),
+            center: Pt::new(210.0, 118.0),
             radius: 20.0,
             start_deg: 270.0,
             end_deg: 360.0,
         });
         // Workbench & CNC machine footprint rects
-        self.push_raw("WALLS", EntityKind::Rect { x: 184.0, y: 132.0, w: 30.0, h: 32.0 });
-        self.push_raw("WALLS", EntityKind::Rect { x: 240.0, y: 68.0, w: 32.0, h: 24.0 });
+        self.push_raw("WALLS", EntityKind::Rect { x: 168.0, y: 132.0, w: 36.0, h: 32.0 });
+        self.push_raw("WALLS", EntityKind::Rect { x: 226.0, y: 66.0, w: 34.0, h: 24.0 });
         // Structural grid centerlines
         self.push_raw("CENTERLINES", EntityKind::Line {
-            p1: Pt::new(228.0, 52.0),
-            p2: Pt::new(228.0, 178.0),
+            p1: Pt::new(214.0, 52.0),
+            p2: Pt::new(214.0, 178.0),
         });
 
         // Floor plan dimensions
         self.push_raw("DIMENSIONS", EntityKind::Dimension {
-            p1: Pt::new(176.0, 172.0),
-            p2: Pt::new(280.0, 172.0),
-            offset: 11.0,
+            p1: Pt::new(162.0, 172.0),
+            p2: Pt::new(266.0, 172.0),
+            offset: 9.0,
             label_override: Some(String::from("BAY 104.0 mm")),
         });
         self.push_raw("DIMENSIONS", EntityKind::Dimension {
-            p1: Pt::new(280.0, 58.0),
-            p2: Pt::new(280.0, 172.0),
+            p1: Pt::new(266.0, 58.0),
+            p2: Pt::new(266.0, 172.0),
             offset: -11.0,
-            label_override: None, // auto "114.0 mm"
+            label_override: None, // auto "114.0 mm" (at x=277, strictly inside x=5..292)
         });
 
         // Floor plan labels
         self.push_raw("ANNOTATIONS", EntityKind::Text {
-            pos: Pt::new(176.0, 190.0),
-            height: 4.5,
+            pos: Pt::new(162.0, 192.0),
+            height: 4.2,
             rotation_deg: 0.0,
             content: String::from("FIG.2 WORKSHOP BAY PLAN"),
         });
         self.push_raw("ANNOTATIONS", EntityKind::Text {
-            pos: Pt::new(186.0, 146.0),
-            height: 3.2,
+            pos: Pt::new(172.0, 145.5),
+            height: 3.0,
             rotation_deg: 0.0,
             content: String::from("CNC MILL"),
         });
         self.push_raw("ANNOTATIONS", EntityKind::Text {
-            pos: Pt::new(244.0, 78.0),
-            height: 3.2,
+            pos: Pt::new(232.0, 75.5),
+            height: 3.0,
             rotation_deg: 0.0,
             content: String::from("BENCH"),
         });
         self.push_raw("ANNOTATIONS", EntityKind::Text {
-            pos: Pt::new(186.0, 76.0),
-            height: 3.4,
+            pos: Pt::new(166.0, 75.5),
+            height: 3.0,
             rotation_deg: 0.0,
             content: String::from("ASSEMBLY BAY"),
         });

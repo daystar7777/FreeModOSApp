@@ -1,6 +1,6 @@
 [package]
 name = "vectorstudio"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "VectorStudio Pro — MIT-licensed Illustrator-compatible SVG 1.1 Bezier vector studio for FreeModOS"

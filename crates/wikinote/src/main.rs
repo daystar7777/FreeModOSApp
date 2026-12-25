@@ -1615,7 +1615,7 @@ mod app {
                         y += 7;
                     }
                     MdBlock::Rule { .. } => {
-                        if y + 6 >= body_r.top && y <= body_r.bottom {
+                        if y + 4 >= body_r.top && y + 5 <= body_r.bottom {
                             surf.fill_rect(
                                 Rect::new(content_x, y + 4, content_right, y + 5).intersect(body_r),
                                 BORDER_BRIGHT,
@@ -1643,7 +1643,7 @@ mod app {
                             body_r,
                         );
                         if level == 1 {
-                            if y >= body_r.top && y < body_r.bottom {
+                            if y >= body_r.top && y + 1 <= body_r.bottom {
                                 surf.fill_rect(
                                     Rect::new(content_x, y, content_right, y + 1).intersect(body_r),
                                     VIOLET_PRIMARY,
@@ -1657,7 +1657,7 @@ mod app {
                     MdBlock::CodeLine { text, .. } => {
                         let box_r = Rect::new(content_x, y, content_right, y + 17);
                         let vis = box_r.intersect(body_r);
-                        if !vis.is_empty() {
+                        if y >= body_r.top && y + 14 <= body_r.bottom && !vis.is_empty() {
                             surf.fill_rect(vis, BG_CODE);
                             surf.fill_rect(
                                 Rect::new(content_x, y, content_x + 2, y + 17).intersect(body_r),
@@ -1691,9 +1691,11 @@ mod app {
                             body_r,
                         );
                         let q_h = (end_y - start_y + 2).max(20);
-                        let bar = Rect::new(content_x, start_y, content_x + 3, start_y + q_h).intersect(body_r);
-                        if !bar.is_empty() {
-                            surf.fill_rect(bar, VIOLET_PRIMARY);
+                        if start_y + 16 <= body_r.bottom {
+                            let bar = Rect::new(content_x, start_y, content_x + 3, start_y + q_h).intersect(body_r);
+                            if !bar.is_empty() {
+                                surf.fill_rect(bar, VIOLET_PRIMARY);
+                            }
                         }
                         y = start_y + q_h + 3;
                     }
@@ -1731,7 +1733,7 @@ mod app {
                         y += 2;
                     }
                     MdBlock::BulletItem { text, .. } => {
-                        if y + 10 >= body_r.top && y + 6 < body_r.bottom {
+                        if y >= body_r.top && y + 14 <= body_r.bottom {
                             surf.fill_circle(content_x + 5, y + 8, 2, LAVENDER, body_r);
                         }
                         y = self.draw_inline_spans_wrapped(
@@ -1748,7 +1750,7 @@ mod app {
                         y += 2;
                     }
                     MdBlock::NumberedItem { prefix, text, .. } => {
-                        if y + 16 >= body_r.top && y < body_r.bottom {
+                        if y >= body_r.top && y + 14 <= body_r.bottom {
                             fonts::draw_text(
                                 surf,
                                 font,
@@ -1821,6 +1823,7 @@ mod app {
             clip: Rect,
         ) -> i32 {
             let max_w = (right - x0).max(24);
+            let glyph_h = (px as i32).max(14);
             let mut line = String::new();
             for word in text.split_whitespace() {
                 let candidate = if line.is_empty() {
@@ -1829,7 +1832,7 @@ mod app {
                     format!("{line} {word}")
                 };
                 if !line.is_empty() && fonts::text_width(weight, px, &candidate) > max_w {
-                    if y + line_h >= clip.top && y < clip.bottom {
+                    if y >= clip.top && y + glyph_h <= clip.bottom {
                         fonts::draw_text(surf, font, weight, px, x0, y, &line, color, clip);
                     }
                     y += line_h;
@@ -1839,7 +1842,7 @@ mod app {
                 }
             }
             if !line.is_empty() {
-                if y + line_h >= clip.top && y < clip.bottom {
+                if y >= clip.top && y + glyph_h <= clip.bottom {
                     fonts::draw_text(surf, font, weight, px, x0, y, &line, color, clip);
                 }
                 y += line_h;
@@ -1873,7 +1876,7 @@ mod app {
                             if x == x0 && tok.trim().is_empty() {
                                 continue;
                             }
-                            if y + line_h >= clip.top && y < clip.bottom {
+                            if y >= clip.top && y + 14 <= clip.bottom {
                                 fonts::draw_text(surf, font, fonts::Weight::Regular, 12, x, y, tok, base_color, clip);
                             }
                             x += w;
@@ -1886,7 +1889,7 @@ mod app {
                                 x = x0;
                                 y += line_h;
                             }
-                            if y + line_h >= clip.top && y < clip.bottom {
+                            if y >= clip.top && y + 14 <= clip.bottom {
                                 fonts::draw_text(surf, font, fonts::Weight::Bold, 12, x, y, tok, TEXT_MAIN, clip);
                             }
                             x += w;
@@ -1899,7 +1902,7 @@ mod app {
                                 x = x0;
                                 y += line_h;
                             }
-                            if y + line_h >= clip.top && y < clip.bottom {
+                            if y >= clip.top && y + 14 <= clip.bottom {
                                 fonts::draw_text(surf, font, fonts::Weight::Regular, 12, x, y, tok, LAVENDER, clip);
                             }
                             x += w;

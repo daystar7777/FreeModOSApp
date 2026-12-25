@@ -314,9 +314,9 @@ pub fn format_hex_preview(data: &[u8], max_bytes: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut off = 0usize;
     while off < n {
-        let end = (off + 16).min(n);
+        let end = (off + 8).min(n);
         let mut line = format!("{off:04X}: ");
-        for i in 0..16 {
+        for i in 0..8 {
             if off + i < end {
                 line.push_str(&format!("{:02X} ", data[off + i]));
             } else {
@@ -333,7 +333,7 @@ pub fn format_hex_preview(data: &[u8], max_bytes: usize) -> Vec<String> {
         }
         line.push('|');
         lines.push(line);
-        off += 16;
+        off += 8;
     }
     if lines.is_empty() {
         lines.push(String::from("0000: <empty file>"));

@@ -8,6 +8,7 @@
 extern crate alloc;
 
 mod cad;
+mod cadfont;
 mod dxf;
 mod engine;
 mod export;
@@ -456,5 +457,110 @@ mod tests {
         doc.tool = CadTool::Select;
         doc.handle_canvas_click(Pt::new(30.0, 10.0));
         assert!(doc.selected.is_some());
+    }
+
+    #[test]
+    fn showcase_labels_and_dimensions_zero_collision_and_in_bounds_75_to_101_zoom() {
+        use crate::cad::compute_dimension_geom;
+        use crate::cadfont::{compact_metrics, world_dim_px, world_text_px};
+        use crate::layout::VIEWPORT_RECT;
+
+        assert_eq!(CadTool::Polyline.short_label(), "Pline (P)");
+
+        let mut doc = CadDoc::new();
+        let vp = VIEWPORT_RECT;
+
+        // Test 101% (Fit), 90%, 81% (one Zoom Out), and 75% zoom levels!
+        for &scale in &[1.8313_f64, 1.62_f64, 1.465_f64, 1.35_f64] {
+            doc.camera.px_per_mm = scale;
+            let w2s = |p: Pt| {
+                doc.camera.world_to_screen(vp.left, vp.top, vp.width(), vp.height(), p)
+            };
+
+            let (sheet_l, sheet_t) = w2s(Pt::new(5.0, 205.0));
+            let (sheet_r, sheet_b) = w2s(Pt::new(292.0, 5.0));
+            let (tb_l, _) = w2s(Pt::new(164.0, 37.0));
+            let (tb_div, _) = w2s(Pt::new(236.0, 21.0));
+            let (cnc_l, cnc_t) = w2s(Pt::new(168.0, 164.0));
+            let (cnc_r, cnc_b) = w2s(Pt::new(204.0, 132.0));
+            let (bench_l, _) = w2s(Pt::new(226.0, 90.0));
+            let (bench_r, _) = w2s(Pt::new(260.0, 66.0));
+
+            let mut boxes: Vec<(String, f64, f64, f64, f64)> = Vec::new();
+            for ent in &doc.entities {
+                match &ent.kind {
+                    EntityKind::Text { pos, height, content, .. } => {
+                        let (sx, sy) = w2s(*pos);
+                        let px = world_text_px(*height, scale);
+                        let (tw, th) = if px < 12 {
+                            compact_metrics(content, px)
+                        } else {
+                            // Conservative upper bound for 12px Noto Sans Bold
+                            ((content.chars().count() as i32) * 7, 10)
+                        };
+                        let x0 = sx;
+                        let y0 = sy - (th as f64) - 1.0;
+                        let x1 = sx + (tw as f64);
+                        let y1 = sy - 1.0;
+
+                        assert!(
+                            x0 >= sheet_l && x1 <= sheet_r && y0 >= sheet_t && y1 <= sheet_b,
+                            "scale={scale:.3}: text '{content}' ({x0:.1}..{x1:.1}) exceeds A4 sheet ({sheet_l:.1}..{sheet_r:.1})"
+                        );
+                        if content == "CADSTUDIO PRO - BRACKET & BAY" {
+                            assert!(x0 >= tb_l + 2.0 && x1 <= sheet_r - 2.0, "scale={scale:.3}: title overflows block: {x1:.1} vs {sheet_r:.1}");
+                        } else if content == "UNITS: MM  SCALE 1:1" {
+                            assert!(x0 >= tb_l + 2.0 && x1 <= tb_div - 2.0, "scale={scale:.3}: UNITS collides divider: {x1:.1} vs {tb_div:.1}");
+                        } else if content == "DWG-001  REV A" {
+                            assert!(x0 >= tb_div + 2.0 && x1 <= sheet_r - 2.0, "scale={scale:.3}: DWG overflows block: {x1:.1} vs {sheet_r:.1}");
+                        } else if content == "CNC MILL" {
+                            assert!(x0 >= cnc_l + 1.0 && x1 <= cnc_r - 1.0 && y0 >= cnc_t && y1 <= cnc_b,
+                                "scale={scale:.3}: CNC MILL overflows box ({x0:.1}..{x1:.1} vs {cnc_l:.1}..{cnc_r:.1})");
+                        } else if content == "BENCH" {
+                            assert!(x0 >= bench_l + 1.0 && x1 <= bench_r - 1.0,
+                                "scale={scale:.3}: BENCH overflows box ({x0:.1}..{x1:.1} vs {bench_l:.1}..{bench_r:.1})");
+                        } else if content == "ASSEMBLY BAY" {
+                            assert!(x1 <= bench_l - 4.0,
+                                "scale={scale:.3}: ASSEMBLY BAY collides BENCH ({x1:.1} vs {bench_l:.1})");
+                        }
+                        boxes.push((content.clone(), x0, y0, x1, y1));
+                    }
+                    EntityKind::Dimension { p1, p2, offset, label_override } => {
+                        let dg = compute_dimension_geom(*p1, *p2, *offset, label_override.as_deref());
+                        let (mx, my) = w2s(dg.text_pos);
+                        let dpx = world_dim_px(scale);
+                        let (tw, th) = if dpx < 12 {
+                            compact_metrics(&dg.label, dpx)
+                        } else {
+                            ((dg.label.chars().count() as i32) * 7, 10)
+                        };
+                        let x0 = mx - (tw as f64) * 0.5;
+                        let y0 = my - (th as f64) * 0.5;
+                        let x1 = x0 + (tw as f64);
+                        let y1 = y0 + (th as f64);
+                        assert!(
+                            x0 >= sheet_l && x1 <= sheet_r && y0 >= sheet_t && y1 <= sheet_b,
+                            "scale={scale:.3}: dim '{}' ({x0:.1}..{x1:.1}) exceeds A4 sheet ({sheet_l:.1}..{sheet_r:.1})",
+                            dg.label
+                        );
+                        boxes.push((dg.label, x0, y0, x1, y1));
+                    }
+                    _ => {}
+                }
+            }
+
+            // Pairwise zero-overlap check across ALL text & dimension labels!
+            for i in 0..boxes.len() {
+                for j in (i + 1)..boxes.len() {
+                    let (ref n1, ax0, ay0, ax1, ay1) = boxes[i];
+                    let (ref n2, bx0, by0, bx1, by1) = boxes[j];
+                    let overlap = ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0;
+                    assert!(
+                        !overlap,
+                        "scale={scale:.3}: '{n1}' ({ax0:.1},{ay0:.1}..{ax1:.1},{ay1:.1}) overlaps '{n2}' ({bx0:.1},{by0:.1}..{bx1:.1},{by1:.1})"
+                    );
+                }
+            }
+        }
     }
 }

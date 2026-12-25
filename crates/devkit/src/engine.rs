@@ -252,6 +252,15 @@ impl TextBox {
         }
     }
 
+    pub fn new_at_start(initial: &str, multiline: bool) -> Self {
+        Self {
+            text: String::from(initial),
+            cursor: 0,
+            scroll_y: 0,
+            multiline,
+        }
+    }
+
     pub fn set_text(&mut self, s: &str) {
         self.text.clear();
         let mut count = 0;
@@ -271,6 +280,11 @@ impl TextBox {
         }
         self.cursor = self.text.len();
         self.scroll_y = 0;
+    }
+
+    pub fn set_text_at_start(&mut self, s: &str) {
+        self.set_text(s);
+        self.cursor = 0;
     }
 
     pub fn clear(&mut self) {
@@ -687,7 +701,7 @@ impl DevKitState {
         let mut st = Self {
             tool: Tool::Json,
             focus: FocusField::PrimaryInput,
-            status_msg: String::from("Ready — DevKit Toolbox v0.2.0 (Alt+1..8 tools)"),
+            status_msg: String::from("Ready — DevKit Toolbox v0.2.1 (Alt+1..8 tools)"),
             status_is_error: false,
             dirty_persist: false,
             saved_once: false,
@@ -707,7 +721,7 @@ impl DevKitState {
             b64_error: None,
             b64_out_scroll: 0,
 
-            url_input: TextBox::new(URL_PRESET_0, true),
+            url_input: TextBox::new_at_start(URL_PRESET_0, true),
             url_mode: UrlHexMode::UrlEncode,
             url_output: String::new(),
             url_error: None,
@@ -1265,17 +1279,17 @@ impl DevKitState {
             Tool::UrlHex => match idx {
                 0 => {
                     self.url_mode = UrlHexMode::UrlEncode;
-                    self.url_input.set_text(URL_PRESET_0);
+                    self.url_input.set_text_at_start(URL_PRESET_0);
                     self.recompute_url_hex();
                 }
                 1 => {
                     self.url_mode = UrlHexMode::UrlDecode;
-                    self.url_input.set_text(URL_PRESET_1);
+                    self.url_input.set_text_at_start(URL_PRESET_1);
                     self.recompute_url_hex();
                 }
                 _ => {
                     self.url_mode = UrlHexMode::HexEncode;
-                    self.url_input.set_text(URL_PRESET_2);
+                    self.url_input.set_text_at_start(URL_PRESET_2);
                     self.recompute_url_hex();
                 }
             },
@@ -1701,7 +1715,7 @@ impl DevKitState {
                         UrlHexMode::HexEncode => UrlHexMode::HexDecode,
                         UrlHexMode::HexDecode => UrlHexMode::HexEncode,
                     };
-                    self.url_input.set_text(&out);
+                    self.url_input.set_text_at_start(&out);
                     self.recompute_url_hex();
                     self.set_status("Swapped output to input and inverted codec", false);
                 }
@@ -1924,7 +1938,7 @@ impl DevKitState {
                 }
                 "url_in" => {
                     if let Some(s) = decode_field(v.trim()) {
-                        self.url_input.set_text(&s);
+                        self.url_input.set_text_at_start(&s);
                     }
                 }
                 "hash_in" => {
@@ -2272,6 +2286,12 @@ mod tests {
         assert!(tb.text.is_empty());
 
         let mut st = DevKitState::new([3u8; 32], "Test", None);
+        assert_eq!(st.url_input.cursor, 0, "url_input must open at col 0");
+        st.switch_tool(Tool::UrlHex);
+        for idx in 0..3 {
+            st.apply_preset(idx);
+            assert_eq!(st.url_input.cursor, 0, "url_input preset {idx} must start at col 0");
+        }
         st.switch_tool(Tool::Regex);
         st.cycle_focus();
         assert_eq!(st.focus, FocusField::SecondaryInput);

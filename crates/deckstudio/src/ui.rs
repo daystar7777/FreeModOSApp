@@ -350,15 +350,26 @@ fn paint_slide_surface(
                 }
 
                 if !miniature && !label.trim().is_empty() {
-                    let scaled_px = ((*font_size as i32 * dst.width()) / SLIDE_W).clamp(12, 24) as u16;
                     let w = if *bold { Weight::Bold } else { Weight::Regular };
-                    let lines = wrap_lines(w, scaled_px, label, er.width() - 12, 5);
-                    let lh = (scaled_px as i32 + 4).max(15);
-                    let total_h = (lines.len() as i32) * lh;
-                    let mut y = er.top + ((er.height() - total_h) / 2).max(4);
+                    let mut scaled_px =
+                        ((*font_size as i32 * dst.width()) / SLIDE_W).clamp(10, 24) as u16;
+                    let max_w = (er.width() - 8).max(16);
+                    let mut lines = wrap_lines(w, scaled_px, label, max_w, 5);
+                    let mut lh = (scaled_px as i32 + 3).max(15);
+                    while scaled_px > 10 && (lines.len() as i32) * lh > er.height() {
+                        scaled_px = scaled_px.saturating_sub(2).max(10);
+                        lines = wrap_lines(w, scaled_px, label, max_w, 5);
+                        lh = (scaled_px as i32 + 3).max(15);
+                    }
+                    let mut y = if lines.len() <= 1 {
+                        er.top + (er.height() - FONT_H) / 2
+                    } else {
+                        let block_h = (lines.len() as i32 - 1) * lh + FONT_H;
+                        er.top + ((er.height() - block_h) / 2).max(1)
+                    };
                     let fg = to_gui_color(*label_color);
                     for line in &lines {
-                        if y + 10 > er.bottom {
+                        if y + 6 > er.bottom {
                             break;
                         }
                         let tw = fonts::text_width(w, scaled_px, line);
@@ -402,12 +413,21 @@ fn paint_slide_surface(
                         );
                     }
                 } else {
-                    let scaled_px =
-                        ((*font_size as i32 * dst.width()) / SLIDE_W).clamp(12, 24) as u16;
+                    let scaled_px = if *role == TextRole::Title {
+                        ((*font_size as i32 * dst.width() * 115) / (SLIDE_W * 100)).clamp(14, 32)
+                            as u16
+                    } else {
+                        ((*font_size as i32 * dst.width()) / SLIDE_W).clamp(12, 24) as u16
+                    };
                     let w = if *bold { Weight::Bold } else { Weight::Regular };
                     let pad = 6;
                     let lh = (scaled_px as i32 + 5).max(16);
-                    let mut y = er.top + pad;
+                    let top_pad = if scaled_px > FONT_H as u16 {
+                        ((scaled_px as i32 - FONT_H) / 2 + pad).max(pad)
+                    } else {
+                        pad
+                    };
+                    let mut y = er.top + top_pad;
                     let fg = to_gui_color(*color);
                     let max_w = (er.width() - pad * 2).max(20);
                     for raw_line in text.split('\n') {

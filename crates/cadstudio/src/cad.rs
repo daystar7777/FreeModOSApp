@@ -325,7 +325,13 @@ pub fn compute_dimension_geom(
     let ext2_b = Pt::new(dim_b.x + nx * overshoot, dim_b.y + ny * overshoot);
 
     let mid = dim_a.midpoint(dim_b);
-    let text_pos = Pt::new(mid.x + nx * (3.2 * sign), mid.y + ny * (3.2 * sign));
+    // Vertical dimensions center the label on the dimension line (with a clean
+    // blueprint knockout break in the UI renderer) so labels stay inside sheet borders.
+    let text_pos = if libm::fabs(uy) > libm::fabs(ux) {
+        mid
+    } else {
+        Pt::new(mid.x + nx * (3.0 * sign), mid.y + ny * (3.0 * sign))
+    };
     let label = match label_override {
         Some(s) if !s.trim().is_empty() => String::from(s.trim()),
         _ => format!("{:.1} mm", len),

@@ -1,6 +1,6 @@
 [package]
 name = "cadstudio"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "CADStudio Pro — MIT-licensed precision 2D CAD technical drafting workstation with AutoCAD DXF, SVG 1.1, and Scale PDF export for FreeModOS"

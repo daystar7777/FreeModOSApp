@@ -482,7 +482,8 @@ mod app {
                             });
                         if handled {
                             app.apply_semantic_effect(&mut client, pending_effect);
-                            redraw = true;
+                            app.draw(&mut client, &mut win, &font);
+                            redraw = false;
                         }
                     }
                     UiEvent::Pointer(p) => match p.kind {

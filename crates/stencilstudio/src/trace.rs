@@ -288,9 +288,9 @@ pub fn make_demo_trace_image() -> RgbaImage {
         for x in 0..w {
             let dx = x as f32 - cx;
             let dy = y as f32 - cy;
-            let r = libm::sqrtf(dx * dx + dy * dy);
+            let r2 = dx * dx + dy * dy;
             // Outer dark ring (r in 13..26) + clean white center hole -> produces nested outer+inner contours!
-            if (13.0..=26.0).contains(&r) {
+            if (169.0..=676.0).contains(&r2) {
                 img.set(x, y, black);
             }
         }

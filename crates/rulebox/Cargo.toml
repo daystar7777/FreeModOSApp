@@ -1,6 +1,6 @@
 [package]
 name = "rulebox"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "RuleBox — native FreeModOS uitk Hazel-style automated local folder rule engine & safe file organizer"

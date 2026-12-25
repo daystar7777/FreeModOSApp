@@ -25,7 +25,113 @@ pub const TITLEBAR_H: i32 = 32;
 pub const VISIBLE_PROFILES: usize = 5;
 pub const VISIBLE_FILES: usize = 12;
 pub const VISIBLE_PREVIEW_LINES: usize = 23;
+pub const PREVIEW_WRAP_COLS: usize =
+    ((layout::PREVIEW_VIEWPORT.right - layout::PREVIEW_VIEWPORT.left - 52) / 8) as usize;
 pub const MAX_INSPECT_READ_BYTES: usize = 65_536;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewLineStyle {
+    Comment,
+    Heading,
+    Flag,
+    Normal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrappedPreviewRow {
+    pub line_no: Option<usize>,
+    pub text: String,
+    pub style: PreviewLineStyle,
+}
+
+/// Soft-wrap preview text to `max_cols` characters per visual row with hanging continuation rows
+/// (continuation rows carry `line_no: None` so logical line numbers stay accurate).
+pub fn wrap_preview_lines(text: &str, max_cols: usize) -> Vec<WrappedPreviewRow> {
+    let cols = max_cols.max(16);
+    let cont_cols = cols.saturating_sub(2).max(8);
+    let mut out = Vec::new();
+
+    for (idx, raw) in text.lines().enumerate() {
+        let style = if raw.starts_with('#') {
+            PreviewLineStyle::Comment
+        } else if raw.contains("qemu-system") || raw.starts_with("##") {
+            PreviewLineStyle::Heading
+        } else if raw.trim_start().starts_with('-') {
+            PreviewLineStyle::Flag
+        } else {
+            PreviewLineStyle::Normal
+        };
+
+        if raw.chars().count() <= cols {
+            out.push(WrappedPreviewRow {
+                line_no: Some(idx + 1),
+                text: String::from(raw),
+                style,
+            });
+            continue;
+        }
+
+        let mut rem = raw;
+        let mut is_first = true;
+        while !rem.is_empty() {
+            let budget = if is_first { cols } else { cont_cols };
+            let rem_chars = rem.chars().count();
+            if rem_chars <= budget {
+                let row_text = if is_first {
+                    String::from(rem)
+                } else {
+                    format!("  {rem}")
+                };
+                out.push(WrappedPreviewRow {
+                    line_no: if is_first { Some(idx + 1) } else { None },
+                    text: row_text,
+                    style,
+                });
+                break;
+            }
+
+            let min_break = budget / 3;
+            let mut last_space: Option<usize> = None;
+            let mut last_delim_after: Option<usize> = None;
+            let mut hard_byte = rem.len();
+            for (ci, (bi, ch)) in rem.char_indices().enumerate() {
+                if ci == budget {
+                    hard_byte = bi;
+                    break;
+                }
+                if ci >= min_break {
+                    if ch == ' ' {
+                        last_space = Some(bi);
+                    } else if matches!(ch, ',' | '/') {
+                        last_delim_after = Some(bi + ch.len_utf8());
+                    }
+                }
+            }
+
+            let (piece, next_rem) = if let Some(sp) = last_space {
+                (&rem[..sp], rem[sp + 1..].trim_start())
+            } else if let Some(da) = last_delim_after {
+                (&rem[..da], &rem[da..])
+            } else {
+                (&rem[..hard_byte], &rem[hard_byte..])
+            };
+
+            let row_text = if is_first {
+                String::from(piece)
+            } else {
+                format!("  {piece}")
+            };
+            out.push(WrappedPreviewRow {
+                line_no: if is_first { Some(idx + 1) } else { None },
+                text: row_text,
+                style,
+            });
+            rem = next_rem;
+            is_first = false;
+        }
+    }
+    out
+}
 
 pub const DEFAULT_EXPORT_DIR: &str = "/home/.appdata/boxstudio";
 pub const DEFAULT_SCAN_DIR: &str = "/home";
@@ -780,7 +886,7 @@ impl BoxStudioState {
     }
 
     pub fn scroll_preview(&mut self, delta: i32) {
-        let total = self.active_preview_text().lines().count();
+        let total = wrap_preview_lines(&self.active_preview_text(), PREVIEW_WRAP_COLS).len();
         let max_scroll = total.saturating_sub(VISIBLE_PREVIEW_LINES);
         if delta < 0 {
             self.preview_scroll = self.preview_scroll.saturating_sub(delta.unsigned_abs() as usize);

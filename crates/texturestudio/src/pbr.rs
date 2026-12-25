@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use studio_io::RgbaImage;
 
-use crate::math::{abs_f32, clamp_f32, hash2d_u8, lerp_f32, sqrt_f32, tile_fbm};
+use crate::math::{clamp01_q12, hash2d_u8, isqrt_u32, tile_fbm_q12, Q12};
 
 pub const TEX_SIZE: usize = 256;
 pub const TEX_PIXELS: usize = TEX_SIZE * TEX_SIZE;
@@ -26,15 +26,22 @@ pub const fn unpack_rgba(px: u32) -> (u8, u8, u8, u8) {
     RgbaImage::unpack(px)
 }
 
-#[inline]
-fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
-    clamp_f32(lerp_f32(a as f32, b as f32, t) + 0.5, 0.0, 255.0) as u8
+#[inline(always)]
+fn lerp_u8_q12(a: u8, b: u8, t_q12: i32) -> u8 {
+    let t = clamp01_q12(t_q12);
+    let v = (a as i32) + ((((b as i32) - (a as i32)) * t + 2048) >> 12);
+    v.clamp(0, 255) as u8
 }
 
-#[inline]
-fn blend_rgb(dst: u32, sr: u8, sg: u8, sb: u8, t: f32) -> u32 {
+#[inline(always)]
+fn blend_rgb_q12(dst: u32, sr: u8, sg: u8, sb: u8, t_q12: i32) -> u32 {
     let (dr, dg, db, _) = unpack_rgba(dst);
-    pack_rgba(lerp_u8(dr, sr, t), lerp_u8(dg, sg, t), lerp_u8(db, sb, t), 255)
+    pack_rgba(
+        lerp_u8_q12(dr, sr, t_q12),
+        lerp_u8_q12(dg, sg, t_q12),
+        lerp_u8_q12(db, sb, t_q12),
+        255,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -455,13 +462,21 @@ impl PbrMaps {
         }
     }
 
-    /// Stamp a circular metallic dome rivet with a recessed socket ring (wrap-aware).
+    /// Stamp a circular metallic dome rivet with a recessed socket ring (wrap-aware, pure integer).
     pub fn stamp_rivet(&mut self, cx: i32, cy: i32, radius: i32, wrap: bool) {
-        let r_outer = (radius.max(3) + 2) as f32;
-        let r_dome = radius.max(3) as f32;
-        let lim = r_outer as i32 + 1;
-        for dy in -lim..=lim {
-            for dx in -lim..=lim {
+        let r_dome = radius.max(3);
+        let r_outer = r_dome + 2;
+        let r_dome_q8 = (r_dome as u32) << 8;
+        let r_outer_q8 = (r_outer as u32) << 8;
+        let r_outer_sq = r_outer * r_outer;
+        let ring_w_q8 = (r_outer - r_dome) << 8;
+
+        for dy in -r_outer..=r_outer {
+            for dx in -r_outer..=r_outer {
+                let d2 = dx * dx + dy * dy;
+                if d2 > r_outer_sq {
+                    continue;
+                }
                 let px = cx + dx;
                 let py = cy + dy;
                 let (ux, uy) = if wrap {
@@ -472,35 +487,39 @@ impl PbrMaps {
                     }
                     (px as usize, py as usize)
                 };
-                let dist = sqrt_f32((dx * dx + dy * dy) as f32);
-                if dist > r_outer {
+                let dist_q8 = isqrt_u32((d2 as u32) << 16);
+                if dist_q8 > r_outer_q8 {
                     continue;
                 }
                 let idx = uy * TEX_SIZE + ux;
-                if dist <= r_dome {
-                    let norm_r = dist / r_dome;
-                    let dome = sqrt_f32((1.0 - norm_r * norm_r).max(0.0));
-                    let h = clamp_f32(162.0 + dome * 86.0, 0.0, 255.0) as u8;
-                    let shade = clamp_f32(168.0 + dome * 42.0, 0.0, 255.0) as u8;
+                if dist_q8 <= r_dome_q8 {
+                    let norm_r = ((dist_q8 << 4) / (r_dome as u32)).min(Q12 as u32);
+                    let rem = (Q12 as u32 * Q12 as u32).saturating_sub(norm_r * norm_r);
+                    let dome = isqrt_u32(rem) as i32; // Q12
+                    let h = (162 + ((dome * 86) >> 12)).clamp(0, 255) as u8;
+                    let shade = (168 + ((dome * 42) >> 12)).clamp(0, 255) as u8;
                     self.height[idx] = h;
-                    self.albedo[idx] = pack_rgba(shade, shade.saturating_add(6), shade.saturating_add(14), 255);
-                    self.roughness[idx] = clamp_f32(82.0 - dome * 32.0, 24.0, 255.0) as u8;
+                    self.albedo[idx] =
+                        pack_rgba(shade, shade.saturating_add(6), shade.saturating_add(14), 255);
+                    self.roughness[idx] = (82 - ((dome * 32) >> 12)).clamp(24, 255) as u8;
                     self.metallic[idx] = 242;
                     self.emission[idx] = 0;
                 } else {
                     // Recessed dark socket ring around rivet base
-                    let t = (dist - r_dome) / (r_outer - r_dome).max(0.5);
-                    let w = 1.0 - t;
-                    self.height[idx] = lerp_u8(self.height[idx], 78, w * 0.85);
-                    self.albedo[idx] = blend_rgb(self.albedo[idx], 44, 50, 60, w * 0.75);
-                    self.roughness[idx] = lerp_u8(self.roughness[idx], 200, w * 0.7);
-                    self.metallic[idx] = lerp_u8(self.metallic[idx], 120, w * 0.5);
+                    let t_q12 = ((((dist_q8 as i32) - (r_dome_q8 as i32)) * Q12) / ring_w_q8)
+                        .clamp(0, Q12);
+                    let w = Q12 - t_q12;
+                    self.height[idx] = lerp_u8_q12(self.height[idx], 78, (w * 3482) >> 12);
+                    self.albedo[idx] =
+                        blend_rgb_q12(self.albedo[idx], 44, 50, 60, (w * 3072) >> 12);
+                    self.roughness[idx] = lerp_u8_q12(self.roughness[idx], 200, (w * 2867) >> 12);
+                    self.metallic[idx] = lerp_u8_q12(self.metallic[idx], 120, w >> 1);
                 }
             }
         }
     }
 
-    /// Paint a single circular brush dab at `(cx, cy)` on the active channel / material preset.
+    /// Paint a single circular brush dab at `(cx, cy)` on the active channel / material preset (pure integer).
     #[allow(clippy::too_many_arguments)]
     pub fn dab_brush(
         &mut self,
@@ -519,15 +538,15 @@ impl PbrMaps {
             return;
         }
         let rad = radius.max(1);
-        let r_f = rad as f32;
+        let rad_sq = rad * rad;
         let props = preset.props();
-        let (pr, pg, pb, _) = unpack_rgba(if channel == Channel::Albedo { custom_albedo } else { props.albedo });
+        let (pr, pg, pb, _) =
+            unpack_rgba(if channel == Channel::Albedo { custom_albedo } else { props.albedo });
 
         for dy in -rad..=rad {
             for dx in -rad..=rad {
-                let d2 = (dx * dx + dy * dy) as f32;
-                let dist = sqrt_f32(d2);
-                if dist > r_f {
+                let d2 = dx * dx + dy * dy;
+                if d2 > rad_sq {
                     continue;
                 }
                 let px = cx + dx;
@@ -541,14 +560,20 @@ impl PbrMaps {
                     (px as usize, py as usize)
                 };
 
-                let t_norm = dist / r_f;
+                let dist_q8 = isqrt_u32((d2 as u32) << 16);
+                let t_norm = ((dist_q8 << 4) / (rad as u32)).min(Q12 as u32) as i32;
                 let falloff = if hard {
-                    if t_norm < 0.78 { 1.0 } else { (1.0 - t_norm) / 0.22 }
+                    if t_norm < 3195 {
+                        Q12
+                    } else {
+                        ((Q12 - t_norm) * Q12) / 901
+                    }
                 } else {
-                    let s = 1.0 - t_norm;
-                    s * s * (3.0 - 2.0 * s)
+                    let s = Q12 - t_norm;
+                    let s2 = (s * s) >> 12;
+                    (s2 * (12288 - (s << 1))) >> 12
                 };
-                if falloff <= 0.001 {
+                if falloff <= 4 {
                     continue;
                 }
 
@@ -561,28 +586,28 @@ impl PbrMaps {
 
                 match channel {
                     Channel::Albedo => {
-                        self.albedo[idx] = blend_rgb(self.albedo[idx], pr, pg, pb, falloff);
+                        self.albedo[idx] = blend_rgb_q12(self.albedo[idx], pr, pg, pb, falloff);
                     }
                     Channel::Roughness => {
-                        self.roughness[idx] = lerp_u8(self.roughness[idx], channel_value, falloff);
+                        self.roughness[idx] = lerp_u8_q12(self.roughness[idx], channel_value, falloff);
                     }
                     Channel::Metallic => {
-                        self.metallic[idx] = lerp_u8(self.metallic[idx], channel_value, falloff);
+                        self.metallic[idx] = lerp_u8_q12(self.metallic[idx], channel_value, falloff);
                     }
                     Channel::HeightNormal => {
-                        self.height[idx] = lerp_u8(self.height[idx], channel_value, falloff);
+                        self.height[idx] = lerp_u8_q12(self.height[idx], channel_value, falloff);
                     }
                     Channel::AllPbr => {
                         let rr = (pr as i32 + n).clamp(0, 255) as u8;
                         let gg = (pg as i32 + (n * 3) / 4).clamp(0, 255) as u8;
                         let bb = (pb as i32 + n / 2).clamp(0, 255) as u8;
-                        self.albedo[idx] = blend_rgb(self.albedo[idx], rr, gg, bb, falloff);
+                        self.albedo[idx] = blend_rgb_q12(self.albedo[idx], rr, gg, bb, falloff);
 
                         let target_r = (props.roughness as i32 + n / 2).clamp(0, 255) as u8;
-                        self.roughness[idx] = lerp_u8(self.roughness[idx], target_r, falloff);
+                        self.roughness[idx] = lerp_u8_q12(self.roughness[idx], target_r, falloff);
 
                         let target_m = (props.metallic as i32 - n / 3).clamp(0, 255) as u8;
-                        self.metallic[idx] = lerp_u8(self.metallic[idx], target_m, falloff);
+                        self.metallic[idx] = lerp_u8_q12(self.metallic[idx], target_m, falloff);
 
                         let base_h = self.height[idx] as i32;
                         let target_h = if preset == MaterialPreset::ScratchEraser {
@@ -590,8 +615,10 @@ impl PbrMaps {
                         } else {
                             (props.height_target as i32 + n / 2).clamp(0, 255) as u8
                         };
-                        self.height[idx] = lerp_u8(self.height[idx], target_h, falloff * 0.85);
-                        self.emission[idx] = lerp_u8(self.emission[idx], props.emission, falloff);
+                        self.height[idx] =
+                            lerp_u8_q12(self.height[idx], target_h, (falloff * 3482) >> 12);
+                        self.emission[idx] =
+                            lerp_u8_q12(self.emission[idx], props.emission, falloff);
                     }
                 }
             }
@@ -622,14 +649,12 @@ impl PbrMaps {
         }
         let dx = x1 - x0;
         let dy = y1 - y0;
-        let dist = sqrt_f32((dx * dx + dy * dy) as f32);
-        let step_px = ((radius as f32) * 0.35).max(1.0);
-        let steps = (dist / step_px) as i32;
-        let count = steps.max(1);
+        let dist_q4 = isqrt_u32(((dx * dx + dy * dy) as u32) << 8) as i32;
+        let step_q4 = ((radius.max(1) * 16 * 35) / 100).max(16);
+        let count = (dist_q4 / step_q4).max(1);
         for i in 0..=count {
-            let t = if count == 0 { 0.0 } else { (i as f32) / (count as f32) };
-            let px = (x0 as f32 + (dx as f32) * t + 0.5) as i32;
-            let py = (y0 as f32 + (dy as f32) * t + 0.5) as i32;
+            let px = x0 + (dx * i + count / 2) / count;
+            let py = y0 + (dy * i + count / 2) / count;
             self.dab_brush(px, py, radius, hard, wrap, channel, preset, custom_albedo, channel_value);
         }
         if matches!(channel, Channel::HeightNormal | Channel::AllPbr) {
@@ -720,23 +745,27 @@ impl PbrMaps {
                 let xp = (x + 1) & 255;
                 let idx = y * TEX_SIZE + x;
 
-                let c = h_copy[idx] as f32;
-                let avg = (h_copy[ym * TEX_SIZE + x] as f32
-                    + h_copy[yp * TEX_SIZE + x] as f32
-                    + h_copy[y * TEX_SIZE + xm] as f32
-                    + h_copy[y * TEX_SIZE + xp] as f32)
-                    * 0.25;
-                // Convex ridge curvature + edge slope
-                let convex = (c - avg).max(0.0);
-                let grad = (abs_f32(h_copy[y * TEX_SIZE + xp] as f32 - h_copy[y * TEX_SIZE + xm] as f32)
-                    + abs_f32(h_copy[yp * TEX_SIZE + x] as f32 - h_copy[ym * TEX_SIZE + x] as f32))
-                    * 0.5;
-                let noise = tile_fbm(x, y, TEX_SIZE, 16, 3, 521);
-                let mask = clamp_f32(((convex * 0.065 + grad * 0.018) * (0.55 + noise * 0.9)) - 0.14, 0.0, 0.92);
-                if mask > 0.02 {
-                    self.albedo[idx] = blend_rgb(self.albedo[idx], 224, 232, 240, mask);
-                    self.roughness[idx] = lerp_u8(self.roughness[idx], 46, mask);
-                    self.metallic[idx] = lerp_u8(self.metallic[idx], 250, mask);
+                let c = h_copy[idx] as i32;
+                let sum4 = h_copy[ym * TEX_SIZE + x] as i32
+                    + h_copy[yp * TEX_SIZE + x] as i32
+                    + h_copy[y * TEX_SIZE + xm] as i32
+                    + h_copy[y * TEX_SIZE + xp] as i32;
+                // convex4 = 4 * (c - avg) >= 0; grad2 = |hx| + |hy|
+                let convex4 = (c * 4 - sum4).max(0);
+                let grad2 = (h_copy[y * TEX_SIZE + xp] as i32 - h_copy[y * TEX_SIZE + xm] as i32).abs()
+                    + (h_copy[yp * TEX_SIZE + x] as i32 - h_copy[ym * TEX_SIZE + x] as i32).abs();
+                // base_q12 = convex * 0.065 + grad * 0.018 => convex4 * 67 + grad2 * 37
+                let base_q12 = convex4 * 67 + grad2 * 37;
+                if base_q12 <= 300 {
+                    continue;
+                }
+                let noise = tile_fbm_q12(x, y, TEX_SIZE, 16, 3, 521);
+                let mod_q12 = 2253 + ((noise * 3686) >> 12); // 0.55 + noise * 0.90
+                let mask = (((base_q12 * mod_q12) >> 12) - 573).clamp(0, 3768); // [0, 0.92]
+                if mask > 82 {
+                    self.albedo[idx] = blend_rgb_q12(self.albedo[idx], 224, 232, 240, mask);
+                    self.roughness[idx] = lerp_u8_q12(self.roughness[idx], 46, mask);
+                    self.metallic[idx] = lerp_u8_q12(self.metallic[idx], 250, mask);
                 }
             }
         }
@@ -750,15 +779,18 @@ impl PbrMaps {
         for y in 0..TEX_SIZE {
             for x in 0..TEX_SIZE {
                 let idx = y * TEX_SIZE + x;
-                let h = self.height[idx] as f32 / 255.0;
-                let cavity = clamp_f32((0.68 - h) * 1.9, 0.0, 1.0);
-                let n = tile_fbm(x, y, TEX_SIZE, 8, 4, 809);
-                let grime = clamp_f32(n * 0.42 + cavity * (0.35 + n * 0.65) - 0.22, 0.0, 0.85);
-                if grime > 0.02 {
-                    self.albedo[idx] = blend_rgb(self.albedo[idx], 58, 44, 34, grime);
-                    self.roughness[idx] = lerp_u8(self.roughness[idx], 242, grime);
-                    self.metallic[idx] = lerp_u8(self.metallic[idx], 24, grime * 0.9);
-                    let h_delta = (grime * 12.0) as u8;
+                let h_q12 = ((self.height[idx] as i32) << 4) + ((self.height[idx] as i32) >> 4);
+                let cavity = clamp01_q12(((2785 - h_q12) * 7782) >> 12); // (0.68 - h) * 1.9
+                let n = tile_fbm_q12(x, y, TEX_SIZE, 8, 4, 809);
+                let grime = ((((n * 1720) >> 12)
+                    + ((cavity * (1434 + ((n * 2662) >> 12))) >> 12))
+                    - 901)
+                    .clamp(0, 3482); // [0, 0.85]
+                if grime > 82 {
+                    self.albedo[idx] = blend_rgb_q12(self.albedo[idx], 58, 44, 34, grime);
+                    self.roughness[idx] = lerp_u8_q12(self.roughness[idx], 242, grime);
+                    self.metallic[idx] = lerp_u8_q12(self.metallic[idx], 24, (grime * 3686) >> 12);
+                    let h_delta = ((grime * 12) >> 12) as u8;
                     self.height[idx] = self.height[idx].saturating_sub(h_delta);
                 }
             }
@@ -778,15 +810,15 @@ impl PbrMaps {
                 let ly = y % cell;
                 let edge = lx.min(cell - 1 - lx).min(ly.min(cell - 1 - ly));
                 if edge <= 1 {
-                    self.albedo[idx] = blend_rgb(self.albedo[idx], 26, 30, 38, 0.85);
-                    self.roughness[idx] = lerp_u8(self.roughness[idx], 225, 0.85);
-                    self.metallic[idx] = lerp_u8(self.metallic[idx], 55, 0.75);
-                    self.height[idx] = lerp_u8(self.height[idx], 48, 0.90);
+                    self.albedo[idx] = blend_rgb_q12(self.albedo[idx], 26, 30, 38, 3482);
+                    self.roughness[idx] = lerp_u8_q12(self.roughness[idx], 225, 3482);
+                    self.metallic[idx] = lerp_u8_q12(self.metallic[idx], 55, 3072);
+                    self.height[idx] = lerp_u8_q12(self.height[idx], 48, 3686);
                 } else if edge <= 3 {
-                    self.albedo[idx] = blend_rgb(self.albedo[idx], 210, 220, 232, 0.35);
-                    self.roughness[idx] = lerp_u8(self.roughness[idx], 64, 0.4);
-                    self.metallic[idx] = lerp_u8(self.metallic[idx], 240, 0.4);
-                    self.height[idx] = lerp_u8(self.height[idx], 174, 0.45);
+                    self.albedo[idx] = blend_rgb_q12(self.albedo[idx], 210, 220, 232, 1434);
+                    self.roughness[idx] = lerp_u8_q12(self.roughness[idx], 64, 1638);
+                    self.metallic[idx] = lerp_u8_q12(self.metallic[idx], 240, 1638);
+                    self.height[idx] = lerp_u8_q12(self.height[idx], 174, 1843);
                 }
             }
         }

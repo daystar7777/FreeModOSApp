@@ -844,12 +844,14 @@ fn draw_url_hex_view(
             col,
         );
         for (row, (k, v)) in state.url_query_params.iter().take(4).enumerate() {
-            let py = insp_body.top + 4 + (row as i32) * 20;
-            let k_rect = Rect::from_xywh(insp_body.left + 8, py, 160, 18);
-            let v_rect = Rect::from_xywh(insp_body.left + 178, py, insp_body.width() - 186, 18);
-            surf.fill_rounded_rect(k_rect, 3, col.raised);
-            surf.draw_text_8x16(font, k_rect.left + 6, py + 1, k, col.key_fg, None, k_rect);
-            surf.draw_text_8x16(font, v_rect.left, py + 1, v, col.str_fg, None, v_rect);
+            let py = insp_body.top + 2 + (row as i32) * 21;
+            let pill_h = 20;
+            let k_rect = Rect::from_xywh(insp_body.left + 8, py, 160, pill_h);
+            let v_rect = Rect::from_xywh(insp_body.left + 178, py, insp_body.width() - 186, pill_h);
+            let ty = py + (pill_h - FONT_H) / 2;
+            surf.fill_rounded_rect(k_rect, 4, col.raised);
+            fonts::draw_text(surf, font, Weight::Bold, 12, k_rect.left + 8, ty, k, col.key_fg, k_rect);
+            fonts::draw_text(surf, font, Weight::Regular, 12, v_rect.left, ty, v, col.str_fg, v_rect);
         }
     }
 }

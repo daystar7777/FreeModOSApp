@@ -56,27 +56,27 @@ pub const BTN_LIST_NEXT: Rect = Rect::from_xywh(226, 538, 58, 24);
 pub const BTN_LIST_LAST: Rect = Rect::from_xywh(288, 538, 52, 24);
 
 // Right pane cards
-pub const DETAIL_HEADER_CARD: Rect = Rect::from_xywh(354, 76, 534, 82);
-pub const BTN_RECIPE_PREV: Rect = Rect::from_xywh(766, 82, 56, 22);
-pub const BTN_RECIPE_NEXT: Rect = Rect::from_xywh(826, 82, 56, 22);
+pub const DETAIL_HEADER_CARD: Rect = Rect::from_xywh(354, 76, 534, 80);
+pub const BTN_RECIPE_PREV: Rect = Rect::from_xywh(766, 81, 56, 22);
+pub const BTN_RECIPE_NEXT: Rect = Rect::from_xywh(826, 81, 56, 22);
 
-pub const DETAIL_SOURCE_CARD: Rect = Rect::from_xywh(354, 164, 534, 122);
-pub const BTN_INSTALL_DEP: Rect = Rect::from_xywh(708, 224, 172, 24);
-pub const LOCAL_PATH_INPUT: Rect = Rect::from_xywh(416, 254, 360, 26);
-pub const BTN_RESET_LOCAL_HINT: Rect = Rect::from_xywh(782, 254, 98, 26);
+pub const DETAIL_SOURCE_CARD: Rect = Rect::from_xywh(354, 160, 534, 136);
+pub const BTN_INSTALL_DEP: Rect = Rect::from_xywh(708, 236, 172, 24);
+pub const LOCAL_PATH_INPUT: Rect = Rect::from_xywh(416, 264, 360, 26);
+pub const BTN_RESET_LOCAL_HINT: Rect = Rect::from_xywh(782, 264, 98, 26);
 
-pub const DETAIL_ACTION_CARD: Rect = Rect::from_xywh(354, 292, 534, 108);
-pub const CHK_CONSENT: Rect = Rect::from_xywh(364, 298, 516, 26);
-pub const BTN_INSTALL_OFFICIAL: Rect = Rect::from_xywh(364, 330, 292, 30);
-pub const BTN_INSTALL_LOCAL: Rect = Rect::from_xywh(664, 330, 216, 30);
-pub const BTN_LAUNCH: Rect = Rect::from_xywh(364, 366, 154, 28);
-pub const BTN_VERIFY: Rect = Rect::from_xywh(524, 366, 98, 28);
-pub const BTN_REMOVE: Rect = Rect::from_xywh(628, 366, 102, 28);
-pub const BTN_COPY_URL: Rect = Rect::from_xywh(736, 366, 144, 28);
+pub const DETAIL_ACTION_CARD: Rect = Rect::from_xywh(354, 300, 534, 116);
+pub const CHK_CONSENT: Rect = Rect::from_xywh(364, 306, 516, 40);
+pub const BTN_INSTALL_OFFICIAL: Rect = Rect::from_xywh(364, 351, 292, 28);
+pub const BTN_INSTALL_LOCAL: Rect = Rect::from_xywh(664, 351, 216, 28);
+pub const BTN_LAUNCH: Rect = Rect::from_xywh(364, 384, 154, 26);
+pub const BTN_VERIFY: Rect = Rect::from_xywh(524, 384, 98, 26);
+pub const BTN_REMOVE: Rect = Rect::from_xywh(628, 384, 102, 26);
+pub const BTN_COPY_URL: Rect = Rect::from_xywh(736, 384, 144, 26);
 
-pub const DETAIL_LOG_CARD: Rect = Rect::from_xywh(354, 406, 534, 158);
-pub const PROGRESS_BAR_RECT: Rect = Rect::from_xywh(364, 430, 514, 14);
-pub const LOG_VIEW_RECT: Rect = Rect::from_xywh(364, 450, 514, 108);
+pub const DETAIL_LOG_CARD: Rect = Rect::from_xywh(354, 420, 534, 148);
+pub const PROGRESS_BAR_RECT: Rect = Rect::from_xywh(364, 443, 514, 12);
+pub const LOG_VIEW_RECT: Rect = Rect::from_xywh(364, 461, 514, 101);
 
 pub const fn list_row_rect(row: usize) -> Rect {
     Rect::from_xywh(

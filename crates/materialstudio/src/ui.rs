@@ -76,6 +76,24 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
+fn truncate_to_width(s: &str, weight: Weight, px: u16, max_w: i32, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars && fonts::text_width(weight, px, s) <= max_w {
+        return String::from(s);
+    }
+    let mut out = String::new();
+    for ch in s.chars().take(max_chars.saturating_sub(2)) {
+        out.push(ch);
+        let mut probe = out.clone();
+        probe.push_str("..");
+        if fonts::text_width(weight, px, &probe) > max_w {
+            out.pop();
+            break;
+        }
+    }
+    out.push_str("..");
+    out
+}
+
 fn draw_button(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
@@ -170,7 +188,7 @@ fn draw_thick_line(
     }
 }
 
-/// Smooth horizontal-tangent cubic Bezier wire between two pins.
+/// Smooth horizontal-tangent cubic Bezier wire between two pins (pure integer fixed-point).
 fn draw_bezier_wire(
     surf: &mut SurfaceMut<'_>,
     x0: i32,
@@ -180,26 +198,28 @@ fn draw_bezier_wire(
     color: Color,
     clip: Rect,
 ) {
-    let span = ((x1 - x0).abs() / 2).clamp(24, 84) as f32;
-    let p0x = x0 as f32;
-    let p0y = y0 as f32;
+    let span = ((x1 - x0).abs() / 2).clamp(24, 84) as i64;
+    let p0x = x0 as i64;
+    let p0y = y0 as i64;
     let p1x = p0x + span;
     let p1y = p0y;
-    let p2x = (x1 as f32) - span;
-    let p2y = y1 as f32;
-    let p3x = x1 as f32;
-    let p3y = y1 as f32;
+    let p2x = (x1 as i64) - span;
+    let p2y = y1 as i64;
+    let p3x = x1 as i64;
+    let p3y = y1 as i64;
 
-    let steps = 20;
+    const STEPS: i64 = 20;
+    const DENOM: i64 = STEPS * STEPS * STEPS; // 8000
     let mut lx = x0;
     let mut ly = y0;
-    for s in 1..=steps {
-        let t = (s as f32) / (steps as f32);
-        let u = 1.0 - t;
-        let u2 = u * u;
-        let t2 = t * t;
-        let bx = (u2 * u * p0x + 3.0 * u2 * t * p1x + 3.0 * u * t2 * p2x + t2 * t * p3x) as i32;
-        let by = (u2 * u * p0y + 3.0 * u2 * t * p1y + 3.0 * u * t2 * p2y + t2 * t * p3y) as i32;
+    for s in 1..=STEPS {
+        let u = STEPS - s;
+        let b0 = u * u * u;
+        let b1 = 3 * u * u * s;
+        let b2 = 3 * u * s * s;
+        let b3 = s * s * s;
+        let bx = ((b0 * p0x + b1 * p1x + b2 * p2x + b3 * p3x + DENOM / 2) / DENOM) as i32;
+        let by = ((b0 * p0y + b1 * p1y + b2 * p2y + b3 * p3y + DENOM / 2) / DENOM) as i32;
         draw_thick_line(surf, lx, ly, bx, by, color, clip);
         lx = bx;
         ly = by;
@@ -443,14 +463,16 @@ pub fn draw_app(
                     Weight::Regular,
                     9,
                     card.left + 9,
-                    oy + py - 6,
+                    oy + py - 8,
                     pname,
                     pal.muted,
                     card,
                 );
             }
-            let meta = node_subtitle(n.kind, &n.params);
-            fonts::draw_text(&mut surf, font, Weight::Bold, 10, card.left + 38, card.top + 38, &meta, pal.text, card);
+            let r_txt = format!("R:{}%", n.params.roughness);
+            let m_txt = format!("M:{}%", n.params.metallic);
+            fonts::draw_text(&mut surf, font, Weight::Bold, 10, card.left + 44, card.top + 40, &r_txt, pal.text, card);
+            fonts::draw_text(&mut surf, font, Weight::Bold, 10, card.left + 44, card.top + 58, &m_txt, pal.text, card);
         } else {
             let sub = node_subtitle(n.kind, &n.params);
             fonts::draw_text(&mut surf, font, Weight::Regular, 10, card.left + 8, card.top + 24, &sub, pal.text, card);
@@ -494,7 +516,7 @@ pub fn draw_app(
         }
     }
 
-    // Floating hint badge in top-right of graph canvas
+    // Floating hint badge in reserved bottom-right margin of graph canvas (zero node overlap!)
     {
         let hint = if state.pending_wire_from.is_some() {
             "Wiring: release on Input Pin"
@@ -502,7 +524,12 @@ pub fn draw_app(
             "Drag nodes | Drag pins to wire"
         };
         let hw = fonts::text_width(Weight::Regular, 10, hint);
-        let pill = Rect::from_xywh(l.graph_canvas.right - hw - 16, l.graph_canvas.top + 6, hw + 10, 18);
+        let pill = Rect::from_xywh(
+            l.graph_canvas.right - hw - 14,
+            l.graph_canvas.bottom - 22,
+            hw + 10,
+            18,
+        );
         surf.fill_rounded_rect_alpha(pill, 4, Color::rgb(12, 18, 30), 210);
         fonts::draw_text(&mut surf, font, Weight::Regular, 10, pill.left + 5, pill.top + 1, hint, pal.muted, pill);
     }
@@ -521,6 +548,7 @@ pub fn draw_app(
 
     if let Some(sel) = state.graph.selected() {
         let hdr_txt = format!("NODE #{}: {} ({})", sel.id, sel.name, sel.kind.label());
+        let hdr_fit = truncate_to_width(&hdr_txt, Weight::Bold, 11, l.sel_node_label.width(), 42);
         fonts::draw_text(
             &mut surf,
             font,
@@ -528,7 +556,7 @@ pub fn draw_app(
             11,
             l.sel_node_label.left,
             l.sel_node_label.top + 3,
-            &truncate_chars(&hdr_txt, 30),
+            &hdr_fit,
             pal.accent,
             l.sel_node_label,
         );

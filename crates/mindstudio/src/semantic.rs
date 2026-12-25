@@ -237,7 +237,7 @@ pub fn build_semantic_tree(state: &MindStudioState) -> SemanticTree {
         ID_BTN_ZOOM_OUT,
         UiLayout::ribbon2_rect(Ribbon2Btn::ZoomOut),
         "Zoom Out",
-        state.zoom_pct > 40,
+        state.zoom_pct > 25,
         false,
     );
     t.button(

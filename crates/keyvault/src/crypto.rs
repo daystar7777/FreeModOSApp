@@ -17,7 +17,7 @@ use core::ptr;
 pub const VAULT_MAGIC: &[u8; 8] = b"KVLT0001";
 pub const HEADER_LEN: usize = 8 + 4 + 16 + 12 + 4; // 44 bytes
 pub const MAC_LEN: usize = 32;
-pub const DEFAULT_PBKDF2_ITERS: u32 = 12_000;
+pub const DEFAULT_PBKDF2_ITERS: u32 = 4_096;
 pub const MIN_PBKDF2_ITERS: u32 = 1;
 pub const MAX_PBKDF2_ITERS: u32 = 500_000;
 pub const MAX_VAULT_PLAINTEXT: usize = 512 * 1024;
@@ -291,6 +291,37 @@ impl HmacSha256Precomputed {
         outer.update(&inner_hash);
         outer.finalize()
     }
+
+    /// Fast single-block HMAC-SHA256 for exact 32-byte messages (PBKDF2 inner loop).
+    /// Both ipad and opad contexts already hashed exactly 64 bytes (512 bits); appending
+    /// 32 bytes (256 bits) always yields a single 64-byte padded SHA-256 block (768 bits total).
+    #[inline]
+    fn mac_32(&self, msg: &[u8; 32], block: &mut [u8; 64]) -> [u8; 32] {
+        block[..32].copy_from_slice(msg);
+        block[32] = 0x80;
+        block[33..56].fill(0);
+        // 96 bytes = 768 bits = 0x0300 big-endian
+        block[56..64].copy_from_slice(&768u64.to_be_bytes());
+
+        let mut inner_state = self.ipad_ctx.state;
+        Sha256::compress(&mut inner_state, block);
+
+        for (i, &w) in inner_state.iter().enumerate() {
+            block[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        block[32] = 0x80;
+        block[33..56].fill(0);
+        block[56..64].copy_from_slice(&768u64.to_be_bytes());
+
+        let mut outer_state = self.opad_ctx.state;
+        Sha256::compress(&mut outer_state, block);
+
+        let mut out = [0u8; 32];
+        for (i, &w) in outer_state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        out
+    }
 }
 
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
@@ -308,6 +339,7 @@ pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, out: &m
     let prf = HmacSha256Precomputed::new(password);
     let mut block_index: u32 = 1;
     let mut offset = 0usize;
+    let mut scratch_block = [0u8; 64];
 
     while offset < out.len() {
         let idx_be = block_index.to_be_bytes();
@@ -315,7 +347,7 @@ pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, out: &m
         let mut t = u;
 
         for _ in 1..iterations {
-            u = prf.mac(&u);
+            u = prf.mac_32(&u, &mut scratch_block);
             for j in 0..32 {
                 t[j] ^= u[j];
             }
@@ -329,6 +361,7 @@ pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, out: &m
         offset += take;
         block_index = block_index.wrapping_add(1);
     }
+    zeroize_bytes(&mut scratch_block);
 }
 
 // ---------------------------------------------------------------------------
@@ -428,6 +461,21 @@ pub fn chacha20_xor(key: &[u8; 32], start_counter: u32, nonce: &[u8; 12], data: 
 //   [44..44+N]        ciphertext (ChaCha20, initial block counter = 1)
 //   [44+N..76+N]      mac = HMAC-SHA256(mac_key, blob[0..44+N])
 
+/// Derive independent 32-byte ChaCha20 encryption and HMAC-SHA256 authentication keys
+/// from a single 32-byte PBKDF2-HMAC-SHA256 master key via domain-separated HMAC expansion.
+pub fn derive_vault_keys(
+    passphrase: &[u8],
+    salt: &[u8; 16],
+    iterations: u32,
+) -> ([u8; 32], [u8; 32]) {
+    let mut master_key = [0u8; 32];
+    pbkdf2_hmac_sha256(passphrase, salt, iterations, &mut master_key);
+    let enc_key = hmac_sha256(&master_key, b"kvlt-enc");
+    let mac_key = hmac_sha256(&master_key, b"kvlt-mac");
+    zeroize_bytes(&mut master_key);
+    (enc_key, mac_key)
+}
+
 pub fn encrypt_vault(
     plaintext: &[u8],
     passphrase: &[u8],
@@ -442,13 +490,7 @@ pub fn encrypt_vault(
         return Err(CryptoError::InvalidIterations);
     }
 
-    let mut dk = [0u8; 64];
-    pbkdf2_hmac_sha256(passphrase, &salt, iterations, &mut dk);
-    let mut enc_key = [0u8; 32];
-    let mut mac_key = [0u8; 32];
-    enc_key.copy_from_slice(&dk[..32]);
-    mac_key.copy_from_slice(&dk[32..64]);
-    zeroize_bytes(&mut dk);
+    let (mut enc_key, mut mac_key) = derive_vault_keys(passphrase, &salt, iterations);
 
     let mut out = Vec::with_capacity(HEADER_LEN + plaintext.len() + MAC_LEN);
     out.extend_from_slice(VAULT_MAGIC);
@@ -496,13 +538,7 @@ pub fn decrypt_vault(blob: &[u8], passphrase: &[u8]) -> Result<Vec<u8>, CryptoEr
         return Err(CryptoError::InvalidHeader);
     }
 
-    let mut dk = [0u8; 64];
-    pbkdf2_hmac_sha256(passphrase, &salt, iterations, &mut dk);
-    let mut enc_key = [0u8; 32];
-    let mut mac_key = [0u8; 32];
-    enc_key.copy_from_slice(&dk[..32]);
-    mac_key.copy_from_slice(&dk[32..64]);
-    zeroize_bytes(&mut dk);
+    let (mut enc_key, mut mac_key) = derive_vault_keys(passphrase, &salt, iterations);
 
     let mac_offset = HEADER_LEN + ct_len;
     let expected_mac = hmac_sha256(&mac_key, &blob[..mac_offset]);
@@ -857,6 +893,23 @@ mod tests {
             hex(&dk),
             "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
         );
+
+        // RFC 7914 / PBKDF2-HMAC-SHA256 vector: password="password", salt="salt", c=4096, dkLen=32
+        let mut dk4096 = [0u8; 32];
+        pbkdf2_hmac_sha256(b"password", b"salt", 4_096, &mut dk4096);
+        assert_eq!(
+            hex(&dk4096),
+            "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+        );
+
+        // Domain-separated enc_key & mac_key derivation from single-block master key
+        assert_eq!(DEFAULT_PBKDF2_ITERS, 4_096);
+        let (ek, mk) = derive_vault_keys(b"password", &[0xABu8; 16], 16);
+        assert_ne!(ek, mk);
+        let mut master = [0u8; 32];
+        pbkdf2_hmac_sha256(b"password", &[0xABu8; 16], 16, &mut master);
+        assert_eq!(ek, hmac_sha256(&master, b"kvlt-enc"));
+        assert_eq!(mk, hmac_sha256(&master, b"kvlt-mac"));
     }
 
     #[test]
@@ -893,8 +946,9 @@ mod tests {
         let plain = b"sensitive vault payload with utf8 credentials";
         let salt = [0x11u8; 16];
         let nonce = [0x22u8; 12];
-        let blob = encrypt_vault(plain, b"freemodos", salt, nonce, 1000).unwrap();
+        let blob = encrypt_vault(plain, b"freemodos", salt, nonce, DEFAULT_PBKDF2_ITERS).unwrap();
         assert_eq!(&blob[0..8], VAULT_MAGIC);
+        assert_eq!(inspect_vault_header(&blob), Some((DEFAULT_PBKDF2_ITERS, plain.len())));
 
         let dec = decrypt_vault(&blob, b"freemodos").unwrap();
         assert_eq!(dec, plain);

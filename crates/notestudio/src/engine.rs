@@ -58,7 +58,7 @@ pub const PAGE_ZONE_H: i32 = STATUSBAR_TOP - PAGE_ZONE_TOP; // 222
 
 pub const MAX_VIS_NOTEBOOKS: usize = 4;
 pub const MAX_VIS_SECTIONS: usize = 4;
-pub const MAX_VIS_PAGES: usize = 6;
+pub const MAX_VIS_PAGES: usize = 5;
 pub const CARD_HDR_H: i32 = 26;
 
 pub const MAX_UNDO: usize = 24;
@@ -348,7 +348,7 @@ impl Layout {
     }
 
     pub fn page_row_rect(slot: usize) -> Rect {
-        Rect::from_xywh(6, PAGE_ZONE_TOP + 26 + (slot as i32) * 32, SIDEBAR_W - 12, 30)
+        Rect::from_xywh(6, PAGE_ZONE_TOP + 26 + (slot as i32) * 36, SIDEBAR_W - 12, 34)
     }
 
     pub fn page_header_bar() -> Rect {

@@ -48,6 +48,8 @@ pub const NID_ISLAND_CARD: u32 = 70;
 pub const NID_INSP_CHECK: u32 = 71;
 pub const NID_INSP_AUTO_BRIDGE: u32 = 72;
 pub const NID_LAYER_VIS_BASE: u32 = 73; // 73..=76
+pub const NID_OBJ_SCROLL_UP: u32 = 78;
+pub const NID_OBJ_SCROLL_DOWN: u32 = 79;
 pub const NID_OBJECT_ROW_BASE: u32 = 80; // 80..=85
 pub const NID_SELECTION_INFO: u32 = 86;
 pub const NID_TEXT_INPUT: u32 = 87;
@@ -76,14 +78,22 @@ pub const NID_EXPORT_FILE_ROW_BASE: u32 = 120; // 120..=127
 pub const NID_CUTTING_MAT: u32 = 140;
 pub const NID_STATUS: u32 = 141;
 
-/// Map visual object row `row` (topmost-first) to `StencilItem::id`.
+/// Effective clamped scroll offset into the topmost-first object list.
+pub fn obj_scroll_start(doc: &StencilDoc) -> usize {
+    let max_scroll = doc.items.len().saturating_sub(MAX_VISIBLE_OBJECTS);
+    doc.obj_scroll.min(max_scroll)
+}
+
+/// Map visual object row `row` (topmost-first, scrolled by `obj_scroll`) to `StencilItem::id`.
 pub fn item_id_for_row(doc: &StencilDoc, row: usize) -> Option<u32> {
-    let rev = doc.items.len().checked_sub(1 + row)?;
+    let start = obj_scroll_start(doc);
+    let rev = doc.items.len().checked_sub(1 + start + row)?;
     doc.items.get(rev).map(|it| it.id)
 }
 
 pub fn visible_object_count(doc: &StencilDoc) -> usize {
-    doc.items.len().min(MAX_VISIBLE_OBJECTS)
+    let start = obj_scroll_start(doc);
+    doc.items.len().saturating_sub(start).min(MAX_VISIBLE_OBJECTS)
 }
 
 /// Build the complete bounded (`<= 96` nodes, `50+` interactive controls) Semantic UI tree.
@@ -178,9 +188,25 @@ pub fn build_semantic_tree(doc: &StencilDoc) -> SemanticTree {
                 tree.checkbox(NID_LAYER_VIS_BASE + (i as u32), layout::layer_vis_rect(i), &lbl, doc.layer_visible[i], true);
             }
 
+            let start = obj_scroll_start(doc);
             let vis = visible_object_count(doc);
+            tree.button(
+                NID_OBJ_SCROLL_UP,
+                layout::obj_scroll_up_rect(),
+                "Scroll Objects Up",
+                start > 0,
+                false,
+            );
+            tree.button(
+                NID_OBJ_SCROLL_DOWN,
+                layout::obj_scroll_down_rect(),
+                "Scroll Objects Down",
+                start + vis < doc.items.len(),
+                false,
+            );
+
             for row in 0..vis {
-                let rev = doc.items.len() - 1 - row;
+                let rev = doc.items.len() - 1 - (start + row);
                 let it = &doc.items[rev];
                 let is_island = doc.report.floating_islands.iter().any(|f| f.shape_id == it.id);
                 let val = if is_island {
@@ -519,6 +545,14 @@ pub fn handle_semantic_act(
         id if (NID_LAYER_VIS_BASE..NID_LAYER_VIS_BASE + 4).contains(&id) && is_toggle => {
             let layer = OpLayer::from_index((id - NID_LAYER_VIS_BASE) as usize);
             doc.toggle_layer_visible(layer);
+            SemanticOutcome::Ok
+        }
+        NID_OBJ_SCROLL_UP if is_click => {
+            doc.scroll_objects(-3);
+            SemanticOutcome::Ok
+        }
+        NID_OBJ_SCROLL_DOWN if is_click => {
+            doc.scroll_objects(3);
             SemanticOutcome::Ok
         }
         id if (NID_OBJECT_ROW_BASE..NID_OBJECT_ROW_BASE + MAX_VISIBLE_OBJECTS as u32).contains(&id)

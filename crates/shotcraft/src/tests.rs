@@ -468,3 +468,27 @@ fn write_verified_v06_interop_artifacts() {
     fs::write(dir.join("annotated.pdf"), &pdf_bytes).expect("write annotated.pdf");
     fs::write(dir.join("project.shot.json"), json_text.as_bytes()).expect("write project.shot.json");
 }
+
+#[test]
+fn row2_mockup_buttons_widened_non_overlapping_and_in_bounds() {
+    let l = layout();
+    let mut row2 = Vec::new();
+    for &(bg, r) in &l.backdrop_btns {
+        if bg != Backdrop::Transparent {
+            assert!(r.width() >= 56, "backdrop {:?} too narrow for swatch+label: {}", bg, r.width());
+        }
+        row2.push(r);
+    }
+    for &(_, r) in &l.padding_btns { row2.push(r); }
+    for &(_, r) in &l.radius_btns { row2.push(r); }
+    assert!(l.btn_chrome.width() >= 84, "Chrome checkbox button too narrow: {}", l.btn_chrome.width());
+    assert!(l.btn_shadow.width() >= 84, "Shadow checkbox button too narrow: {}", l.btn_shadow.width());
+    row2.extend_from_slice(&[l.btn_chrome, l.btn_shadow, l.btn_select_mode]);
+
+    for (i, r) in row2.iter().enumerate() {
+        assert!(r.left >= l.mockup_bar.left && r.right <= l.mockup_bar.right, "row2[{i}] out of mockup_bar");
+        for other in &row2[(i + 1)..] {
+            assert!(r.intersect(*other).is_empty(), "row2 buttons overlap: {r:?} vs {other:?}");
+        }
+    }
+}

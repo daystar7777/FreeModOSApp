@@ -543,7 +543,7 @@ impl BoneStudioEngine {
         }
         self.push_undo();
         self.skin = skin;
-        self.status = format!("Skin: {}", skin.name());
+        self.status = format!("Applied '{}' skin", skin.name());
     }
 
     pub fn toggle_ik_enabled(&mut self) {

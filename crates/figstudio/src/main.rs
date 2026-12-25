@@ -418,4 +418,118 @@ mod tests {
         assert!(dir.join("preview.png").metadata().unwrap().len() > 2000);
         assert!(dir.join("project.fig.json").metadata().unwrap().len() > 2000);
     }
+
+    #[test]
+    fn compact_bitmap_text_fits_all_starter_nodes_at_fit_zoom_without_overflow() {
+        use crate::layout::viewport_xform;
+        use crate::render::{
+            draw_compact_text, fit_compact_ellipsis, isqrt_u64, measure_compact_text,
+            stroke_segment, CompactFontSize,
+        };
+        use crate::model::ColorRgba;
+        use studio_io::RgbaImage;
+
+        // Pure-integer isqrt accuracy check
+        assert_eq!(isqrt_u64(0), 0);
+        assert_eq!(isqrt_u64(1), 1);
+        assert_eq!(isqrt_u64(16), 4);
+        assert_eq!(isqrt_u64(256), 16);
+        assert_eq!(isqrt_u64(1_000_000), 1000);
+
+        // Pure-integer stroke_segment renders visible pixels along diagonal
+        let mut img = RgbaImage::new(64, 64, 0xFF00_0000).unwrap();
+        stroke_segment(&mut img, 4.0, 4.0, 58.0, 58.0, 2.5, ColorRgba::from_hex(0x06B6D4));
+        let lit = img.pixels.iter().filter(|&&px| px != 0xFF00_0000).count();
+        assert!(lit > 80, "integer stroke_segment should rasterize anti-aliased pixels, got {lit}");
+
+        // Every starter prototype node fits strictly inside its inner rect at Fit zoom (~0.37x)
+        let doc = Document::new();
+        let xf = viewport_xform(&doc);
+        assert!(xf.scale < 0.72, "Fit zoom should use compact font scale, got {}", xf.scale);
+
+        for n in &doc.nodes {
+            if n.text.is_empty() || !n.visible {
+                continue;
+            }
+            let wr = node_world_rect(&doc.nodes, n.id).unwrap();
+            let sw = libm::roundf((wr.w as f32) * xf.scale).max(4.0) as i32;
+            let sh = libm::roundf((wr.h as f32) * xf.scale).max(4.0) as i32;
+            let pad_x = match n.kind {
+                NodeKind::Avatar => 1,
+                NodeKind::Badge => 2,
+                NodeKind::Text => 1,
+                NodeKind::Button => (4.0 * xf.scale).max(2.0) as i32,
+                _ => (10.0 * xf.scale).max(4.0) as i32,
+            };
+            let avail_w = (sw - pad_x * 2).max(0);
+            let scaled_fs = (n.font_size as f32) * xf.scale;
+            let size = if scaled_fs < 7.5 {
+                CompactFontSize::Compact4x6
+            } else {
+                CompactFontSize::Medium5x7
+            };
+            let full_w = measure_compact_text(size, &n.text);
+            assert!(
+                full_w <= avail_w,
+                "Node #{} ('{}', text='{}') width {}px exceeds Fit zoom avail_w {}px (sw={})",
+                n.id, n.name, n.text, full_w, avail_w, sw
+            );
+            assert!(
+                sh >= size.height(),
+                "Node #{} ('{}') height {}px < glyph height {}px",
+                n.id, n.name, sh, size.height()
+            );
+        }
+
+        // Ellipsis truncation never exceeds max_w and never draws outside bounds
+        let truncated = fit_compact_ellipsis(
+            CompactFontSize::Compact4x6,
+            "Very Long Unconstrained Label That Must Ellipsize Cleanly",
+            48,
+        );
+        assert!(truncated.ends_with("..."), "expected ellipsis, got '{truncated}'");
+        assert!(measure_compact_text(CompactFontSize::Compact4x6, &truncated) <= 48);
+
+        let mut txt_img = RgbaImage::new(80, 20, 0xFF00_0000).unwrap();
+        draw_compact_text(
+            &mut txt_img,
+            CompactFontSize::Compact4x6,
+            10,
+            6,
+            48,
+            &truncated,
+            ColorRgba::WHITE,
+            100,
+        );
+        for y in 0..20usize {
+            for x in 0..80usize {
+                if txt_img.pixels[y * 80 + x] != 0xFF00_0000 {
+                    assert!(
+                        (10..58).contains(&x) && (6..12).contains(&y),
+                        "pixel ({x},{y}) painted outside strict compact text bounds"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn design_css_mini_preview_has_three_line_breathing_room_and_no_overlap() {
+        use crate::layout::{
+            design_css_mini_rect, file_path_design_rect, gap_down_rect, node_text_input_rect,
+            quick_save_json_rect, rad_down_rect, INSPECTOR_RECT,
+        };
+
+        let mr = design_css_mini_rect();
+        assert!(mr.height() >= 54, "mini CSS preview needs >= 54px for 3 lines + descender padding");
+        assert!(mr.bottom <= INSPECTOR_RECT.bottom - 4);
+        assert!(gap_down_rect().bottom + 4 <= rad_down_rect().top);
+        assert!(rad_down_rect().bottom + 18 <= node_text_input_rect().top);
+        assert!(node_text_input_rect().bottom + 18 <= file_path_design_rect().top);
+        assert!(file_path_design_rect().bottom + 6 <= quick_save_json_rect().top);
+        assert!(quick_save_json_rect().bottom + 6 <= mr.top);
+        // Line 3 drawn at mr.top + 3 + 2 * 15 with R12 descender extending +16px must stay well inside mr.bottom - 2
+        let line3_descender_bottom = (mr.top + 3 + 2 * 15) + 16;
+        assert!(line3_descender_bottom <= mr.bottom - 6);
+    }
 }

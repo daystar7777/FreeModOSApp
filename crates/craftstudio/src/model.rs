@@ -115,11 +115,11 @@ impl PipelineStage {
 
     pub const fn hint(self) -> &'static str {
         match self {
-            Self::PromptSpec => "Define core subject, framing & narrative intent",
-            Self::StyleNegative => "Refine visual aesthetic, lighting & exclusions",
-            Self::TargetMedium => "Select destination pipeline medium & renderer",
-            Self::Parameters => "Tune aspect, seed, steps & CFG scale (tenths)",
-            Self::OutputAsset => "Verify compiled prompt, tokens & export pack",
+            Self::PromptSpec => "Define subject, framing & narrative intent",
+            Self::StyleNegative => "Refine visual style, lighting & exclusions",
+            Self::TargetMedium => "Select target pipeline medium & renderer",
+            Self::Parameters => "Tune aspect, seed, steps & CFG scale",
+            Self::OutputAsset => "Verify compiled prompt, tokens & exports",
         }
     }
 }

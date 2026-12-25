@@ -34,11 +34,11 @@ BUILD_FMP = ROOT / "tools" / "build_fmp.py"
 SLOT_PREFIX = b"UPGET_DEFAULT_ID:"
 SLOT_LEN = 64
 DEFAULT_SLOT = b"UPGET_DEFAULT_ID:upget" + b"\x00" * (SLOT_LEN - len(b"UPGET_DEFAULT_ID:upget"))
-UPGET_VERSION = "0.3.1"
-PKG_VERSION = "0.1.0"
+UPGET_VERSION = "0.3.2"
+PKG_VERSION = "0.1.1"
 RECIPE_VERSION_OVERRIDES = {
-    "up-aside": "0.3.0",
-    "up-egolite": "0.3.0",
+    "up-aside": "0.3.1",
+    "up-egolite": "0.3.1",
 }
 
 sys.path.insert(0, str(SDK / "tools"))
@@ -258,8 +258,9 @@ def rust_env() -> dict[str, str]:
     return env
 
 
-def build_upget_elf(skip_build: bool) -> bytes:
-    if not skip_build:
+def build_upget_elf(skip_build: bool, elf_override: Path | None = None) -> tuple[Path, bytes]:
+    elf_path = elf_override or RELEASE_ELF
+    if not skip_build and elf_override is None:
         env = rust_env()
         print("==> Running cargo test for crates/upget...")
         res_t = subprocess.run(
@@ -302,16 +303,16 @@ def build_upget_elf(skip_build: bool) -> bytes:
         if "warning:" in res_b.stderr:
             raise SystemExit("cargo build emitted compiler warnings!")
 
-    if not RELEASE_ELF.is_file():
-        raise SystemExit(f"Missing release ELF: {RELEASE_ELF}")
+    if not elf_path.is_file():
+        raise SystemExit(f"Missing release ELF: {elf_path}")
 
-    validate_elfs(SDK, [RELEASE_ELF])
-    raw = RELEASE_ELF.read_bytes()
+    validate_elfs(SDK, [elf_path])
+    raw = elf_path.read_bytes()
     cnt = raw.count(DEFAULT_SLOT)
     if cnt != 1:
         raise SystemExit(f"Expected exact 1 UPGET_DEFAULT_ID sentinel in ELF, found {cnt}")
-    print(f"==> Verified release ELF: {RELEASE_ELF} ({len(raw)} bytes, sentinel ok)")
-    return raw
+    print(f"==> Verified release ELF: {elf_path} ({len(raw)} bytes, sentinel ok)")
+    return elf_path, raw
 
 
 def patch_elf_sentinel(base_elf: bytes, recipe_id: str) -> bytes:
@@ -571,11 +572,17 @@ def build_wave_v06_metadata(recipes: list[dict]) -> list[Path]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--skip-build", action="store_true", help="Reuse existing release ELF")
+    ap.add_argument("--elf", type=Path, default=None, help="Path to prebuilt upget release ELF")
+    ap.add_argument(
+        "--skip-metadata",
+        action="store_true",
+        help="Skip rewriting catalog_rich/wave_v06/*.json metadata files",
+    )
     ap.add_argument("--only", nargs="+", default=None, help="Build only the specified package IDs")
     args = ap.parse_args()
     only_set = set(args.only) if args.only else None
 
-    base_elf = build_upget_elf(args.skip_build)
+    elf_path, base_elf = build_upget_elf(args.skip_build, args.elf)
     if not INTEROP_CATALOG.is_file():
         raise SystemExit(f"Missing interop catalog JSON (run cargo test first): {INTEROP_CATALOG}")
     catalog = json.loads(INTEROP_CATALOG.read_text(encoding="utf-8"))
@@ -588,15 +595,15 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="upget_pack_") as td:
         tdir = Path(td)
 
-        # 1. Master upget-0.2.0.fmp
+        # 1. Master upget .fmp
         if only_set is None or "upget" in only_set:
             master_notice = tdir / "upget-notice.txt"
             master_notice.write_text(make_upstream_notice(None), encoding="utf-8")
             meta = run_build_fmp(
                 "upget",
-                RELEASE_ELF,
+                elf_path,
                 [("upstream-notice.txt", master_notice)],
-                "v0.3.0 — UpGet Official Upstream App Installer & Runtime Manager (Aside BCJ2+LZMA + Ego Lite Omaha4 Copy-7z)",
+                f"v{UPGET_VERSION} — UpGet Official Upstream App Installer & Runtime Manager (pixel-fitted text layout, middle-ellipsized URLs, wrapped notes & logs)",
                 version=UPGET_VERSION,
             )
             built_metas.append(meta)
@@ -632,16 +639,21 @@ def main() -> int:
             )
             built_metas.append(meta)
 
-    print(f"\n==> Writing & validating all 26 catalog_rich/wave_v06/*.json files...")
-    wave_files = build_wave_v06_metadata(recipes)
-
     total_fmp_bytes = sum(m["size"] for m in built_metas)
-    total_meta_bytes = sum(p.stat().st_size for p in wave_files)
-    print(
-        f"\nALL DONE: {len(built_metas)} hybrid-signed .fmp packages "
-        f"(total {total_fmp_bytes / 1024:.1f} KiB) + "
-        f"{len(wave_files)} wave_v06 JSON files ({total_meta_bytes / 1024:.1f} KiB total)!"
-    )
+    if args.skip_metadata:
+        print(
+            f"\nALL DONE: {len(built_metas)} hybrid-signed .fmp packages "
+            f"(total {total_fmp_bytes / 1024:.1f} KiB) [metadata untouched]!"
+        )
+    else:
+        print(f"\n==> Writing & validating all 26 catalog_rich/wave_v06/*.json files...")
+        wave_files = build_wave_v06_metadata(recipes)
+        total_meta_bytes = sum(p.stat().st_size for p in wave_files)
+        print(
+            f"\nALL DONE: {len(built_metas)} hybrid-signed .fmp packages "
+            f"(total {total_fmp_bytes / 1024:.1f} KiB) + "
+            f"{len(wave_files)} wave_v06 JSON files ({total_meta_bytes / 1024:.1f} KiB total)!"
+        )
     return 0
 
 

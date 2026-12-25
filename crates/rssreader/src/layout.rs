@@ -23,7 +23,7 @@ pub const FEED_ROW_STEP: i32 = 31;
 pub const CARD_H: i32 = 64;
 pub const CARD_STEP: i32 = 68;
 pub const LIST_HEADER_H: i32 = 56;
-pub const READER_HEADER_H: i32 = 120;
+pub const READER_HEADER_H: i32 = 124;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
@@ -167,7 +167,7 @@ impl Layout {
             Rect::from_xywh(list_pane.left + 86, ft_y, 76, 23),
             Rect::from_xywh(list_pane.left + 168, ft_y, 74, 23),
         ];
-        let cards_viewport = Rect::new(list_pane.left, list_header.bottom + 2, list_pane.right, ws_bottom);
+        let cards_viewport = Rect::new(list_pane.left, list_header.bottom + 2, list_pane.right, ws_bottom - 8);
 
         let reader_left = list_pane.right + 1;
         let reader_pane = Rect::new(reader_left, ws_top, w - 1, ws_bottom);
@@ -176,13 +176,13 @@ impl Layout {
             Rect::from_xywh(reader_pane.left + 14, ws_top + 8, reader_pane.width() - 28, 60);
         let reader_meta_area =
             Rect::from_xywh(reader_pane.left + 14, ws_top + 70, reader_pane.width() - 28, 18);
-        let act_y = ws_top + 90;
+        let act_y = ws_top + 94;
         let reader_star_btn = Rect::from_xywh(reader_pane.left + 14, act_y, 78, 24);
         let reader_read_btn = Rect::from_xywh(reader_pane.left + 98, act_y, 92, 24);
         let reader_copy_btn = Rect::from_xywh(reader_pane.left + 196, act_y, 84, 24);
         let reader_prev_btn = Rect::from_xywh(reader_pane.right - 68, act_y, 26, 24);
         let reader_next_btn = Rect::from_xywh(reader_pane.right - 36, act_y, 26, 24);
-        let reader_body = Rect::new(reader_pane.left, reader_header.bottom + 4, reader_pane.right, ws_bottom - 2);
+        let reader_body = Rect::new(reader_pane.left, reader_header.bottom + 4, reader_pane.right, ws_bottom - 8);
 
         let status_bar = Rect::new(1, ws_bottom + 1, w - 1, h - 1);
         let status_msg_area =

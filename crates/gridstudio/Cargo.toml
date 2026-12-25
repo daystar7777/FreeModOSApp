@@ -1,6 +1,6 @@
 [package]
 name = "gridstudio"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "GridStudio Pro — Excel-compatible .xlsx multi-sheet spreadsheet, 50+ formula engine & live chart studio for FreeModOS"

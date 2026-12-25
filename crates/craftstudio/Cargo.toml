@@ -1,6 +1,6 @@
 [package]
 name = "craftstudio"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "CraftStudio Pro — native FreeModOS uitk AI creative prompt pipeline & software blueprint crafter with zero-leak BYOK masking"

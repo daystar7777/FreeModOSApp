@@ -1452,7 +1452,9 @@ fn draw_analytics_view(
     draw_text_left(surf, font, Weight::Regular, 12, hm_card.left + 106, ly, "88-95%", pal.muted, hm_card);
     surf.fill_rounded_rect(Rect::from_xywh(hm_card.left + 178, ly + 3, 10, 10), 2, pal.rose);
     draw_text_left(surf, font, Weight::Regular, 12, hm_card.left + 192, ly, "<88%", pal.muted, hm_card);
-    surf.fill_rounded_rect(Rect::from_xywh(hm_card.left + 252, ly + 3, 10, 10), 2, pal.key_idle);
+    let untested_swatch = Rect::from_xywh(hm_card.left + 252, ly + 3, 10, 10);
+    surf.fill_rounded_rect(untested_swatch, 2, pal.key_idle);
+    surf.draw_rounded_outline(untested_swatch, 2, pal.border);
     draw_text_left(surf, font, Weight::Regular, 12, hm_card.left + 266, ly, "Untested", pal.muted, hm_card);
 }
 
@@ -1709,7 +1711,7 @@ fn draw_drills_view(
         Weight::Bold,
         12,
         392,
-        126,
+        138,
         if title_focused { "DRILL TITLE  [EDITING]" } else { "DRILL TITLE" },
         if title_focused { pal.amber } else { pal.muted },
         ed_panel,
@@ -1749,7 +1751,7 @@ fn draw_drills_view(
         Weight::Bold,
         12,
         392,
-        182,
+        194,
         if body_focused {
             "PRACTICE TEXT (ASCII / CODE)  [EDITING]"
         } else {
@@ -1760,7 +1762,7 @@ fn draw_drills_view(
     );
     let len_lbl = format!("{}/420 chars", eng.editor_body.len());
     let lw = fonts::text_width(Weight::Regular, 12, &len_lbl);
-    draw_text_left(surf, font, Weight::Regular, 12, 786 - lw, 182, &len_lbl, pal.cyan, ed_panel);
+    draw_text_left(surf, font, Weight::Regular, 12, 786 - lw, 194, &len_lbl, pal.cyan, ed_panel);
 
     let body_box = layout::editor_body_rect();
     surf.fill_rounded_rect(body_box, 6, pal.inset);
@@ -1844,24 +1846,44 @@ fn draw_wrapped_plain_text(
             y += 18;
             continue;
         }
-        seg.clear();
-        let mut count = 0usize;
-        for ch in raw_line.chars() {
+        let chars: Vec<char> = raw_line
+            .chars()
+            .map(|ch| if ch.is_ascii() { ch } else { '?' })
+            .collect();
+        let mut start = 0usize;
+        while start < chars.len() {
             if y + 16 > area.bottom {
                 return;
             }
-            seg.push(if ch.is_ascii() { ch } else { '?' });
-            count += 1;
-            if count >= chars_per_line {
-                surf.draw_text_8x16(font, area.left, y, &seg, col, None, area);
-                seg.clear();
-                count = 0;
-                y += 18;
+            let remaining = chars.len() - start;
+            let (end, next_start) = if remaining <= chars_per_line {
+                (chars.len(), chars.len())
+            } else {
+                // Search backward for a whitespace break within `chars_per_line` without splitting leading indent.
+                let limit = start + chars_per_line;
+                let mut break_pos = None;
+                for idx in (start + 1..=limit).rev() {
+                    if chars[idx] == ' ' || chars[idx] == '\t' {
+                        let has_non_ws_before = chars[start..idx].iter().any(|&c| c != ' ' && c != '\t');
+                        if has_non_ws_before {
+                            break_pos = Some(idx);
+                            break;
+                        }
+                    }
+                }
+                if let Some(bp) = break_pos {
+                    (bp, bp + 1)
+                } else {
+                    (limit, limit)
+                }
+            };
+            seg.clear();
+            for &ch in &chars[start..end] {
+                seg.push(ch);
             }
-        }
-        if !seg.is_empty() && y + 16 <= area.bottom {
             surf.draw_text_8x16(font, area.left, y, &seg, col, None, area);
             y += 18;
+            start = next_start;
         }
     }
 }

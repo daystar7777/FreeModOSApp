@@ -289,13 +289,13 @@ pub fn layout() -> Layout {
     let comp_display = Rect::from_xywh(74, 118, 480, 270);
 
     let timeline_panel = Rect::from_xywh(8, 406, 612, 162);
-    let timeline_ruler = Rect::from_xywh(148, 410, 466, 22);
+    let timeline_ruler = Rect::from_xywh(180, 410, 434, 22);
     let mut timeline_rows = [Rect::from_xywh(0, 0, 1, 1); TIMELINE_VISIBLE];
     let mut timeline_lanes = [Rect::from_xywh(0, 0, 1, 1); TIMELINE_VISIBLE];
     for i in 0..TIMELINE_VISIBLE {
         let ry = 436 + (i as i32) * 26;
         timeline_rows[i] = Rect::from_xywh(14, ry, 600, 24);
-        timeline_lanes[i] = Rect::from_xywh(148, ry, 466, 24);
+        timeline_lanes[i] = Rect::from_xywh(180, ry, 434, 24);
     }
 
     let sidebar = Rect::from_xywh(626, 104, 266, 464);

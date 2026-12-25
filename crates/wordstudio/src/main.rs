@@ -90,11 +90,17 @@ mod app {
         match btn {
             Ribbon1Btn::New => state.new_document(),
             Ribbon1Btn::OpenHome => {
+                let already_files = state.sidebar_tab == SidebarTab::Files;
                 state.sidebar_tab = SidebarTab::Files;
                 state.sidebar_scroll = 0;
                 state.refresh_home_files(fs);
                 let n = state.home_files.len();
-                state.set_status(format!("/home files ({n} document(s))"), false);
+                let msg = if already_files {
+                    format!("Refreshed /home document list ({n} document(s))")
+                } else {
+                    format!("/home files ({n} document(s))")
+                };
+                state.set_status(msg, false);
             }
             Ribbon1Btn::SaveDocx => {
                 state.save_docx_file(fs);
@@ -849,6 +855,32 @@ mod tests {
             SemanticOutcome::Ok
         );
         assert!(eff.refresh_home);
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::ID_BTN_OPEN_HOME,
+                SemanticAction::Invoke,
+                &mut eff
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.sidebar_tab, SidebarTab::Files);
+        assert!(st.status_msg.contains("Refreshed /home"));
+        // Verify starter table gets content-weighted column widths summing to PAPER_CONTENT_W
+        let lay = crate::engine::compute_paper_layout(&st.doc);
+        let tbl_lay = lay
+            .blocks
+            .iter()
+            .find_map(|b| match &b.kind {
+                crate::engine::BlockLayoutKind::Table { col_widths, row_heights, .. } => {
+                    Some((col_widths, row_heights))
+                }
+                _ => None,
+            })
+            .expect("starter doc contains comparison table");
+        assert_eq!(tbl_lay.0.iter().sum::<i32>(), crate::engine::PAPER_CONTENT_W);
+        assert!(tbl_lay.0[1] >= 200, "col 1 should fit 'Styles, Runs, Lists, Tables': {:?}", tbl_lay.0);
+        assert!(tbl_lay.1.iter().all(|&rh| rh >= 28));
         assert_eq!(
             semantic::handle_semantic_act(&mut st, ID_BTN_THEME, SemanticAction::Toggle, &mut eff),
             SemanticOutcome::Ok

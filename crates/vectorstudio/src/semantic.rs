@@ -56,6 +56,8 @@ pub const NID_SELECTED_INFO: u32 = 89;
 pub const NID_LAYER_VIS_BASE: u32 = 90; // 90..=93
 pub const NID_LAYER_ROW_BASE: u32 = 100; // 100..=103
 pub const NID_SHAPE_ROW_BASE: u32 = 110; // 110..=113
+pub const NID_SHAPE_SCROLL_UP: u32 = 118;
+pub const NID_SHAPE_SCROLL_DOWN: u32 = 119;
 
 pub const NID_FILES_SAVE: u32 = 120;
 pub const NID_FILES_LOAD: u32 = 121;
@@ -69,16 +71,27 @@ pub const NID_STATUS: u32 = 141;
 
 /// Helper to determine which shapes from the active layer are currently shown in the inspector.
 pub fn visible_active_shapes(doc: &Document) -> usize {
-    doc.layers
-        .get(doc.active_layer)
-        .map(|l| l.shapes.len().min(MAX_VISIBLE_SHAPES))
-        .unwrap_or(0)
+    let Some(layer) = doc.layers.get(doc.active_layer) else {
+        return 0;
+    };
+    let scroll = doc
+        .shape_scroll
+        .min(layer.shapes.len().saturating_sub(MAX_VISIBLE_SHAPES));
+    layer
+        .shapes
+        .len()
+        .saturating_sub(scroll)
+        .min(MAX_VISIBLE_SHAPES)
 }
 
-/// Map visual object row `row` (topmost-first) to shape ID in the active layer.
+/// Map visual object row `row` (topmost-first, starting at `doc.shape_scroll`) to shape ID in the active layer.
 pub fn shape_id_for_row(doc: &Document, row: usize) -> Option<u32> {
     let layer = doc.layers.get(doc.active_layer)?;
-    let rev_idx = layer.shapes.len().checked_sub(1 + row)?;
+    let scroll = doc
+        .shape_scroll
+        .min(layer.shapes.len().saturating_sub(MAX_VISIBLE_SHAPES));
+    let disp_idx = scroll + row;
+    let rev_idx = layer.shapes.len().checked_sub(1 + disp_idx)?;
     layer.shapes.get(rev_idx).map(|s| s.id)
 }
 
@@ -183,10 +196,27 @@ pub fn build_semantic_tree(doc: &Document) -> SemanticTree {
                 );
             }
 
+            let max_scroll = doc.max_shape_scroll();
+            let scroll = doc.shape_scroll.min(max_scroll);
+            tree.button(
+                NID_SHAPE_SCROLL_UP,
+                layout::shape_scroll_up_rect(),
+                "Scroll Objects Up",
+                scroll > 0,
+                false,
+            );
+            tree.button(
+                NID_SHAPE_SCROLL_DOWN,
+                layout::shape_scroll_down_rect(),
+                "Scroll Objects Down",
+                scroll < max_scroll,
+                false,
+            );
+
             let vis_shapes = visible_active_shapes(doc);
             if let Some(layer) = doc.layers.get(doc.active_layer) {
                 for row in 0..vis_shapes {
-                    let rev_idx = layer.shapes.len() - 1 - row;
+                    let rev_idx = layer.shapes.len() - 1 - (scroll + row);
                     let sh = &layer.shapes[rev_idx];
                     let val = format!("{} #{}", sh.kind.type_name(), sh.id);
                     tree.list_item(
@@ -491,6 +521,14 @@ pub fn handle_semantic_act(
             } else {
                 SemanticOutcome::NotFound
             }
+        }
+        NID_SHAPE_SCROLL_UP if is_click => {
+            doc.scroll_shapes(-1);
+            SemanticOutcome::Ok
+        }
+        NID_SHAPE_SCROLL_DOWN if is_click => {
+            doc.scroll_shapes(1);
+            SemanticOutcome::Ok
         }
         id if (NID_SHAPE_ROW_BASE..NID_SHAPE_ROW_BASE + MAX_VISIBLE_SHAPES as u32).contains(&id)
             && is_click =>

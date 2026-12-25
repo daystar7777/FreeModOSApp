@@ -666,6 +666,69 @@ pub fn wrap_composer_with_caret(
     (lines, caret_line, caret_col)
 }
 
+/// Wraps a single inspector line (JSON / HTTP trace) to fit within `max_w` pixels,
+/// preserving leading indentation and preferring word-boundary splits before falling
+/// back to hard splits on unbroken tokens.
+pub fn wrap_inspector_line(
+    line: &str,
+    max_w: i32,
+    measure: impl Fn(&str) -> i32,
+) -> Vec<String> {
+    if line.is_empty() || max_w <= 0 || measure(line) <= max_w {
+        return alloc::vec![String::from(line)];
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    while start < chars.len() {
+        let mut buf = String::new();
+        let mut end = start;
+        while end < chars.len() {
+            buf.push(chars[end]);
+            if end > start && measure(&buf) > max_w {
+                buf.pop();
+                break;
+            }
+            end += 1;
+        }
+        if end == start {
+            end = start + 1;
+        }
+        if end >= chars.len() {
+            out.push(chars[start..].iter().collect());
+            break;
+        }
+        if chars[end] == ' ' || chars[end] == '\t' {
+            out.push(chars[start..end].iter().collect());
+            start = end + 1;
+            continue;
+        }
+        let first_non_ws = (start..end).find(|&i| chars[i] != ' ' && chars[i] != '\t');
+        let mut break_ws = None;
+        if let Some(min_pos) = first_non_ws {
+            let mut k = end;
+            while k > min_pos {
+                k -= 1;
+                if chars[k] == ' ' || chars[k] == '\t' {
+                    break_ws = Some(k);
+                    break;
+                }
+            }
+        }
+        if let Some(ws) = break_ws {
+            out.push(chars[start..ws].iter().collect());
+            start = ws + 1;
+        } else {
+            out.push(chars[start..end].iter().collect());
+            start = end;
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
 /// Truncates a string to at most `max_chars` characters, appending `...` if shortened.
 pub fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
     let count = s.chars().count();
@@ -678,4 +741,36 @@ pub fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
     let mut out: String = s.chars().take(max_chars - 3).collect();
     out.push_str("...");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_inspector_prefers_word_boundaries_and_preserves_indent() {
+        let measure = |s: &str| (s.chars().count() as i32) * 7;
+        // 552px / 7px = 78 chars per line
+        let line = "    \"content\": \"You are a helpful FreeModOS desktop assistant responding concisely to user prompts.\"";
+        let wrapped = wrap_inspector_line(line, 552, measure);
+        assert!(wrapped.len() == 2);
+        assert!(wrapped[0].starts_with("    \"content\":"));
+        assert!(!wrapped[0].ends_with(' '));
+        assert!(measure(&wrapped[0]) <= 552);
+        assert!(measure(&wrapped[1]) <= 552);
+        // Word boundary preserved (no mid-word split)
+        assert!(wrapped[1].starts_with("concisely") || wrapped[1].starts_with("to") || wrapped[1].starts_with("responding"));
+    }
+
+    #[test]
+    fn wrap_inspector_falls_back_to_hard_split_on_long_token() {
+        let measure = |s: &str| (s.chars().count() as i32) * 7;
+        let url = "    https://api.example.com/v1/projects/freemodos/models/gemini-2.5-flash:generateContent?key=abcdefghijklmnopqrstuvwxyz";
+        let wrapped = wrap_inspector_line(url, 280, measure);
+        assert!(wrapped.len() >= 3);
+        assert!(wrapped[0].starts_with("    https://"));
+        for w in &wrapped {
+            assert!(measure(w) <= 280);
+        }
+    }
 }

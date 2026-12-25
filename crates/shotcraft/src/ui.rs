@@ -6,7 +6,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 
-use app_semantic::{dispatch_semantic_act, is_alt_f4};
+use app_semantic::{is_alt_f4, SemanticAction, SemanticOutcome};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::{NativeFs, RgbaImage};
 use uitk::{fonts, fonts::Weight, theme, vk_to_ascii, widgets, GuiClient, ShmWindow, UiEvent};
@@ -105,6 +105,89 @@ fn draw_button(
     let tx = rect.left + ((rect.width() - tw) / 2).max(2);
     let ty = rect.top + (rect.height() - FONT_H) / 2;
     fonts::draw_text(surf, font, Weight::Bold, 11, tx, ty, label, fg, rect);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_backdrop_button(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    rect: Rect,
+    bg: Backdrop,
+    active: bool,
+    hovered: bool,
+    pal: &Palette,
+) {
+    let (fill, border, fg) = if active {
+        (pal.selection, pal.accent, pal.text)
+    } else if hovered {
+        (Color::rgb(44, 60, 86), pal.accent, pal.text)
+    } else {
+        (pal.raised, pal.line, pal.text)
+    };
+    surf.fill_rounded_rect(rect, 4, fill);
+    surf.draw_rounded_outline(rect, 4, border);
+
+    let label = bg.short_label();
+    let tw = fonts::text_width(Weight::Bold, 11, label);
+    let ty = rect.top + (rect.height() - FONT_H) / 2;
+
+    if bg != Backdrop::Transparent {
+        let swatch = Rect::from_xywh(rect.left + 4, rect.top + 4, 4, rect.height() - 8);
+        if active {
+            let rim = Rect::from_xywh(swatch.left - 1, swatch.top - 1, swatch.width() + 2, swatch.height() + 2);
+            surf.fill_rect(rim, Color::rgb(12, 18, 30));
+        }
+        surf.fill_rect(swatch, backdrop_swatch_color(bg));
+        let label_r = Rect::new(rect.left + 10, rect.top, rect.right - 2, rect.bottom);
+        let tx = label_r.left + ((label_r.width() - tw) / 2).max(1);
+        fonts::draw_text(surf, font, Weight::Bold, 11, tx, ty, label, fg, label_r);
+    } else {
+        let tx = rect.left + ((rect.width() - tw) / 2).max(2);
+        fonts::draw_text(surf, font, Weight::Bold, 11, tx, ty, label, fg, rect);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_checkbox_button(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    rect: Rect,
+    label: &str,
+    checked: bool,
+    hovered: bool,
+    pal: &Palette,
+) {
+    let (fill, border, fg) = if checked {
+        (pal.selection, pal.accent, pal.text)
+    } else if hovered {
+        (Color::rgb(44, 60, 86), pal.accent, pal.text)
+    } else {
+        (pal.raised, pal.line, pal.text)
+    };
+    surf.fill_rounded_rect(rect, 4, fill);
+    surf.draw_rounded_outline(rect, 4, border);
+
+    // Crisp 10x10 checkbox icon on left with checkmark when checked
+    let box_r = Rect::from_xywh(rect.left + 6, rect.top + (rect.height() - 10) / 2, 10, 10);
+    let box_bg = if checked { Color::rgb(18, 52, 98) } else { pal.inset };
+    let box_bd = if checked { Color::rgb(220, 238, 255) } else { pal.muted };
+    surf.fill_rounded_rect(box_r, 2, box_bg);
+    surf.draw_rounded_outline(box_r, 2, box_bd);
+    if checked {
+        let chk = Color::rgb(245, 250, 255);
+        for &(dx, dy) in &[(2, 5), (3, 6), (4, 7), (5, 6), (6, 5), (7, 4), (8, 3)] {
+            surf.put_rgb(box_r.left + dx, box_r.top + dy, chk);
+            if dy > 2 {
+                surf.put_rgb(box_r.left + dx, box_r.top + dy - 1, chk);
+            }
+        }
+    }
+
+    let label_r = Rect::new(box_r.right + 4, rect.top, rect.right - 4, rect.bottom);
+    let tw = fonts::text_width(Weight::Bold, 11, label);
+    let tx = label_r.left + ((label_r.width() - tw) / 2).max(1);
+    let ty = rect.top + (rect.height() - FONT_H) / 2;
+    fonts::draw_text(surf, font, Weight::Bold, 11, tx, ty, label, fg, label_r);
 }
 
 fn draw_checkerboard(surf: &mut SurfaceMut<'_>, rect: Rect) {
@@ -285,9 +368,7 @@ fn draw_app(
     for (i, &(bg, rect)) in l.backdrop_btns.iter().enumerate() {
         let active = state.doc.mockup.backdrop == bg;
         let hov = hovered == Some(Hit::Backdrop(i));
-        draw_button(&mut surf, font, rect, bg.short_label(), active, hov, false, true, &pal);
-        let dot = Rect::from_xywh(rect.left + 3, rect.top + 4, 4, rect.height() - 8);
-        surf.fill_rect(dot, backdrop_swatch_color(bg));
+        draw_backdrop_button(&mut surf, font, rect, bg, active, hov, &pal);
     }
 
     for (i, &(pad, rect)) in l.padding_btns.iter().enumerate() {
@@ -320,28 +401,22 @@ fn draw_app(
         );
     }
 
-    let chrome_lbl = if state.doc.mockup.window_chrome { "[x]Chrome" } else { "[ ]Chrome" };
-    draw_button(
+    draw_checkbox_button(
         &mut surf,
         font,
         l.btn_chrome,
-        chrome_lbl,
+        "Chrome",
         state.doc.mockup.window_chrome,
         hovered == Some(Hit::ToggleChrome),
-        false,
-        true,
         &pal,
     );
-    let shadow_lbl = if state.doc.mockup.soft_shadow { "[x]Shadow" } else { "[ ]Shadow" };
-    draw_button(
+    draw_checkbox_button(
         &mut surf,
         font,
         l.btn_shadow,
-        shadow_lbl,
+        "Shadow",
         state.doc.mockup.soft_shadow,
         hovered == Some(Hit::ToggleShadow),
-        false,
-        true,
         &pal,
     );
     draw_button(
@@ -999,6 +1074,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     loop {
         let mut redraw = false;
         for ev in client.drain_events() {
+            let (prev_active, prev_focused) = (win.active, win.focused);
             client.apply_event_to_window(&mut win, &ev);
             if client.handle_caption_minimize(&win, &ev, false) {
                 continue;
@@ -1016,15 +1092,60 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         hovered = None;
                         state.drag_preview = None;
                     }
-                    redraw = true;
+                    if (win.active, win.focused) != (prev_active, prev_focused) {
+                        redraw = true;
+                    }
                 }
                 UiEvent::SemanticAct(act) => {
-                    let mutated =
-                        dispatch_semantic_act(act, &win, &mut client, |nid, action| {
-                            handle_semantic_act(&mut state, &l, &mut fs, nid, action)
-                        });
-                    if mutated {
-                        redraw = true;
+                    if act.wid != win.wid {
+                        let _ = client.reply_semantic_act(
+                            act.act_id,
+                            act.wid,
+                            winproto::SEM_ACT_STATUS_NOT_FOUND,
+                            winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
+                        );
+                    } else {
+                        let arg_len = (act.arg_len as usize).min(act.arg.len());
+                        let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
+                        let parsed = match act.action {
+                            winproto::SEM_ACT_INVOKE => Some(SemanticAction::Invoke),
+                            winproto::SEM_ACT_SET_VALUE => Some(SemanticAction::SetValue(arg_str)),
+                            winproto::SEM_ACT_TOGGLE => Some(SemanticAction::Toggle),
+                            winproto::SEM_ACT_SELECT => Some(SemanticAction::Select),
+                            winproto::SEM_ACT_FOCUS => Some(SemanticAction::Focus),
+                            _ => None,
+                        };
+                        let outcome = match parsed {
+                            Some(a) => handle_semantic_act(&mut state, &l, &mut fs, act.node_id, a),
+                            None => SemanticOutcome::Unsupported,
+                        };
+                        let (status, flags, mutated) = match outcome {
+                            SemanticOutcome::Ok => (
+                                winproto::SEM_ACT_STATUS_OK,
+                                winproto::SEM_ACT_RES_WIN32_NATIVE,
+                                true,
+                            ),
+                            SemanticOutcome::Unsupported => (
+                                winproto::SEM_ACT_STATUS_UNSUPPORTED,
+                                winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
+                                false,
+                            ),
+                            SemanticOutcome::NotFound => (
+                                winproto::SEM_ACT_STATUS_NOT_FOUND,
+                                winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
+                                false,
+                            ),
+                        };
+                        if mutated {
+                            draw_app(&mut client, &mut win, &font, &state, &l, hovered);
+                            last_win_pos = (win.x, win.y);
+                            build_semantic_tree(&state, &l).commit_if_changed(
+                                &mut client,
+                                &win,
+                                &mut semantic_hash,
+                            );
+                        }
+                        let _ = client.reply_semantic_act(act.act_id, act.wid, status, flags);
                     }
                 }
                 UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {

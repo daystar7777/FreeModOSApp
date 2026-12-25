@@ -179,35 +179,35 @@ pub fn layout() -> Layout {
     let y2 = 75;
     let h2 = 22;
     let prim_specs: [(PrimitiveKind, i32, i32); 7] = [
-        (PrimitiveKind::Box, 12, 40),
-        (PrimitiveKind::Cylinder, 55, 38),
-        (PrimitiveKind::Sphere, 96, 40),
-        (PrimitiveKind::Cone, 139, 44),
-        (PrimitiveKind::Torus, 186, 48),
-        (PrimitiveKind::HexPrism, 237, 40),
-        (PrimitiveKind::Tube, 280, 46),
+        (PrimitiveKind::Box, 11, 39),
+        (PrimitiveKind::Cylinder, 52, 37),
+        (PrimitiveKind::Sphere, 91, 39),
+        (PrimitiveKind::Cone, 132, 45),
+        (PrimitiveKind::Torus, 179, 53),
+        (PrimitiveKind::HexPrism, 234, 40),
+        (PrimitiveKind::Tube, 276, 47),
     ];
     let mut prim_btns = [(PrimitiveKind::Box, Rect::EMPTY); 7];
     for (i, &(kind, x, w)) in prim_specs.iter().enumerate() {
         prim_btns[i] = (kind, Rect::from_xywh(x, y2, w, h2));
     }
 
-    let btn_cam_iso = Rect::from_xywh(334, y2, 32, h2);
-    let btn_cam_front = Rect::from_xywh(369, y2, 42, h2);
-    let btn_cam_top = Rect::from_xywh(414, y2, 34, h2);
-    let btn_cam_right = Rect::from_xywh(451, y2, 42, h2);
-    let btn_cam_reset = Rect::from_xywh(496, y2, 44, h2);
-    let btn_zoom_out = Rect::from_xywh(544, y2, 26, h2);
-    let btn_zoom_in = Rect::from_xywh(573, y2, 26, h2);
-    let btn_orbit_left = Rect::from_xywh(603, y2, 36, h2);
-    let btn_orbit_right = Rect::from_xywh(642, y2, 36, h2);
-    let btn_orbit_up = Rect::from_xywh(681, y2, 36, h2);
+    let btn_cam_iso = Rect::from_xywh(327, y2, 30, h2);
+    let btn_cam_front = Rect::from_xywh(359, y2, 43, h2);
+    let btn_cam_top = Rect::from_xywh(404, y2, 33, h2);
+    let btn_cam_right = Rect::from_xywh(439, y2, 45, h2);
+    let btn_cam_reset = Rect::from_xywh(486, y2, 47, h2);
+    let btn_zoom_out = Rect::from_xywh(536, y2, 25, h2);
+    let btn_zoom_in = Rect::from_xywh(563, y2, 25, h2);
+    let btn_orbit_left = Rect::from_xywh(591, y2, 42, h2);
+    let btn_orbit_right = Rect::from_xywh(635, y2, 42, h2);
+    let btn_orbit_up = Rect::from_xywh(679, y2, 42, h2);
 
     let shade_btns = [
-        (ShadingMode::ShadedEdges, Rect::from_xywh(725, y2, 38, h2)),
-        (ShadingMode::SolidPhong, Rect::from_xywh(766, y2, 40, h2)),
-        (ShadingMode::Wireframe, Rect::from_xywh(809, y2, 38, h2)),
-        (ShadingMode::XRay, Rect::from_xywh(850, y2, 38, h2)),
+        (ShadingMode::ShadedEdges, Rect::from_xywh(725, y2, 39, h2)),
+        (ShadingMode::SolidPhong, Rect::from_xywh(766, y2, 41, h2)),
+        (ShadingMode::Wireframe, Rect::from_xywh(809, y2, 39, h2)),
+        (ShadingMode::XRay, Rect::from_xywh(850, y2, 39, h2)),
     ];
 
     // Left Feature Tree Panel (x = 8..184, y = 104..566)
@@ -239,21 +239,22 @@ pub fn layout() -> Layout {
     let filename_box = Rect::from_xywh(710, 534, 178, 26);
 
     // Parameters Tab Controls
-    let part_header = Rect::new(676, 138, 888, 168);
+    let part_header = Rect::new(676, 138, 888, 162);
     let mut param_rows = [(ParamField::DimA, Rect::EMPTY, Rect::EMPTY, Rect::EMPTY); 9];
     for (i, &field) in ParamField::ALL.iter().enumerate() {
-        let ry = 172 + (i as i32) * 29;
-        let row = Rect::from_xywh(676, ry, 212, 25);
-        let minus = Rect::from_xywh(824, ry + 1, 29, 23);
-        let plus = Rect::from_xywh(856, ry + 1, 29, 23);
+        let ry = 166 + (i as i32) * 25;
+        let row = Rect::from_xywh(676, ry, 212, 22);
+        let minus = Rect::from_xywh(826, ry + 1, 28, 20);
+        let plus = Rect::from_xywh(857, ry + 1, 28, 20);
         param_rows[i] = (field, row, minus, plus);
     }
 
+    // Crisp 2x4 MATERIAL grid (104px wide buttons, full unclipped names above filename_box at y=534)
     let mut mat_swatches = [Rect::EMPTY; 8];
     for i in 0..8 {
-        let col = (i % 4) as i32;
-        let row = (i / 4) as i32;
-        mat_swatches[i] = Rect::from_xywh(676 + col * 54, 458 + row * 32, 50, 26);
+        let col = (i % 2) as i32;
+        let row = (i / 2) as i32;
+        mat_swatches[i] = Rect::from_xywh(676 + col * 108, 412 + row * 29, 104, 25);
     }
 
     // Files Tab Controls

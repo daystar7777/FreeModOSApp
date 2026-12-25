@@ -410,3 +410,48 @@ fn write_verified_sample_interop_artifacts() {
     assert_eq!(dec_obj.len(), 7);
     assert_eq!((dec_png.width, dec_png.height), (VIEWPORT_W, VIEWPORT_H));
 }
+
+#[test]
+fn material_grid_2x4_unclipped_row2_non_overlapping_and_spawn_no_zfighting() {
+    use crate::model::MATERIALS;
+
+    let l = layout();
+    // 1. All 8 materials use full unclipped names and 2x4 buttons >= 100px wide above filename_box
+    let expected = ["Steel", "Cobalt", "Slate", "Brass", "Copper", "Emerald", "Crimson", "Ivory"];
+    for (i, &name) in expected.iter().enumerate() {
+        assert_eq!(MATERIALS[i].short, name);
+        let r = l.mat_swatches[i];
+        assert!(r.width() >= 100, "material button {i} too narrow: {}", r.width());
+        assert!(r.bottom < l.filename_box.top, "material button {i} overlaps filename box");
+    }
+    for i in 0..8 {
+        for j in (i + 1)..8 {
+            assert!(l.mat_swatches[i].intersect(l.mat_swatches[j]).is_empty(), "material swatches {i},{j} overlap");
+        }
+    }
+
+    // 2. Row 2 toolbar buttons strictly inside mode_bar and pairwise disjoint
+    let mut row2 = Vec::new();
+    for &(_, r) in &l.prim_btns { row2.push(r); }
+    row2.extend_from_slice(&[
+        l.btn_cam_iso, l.btn_cam_front, l.btn_cam_top, l.btn_cam_right, l.btn_cam_reset,
+        l.btn_zoom_out, l.btn_zoom_in, l.btn_orbit_left, l.btn_orbit_right, l.btn_orbit_up,
+    ]);
+    for &(_, r) in &l.shade_btns { row2.push(r); }
+    for (idx, r) in row2.iter().enumerate() {
+        assert!(r.left >= l.mode_bar.left && r.right <= l.mode_bar.right, "row2[{idx}] out of mode_bar");
+        for other in &row2[(idx + 1)..] {
+            assert!(r.intersect(*other).is_empty(), "row2 buttons overlap: {r:?} vs {other:?}");
+        }
+    }
+
+    // 3. Adding a Box to a blank scene spawns cleanly adjacent (no coplanar Z-fighting with origin box)
+    let mut scene = CadScene::new_blank();
+    scene.add_primitive(PrimitiveKind::Box).unwrap();
+    let (meshes, _) = scene.evaluate();
+    let (_, _, bb0) = compute_mesh_mass(&meshes[0].tris);
+    let (_, _, bb1) = compute_mesh_mass(&meshes[1].tris);
+    let sep_x = bb1.min.x > bb0.max.x || bb0.min.x > bb1.max.x;
+    let sep_z = bb1.min.z > bb0.max.z || bb0.min.z > bb1.max.z;
+    assert!(sep_x || sep_z, "added Box overlaps origin Box: {bb0:?} vs {bb1:?}");
+}

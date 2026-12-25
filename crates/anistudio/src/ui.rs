@@ -906,7 +906,12 @@ impl App {
                 if has_content {
                     surf.fill_rounded_rect(dot, 5, layer_dot_colors[li]);
                 } else {
-                    surf.draw_rounded_outline(dot, 5, c(p.muted));
+                    let ring_col = if is_active_cell {
+                        c(p.on_selection)
+                    } else {
+                        c(p.muted)
+                    };
+                    surf.draw_rounded_outline(dot, 5, ring_col);
                 }
             }
         }

@@ -173,38 +173,38 @@ pub fn layout() -> Layout {
     let y2 = 73;
     let h2 = 22;
     let bg_specs: [(Backdrop, i32); 6] = [
-        (Backdrop::OceanDusk, 54),
-        (Backdrop::SunsetRose, 58),
-        (Backdrop::AuroraMint, 58),
-        (Backdrop::CyberViolet, 54),
-        (Backdrop::SlateStudio, 52),
-        (Backdrop::Transparent, 46),
+        (Backdrop::OceanDusk, 56),
+        (Backdrop::SunsetRose, 63),
+        (Backdrop::AuroraMint, 63),
+        (Backdrop::CyberViolet, 58),
+        (Backdrop::SlateStudio, 56),
+        (Backdrop::Transparent, 42),
     ];
-    let mut bx = 42;
+    let mut bx = 38;
     let mut backdrop_btns = [(Backdrop::OceanDusk, Rect::EMPTY); 6];
     for (i, &(bg, w)) in bg_specs.iter().enumerate() {
         backdrop_btns[i] = (bg, Rect::from_xywh(bx, y2, w, h2));
-        bx += w + 4;
+        bx += w + 3;
     }
 
-    let pad_widths = [28, 34, 34, 34];
-    let mut px = 394;
+    let pad_widths = [26, 32, 32, 32];
+    let mut px = 397;
     let mut padding_btns = [(0u16, Rect::EMPTY); 4];
     for (i, &p) in PADDING_OPTIONS.iter().enumerate() {
         padding_btns[i] = (p, Rect::from_xywh(px, y2, pad_widths[i], h2));
-        px += pad_widths[i] + 3;
+        px += pad_widths[i] + 2;
     }
 
-    let rad_widths = [28, 28, 34];
-    let mut rx = 543;
+    let rad_widths = [26, 26, 32];
+    let mut rx = 531;
     let mut radius_btns = [(0u16, Rect::EMPTY); 3];
     for (i, &r) in RADIUS_OPTIONS.iter().enumerate() {
         radius_btns[i] = (r, Rect::from_xywh(rx, y2, rad_widths[i], h2));
-        rx += rad_widths[i] + 3;
+        rx += rad_widths[i] + 2;
     }
 
-    let btn_chrome = Rect::from_xywh(649, y2, 72, h2);
-    let btn_shadow = Rect::from_xywh(725, y2, 72, h2);
+    let btn_chrome = Rect::from_xywh(625, y2, 84, h2);
+    let btn_shadow = Rect::from_xywh(713, y2, 84, h2);
     let btn_select_mode = Rect::from_xywh(805, y2, 83, h2);
 
     // Left Tool Dock (x = 8..134, y = 102..566)

@@ -117,7 +117,7 @@ impl AppLayout {
         let stats_card = Rect::new(8, 368, 206, 530);
         let stats_summary_rect = Rect::new(16, 394, 198, 444);
         let stats_ratio_rect = Rect::new(16, 448, 198, 480);
-        let stats_integrity_rect = Rect::new(16, 486, 198, 522);
+        let stats_integrity_rect = Rect::new(16, 484, 198, 524);
 
         // Right main pane (x = 214..812)
         let archive_title_rect = Rect::new(214, 74, 514, 104);
@@ -512,10 +512,17 @@ pub mod paint {
         let bar_bg = Rect::new(rr.left, rr.top + 18, rr.right, rr.top + 28);
         surf.fill_rounded_rect(bar_bg, 4, BG_INSET);
         surf.draw_rounded_outline(bar_bg, 4, BORDER_SUBTLE);
-        let fill_w = ((bar_bg.width() - 2) * (saved as i32)) / 100;
-        if fill_w > 0 {
-            let bar_fg = Rect::new(bar_bg.left + 1, bar_bg.top + 1, bar_bg.left + 1 + fill_w, bar_bg.bottom - 1);
-            surf.fill_rounded_rect(bar_fg, 3, ACCENT_BLUE);
+        if saved > 0 {
+            let inner_w = (bar_bg.width() - 2).max(1);
+            let fill_w = (((inner_w * (saved as i32)) / 100).max(6)).min(inner_w);
+            let rad = (fill_w / 2).min(3);
+            let bar_fg = Rect::new(
+                bar_bg.left + 1,
+                bar_bg.top + 1,
+                bar_bg.left + 1 + fill_w,
+                bar_bg.bottom - 1,
+            );
+            surf.fill_rounded_rect(bar_fg, rad, ACCENT_BLUE);
         }
 
         // Integrity Badge
@@ -528,7 +535,7 @@ pub mod paint {
         surf.fill_rounded_rect(ir, 5, ibg);
         surf.draw_rounded_outline(ir, 5, iborder);
         let title_y = ir.top + 4;
-        let val_y = ir.top + 19;
+        let val_y = ir.top + 20;
         fonts::draw_text(
             surf,
             font,
@@ -1025,7 +1032,11 @@ pub mod paint {
         };
         surf.fill_rounded_rect(Rect::new(sb.left + 10, sb.top + 8, sb.left + 18, sb.top + 16), 4, dot_col);
 
-        let msg_clip = Rect::new(sb.left + 24, sb.top + 2, sb.right - 246, sb.bottom - 2);
+        let hint = "Up/Dn: Nav  Enter: Preview  /: Filter  Alt+F4: Exit";
+        let hw = fonts::text_width(Weight::Regular, 12, hint);
+        let hx = (sb.right - hw - 10).max(sb.left + 180);
+        let msg_clip = Rect::new(sb.left + 24, sb.top + 2, (hx - 12).max(sb.left + 40), sb.bottom - 2);
+        let msg_txt = fit_text(Weight::Regular, 12, &engine.status, msg_clip.width());
         fonts::draw_text(
             surf,
             font,
@@ -1033,24 +1044,50 @@ pub mod paint {
             12,
             msg_clip.left,
             sb.top + 5,
-            &truncate_ascii(&engine.status, 72),
+            &msg_txt,
             TXT_PRIMARY,
             msg_clip,
         );
 
-        let hint = "Up/Dn: Nav  Enter: Preview  /: Filter  Alt+F4: Exit";
-        let hint_clip = Rect::new(sb.right - 242, sb.top + 2, sb.right - 8, sb.bottom - 2);
+        let hint_clip = Rect::new(hx - 2, sb.top + 2, sb.right - 6, sb.bottom - 2);
         fonts::draw_text(
             surf,
             font,
             Weight::Regular,
             12,
-            hint_clip.left,
+            hx,
             sb.top + 5,
             hint,
             TXT_DIM,
             hint_clip,
         );
+    }
+
+    fn fit_text(weight: Weight, px: u16, s: &str, max_w: i32) -> String {
+        if max_w <= 0 || s.is_empty() {
+            return String::new();
+        }
+        if fonts::text_width(weight, px, s) <= max_w {
+            return String::from(s);
+        }
+        let ell = "...";
+        let ell_w = fonts::text_width(weight, px, ell);
+        if ell_w >= max_w {
+            return String::new();
+        }
+        let mut out = String::new();
+        for ch in s.chars() {
+            out.push(ch);
+            if fonts::text_width(weight, px, &out) + ell_w > max_w {
+                out.pop();
+                break;
+            }
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push_str(ell);
+        out
     }
 
     fn truncate_ascii(s: &str, max_chars: usize) -> String {

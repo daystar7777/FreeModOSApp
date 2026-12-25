@@ -261,7 +261,7 @@ impl ArcBoxEngine {
             "using built-in sample.txt"
         };
         self.push_log(format!(
-            "ArcBox v0.1.0 initialized ({sample_src}; {} /home archives, {} /home/repo .fmp)",
+            "ArcBox v0.1.1 initialized ({sample_src}; {} /home archives, {} /home/repo .fmp)",
             self.home_archives.len(),
             self.repo_archives.len()
         ));
@@ -1140,8 +1140,9 @@ impl ArcBoxEngine {
 
         let Some(entry) = self.selected_entry() else {
             if self.archive.entries.is_empty() {
+                lines.push(String::from("Archive has 0 entries."));
                 lines.push(String::from(
-                    "Archive has 0 entries. Click 'New ZIP', 'Add sample.txt', or pick a source tab.",
+                    "Click 'New ZIP', 'Add sample.txt', or pick a source tab on the left.",
                 ));
             } else {
                 lines.push(String::from("No entries match the current search filter."));
@@ -1499,5 +1500,22 @@ mod tests {
         let lines = engine.preview_lines();
         assert!(lines.iter().any(|l| l.starts_with("FMPK Manifest: arcbox-demo")));
         assert!(lines.iter().any(|l| l.contains("7F 45 4C 46")));
+    }
+
+    #[test]
+    fn empty_archive_preview_fits_without_mid_word_truncation() {
+        let fs = MemoryFs::new();
+        let mut engine = ArcBoxEngine::new();
+        engine.init(&fs);
+        engine.select_source(&fs, SourceKind::HomeFiles);
+        assert!(engine.archive.entries.is_empty());
+        let lines = engine.preview_lines();
+        assert_eq!(lines.len(), 2);
+        for line in &lines {
+            assert!(
+                line.chars().count() <= 72,
+                "Empty preview line exceeds 72 cols: {line}"
+            );
+        }
     }
 }

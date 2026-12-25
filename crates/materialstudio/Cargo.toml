@@ -1,6 +1,6 @@
 [package]
 name = "materialstudio"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "MaterialStudio Pro — MIT-licensed native FreeModOS procedural PBR node-graph material designer"

@@ -249,6 +249,8 @@ pub struct Document {
 
     pub pen_draft: Vec<BezierAnchor>,
     pub drag: Option<DragState>,
+    pub shape_scroll: usize,
+    pub artboard_rev: u64,
 
     undo_stack: Vec<DocSnapshot>,
     redo_stack: Vec<DocSnapshot>,
@@ -287,12 +289,74 @@ impl Document {
 
             pen_draft: Vec::new(),
             drag: None,
+            shape_scroll: 0,
+            artboard_rev: 1,
 
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
         doc.load_starter_illustration();
         doc
+    }
+
+    #[inline]
+    pub fn bump_artboard_rev(&mut self) {
+        self.artboard_rev = self.artboard_rev.wrapping_add(1);
+    }
+
+    pub fn active_layer_shape_count(&self) -> usize {
+        self.layers
+            .get(self.active_layer)
+            .map(|l| l.shapes.len())
+            .unwrap_or(0)
+    }
+
+    pub fn max_shape_scroll(&self) -> usize {
+        self.active_layer_shape_count()
+            .saturating_sub(crate::layout::MAX_VISIBLE_SHAPES)
+    }
+
+    pub fn clamp_shape_scroll(&mut self) {
+        self.shape_scroll = self.shape_scroll.min(self.max_shape_scroll());
+    }
+
+    pub fn scroll_shapes(&mut self, delta: isize) -> bool {
+        let max_s = self.max_shape_scroll();
+        let cur = self.shape_scroll.min(max_s);
+        let next = if delta < 0 {
+            cur.saturating_sub((-delta) as usize)
+        } else {
+            (cur + delta as usize).min(max_s)
+        };
+        self.shape_scroll = next;
+        let total = self.active_layer_shape_count();
+        if total > 0 {
+            let start = next + 1;
+            let end = (next + crate::layout::MAX_VISIBLE_SHAPES).min(total);
+            self.status = format!("Objects: showing {start}-{end} of {total}");
+        }
+        next != cur
+    }
+
+    fn ensure_selected_visible_in_list(&mut self) {
+        let Some(sid) = self.selected else {
+            self.clamp_shape_scroll();
+            return;
+        };
+        let Some(layer) = self.layers.get(self.active_layer) else {
+            self.shape_scroll = 0;
+            return;
+        };
+        let len = layer.shapes.len();
+        if let Some(si) = layer.shapes.iter().position(|s| s.id == sid) {
+            let disp = len - 1 - si;
+            if disp < self.shape_scroll {
+                self.shape_scroll = disp;
+            } else if disp >= self.shape_scroll + crate::layout::MAX_VISIBLE_SHAPES {
+                self.shape_scroll = disp + 1 - crate::layout::MAX_VISIBLE_SHAPES;
+            }
+        }
+        self.clamp_shape_scroll();
     }
 
     pub fn artboard_bg(&self) -> ColorRgba {
@@ -325,6 +389,7 @@ impl Document {
         self.undo_stack.push(self.snapshot());
         self.redo_stack.clear();
         self.dirty = true;
+        self.bump_artboard_rev();
     }
 
     pub fn can_undo(&self) -> bool {
@@ -346,6 +411,8 @@ impl Document {
         self.next_id = prev.next_id;
         self.pen_draft.clear();
         self.drag = None;
+        self.clamp_shape_scroll();
+        self.bump_artboard_rev();
         self.status = String::from("Undo");
         true
     }
@@ -361,6 +428,8 @@ impl Document {
         self.next_id = next.next_id;
         self.pen_draft.clear();
         self.drag = None;
+        self.clamp_shape_scroll();
+        self.bump_artboard_rev();
         self.status = String::from("Redo");
         true
     }
@@ -646,7 +715,9 @@ impl Document {
 
         self.active_layer = 1; // "Vector Artwork"
         self.selected = Some(wave_id);
+        self.shape_scroll = 0;
         self.dirty = false;
+        self.bump_artboard_rev();
         self.status = String::from("Starter illustration ready (3 layers, 13 vector objects)");
     }
 
@@ -659,6 +730,7 @@ impl Document {
         self.layers.push(VectorLayer::new(l1, "Layer 1"));
         self.active_layer = 0;
         self.selected = None;
+        self.shape_scroll = 0;
         self.pen_draft.clear();
         self.drag = None;
         self.status = String::from("New 640x420 blank artboard created");
@@ -693,7 +765,10 @@ impl Document {
         self.selected = id;
         if let Some(sid) = id {
             if let Some((li, si)) = self.find_shape_pos(sid) {
-                self.active_layer = li;
+                if self.active_layer != li {
+                    self.active_layer = li;
+                    self.shape_scroll = 0;
+                }
                 let st = self.layers[li].shapes[si].style.clone();
                 self.stroke_width = st.stroke_width;
                 self.opacity = st.opacity;
@@ -701,6 +776,7 @@ impl Document {
                 if let FillStyle::LinearGradient(g) = st.fill {
                     self.gradient_angle = g.angle_deg;
                 }
+                self.ensure_selected_visible_in_list();
             }
         }
     }
@@ -745,12 +821,14 @@ impl Document {
         let name = format!("Layer {}", self.layers.len() + 1);
         self.layers.push(VectorLayer::new(id, name.clone()));
         self.active_layer = self.layers.len() - 1;
+        self.shape_scroll = 0;
         self.status = format!("Added {name}");
     }
 
     pub fn select_layer(&mut self, idx: usize) {
         if idx < self.layers.len() {
             self.active_layer = idx;
+            self.shape_scroll = 0;
             let name = self.layers[idx].name.clone();
             self.status = format!("Active layer: {name}");
         }
@@ -934,6 +1012,7 @@ impl Document {
         self.push_undo();
         self.layers[li].shapes.remove(si);
         self.selected = self.layers[li].shapes.last().map(|s| s.id);
+        self.clamp_shape_scroll();
         self.status = String::from("Deleted selected object");
         true
     }
@@ -1231,6 +1310,8 @@ impl Document {
                 }
                 if !moved {
                     self.push_undo();
+                } else {
+                    self.bump_artboard_rev();
                 }
                 if let Some((li, si)) = self.find_shape_pos(shape_id) {
                     translate_shape(&mut self.layers[li].shapes[si], dx, dy);
@@ -1245,6 +1326,8 @@ impl Document {
             DragState::MoveAnchor { shape_id, anchor_idx, moved } => {
                 if !moved {
                     self.push_undo();
+                } else {
+                    self.bump_artboard_rev();
                 }
                 if let Some((li, si)) = self.find_shape_pos(shape_id) {
                     if let ShapeKind::BezierPath { ref mut anchors, .. } =
@@ -1262,6 +1345,8 @@ impl Document {
             DragState::MoveInHandle { shape_id, anchor_idx, moved } => {
                 if !moved {
                     self.push_undo();
+                } else {
+                    self.bump_artboard_rev();
                 }
                 if let Some((li, si)) = self.find_shape_pos(shape_id) {
                     if let ShapeKind::BezierPath { ref mut anchors, .. } =
@@ -1279,6 +1364,8 @@ impl Document {
             DragState::MoveOutHandle { shape_id, anchor_idx, moved } => {
                 if !moved {
                     self.push_undo();
+                } else {
+                    self.bump_artboard_rev();
                 }
                 if let Some((li, si)) = self.find_shape_pos(shape_id) {
                     if let ShapeKind::BezierPath { ref mut anchors, .. } =
@@ -1498,11 +1585,13 @@ impl Document {
             .flat_map(|l| l.shapes.iter())
             .next()
             .map(|s| s.id);
+        self.shape_scroll = 0;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.pen_draft.clear();
         self.drag = None;
         self.dirty = false;
+        self.bump_artboard_rev();
         let count = self.total_shapes();
         self.status = format!(
             "Loaded {} ({} layers, {} objects)",

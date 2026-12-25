@@ -179,13 +179,13 @@ pub fn build_semantic_tree(state: &UpgetState) -> SemanticTree {
     );
     tree.label_val(
         NID_DETAIL_POLICY,
-        Rect::from_xywh(364, 126, 514, 24),
+        Rect::from_xywh(364, 126, 514, 22),
         "Zero-Rehosting Policy",
         "Official vendor HTTPS download only; FreeModOS never hosts third-party binaries",
     );
     tree.label_val(
         NID_DETAIL_URL,
-        Rect::from_xywh(364, 170, 514, 24),
+        Rect::from_xywh(364, 165, 514, 18),
         "Official Source URL",
         r.url,
     );
@@ -196,7 +196,7 @@ pub fn build_semantic_tree(state: &UpgetState) -> SemanticTree {
     };
     tree.label_val(
         NID_DETAIL_SHA,
-        Rect::from_xywh(364, 198, 514, 20),
+        Rect::from_xywh(364, 182, 514, 18),
         "Integrity Verification",
         &sha_summary,
     );
@@ -210,7 +210,7 @@ pub fn build_semantic_tree(state: &UpgetState) -> SemanticTree {
     };
     tree.label_val(
         NID_DETAIL_DEPS,
-        Rect::from_xywh(364, 226, 338, 20),
+        Rect::from_xywh(364, 238, 338, 20),
         "Dependencies",
         &dep_summary,
     );
@@ -335,7 +335,7 @@ pub fn build_semantic_tree(state: &UpgetState) -> SemanticTree {
     };
     tree.label_val(
         NID_DETAIL_STATUS,
-        Rect::from_xywh(364, 410, 514, 18),
+        Rect::from_xywh(364, layout::DETAIL_LOG_CARD.top + 4, 514, 18),
         "Installation State",
         &install_state_val,
     );

@@ -1,6 +1,6 @@
 [package]
 name = "keyvault"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 
 [dependencies]
@@ -14,7 +14,7 @@ uitk = { path = "../../../appstore-sdk/user/uitk" }
 userlib = { path = "../../../appstore-sdk/user/userlib", features = ["alloc", "verbose-panic"] }
 
 [profile.release]
-opt-level = "s"
+opt-level = 2
 lto = true
 codegen-units = 1
 panic = "abort"

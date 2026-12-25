@@ -66,6 +66,8 @@ pub enum UiTarget {
     InspCheckIslands,
     InspAutoBridge,
     LayerVis(usize),
+    ObjScrollUp,
+    ObjScrollDown,
     ObjectRow(usize),
     TextInput,
     OutputPathInput,
@@ -159,6 +161,10 @@ pub fn insp_auto_bridge_rect() -> Rect { Rect::from_xywh(779, 166, 115, 24) }
 pub fn layer_vis_rect(idx: usize) -> Rect {
     Rect::from_xywh(658 + (idx as i32) * 60, 198, 56, 22)
 }
+
+pub fn obj_scroll_up_rect() -> Rect { Rect::from_xywh(836, 221, 26, 17) }
+pub fn obj_scroll_down_rect() -> Rect { Rect::from_xywh(866, 221, 28, 17) }
+pub fn object_list_rect() -> Rect { Rect::from_xywh(658, 240, 236, 144) }
 
 pub fn object_row_rect(row: usize) -> Rect {
     Rect::from_xywh(658, 240 + (row as i32) * 24, 236, 21)
@@ -306,6 +312,8 @@ pub fn hit_ui(
                     return Some(UiTarget::LayerVis(i));
                 }
             }
+            if obj_scroll_up_rect().contains_point(x, y) { return Some(UiTarget::ObjScrollUp); }
+            if obj_scroll_down_rect().contains_point(x, y) { return Some(UiTarget::ObjScrollDown); }
             for row in 0..vis_objects.min(MAX_VISIBLE_OBJECTS) {
                 if object_row_rect(row).contains_point(x, y) {
                     return Some(UiTarget::ObjectRow(row));

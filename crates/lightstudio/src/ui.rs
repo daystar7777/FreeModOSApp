@@ -68,6 +68,24 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
+fn truncate_to_width(s: &str, weight: Weight, size: u16, max_w: i32) -> String {
+    if fonts::text_width(weight, size, s) <= max_w {
+        return String::from(s);
+    }
+    let ell_w = fonts::text_width(weight, size, "..");
+    let limit = (max_w - ell_w).max(0);
+    let mut out = String::new();
+    for ch in s.chars() {
+        out.push(ch);
+        if fonts::text_width(weight, size, &out) > limit {
+            out.pop();
+            break;
+        }
+    }
+    out.push_str("..");
+    out
+}
+
 fn draw_button(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
@@ -305,8 +323,10 @@ pub fn draw_app(
 
     surf.fill_rounded_rect(l.exif_pill, 4, pal.inset);
     surf.draw_rounded_outline(l.exif_pill, 4, pal.line);
-    let exif_s = truncate_chars(&active.exif.exposure_line, 23);
-    fonts::draw_text(&mut surf, font, Weight::Regular, 10, l.exif_pill.left + 6, l.exif_pill.top + 4, &exif_s, pal.muted, l.exif_pill);
+    let exif_s = truncate_chars(&active.exif.exposure_line, 30);
+    let exif_w = fonts::text_width(Weight::Regular, 10, &exif_s);
+    let exif_x = l.exif_pill.left + ((l.exif_pill.width() - exif_w) / 2).max(6);
+    fonts::draw_text(&mut surf, font, Weight::Regular, 10, exif_x, l.exif_pill.top + 4, &exif_s, pal.muted, l.exif_pill);
 
     // ------------------------------------------------------------------------
     // Left Rail: Presets + EXIF Card
@@ -492,11 +512,15 @@ pub fn draw_app(
             fonts::draw_text(&mut surf, font, Weight::Bold, 10, fbadge.left + 4, fbadge.top - 1, p.flag.badge(), Color::rgb(10, 14, 22), fbadge);
         }
 
-        // Short title & stars underneath thumbnail
-        let title_s = truncate_chars(&p.title, 11);
-        fonts::draw_text(&mut surf, font, if is_sel { Weight::Bold } else { Weight::Regular }, 10, card.left + 5, card.top + 52, &title_s, pal.text, card);
+        // Short title & stars underneath thumbnail (dynamic width fit for fuller titles)
         let st_s = stars_ascii(p.rating);
-        fonts::draw_text(&mut surf, font, Weight::Bold, 10, card.right - 38, card.top + 52, &st_s, pal.amber, card);
+        let st_w = fonts::text_width(Weight::Bold, 10, &st_s);
+        let st_x = card.right - st_w - 4;
+        let title_weight = if is_sel { Weight::Bold } else { Weight::Regular };
+        let title_clip = Rect::new(card.left + 4, card.top + 50, (st_x - 3).max(card.left + 20), card.bottom);
+        let title_s = truncate_to_width(&p.title, title_weight, 10, title_clip.width());
+        fonts::draw_text(&mut surf, font, title_weight, 10, card.left + 4, card.top + 52, &title_s, pal.text, title_clip);
+        fonts::draw_text(&mut surf, font, Weight::Bold, 10, st_x, card.top + 52, &st_s, pal.amber, card);
 
         // Color label strip at bottom of card
         if let Some((r, g, b)) = p.color_label.rgb() {
@@ -676,7 +700,18 @@ fn draw_files_tab(
             10,
             l.file_list_rect.left + 8,
             l.file_list_rect.top + 14,
-            "No .png/.jpg/.bmp/.ppm/.xmp",
+            "No image or .xmp files found",
+            pal.muted,
+            l.file_list_rect,
+        );
+        fonts::draw_text(
+            surf,
+            font,
+            Weight::Regular,
+            10,
+            l.file_list_rect.left + 8,
+            l.file_list_rect.top + 34,
+            "Click 'Scan & Import' to load /home",
             pal.muted,
             l.file_list_rect,
         );

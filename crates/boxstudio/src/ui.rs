@@ -1,12 +1,14 @@
 //! Crisp dark-glass `uitk` renderer for BoxStudio Pro (`no_std + alloc`, zero float).
 
 use alloc::format;
+use alloc::string::String;
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use uitk::{fonts, fonts::Weight, widgets};
 
 use crate::engine::{
-    layout, AppTab, BoxStudioState, ExportKind, FocusField, HitTarget, PreviewMode, VISIBLE_FILES,
-    VISIBLE_PREVIEW_LINES, VISIBLE_PROFILES, WIN_H, WIN_W,
+    layout, wrap_preview_lines, AppTab, BoxStudioState, ExportKind, FocusField, HitTarget,
+    PreviewLineStyle, PreviewMode, VISIBLE_FILES, VISIBLE_PREVIEW_LINES, VISIBLE_PROFILES, WIN_H,
+    WIN_W,
 };
 use crate::export::qemu_command_lines;
 use crate::inspector::{format_bytes_human, SampleKind};
@@ -971,8 +973,8 @@ fn draw_inspector_tab(
             fonts::draw_text(surf, font, Weight::Regular, 12, vr.left, text_cy(vr), v, INK_PRI, vr);
         }
 
-        // Hex + ASCII magic header preview well at bottom of pane
-        let hex_r = Rect::new(dp.left + 12, dp.bottom - 96, dp.right - 12, dp.bottom - 10);
+        // Hex + ASCII magic header preview well at bottom of pane (8 bytes/row -> 40 chars = 320px)
+        let hex_r = Rect::new(dp.left + 12, dp.bottom - 110, dp.right - 12, dp.bottom - 8);
         surf.fill_rounded_rect(hex_r, 6, BG_WELL);
         surf.draw_rounded_outline(hex_r, 6, BORDER);
         fonts::draw_text(
@@ -982,11 +984,11 @@ fn draw_inspector_tab(
             12,
             hex_r.left + 8,
             hex_r.top + 4,
-            "HEADER HEX + ASCII PREVIEW (FIRST 64 BYTES)",
+            "HEADER HEX + ASCII PREVIEW (FIRST 40 BYTES)",
             EMERALD,
             hex_r,
         );
-        for (i, line) in ir.hex_preview.iter().take(4).enumerate() {
+        for (i, line) in ir.hex_preview.iter().take(5).enumerate() {
             let y = hex_r.top + 22 + (i as i32) * 15;
             surf.draw_text_8x16(
                 font,
@@ -1064,25 +1066,52 @@ fn draw_preview_tab(
     surf.fill_rounded_rect(vp, 8, BG_WELL);
     surf.draw_rounded_outline(vp, 8, BORDER);
 
+    let max_cols = ((vp.width() - 52) / 8).max(16) as usize;
     let text = state.active_preview_text();
-    let lines: alloc::vec::Vec<&str> = text.lines().collect();
-    let start = state.preview_scroll.min(lines.len());
-    for (row, line) in lines.iter().skip(start).take(VISIBLE_PREVIEW_LINES).enumerate() {
-        let y = vp.top + 10 + (row as i32) * 18;
-        let ln_no = format!("{:02}", start + row + 1);
-        surf.draw_text_8x16(font, vp.left + 10, y, &ln_no, INK_MUTED, None, vp);
-        let col = if line.starts_with('#') {
-            EMERALD
-        } else if line.contains("qemu-system") || line.starts_with("##") {
-            CYAN_HI
-        } else if line.trim_start().starts_with('-') {
-            AMBER_HI
-        } else {
-            INK_PRI
+    let rows = wrap_preview_lines(&text, max_cols);
+    let start = state.preview_scroll.min(rows.len());
+    for (vis_row, row) in rows.iter().skip(start).take(VISIBLE_PREVIEW_LINES).enumerate() {
+        let y = vp.top + 10 + (vis_row as i32) * 18;
+        if let Some(n) = row.line_no {
+            let ln_no = format!("{n:02}");
+            surf.draw_text_8x16(font, vp.left + 10, y, &ln_no, INK_MUTED, None, vp);
+        }
+        let col = match row.style {
+            PreviewLineStyle::Comment => EMERALD,
+            PreviewLineStyle::Heading => CYAN_HI,
+            PreviewLineStyle::Flag => AMBER_HI,
+            PreviewLineStyle::Normal => INK_PRI,
         };
         let clip = Rect::new(vp.left + 36, y, vp.right - 10, y + 18);
-        surf.draw_text_8x16(font, vp.left + 38, y, line, col, None, clip);
+        surf.draw_text_8x16(font, vp.left + 38, y, &row.text, col, None, clip);
     }
+}
+
+fn fit_text(weight: Weight, px: u16, text: &str, max_w: i32) -> String {
+    if max_w <= 0 || text.is_empty() {
+        return String::new();
+    }
+    if fonts::text_width(weight, px, text) <= max_w {
+        return String::from(text);
+    }
+    let ell = "...";
+    let ell_w = fonts::text_width(weight, px, ell);
+    if ell_w >= max_w {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        out.push(ch);
+        if fonts::text_width(weight, px, &out) + ell_w > max_w {
+            out.pop();
+            break;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push_str(ell);
+    out
 }
 
 fn draw_status_bar(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &BoxStudioState) {
@@ -1093,7 +1122,12 @@ fn draw_status_bar(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &BoxSt
     let dot = if state.status_err { DANGER_HI } else { EMERALD };
     surf.fill_circle(sb.left + 12, (sb.top + sb.bottom) / 2, 4, dot, sb);
 
-    let left_r = Rect::new(sb.left + 22, sb.top + 2, 620, sb.bottom - 2);
+    let right_txt = format!("{}  |  Alt+F4 Exit", state.active_profile().short_spec());
+    let tw = fonts::text_width(Weight::Regular, 12, &right_txt);
+    let rx = (sb.right - 10 - tw).max(480);
+
+    let left_r = Rect::new(sb.left + 22, sb.top + 2, (rx - 14).max(sb.left + 40), sb.bottom - 2);
+    let left_txt = fit_text(Weight::Regular, 12, &state.status_msg, left_r.width());
     fonts::draw_text(
         surf,
         font,
@@ -1101,14 +1135,11 @@ fn draw_status_bar(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &BoxSt
         12,
         left_r.left,
         text_cy(left_r),
-        &state.status_msg,
+        &left_txt,
         if state.status_err { DANGER_HI } else { INK_SEC },
         left_r,
     );
 
-    let right_txt = format!("{}  |  Alt+F4 Exit", state.active_profile().short_spec());
-    let tw = fonts::text_width(Weight::Regular, 12, &right_txt);
-    let rx = (sb.right - 10 - tw).max(624);
     fonts::draw_text(
         surf,
         font,
@@ -1118,6 +1149,6 @@ fn draw_status_bar(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &BoxSt
         text_cy(sb),
         &right_txt,
         INK_MUTED,
-        Rect::new(624, sb.top, sb.right - 6, sb.bottom),
+        Rect::new(rx - 2, sb.top, sb.right - 6, sb.bottom),
     );
 }

@@ -1019,7 +1019,7 @@ fn paint_status_bar(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, eng: &Reader
         eng.zoom_pct(),
         if eng.paper_theme { "Paper Light" } else { "Dark Mode" }
     );
-    let rw = fonts::text_width(Weight::Regular, 12, &right_info);
+    let rw = fonts::text_width(Weight::Bold, 12, &right_info);
     let ty = lay.status_bar.top + (lay.status_bar.height() - FONT_H) / 2;
 
     let left_max = (lay.status_bar.width() - rw - 44).max(120);
@@ -1044,7 +1044,7 @@ fn paint_status_bar(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, eng: &Reader
         ty,
         &right_info,
         TEXT_MUTED,
-        Rect::new(lay.status_bar.right - rw - 16, lay.status_bar.top + 2, lay.status_bar.right - 8, lay.status_bar.bottom - 2),
+        Rect::new(lay.status_bar.right - rw - 16, lay.status_bar.top + 2, lay.status_bar.right - 6, lay.status_bar.bottom - 2),
     );
 }
 

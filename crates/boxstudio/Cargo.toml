@@ -1,6 +1,6 @@
 [package]
 name = "boxstudio"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "BoxStudio Pro — native FreeModOS uitk guided VM profile manager and QCOW2/FAT32/MBR/GPT/ELF64/FMPK image inspector"

@@ -506,25 +506,26 @@ mod app {
                 surf.draw_rounded_outline(r, 5, border);
                 raster::draw_tool_icon(
                     surf,
-                    Rect::new(r.left + 1, r.top, r.right - 8, r.bottom - 2),
+                    Rect::new(r.left + 2, r.top, r.right - 11, r.bottom - 2),
                     tool,
                     ink,
                 );
 
-                // Tiny shortcut number 1..7 in bottom-right
+                // Tiny shortcut number 1..7 in bottom-right, cleanly inset from rounded corner
                 let num = [b'1' + (i as u8)];
                 let num_s = core::str::from_utf8(&num).unwrap_or("");
                 let num_col = if active { c(p.on_selection) } else { c(p.muted) };
+                let num_clip = Rect::new(r.left + 2, r.top + 2, r.right - 2, r.bottom - 2);
                 fonts::draw_text(
                     surf,
                     &self.font,
                     Weight::Regular,
-                    12,
-                    r.right - 9,
-                    r.bottom - 15,
+                    10,
+                    r.right - 11,
+                    r.bottom - 17,
                     num_s,
                     num_col,
-                    r,
+                    num_clip,
                 );
             }
 

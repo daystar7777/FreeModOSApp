@@ -243,11 +243,11 @@ pub fn drills_editor_panel_rect() -> Rect {
 }
 
 pub fn editor_title_rect() -> Rect {
-    Rect::from_xywh(392, 144, 394, 30)
+    Rect::from_xywh(392, 156, 394, 30)
 }
 
 pub fn editor_body_rect() -> Rect {
-    Rect::from_xywh(392, 200, 394, 214)
+    Rect::from_xywh(392, 212, 394, 202)
 }
 
 pub fn quick_template_rect(idx: usize) -> Rect {

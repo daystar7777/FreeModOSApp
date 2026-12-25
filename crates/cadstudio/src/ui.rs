@@ -24,6 +24,7 @@ use crate::cad::{
     resolve_entity_aci, resolve_entity_linetype, resolve_entity_lineweight, sample_arc_points,
     sample_circle_points, CadEntity, EntityKind, LineType, OsnapKind, Pt,
 };
+use crate::cadfont;
 use crate::engine::{CadDoc, CadTool, FocusField, InspectorTab};
 use crate::layout::{
     self, UiTarget, INSPECTOR_RECT, MAX_VISIBLE_FILES, MAX_VISIBLE_LAYERS, STATUS_RECT,
@@ -714,8 +715,10 @@ impl App {
         self.draw_pill(surf, layout::osnap_mid_rect(), "Mid", self.doc.osnap.midpoint, true, self.hover == Some(UiTarget::OsnapMid), p);
         self.draw_pill(surf, layout::osnap_cen_rect(), "Cen", self.doc.osnap.center, true, self.hover == Some(UiTarget::OsnapCenter), p);
 
-        let glbl = format!("Grid:{:.0}m", self.doc.osnap.grid_step_mm);
-        fonts::draw_text(surf, &self.font, Weight::Regular, 12, 6, 460, &glbl, c(p.muted), TOOL_RAIL_RECT);
+        let glbl = format!("Grid:{:.0}mm", self.doc.osnap.grid_step_mm);
+        let gw = fonts::text_width(Weight::Regular, 12, &glbl);
+        let gx = TOOL_RAIL_RECT.left + ((TOOL_RAIL_RECT.width() - gw) / 2).max(2);
+        fonts::draw_text(surf, &self.font, Weight::Regular, 12, gx, 460, &glbl, c(p.muted), TOOL_RAIL_RECT);
         self.draw_pill(surf, layout::grid_step_down_rect(), "-", false, self.doc.grid_step_idx > 0, self.hover == Some(UiTarget::GridStepDown), p);
         self.draw_pill(
             surf,
@@ -1065,33 +1068,67 @@ impl App {
                     draw_cad_line(surf, vp, tx, ty, rx, ry, col, true, LineType::Continuous);
                 }
                 let (mx, my) = self.w2s(dg.text_pos);
-                let tw = fonts::text_width(Weight::Regular, 12, &dg.label);
-                fonts::draw_text(
-                    surf,
-                    &self.font,
-                    Weight::Regular,
-                    12,
-                    libm::round(mx) as i32 - tw / 2,
-                    libm::round(my) as i32 - FONT_H / 2,
-                    &dg.label,
-                    col,
-                    vp,
-                );
+                let dim_px = cadfont::world_dim_px(self.doc.camera.px_per_mm);
+                let (tw, th) = if dim_px < 12 {
+                    cadfont::compact_metrics(&dg.label, dim_px)
+                } else {
+                    (fonts::text_width(Weight::Regular, dim_px, &dg.label), 11)
+                };
+                let tx = libm::round(mx) as i32 - tw / 2;
+                let ty = libm::round(my) as i32 - th / 2;
+                // Dark blueprint knockout rect so dimension lines break cleanly behind the label
+                let ko = Rect::from_xywh(tx - 3, ty - 2, tw + 6, th + 4).intersect(vp);
+                if !ko.is_empty() {
+                    surf.fill_rect(ko, Color::rgb(11, 21, 36));
+                }
+                if dim_px < 12 {
+                    cadfont::draw_compact_text(surf, dim_px, tx, ty, &dg.label, col, vp);
+                } else {
+                    fonts::draw_text(
+                        surf,
+                        &self.font,
+                        Weight::Regular,
+                        dim_px,
+                        tx,
+                        libm::round(my) as i32 - FONT_H / 2,
+                        &dg.label,
+                        col,
+                        vp,
+                    );
+                }
             }
             EntityKind::Text { pos, height, content, .. } => {
                 let (sx, sy) = self.w2s(*pos);
-                let px = libm::round(*height * self.doc.camera.px_per_mm * 1.6).clamp(11.0, 20.0) as u16;
-                fonts::draw_text(
-                    surf,
-                    &self.font,
-                    Weight::Bold,
-                    px,
-                    libm::round(sx) as i32,
-                    libm::round(sy) as i32 - FONT_H,
-                    content,
-                    col,
-                    vp,
-                );
+                let px = cadfont::world_text_px(*height, self.doc.camera.px_per_mm);
+                if px < 12 {
+                    let (_, th) = cadfont::compact_metrics(content, px);
+                    cadfont::draw_compact_text(
+                        surf,
+                        px,
+                        libm::round(sx) as i32,
+                        libm::round(sy) as i32 - th - 1,
+                        content,
+                        col,
+                        vp,
+                    );
+                } else {
+                    let weight = if *height >= 4.0 || px >= 14 {
+                        Weight::Bold
+                    } else {
+                        Weight::Regular
+                    };
+                    fonts::draw_text(
+                        surf,
+                        &self.font,
+                        weight,
+                        px,
+                        libm::round(sx) as i32,
+                        libm::round(sy) as i32 - FONT_H,
+                        content,
+                        col,
+                        vp,
+                    );
+                }
                 if selected {
                     grip(surf, sx, sy);
                 }
@@ -1362,6 +1399,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     loop {
         let mut redraw = false;
         for ev in client.drain_events() {
+            let (prev_active, prev_focused) = (win.active, win.focused);
             client.apply_event_to_window(&mut win, &ev);
             if client.handle_caption_minimize(&win, &ev, false) {
                 continue;
@@ -1372,12 +1410,17 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
-                UiEvent::ThemeChanged(_) | UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
+                UiEvent::ThemeChanged(_) => {
+                    redraw = true;
+                }
+                UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
                     if !win.focused {
                         app.win_drag = None;
                         app.pan_drag = None;
                     }
-                    redraw = true;
+                    if (win.active, win.focused) != (prev_active, prev_focused) {
+                        redraw = true;
+                    }
                 }
                 UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
@@ -1387,17 +1430,53 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     redraw |= app.handle_key(k.vk, k.modifiers, k.input);
                 }
                 UiEvent::SemanticAct(act) => {
-                    let mutated = app_semantic::dispatch_semantic_act(
-                        act,
-                        &win,
-                        &mut client,
-                        |nid, action| {
-                            let app_ref = &mut *app;
-                            semantic::handle_semantic_act(&mut app_ref.doc, &mut app_ref.fs, nid, action)
-                        },
-                    );
-                    if mutated {
-                        redraw = true;
+                    if act.wid != win.wid {
+                        let _ = client.reply_semantic_act(
+                            act.act_id,
+                            act.wid,
+                            winproto::SEM_ACT_STATUS_NOT_FOUND,
+                            winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
+                        );
+                    } else {
+                        let arg_len = (act.arg_len as usize).min(act.arg.len());
+                        let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
+                        let parsed = match act.action {
+                            winproto::SEM_ACT_INVOKE => Some(app_semantic::SemanticAction::Invoke),
+                            winproto::SEM_ACT_SET_VALUE => Some(app_semantic::SemanticAction::SetValue(arg_str)),
+                            winproto::SEM_ACT_TOGGLE => Some(app_semantic::SemanticAction::Toggle),
+                            winproto::SEM_ACT_SELECT => Some(app_semantic::SemanticAction::Select),
+                            winproto::SEM_ACT_FOCUS => Some(app_semantic::SemanticAction::Focus),
+                            _ => None,
+                        };
+                        let outcome = match parsed {
+                            Some(a) => {
+                                let app_ref = &mut *app;
+                                semantic::handle_semantic_act(&mut app_ref.doc, &mut app_ref.fs, act.node_id, a)
+                            }
+                            None => app_semantic::SemanticOutcome::Unsupported,
+                        };
+                        let (status, flags, mutated) = match outcome {
+                            app_semantic::SemanticOutcome::Ok => (
+                                winproto::SEM_ACT_STATUS_OK,
+                                winproto::SEM_ACT_RES_WIN32_NATIVE,
+                                true,
+                            ),
+                            app_semantic::SemanticOutcome::Unsupported => (
+                                winproto::SEM_ACT_STATUS_UNSUPPORTED,
+                                winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
+                                false,
+                            ),
+                            app_semantic::SemanticOutcome::NotFound => (
+                                winproto::SEM_ACT_STATUS_NOT_FOUND,
+                                winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
+                                false,
+                            ),
+                        };
+                        if mutated {
+                            app.draw(&mut client, &mut win);
+                            last_win_pos = (win.x, win.y);
+                        }
+                        let _ = client.reply_semantic_act(act.act_id, act.wid, status, flags);
                     }
                 }
                 UiEvent::Pointer(p) => match p.kind {

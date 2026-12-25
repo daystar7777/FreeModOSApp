@@ -156,6 +156,28 @@ fn truncate_fit(text: &str, max_chars: usize) -> String {
     out
 }
 
+fn truncate_fit_px(weight: Weight, px: u16, text: &str, max_w: i32) -> String {
+    if max_w <= 0 || fonts::text_width(weight, px, text) <= max_w {
+        return String::from(text);
+    }
+    let ell = "..";
+    let ell_w = fonts::text_width(weight, px, ell);
+    if ell_w >= max_w {
+        return String::from(ell);
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut cand = out.clone();
+        cand.push(ch);
+        if fonts::text_width(weight, px, &cand) + ell_w > max_w {
+            break;
+        }
+        out = cand;
+    }
+    out.push_str(ell);
+    out
+}
+
 fn draw_button(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
@@ -177,7 +199,6 @@ fn draw_button(
 
 fn draw_checkbox(
     surf: &mut SurfaceMut<'_>,
-    font: &Font8x16<'_>,
     rect: Rect,
     checked: bool,
     pal: &Palette,
@@ -187,17 +208,20 @@ fn draw_checkbox(
     surf.fill_rounded_rect(rect, 4, bg);
     surf.draw_rounded_outline(rect, 4, bdr);
     if checked {
-        draw_text_clip(
-            surf,
-            font,
-            Weight::Bold,
-            12,
-            rect.left + 5,
-            rect.top + 3,
-            "v",
-            Color::rgb(255, 255, 255),
-            rect,
-        );
+        // Crisp 2px geometric checkmark polyline centered inside the checkbox
+        let ink = Color::rgb(255, 255, 255);
+        let cx = rect.left + rect.width() / 2;
+        let cy = rect.top + rect.height() / 2;
+        let x0 = cx - 6;
+        let y0 = cy - 1;
+        for i in 0..=4 {
+            surf.fill_rect(Rect::from_xywh(x0 + i, y0 + i, 2, 2), ink);
+        }
+        let xm = cx - 2;
+        let ym = cy + 3;
+        for i in 0..=7 {
+            surf.fill_rect(Rect::from_xywh(xm + i, ym - i, 2, 2), ink);
+        }
     }
 }
 
@@ -445,7 +469,7 @@ fn draw_sidebar(
         surf.draw_rounded_outline(card, 5, bdr);
 
         let chk = Layout::rule_checkbox_rect(slot);
-        draw_checkbox(surf, font, chk, r.enabled, pal);
+        draw_checkbox(surf, chk, r.enabled, pal);
 
         let info = Layout::rule_select_rect(slot);
         let title = truncate_fit(&format!("#{} {}", idx + 1, r.name), 25);
@@ -513,7 +537,6 @@ fn draw_editor(
     let is_enabled = state.selected_rule_ref().map(|r| r.enabled).unwrap_or(false);
     draw_checkbox(
         surf,
-        font,
         Rect::from_xywh(chk_r.left, chk_r.top, 20, 20),
         is_enabled,
         pal,
@@ -738,7 +761,7 @@ fn draw_editor(
         12,
         txt_rect.left,
         strip.top + 11,
-        &truncate_fit(&summary, 68),
+        &truncate_fit_px(Weight::Regular, 12, &summary, txt_rect.width()),
         if safe_ok { pal.ok_fg } else { pal.err_fg },
         txt_rect,
     );
@@ -988,6 +1011,12 @@ fn draw_table(
     };
     if indices.is_empty() {
         let empty_r = Layout::table_row_rect(1);
+        let empty_msg = match state.right_tab {
+            RightTab::ExecutionLog => {
+                "No execution log entries yet — click Apply Rules to run active rules."
+            }
+            _ => "No matching entries — click Dry-Run Scan or adjust active rules/filter.",
+        };
         draw_text_clip(
             surf,
             font,
@@ -995,7 +1024,7 @@ fn draw_table(
             12,
             empty_r.left + 16,
             empty_r.top + 6,
-            "No matching entries — click Dry-Run Scan or adjust active rules/filter.",
+            empty_msg,
             pal.muted,
             empty_r,
         );

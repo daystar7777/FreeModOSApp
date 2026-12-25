@@ -62,17 +62,17 @@ pub const SQL_PRESETS: [SqlPreset; PRESET_COUNT] = [
     },
     SqlPreset {
         label: "Pending Tasks",
-        desc: "open work items",
+        desc: "open tasks",
         sql: "SELECT id, title, owner, priority, status, hours FROM tasks WHERE status != 'done' ORDER BY hours DESC",
     },
     SqlPreset {
         label: "Group Stats",
-        desc: "COUNT/AVG/SUM",
+        desc: "COUNT/AVG",
         sql: "SELECT category, COUNT(*) AS apps, AVG(rating) AS avg_rating, SUM(size_kb) AS total_kb FROM apps GROUP BY category ORDER BY apps DESC",
     },
     SqlPreset {
         label: "Insert Row",
-        desc: "append new task",
+        desc: "new task",
         sql: "INSERT INTO tasks (id, title, owner, priority, status, hours) VALUES (8, 'Verify SQLite index', 'dev', 'high', 'pending', 3)",
     },
 ];

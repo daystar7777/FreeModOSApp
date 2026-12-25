@@ -11,7 +11,8 @@ pub const MAX_UNDO: usize = 16;
 
 pub const NODE_W: i32 = 104;
 pub const NODE_H: i32 = 52;
-pub const OUTPUT_NODE_H: i32 = 76;
+pub const OUTPUT_NODE_H: i32 = 108;
+pub const HINT_RESERVE_H: i32 = 26;
 
 pub const GRAPH_W: i32 = 478;
 pub const GRAPH_H: i32 = 308;
@@ -445,8 +446,14 @@ impl GraphNode {
         let n = pins.len().max(1) as i32;
         let h = self.kind.height();
         let header_h = 18;
-        let body_h = h - header_h;
-        let py = self.y + header_h + ((pin_idx as i32 * 2 + 1) * body_h) / (n * 2);
+        let py = if n >= 4 {
+            let first = header_h + 10;
+            let last = h - 16;
+            self.y + first + ((pin_idx as i32) * (last - first)) / (n - 1)
+        } else {
+            let body_h = h - header_h;
+            self.y + header_h + ((pin_idx as i32 * 2 + 1) * body_h) / (n * 2)
+        };
         (self.x, py)
     }
 
@@ -588,7 +595,7 @@ impl MaterialGraph {
         };
         let row = (idx % 4) as i32;
         let x = (12 + col * 118).clamp(8, GRAPH_W - NODE_W - 8);
-        let y = (16 + row * 68).clamp(8, GRAPH_H - kind.height() - 8);
+        let y = (16 + row * 62).clamp(8, GRAPH_H - HINT_RESERVE_H - kind.height());
         let node = GraphNode {
             id,
             kind,
@@ -726,43 +733,80 @@ impl MaterialGraph {
         if let Some(n) = self.find_node_mut(id) {
             let h = n.kind.height();
             n.x = x.clamp(6, GRAPH_W - NODE_W - 6);
-            n.y = y.clamp(6, GRAPH_H - h - 6);
+            n.y = y.clamp(8, GRAPH_H - HINT_RESERVE_H - h);
         }
     }
 
-    /// Clean layered topological auto-layout into 4 neat columns inside `GRAPH_W x GRAPH_H`.
+    /// Clean layered topological auto-layout into 4 neat columns inside `GRAPH_W x GRAPH_H`,
+    /// keeping the bottom `HINT_RESERVE_H` margin clear for the canvas hint badge.
     pub fn auto_layout(&mut self) {
+        let order = self.topo_order();
+        let mut depths: Vec<(u32, usize)> = self.nodes.iter().map(|n| (n.id, 0usize)).collect();
+        for &uid in &order {
+            let du = depths.iter().find(|x| x.0 == uid).map(|x| x.1).unwrap_or(0);
+            for e in &self.edges {
+                if e.from_node == uid {
+                    if let Some(slot) = depths.iter_mut().find(|x| x.0 == e.to_node) {
+                        if du + 1 > slot.1 {
+                            slot.1 = du + 1;
+                        }
+                    }
+                }
+            }
+        }
+
         let mut cols: [Vec<u32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         for n in &self.nodes {
             let col = match n.kind {
                 NodeKind::PbrOutput => 3,
-                NodeKind::ColorRamp | NodeKind::HeightToNormal => 2,
                 k if k.category() == NodeCategory::Generator => 0,
                 _ => {
-                    // If this filter feeds directly into PbrOutput, put it in col 2, else col 1
-                    let feeds_out = self.edges.iter().any(|e| {
+                    // Nodes feeding other non-output filter nodes belong strictly in col 1
+                    // (even if they also connect directly to PbrOutput Height pin!).
+                    let feeds_non_output = self.edges.iter().any(|e| {
                         e.from_node == n.id
                             && self
                                 .find_node(e.to_node)
-                                .map(|d| d.kind == NodeKind::PbrOutput)
+                                .map(|d| d.kind != NodeKind::PbrOutput)
                                 .unwrap_or(false)
                     });
-                    if feeds_out { 2 } else { 1 }
+                    if feeds_non_output {
+                        1
+                    } else {
+                        let depth = depths.iter().find(|x| x.0 == n.id).map(|x| x.1).unwrap_or(0);
+                        let feeds_out = self.edges.iter().any(|e| {
+                            e.from_node == n.id
+                                && self
+                                    .find_node(e.to_node)
+                                    .map(|d| d.kind == NodeKind::PbrOutput)
+                                    .unwrap_or(false)
+                        });
+                        if matches!(n.kind, NodeKind::ColorRamp | NodeKind::HeightToNormal)
+                            || feeds_out
+                            || depth >= 2
+                        {
+                            2
+                        } else {
+                            1
+                        }
+                    }
                 }
             };
             cols[col].push(n.id);
         }
 
-        let xs = [10, 130, 250, 366];
+        let xs = [10, 130, 248, 366];
+        let top_margin = 14;
+        let usable_h = GRAPH_H - top_margin - HINT_RESERVE_H;
         for (c, ids) in cols.iter().enumerate() {
             let count = ids.len().max(1) as i32;
             for (r, &id) in ids.iter().enumerate() {
                 if let Some(n) = self.find_node_mut(id) {
                     let h = n.kind.height();
-                    let slot_h = (GRAPH_H - 16) / count;
-                    let y = 8 + (r as i32) * slot_h + ((slot_h - h) / 2).max(0);
+                    let slot_h = usable_h / count;
+                    let y = top_margin + (r as i32) * slot_h + ((slot_h - h) / 2).max(0);
                     n.x = xs[c];
-                    n.y = y.clamp(8, GRAPH_H - h - 8);
+                    n.y = y.clamp(top_margin, GRAPH_H - HINT_RESERVE_H - h);
                 }
             }
         }
@@ -866,10 +910,10 @@ impl MaterialGraph {
                 Self::make_node(1, NodeKind::BrickWall, "Brick Wall", 10, 32, p_brick),
                 Self::make_node(2, NodeKind::PerlinFbm, "Clay Wear", 10, 168, p_noise),
                 Self::make_node(3, NodeKind::Blend, "Weathered Hgt", 130, 96, p_blend),
-                Self::make_node(4, NodeKind::ColorRamp, "Brick Albedo", 248, 16, p_ramp),
-                Self::make_node(5, NodeKind::Invert, "Mortar Rough", 248, 102, p_rough),
+                Self::make_node(4, NodeKind::ColorRamp, "Brick Albedo", 248, 18, p_ramp),
+                Self::make_node(5, NodeKind::Invert, "Mortar Rough", 248, 106, p_rough),
                 Self::make_node(6, NodeKind::HeightToNormal, "Brick Normal", 248, 194, p_norm),
-                Self::make_node(7, NodeKind::PbrOutput, "PBR Output", 366, 98, p_out),
+                Self::make_node(7, NodeKind::PbrOutput, "PBR Output", 366, 78, p_out),
             ],
             edges: vec![
                 GraphEdge { from_node: 1, from_pin: 0, to_node: 3, to_pin: 0 },
@@ -930,10 +974,10 @@ impl MaterialGraph {
                 Self::make_node(1, NodeKind::WoodGrain, "Brush Streaks", 10, 32, p_streaks),
                 Self::make_node(2, NodeKind::PerlinFbm, "Micro Grain", 10, 168, p_micro),
                 Self::make_node(3, NodeKind::Blend, "Steel Blend", 130, 96, p_blend),
-                Self::make_node(4, NodeKind::ColorRamp, "Steel Albedo", 248, 16, p_ramp),
-                Self::make_node(5, NodeKind::Levels, "Sheen Rough", 248, 102, p_rgh),
+                Self::make_node(4, NodeKind::ColorRamp, "Steel Albedo", 248, 18, p_ramp),
+                Self::make_node(5, NodeKind::Levels, "Sheen Rough", 248, 106, p_rgh),
                 Self::make_node(6, NodeKind::HeightToNormal, "Brush Normal", 248, 194, p_norm),
-                Self::make_node(7, NodeKind::PbrOutput, "PBR Output", 366, 98, p_out),
+                Self::make_node(7, NodeKind::PbrOutput, "PBR Output", 366, 78, p_out),
             ],
             edges: vec![
                 GraphEdge { from_node: 1, from_pin: 0, to_node: 3, to_pin: 0 },
@@ -993,10 +1037,10 @@ impl MaterialGraph {
                 Self::make_node(1, NodeKind::WoodGrain, "Oak Grain", 10, 32, p_wood),
                 Self::make_node(2, NodeKind::BrickWall, "Plank Seams", 10, 168, p_planks),
                 Self::make_node(3, NodeKind::Blend, "Plank Height", 130, 96, p_blend),
-                Self::make_node(4, NodeKind::ColorRamp, "Oak Albedo", 248, 16, p_ramp),
-                Self::make_node(5, NodeKind::Levels, "Satin Rough", 248, 102, p_rgh),
+                Self::make_node(4, NodeKind::ColorRamp, "Oak Albedo", 248, 18, p_ramp),
+                Self::make_node(5, NodeKind::Levels, "Satin Rough", 248, 106, p_rgh),
                 Self::make_node(6, NodeKind::HeightToNormal, "Grain Normal", 248, 194, p_norm),
-                Self::make_node(7, NodeKind::PbrOutput, "PBR Output", 366, 98, p_out),
+                Self::make_node(7, NodeKind::PbrOutput, "PBR Output", 366, 78, p_out),
             ],
             edges: vec![
                 GraphEdge { from_node: 1, from_pin: 0, to_node: 3, to_pin: 0 },
@@ -1058,12 +1102,12 @@ impl MaterialGraph {
             nodes: vec![
                 Self::make_node(1, NodeKind::MarbleVeins, "Marble Veins", 10, 28, p_marble),
                 Self::make_node(2, NodeKind::PerlinFbm, "Stone Cloud", 10, 168, p_cloud),
-                Self::make_node(3, NodeKind::Blend, "Marble Mix", 130, 52, p_blend),
-                Self::make_node(4, NodeKind::BoxBlur, "Polish Blur", 130, 184, p_blur),
-                Self::make_node(5, NodeKind::ColorRamp, "Marble Albedo", 248, 16, p_ramp),
-                Self::make_node(6, NodeKind::Levels, "Gloss Rough", 248, 102, p_rgh),
+                Self::make_node(3, NodeKind::Blend, "Marble Mix", 130, 48, p_blend),
+                Self::make_node(4, NodeKind::BoxBlur, "Polish Blur", 130, 176, p_blur),
+                Self::make_node(5, NodeKind::ColorRamp, "Marble Albedo", 248, 18, p_ramp),
+                Self::make_node(6, NodeKind::Levels, "Gloss Rough", 248, 106, p_rgh),
                 Self::make_node(7, NodeKind::HeightToNormal, "Vein Normal", 248, 194, p_norm),
-                Self::make_node(8, NodeKind::PbrOutput, "PBR Output", 366, 98, p_out),
+                Self::make_node(8, NodeKind::PbrOutput, "PBR Output", 366, 78, p_out),
             ],
             edges: vec![
                 GraphEdge { from_node: 1, from_pin: 0, to_node: 3, to_pin: 0 },
@@ -1121,10 +1165,10 @@ impl MaterialGraph {
                 Self::make_node(1, NodeKind::CheckerTiles, "Twill Weave", 10, 32, p_weave),
                 Self::make_node(2, NodeKind::Gradient, "Fiber Sheen", 10, 168, p_grad),
                 Self::make_node(3, NodeKind::Blend, "Weave Height", 130, 96, p_blend),
-                Self::make_node(4, NodeKind::ColorRamp, "Carbon Albedo", 248, 16, p_ramp),
-                Self::make_node(5, NodeKind::Levels, "Clearcoat Rgh", 248, 102, p_rgh),
+                Self::make_node(4, NodeKind::ColorRamp, "Carbon Albedo", 248, 18, p_ramp),
+                Self::make_node(5, NodeKind::Levels, "Clearcoat Rgh", 248, 106, p_rgh),
                 Self::make_node(6, NodeKind::HeightToNormal, "Weave Normal", 248, 194, p_norm),
-                Self::make_node(7, NodeKind::PbrOutput, "PBR Output", 366, 98, p_out),
+                Self::make_node(7, NodeKind::PbrOutput, "PBR Output", 366, 78, p_out),
             ],
             edges: vec![
                 GraphEdge { from_node: 1, from_pin: 0, to_node: 3, to_pin: 0 },
@@ -1183,10 +1227,10 @@ impl MaterialGraph {
                 Self::make_node(1, NodeKind::Voronoi, "Armor Plates", 10, 32, p_vor),
                 Self::make_node(2, NodeKind::PerlinFbm, "Hull Micro", 10, 168, p_noise),
                 Self::make_node(3, NodeKind::Blend, "Armor Height", 130, 96, p_blend),
-                Self::make_node(4, NodeKind::ColorRamp, "Titanium Alb", 248, 16, p_ramp),
-                Self::make_node(5, NodeKind::Invert, "Seam Rough", 248, 102, p_rgh),
+                Self::make_node(4, NodeKind::ColorRamp, "Titanium Alb", 248, 18, p_ramp),
+                Self::make_node(5, NodeKind::Invert, "Seam Rough", 248, 106, p_rgh),
                 Self::make_node(6, NodeKind::HeightToNormal, "Bevel Normal", 248, 194, p_norm),
-                Self::make_node(7, NodeKind::PbrOutput, "PBR Output", 366, 98, p_out),
+                Self::make_node(7, NodeKind::PbrOutput, "PBR Output", 366, 78, p_out),
             ],
             edges: vec![
                 GraphEdge { from_node: 1, from_pin: 0, to_node: 3, to_pin: 0 },

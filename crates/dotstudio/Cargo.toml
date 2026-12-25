@@ -1,6 +1,6 @@
 [package]
 name = "dotstudio"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "DotStudio Pro — MIT-licensed native FreeModOS pixel art and frame-by-frame sprite animation studio"

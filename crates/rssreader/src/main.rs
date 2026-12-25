@@ -1560,7 +1560,11 @@ mod app {
             );
 
             let view_title = self.state.active_view_title();
-            let count_txt = format!("{} items", vis_ids.len());
+            let count_txt = if vis_ids.len() == 1 {
+                String::from("1 item")
+            } else {
+                format!("{} items", vis_ids.len())
+            };
             let count_w = fonts::text_width(fonts::Weight::Regular, 12, &count_txt);
             let max_title_w = (lo.list_header.width() - count_w - 22).max(60);
             let short_title = truncate_to_width(&view_title, max_title_w, |s| {
@@ -1664,6 +1668,9 @@ mod app {
                     continue;
                 }
                 let clip = card.intersect(vp);
+                if clip.height() < 12 {
+                    continue;
+                }
                 let Some(art) = self.state.articles.iter().find(|a| a.id == aid) else {
                     continue;
                 };
@@ -1688,31 +1695,35 @@ mod app {
                 if selected {
                     let stripe = Rect::new(card.left + 1, card.top + 5, card.left + 4, card.bottom - 5)
                         .intersect(vp);
-                    surf.fill_rect(stripe, AMBER_BRIGHT);
+                    if !stripe.is_empty() {
+                        surf.fill_rect(stripe, AMBER_BRIGHT);
+                    }
                 }
 
                 // Unread dot
-                if !art.read {
+                if !art.read && card.top + 12 >= vp.top && card.top + 18 <= vp.bottom {
                     surf.fill_circle(card.left + 12, card.top + 15, 3, AMBER_BRIGHT, clip);
                 }
 
                 // Star icon on top-right
                 let star_r = lo.article_star_rect(card);
-                let star_color = if art.starred {
-                    GOLD_STAR
-                } else if self.hover == Some(HitTarget::ArticleStar(idx)) {
-                    pal.text
-                } else {
-                    pal.line
-                };
-                draw_star_icon(
-                    surf,
-                    star_r.left + star_r.width() / 2,
-                    star_r.top + star_r.height() / 2,
-                    art.starred,
-                    star_color,
-                    clip,
-                );
+                if star_r.top >= vp.top && star_r.bottom <= vp.bottom {
+                    let star_color = if art.starred {
+                        GOLD_STAR
+                    } else if self.hover == Some(HitTarget::ArticleStar(idx)) {
+                        pal.text
+                    } else {
+                        pal.line
+                    };
+                    draw_star_icon(
+                        surf,
+                        star_r.left + star_r.width() / 2,
+                        star_r.top + star_r.height() / 2,
+                        art.starred,
+                        star_color,
+                        clip,
+                    );
+                }
 
                 // Title (up to 2 wrapped lines)
                 let title_left = card.left + if art.read { 10 } else { 20 };
@@ -1731,18 +1742,20 @@ mod app {
                     pal.muted
                 };
                 let line1 = title_lines.first().map(|s| s.as_str()).unwrap_or("");
-                fonts::draw_text(
-                    surf,
-                    font,
-                    weight,
-                    12,
-                    title_left,
-                    card.top + 7,
-                    line1,
-                    title_ink,
-                    clip,
-                );
-                if title_lines.len() > 1 {
+                if card.top + 7 >= vp.top && card.top + 22 <= vp.bottom {
+                    fonts::draw_text(
+                        surf,
+                        font,
+                        weight,
+                        12,
+                        title_left,
+                        card.top + 7,
+                        line1,
+                        title_ink,
+                        clip,
+                    );
+                }
+                if title_lines.len() > 1 && card.top + 23 >= vp.top && card.top + 38 <= vp.bottom {
                     let mut line2 = title_lines[1].clone();
                     if title_lines.len() > 2 {
                         line2 = truncate_to_width(&format!("{}...", line2), title_w, |s| {
@@ -1763,38 +1776,40 @@ mod app {
                 }
 
                 // Bottom metadata line: feed name (left, truncated) + date (right, always visible)
-                let feed_name = self
-                    .state
-                    .feed_by_id(art.feed_id)
-                    .map(|f| f.title.as_str())
-                    .unwrap_or("Feed");
-                let date_w = fonts::text_width(fonts::Weight::Regular, 12, &art.published);
-                let feed_max_w = (card.width() - date_w - 26).max(40);
-                let feed_short = truncate_to_width(feed_name, feed_max_w, |s| {
-                    fonts::text_width(fonts::Weight::Regular, 12, s)
-                });
-                fonts::draw_text(
-                    surf,
-                    font,
-                    fonts::Weight::Regular,
-                    12,
-                    card.left + 10,
-                    card.bottom - 19,
-                    &feed_short,
-                    pal.muted,
-                    clip,
-                );
-                fonts::draw_text(
-                    surf,
-                    font,
-                    fonts::Weight::Regular,
-                    12,
-                    card.right - date_w - 10,
-                    card.bottom - 19,
-                    &art.published,
-                    pal.muted,
-                    clip,
-                );
+                if card.bottom - 19 >= vp.top && card.bottom - 4 <= vp.bottom {
+                    let feed_name = self
+                        .state
+                        .feed_by_id(art.feed_id)
+                        .map(|f| f.title.as_str())
+                        .unwrap_or("Feed");
+                    let date_w = fonts::text_width(fonts::Weight::Regular, 12, &art.published);
+                    let feed_max_w = (card.width() - date_w - 26).max(40);
+                    let feed_short = truncate_to_width(feed_name, feed_max_w, |s| {
+                        fonts::text_width(fonts::Weight::Regular, 12, s)
+                    });
+                    fonts::draw_text(
+                        surf,
+                        font,
+                        fonts::Weight::Regular,
+                        12,
+                        card.left + 10,
+                        card.bottom - 19,
+                        &feed_short,
+                        pal.muted,
+                        clip,
+                    );
+                    fonts::draw_text(
+                        surf,
+                        font,
+                        fonts::Weight::Regular,
+                        12,
+                        card.right - date_w - 10,
+                        card.bottom - 19,
+                        &art.published,
+                        pal.muted,
+                        clip,
+                    );
+                }
             }
 
             // Scrollbar track & thumb
@@ -2108,7 +2123,7 @@ mod app {
                     _ => 21,
                 };
                 let row_rect = Rect::new(vp.left, cur_y, vp.right - 10, cur_y + row_h);
-                if row_rect.bottom > vp.top && row_rect.top < vp.bottom {
+                if cur_y + 2 >= vp.top && cur_y + 18 <= vp.bottom {
                     let clip = row_rect.intersect(vp);
                     match line.kind {
                         StyledLineKind::Blank => {}
@@ -2185,7 +2200,7 @@ mod app {
                         cur_y += 24;
                     }
                     let chip = Rect::from_xywh(tx, cur_y, tw, 20);
-                    if chip.bottom > vp.top && chip.top < vp.bottom {
+                    if chip.top >= vp.top && chip.bottom <= vp.bottom {
                         let clip = chip.intersect(vp);
                         surf.fill_rounded_rect(clip, 5, pal.raised);
                         surf.draw_rounded_outline(clip, 5, pal.line);
@@ -2210,35 +2225,39 @@ mod app {
 
             // Source Link box at bottom of article
             let link_box = Rect::from_xywh(text_left, cur_y, text_w, 44);
-            if link_box.bottom > vp.top && link_box.top < vp.bottom {
+            if link_box.bottom > vp.top && link_box.top + 20 <= vp.bottom {
                 let clip = link_box.intersect(vp);
                 surf.fill_rounded_rect(clip, 6, pal.inset);
                 surf.draw_rounded_outline(clip, 6, pal.line);
-                fonts::draw_text(
-                    surf,
-                    font,
-                    fonts::Weight::Bold,
-                    12,
-                    link_box.left + 10,
-                    link_box.top + 5,
-                    "ORIGINAL ARTICLE URL (press C to copy)",
-                    pal.muted,
-                    clip,
-                );
-                let link_str = truncate_to_width(&art.link, text_w - 20, |s| {
-                    fonts::text_width(fonts::Weight::Regular, 12, s)
-                });
-                fonts::draw_text(
-                    surf,
-                    font,
-                    fonts::Weight::Regular,
-                    12,
-                    link_box.left + 10,
-                    link_box.top + 23,
-                    &link_str,
-                    pal.accent,
-                    clip,
-                );
+                if link_box.top + 5 >= vp.top && link_box.top + 20 <= vp.bottom {
+                    fonts::draw_text(
+                        surf,
+                        font,
+                        fonts::Weight::Bold,
+                        12,
+                        link_box.left + 10,
+                        link_box.top + 5,
+                        "ORIGINAL ARTICLE URL (press C to copy)",
+                        pal.muted,
+                        clip,
+                    );
+                }
+                if link_box.top + 23 >= vp.top && link_box.top + 38 <= vp.bottom {
+                    let link_str = truncate_to_width(&art.link, text_w - 20, |s| {
+                        fonts::text_width(fonts::Weight::Regular, 12, s)
+                    });
+                    fonts::draw_text(
+                        surf,
+                        font,
+                        fonts::Weight::Regular,
+                        12,
+                        link_box.left + 10,
+                        link_box.top + 23,
+                        &link_str,
+                        pal.accent,
+                        clip,
+                    );
+                }
             }
             cur_y += 56;
 

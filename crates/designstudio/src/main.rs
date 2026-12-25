@@ -18,14 +18,17 @@ mod ui;
 #[cfg(target_os = "none")]
 mod app {
     use alloc::string::String;
+    use app_semantic::{SemanticAction, SemanticOutcome};
     use gui_core::Font8x16;
     use studio_io::NativeFs;
     use uitk::{key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use winproto::{
         CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, POINTER_KIND_DOWN,
-        POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN,
-        VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_TAB,
-        VK_UP, WS_VISIBLE,
+        POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, SEM_ACT_FOCUS, SEM_ACT_INVOKE,
+        SEM_ACT_RES_FALLBACK_RECOMMENDED, SEM_ACT_RES_WIN32_NATIVE, SEM_ACT_SELECT,
+        SEM_ACT_SET_VALUE, SEM_ACT_STATUS_NOT_FOUND, SEM_ACT_STATUS_OK, SEM_ACT_STATUS_UNSUPPORTED,
+        SEM_ACT_TOGGLE, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT,
+        VK_PRIOR, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP, WS_VISIBLE,
     };
 
     use crate::{
@@ -215,6 +218,7 @@ mod app {
         loop {
             let mut redraw = false;
             for ev in client.drain_events() {
+                let (prev_active, prev_focused) = (win.active, win.focused);
                 client.apply_event_to_window(&mut win, &ev);
                 if client.handle_caption_minimize(&win, &ev, false) {
                     continue;
@@ -227,20 +231,65 @@ mod app {
                     }
                     UiEvent::ThemeChanged(_) => redraw = true,
                     UiEvent::SemanticAct(act) => {
-                        if app_semantic::dispatch_semantic_act(
-                            act,
-                            &win,
-                            &mut client,
-                            |nid, action| {
-                                let (outcome, op) =
-                                    semantic::handle_semantic_act(&mut app.eng, nid, action);
-                                if let Some(io) = op {
-                                    app.eng.execute_io(&mut app.fs, io);
+                        if act.wid != win.wid {
+                            let _ = client.reply_semantic_act(
+                                act.act_id,
+                                act.wid,
+                                SEM_ACT_STATUS_NOT_FOUND,
+                                SEM_ACT_RES_FALLBACK_RECOMMENDED,
+                            );
+                        } else {
+                            let arg_len = (act.arg_len as usize).min(act.arg.len());
+                            let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
+                            let parsed = match act.action {
+                                SEM_ACT_INVOKE => Some(SemanticAction::Invoke),
+                                SEM_ACT_SET_VALUE => Some(SemanticAction::SetValue(arg_str)),
+                                SEM_ACT_TOGGLE => Some(SemanticAction::Toggle),
+                                SEM_ACT_SELECT => Some(SemanticAction::Select),
+                                SEM_ACT_FOCUS => Some(SemanticAction::Focus),
+                                _ => None,
+                            };
+                            let outcome = match parsed {
+                                Some(a) => {
+                                    let (out, op) =
+                                        semantic::handle_semantic_act(&mut app.eng, act.node_id, a);
+                                    if let Some(io) = op {
+                                        app.eng.execute_io(&mut app.fs, io);
+                                    }
+                                    out
                                 }
-                                outcome
-                            },
-                        ) {
-                            redraw = true;
+                                None => SemanticOutcome::Unsupported,
+                            };
+                            match outcome {
+                                SemanticOutcome::Ok => {
+                                    app.draw(&mut client, &mut win, &font);
+                                    app.publish_semantic(&mut client, &win, &mut semantic_hash);
+                                    last_win_pos = (win.x, win.y);
+                                    redraw = false;
+                                    let _ = client.reply_semantic_act(
+                                        act.act_id,
+                                        act.wid,
+                                        SEM_ACT_STATUS_OK,
+                                        SEM_ACT_RES_WIN32_NATIVE,
+                                    );
+                                }
+                                SemanticOutcome::Unsupported => {
+                                    let _ = client.reply_semantic_act(
+                                        act.act_id,
+                                        act.wid,
+                                        SEM_ACT_STATUS_UNSUPPORTED,
+                                        SEM_ACT_RES_FALLBACK_RECOMMENDED,
+                                    );
+                                }
+                                SemanticOutcome::NotFound => {
+                                    let _ = client.reply_semantic_act(
+                                        act.act_id,
+                                        act.wid,
+                                        SEM_ACT_STATUS_NOT_FOUND,
+                                        SEM_ACT_RES_FALLBACK_RECOMMENDED,
+                                    );
+                                }
+                            }
                         }
                     }
                     UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
@@ -250,7 +299,9 @@ mod app {
                             app.win_drag = None;
                             app.eng.canvas_mouse_up();
                         }
-                        redraw = true;
+                        if (win.active, win.focused) != (prev_active, prev_focused) {
+                            redraw = true;
+                        }
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
@@ -728,5 +779,41 @@ mod tests {
         assert!(dir.join("spread.svg").is_file());
         assert!(dir.join("page1.png").is_file());
         assert!(dir.join("magazine.dpub").is_file());
+    }
+
+    #[test]
+    fn cover_page_badge_spacing_and_full_short_labels() {
+        let doc = Publication::showcase();
+        let p1 = &doc.pages[0];
+        let f101 = p1.frames.iter().find(|f| f.id == 101).unwrap();
+        let f102 = p1.frames.iter().find(|f| f.id == 102).unwrap();
+        let f103 = p1.frames.iter().find(|f| f.id == 103).unwrap();
+        let f104 = p1.frames.iter().find(|f| f.id == 104).unwrap();
+        let f105 = p1.frames.iter().find(|f| f.id == 105).unwrap();
+        let f106 = p1.frames.iter().find(|f| f.id == 106).unwrap();
+        let f107 = p1.frames.iter().find(|f| f.id == 107).unwrap();
+        let f108 = p1.frames.iter().find(|f| f.id == 108).unwrap();
+
+        // Defect 2B: Badge #102 widened & heightened cleanly with clear gap before #103
+        assert!(f102.w >= 250 && f102.h >= 28);
+        assert!(
+            f102.y + f102.h + 8 <= f103.y,
+            "badge #102 bottom {} must leave clear gap before #103 top {}",
+            f102.y + f102.h,
+            f103.y
+        );
+        // Backdrop #101 fully contains #102, #103, #104
+        assert!(f101.y + f101.h >= f104.y + f104.h + 4);
+        // No vertical overlaps among stacked cover blocks
+        assert!(f103.y + f103.h <= f104.y);
+        assert!(f101.y + f101.h < f105.y);
+        assert!(f105.y + f105.h < f106.y);
+        assert!(f106.y + f106.h < f107.y);
+        assert!(f107.y + f107.h < f108.y);
+        assert!(f108.y + f108.h <= 680);
+
+        // Defect 2E: Frame::short_label does not bare-truncate at 16 chars
+        assert_eq!(f102.short_label(), "#102 Shape: ISSUE 05 | EDITORIAL EDITION");
+        assert!(f104.short_label().contains("Editorial Layout"));
     }
 }

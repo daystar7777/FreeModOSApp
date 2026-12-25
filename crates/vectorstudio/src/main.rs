@@ -495,4 +495,96 @@ mod tests {
         assert!(smooth_paths[0].0[1].has_out_handle());
         assert!(smooth_paths[1].0[1].has_out_handle());
     }
+
+    #[test]
+    fn fixed_point_gradient_fill_and_stroke_accuracy_and_object_list_scroll() {
+        use crate::raster::{fill_polygon, stroke_segment, PreparedGradient};
+        use crate::semantic::{
+            shape_id_for_row, NID_SHAPE_ROW_BASE, NID_SHAPE_SCROLL_DOWN, NID_SHAPE_SCROLL_UP,
+        };
+        use studio_io::RgbaImage;
+
+        // 1. Verify PreparedGradient endpoints & smooth monotonic interpolation across a rect
+        let bb = crate::geom::BBox::new(0.0, 0.0, 100.0, 40.0);
+        let grad = LinearGradient::new(
+            ColorRgba::rgb(0, 64, 255),
+            ColorRgba::rgb(255, 192, 0),
+            0.0,
+        );
+        let pg = PreparedGradient::new(grad, bb);
+        let c_left = pg.eval_fp(pg.t_fp_at(0, 20));
+        let c_mid = pg.eval_fp(pg.t_fp_at(50, 20));
+        let c_right = pg.eval_fp(pg.t_fp_at(99, 20));
+        assert!(c_left.r < 10 && c_left.b > 245, "left stop mismatch: {c_left:?}");
+        assert!((c_mid.r as i32 - 128).abs() <= 4 && (c_mid.b as i32 - 128).abs() <= 4);
+        assert!(c_right.r > 245 && c_right.b < 10, "right stop mismatch: {c_right:?}");
+
+        // 2. Verify fill_polygon interior fast-path + gradient + stroke_segment AA
+        let mut img = RgbaImage::new(120, 60, RgbaImage::pack(0, 0, 0, 255)).unwrap();
+        let rect_poly = vec![
+            Pt::new(10.0, 10.0),
+            Pt::new(110.0, 10.0),
+            Pt::new(110.0, 50.0),
+            Pt::new(10.0, 50.0),
+        ];
+        fill_polygon(&mut img, &rect_poly, FillStyle::LinearGradient(grad), 100);
+        let (r0, _, b0, _) = RgbaImage::unpack(img.get(12, 30));
+        let (r1, _, b1, _) = RgbaImage::unpack(img.get(108, 30));
+        assert!(r0 < 20 && b0 > 235, "gradient left pixel: ({r0}, {b0})");
+        assert!(r1 > 235 && b1 < 20, "gradient right pixel: ({r1}, {b1})");
+
+        // Stroke diagonal + zero-length dot with fixed-point capsule AA
+        let mut simg = RgbaImage::new(64, 64, RgbaImage::pack(0, 0, 0, 255)).unwrap();
+        stroke_segment(&mut simg, Pt::new(8.0, 8.0), Pt::new(56.0, 56.0), 4.0, ColorRgba::rgb(255, 255, 255), 100);
+        let (cr, _, _, _) = RgbaImage::unpack(simg.get(32, 32));
+        let (bg_r, _, _, _) = RgbaImage::unpack(simg.get(4, 58));
+        assert_eq!(cr, 255, "stroke centerline must be full opacity");
+        assert_eq!(bg_r, 0, "far outside stroke must remain untouched");
+
+        // 3. Verify active-layer object scrolling reveals Sky Orb & Violet Orb (shapes 5 & 6)
+        let mut doc = Document::new();
+        let mut fs = MemoryFs::new();
+        assert_eq!(doc.active_layer, 1); // Vector Artwork (6 shapes)
+        assert_eq!(doc.active_layer_shape_count(), 6);
+        assert_eq!(doc.shape_scroll, 0);
+
+        // Initial 4 rows: Vector Arrow, Gold Star, Warm Curve, Bezier Ribbon
+        let t0 = build_semantic_tree(&doc);
+        t0.assert_valid(WIN_W, WIN_H);
+        assert_eq!(t0.find(NID_SHAPE_ROW_BASE).unwrap().label, "Vector Arrow");
+        assert_eq!(t0.find(NID_SHAPE_ROW_BASE + 3).unwrap().label, "Bezier Ribbon");
+
+        // Scroll down twice via semantic act to expose Sky Orb & Violet Orb
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_SHAPE_SCROLL_DOWN, SemanticAction::Invoke),
+            app_semantic::SemanticOutcome::Ok
+        );
+        assert_eq!(doc.shape_scroll, 1);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_SHAPE_SCROLL_DOWN, SemanticAction::Invoke),
+            app_semantic::SemanticOutcome::Ok
+        );
+        assert_eq!(doc.shape_scroll, 2);
+
+        let t2 = build_semantic_tree(&doc);
+        t2.assert_valid(WIN_W, WIN_H);
+        assert_eq!(t2.find(NID_SHAPE_ROW_BASE + 2).unwrap().label, "Sky Orb");
+        assert_eq!(t2.find(NID_SHAPE_ROW_BASE + 3).unwrap().label, "Violet Orb");
+
+        // Select Violet Orb via row 3!
+        let violet_id = shape_id_for_row(&doc, 3).expect("Violet Orb id");
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_SHAPE_ROW_BASE + 3, SemanticAction::Select),
+            app_semantic::SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected, Some(violet_id));
+        assert_eq!(doc.selected_shape().unwrap().name, "Violet Orb");
+
+        // Scroll back up via semantic act
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_SHAPE_SCROLL_UP, SemanticAction::Invoke),
+            app_semantic::SemanticOutcome::Ok
+        );
+        assert_eq!(doc.shape_scroll, 1);
+    }
 }
