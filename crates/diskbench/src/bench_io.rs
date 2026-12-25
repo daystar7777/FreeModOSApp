@@ -433,12 +433,19 @@ impl BenchRunner {
         let finished = state.active_run.clone();
         state.record_real_run(finished);
         let _ = save_history(&state.history);
-        let seq_r = format_mbps_x100(state.active_run.results[0].read.mbps_x100);
-        let seq_w = format_mbps_x100(state.active_run.results[0].write.mbps_x100);
+        let summary_kind = if self.run_all {
+            TestKind::Seq1M
+        } else {
+            self.queue.first().copied().unwrap_or(TestKind::Seq1M)
+        };
+        let summary_res = state.active_run.results[summary_kind.index()];
+        let sum_r = format_mbps_x100(summary_res.read.mbps_x100);
+        let sum_w = format_mbps_x100(summary_res.write.mbps_x100);
         state.status_msg = format!(
-            "Completed {}  •  Score {} pts  •  SEQ1M R/W {seq_r}/{seq_w} MB/s  •  Saved",
+            "Completed {}  •  Score {} pts  •  {} R/W {sum_r}/{sum_w} MB/s  •  Saved",
             state.active_run.label,
-            state.active_run.composite_score()
+            state.active_run.composite_score(),
+            summary_kind.short_name()
         );
         StepOutcome::Finished
     }

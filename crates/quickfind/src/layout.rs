@@ -138,6 +138,19 @@ impl Layout {
         }
     }
 
+    pub fn preview_info_rect(&self) -> Rect {
+        Rect::from_xywh(self.preview_body.left, self.preview_body.top, self.preview_body.width(), 20)
+    }
+
+    pub fn preview_snippet_rect(&self) -> Rect {
+        Rect::from_xywh(
+            self.preview_body.left,
+            self.preview_body.top + 22,
+            self.preview_body.width(),
+            (self.preview_body.height() - 22).max(16),
+        )
+    }
+
     pub fn hit_test(
         &self,
         x: i32,
@@ -169,14 +182,16 @@ impl Layout {
         if self.mode_btn.contains_point(x, y) {
             return Some(Hit::ModeBtn);
         }
-        if self.action_open.contains_point(x, y) {
-            return Some(Hit::ActionOpen);
-        }
-        if self.action_copy.contains_point(x, y) {
-            return Some(Hit::ActionCopy);
-        }
-        if self.action_pin.contains_point(x, y) {
-            return Some(Hit::ActionPin);
+        if visible_result_count > 0 {
+            if self.action_open.contains_point(x, y) {
+                return Some(Hit::ActionOpen);
+            }
+            if self.action_copy.contains_point(x, y) {
+                return Some(Hit::ActionCopy);
+            }
+            if self.action_pin.contains_point(x, y) {
+                return Some(Hit::ActionPin);
+            }
         }
         if self.tab_preview.contains_point(x, y) {
             return Some(Hit::InspectorTabBtn(InspectorTab::Preview));
@@ -268,6 +283,11 @@ mod tests {
         );
         assert_eq!(
             l.hit_test(600, 360, 5, InspectorTab::Preview, 6),
+            None
+        );
+        // Hidden inspector action buttons must not respond when results are empty.
+        assert_eq!(
+            l.hit_test(774, 207, 0, InspectorTab::Preview, 6),
             None
         );
     }

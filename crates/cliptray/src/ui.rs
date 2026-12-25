@@ -12,7 +12,7 @@ use uitk::{
 };
 
 use crate::engine::{
-    format_bytes, wrap_lines, ClipItem, ClipKind, ClipTrayEngine, FilterTab, StatusTone,
+    format_bytes, plural_s, wrap_lines, ClipItem, ClipKind, ClipTrayEngine, FilterTab, StatusTone,
     TransformKind,
 };
 use crate::layout::{self, HitTarget};
@@ -244,21 +244,27 @@ fn paint_toolbar(
 
     // Search input box
     let sb = layout::SEARCH_BOX;
-    let search_hot = eng.search_focused || ptr.hover == Some(HitTarget::SearchBox);
+    let search_active = eng.search_focused && eng.compose.is_none();
+    let search_hot = search_active || ptr.hover == Some(HitTarget::SearchBox);
     s.fill_rounded_rect(sb, 6, c(p.inset));
     s.draw_rounded_outline(sb, 6, c(if search_hot { p.accent } else { p.line }));
+    if search_active {
+        let inner_ring = Rect::new(sb.left + 1, sb.top + 1, sb.right - 1, sb.bottom - 1);
+        s.draw_rounded_outline(inner_ring, 5, c(p.accent));
+    }
     draw_search_glyph(s, sb.left + 15, (sb.top + sb.bottom) / 2 - 1, c(p.muted), sb);
 
     let text_right = if eng.query.is_empty() { sb.right - 10 } else { layout::SEARCH_CLEAR_BTN.left - 4 };
     let text_clip = Rect::new(sb.left + 30, sb.top + 2, text_right, sb.bottom - 2);
     let ty = sb.top + (sb.height() - FONT_H) / 2;
     if eng.query.is_empty() {
+        let placeholder_x = if search_active { text_clip.left + 6 } else { text_clip.left };
         fonts::draw_text(
             s,
             font,
             Weight::Regular,
             14,
-            text_clip.left,
+            placeholder_x,
             ty,
             "Search clipboard history... (type or Ctrl+F)",
             c(p.muted),
@@ -276,7 +282,7 @@ fn paint_toolbar(
             c(p.text),
             text_clip,
         );
-        if eng.search_focused && end_x + 2 < text_clip.right {
+        if search_active && end_x + 2 < text_clip.right {
             s.fill_rect(Rect::from_xywh(end_x + 1, sb.top + 7, 2, sb.height() - 14), c(p.accent));
         }
         // Clear 'x' button
@@ -293,7 +299,7 @@ fn paint_toolbar(
             s.put_rgb(cx + d, cy - d, xink);
         }
     }
-    if eng.query.is_empty() && eng.search_focused {
+    if eng.query.is_empty() && search_active {
         s.fill_rect(Rect::from_xywh(text_clip.left, sb.top + 7, 2, sb.height() - 14), c(p.accent));
     }
 
@@ -414,7 +420,7 @@ fn paint_filter_bar(
     // Match counter right-aligned before Sort button
     let shown = eng.filtered_ids().len();
     let total = eng.items.len();
-    let summary = format!("Showing {shown} of {total} clips");
+    let summary = format!("Showing {shown} of {total} clip{}", plural_s(total));
     let sw = fonts::text_width(Weight::Regular, 12, &summary);
     let cr = layout::COUNT_LABEL_RECT;
     let sx = (cr.right - sw).max(cr.left);
@@ -446,8 +452,9 @@ fn paint_list_panel(
     light: bool,
 ) {
     let panel = layout::LIST_PANEL;
+    let list_focused = !eng.search_focused && eng.compose.is_none();
     s.fill_rounded_rect(panel, 6, c(p.inset));
-    s.draw_rounded_outline(panel, 6, c(p.line));
+    s.draw_rounded_outline(panel, 6, c(if list_focused { p.accent } else { p.line }));
 
     if filtered.is_empty() {
         let msg = if !eng.query.is_empty() {
@@ -644,17 +651,18 @@ fn paint_inspector_panel(
 
     // Header badge strip
     let hr = layout::INSPECTOR_BADGES;
-    let mut bx = hr.left;
-    let kcol = kind_color(item.kind, light);
-    bx += draw_pill_badge(s, font, bx, hr.top + 2, item.kind.label(), kcol, None, hr) + 6;
-    if item.pinned {
-        bx += draw_pill_badge(s, font, bx, hr.top + 2, "PINNED", amber_ink(light), None, hr) + 6;
-    }
-    if eng.active_clip_hash == Some(item.hash) {
-        draw_pill_badge(s, font, bx, hr.top + 2, "IN CLIPBOARD", emerald_ink(light), None, hr);
-    }
     let id_tag = format!("#{}", item.id);
     let idw = fonts::text_width(Weight::Bold, 12, &id_tag);
+    let badge_clip = Rect::new(hr.left, hr.top, (hr.right - idw - 6).max(hr.left), hr.bottom);
+    let mut bx = hr.left;
+    let kcol = kind_color(item.kind, light);
+    bx += draw_pill_badge(s, font, bx, hr.top + 2, item.kind.label(), kcol, None, badge_clip) + 6;
+    if item.pinned {
+        bx += draw_pill_badge(s, font, bx, hr.top + 2, "PINNED", amber_ink(light), None, badge_clip) + 6;
+    }
+    if eng.active_clip_hash == Some(item.hash) {
+        draw_pill_badge(s, font, bx, hr.top + 2, "IN CLIPBOARD", emerald_ink(light), None, badge_clip);
+    }
     fonts::draw_text(
         s,
         font,
@@ -669,11 +677,14 @@ fn paint_inspector_panel(
 
     // Metadata stats strip
     let mr = layout::INSPECTOR_META;
+    let lines = item.line_count();
+    let words = item.word_count();
+    let chars = item.char_count();
     let stats = format!(
-        "{} lines · {} words · {} chars · {} · Used {}x",
-        item.line_count(),
-        item.word_count(),
-        item.char_count(),
+        "{lines} line{} · {words} word{} · {chars} char{} · {} · Used {}x",
+        plural_s(lines),
+        plural_s(words),
+        plural_s(chars),
         format_bytes(item.byte_len()),
         item.use_count,
     );
@@ -879,6 +890,8 @@ fn paint_compose_panel(
     let eb = layout::COMPOSE_BOX;
     s.fill_rounded_rect(eb, 5, c(p.inset));
     s.draw_rounded_outline(eb, 5, c(p.accent));
+    let eb_inner = Rect::new(eb.left + 1, eb.top + 1, eb.right - 1, eb.bottom - 1);
+    s.draw_rounded_outline(eb_inner, 4, c(p.accent));
     let inner = Rect::new(eb.left + 10, eb.top + 8, eb.right - 10, eb.bottom - 8);
     if comp.buffer.is_empty() {
         fonts::draw_text(
@@ -886,7 +899,7 @@ fn paint_compose_panel(
             font,
             Weight::Regular,
             14,
-            inner.left,
+            inner.left + 6,
             inner.top,
             "Type or paste snippet text here...",
             c(p.muted),
@@ -911,7 +924,10 @@ fn paint_compose_panel(
 
     // Pin checkbox
     let ck = layout::COMPOSE_PIN_CHECK;
-    let box_r = Rect::from_xywh(ck.left, ck.top + 4, 18, 18);
+    if ptr.hover == Some(HitTarget::ComposePinToggle) {
+        s.fill_rounded_rect_alpha(ck, 4, c(p.accent), 22);
+    }
+    let box_r = Rect::from_xywh(ck.left + 2, ck.top + 4, 18, 18);
     s.fill_rounded_rect(box_r, 4, if comp.pin_on_save { amber_ink(light) } else { c(p.inset) });
     s.draw_rounded_outline(box_r, 4, if comp.pin_on_save { amber_ink(light) } else { c(p.line) });
     if comp.pin_on_save {
@@ -979,7 +995,7 @@ fn paint_compose_panel(
         12,
         sh.left,
         sh.top + 3,
-        "Ctrl+S: Save & Copy · Esc: Cancel · Backspace: Erase",
+        "Ctrl+S: Save & Copy · Ctrl+P: Pin · Esc: Cancel",
         c(p.muted),
         sh,
     );
@@ -1004,7 +1020,12 @@ fn paint_status_bar(
     let cy = (bar.top + bar.bottom) / 2;
     s.fill_circle(bar.left + 16, cy, 4, dot, bar);
 
-    let left_clip = Rect::new(bar.left + 28, bar.top + 2, 534, bar.bottom - 2);
+    let left_clip = Rect::new(
+        layout::STATUS_LEFT_RECT.left + 27,
+        bar.top + 2,
+        layout::STATUS_LEFT_RECT.right - 2,
+        bar.bottom - 2,
+    );
     let ty = bar.top + (bar.height() - FONT_H) / 2;
     fonts::draw_text(
         s,
@@ -1019,14 +1040,20 @@ fn paint_status_bar(
     );
 
     let save_tag = if eng.saved_ok { "Saved" } else { "Memory" };
+    let total = eng.items.len();
     let right_txt = format!(
-        "{} clips ({} pinned) · Seq #{} · {save_tag}",
-        eng.items.len(),
+        "{total} clip{} ({} pinned) · Seq #{} · {save_tag}",
+        plural_s(total),
         eng.pinned_count(),
         eng.clipboard_seq
     );
     let rw = fonts::text_width(Weight::Regular, 12, &right_txt);
-    let right_clip = Rect::new(540, bar.top + 2, bar.right - 12, bar.bottom - 2);
+    let right_clip = Rect::new(
+        layout::STATUS_RIGHT_RECT.left + 4,
+        bar.top + 2,
+        layout::STATUS_RIGHT_RECT.right - 12,
+        bar.bottom - 2,
+    );
     let rx = (right_clip.right - rw).max(right_clip.left);
     fonts::draw_text(s, font, Weight::Regular, 12, rx, ty, &right_txt, c(p.muted), right_clip);
 }

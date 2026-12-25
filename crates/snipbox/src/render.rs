@@ -2,6 +2,7 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H, FONT_W};
 use uitk::{
     fonts::{self, Weight},
@@ -612,7 +613,7 @@ fn draw_expand_workspace(
         surf,
         font,
         hc.left + 14,
-        hc.top + 35,
+        hc.top + 34,
         21,
         &snip.trigger,
         VIOLET_BG,
@@ -621,9 +622,9 @@ fn draw_expand_workspace(
         12,
     ) + 6;
     let (cbg, cbd, cfg) = category_colors(snip.category);
-    x = draw_pill(surf, font, x, hc.top + 35, 21, snip.category.label(), cbg, cbd, cfg, 12) + 8;
+    x = draw_pill(surf, font, x, hc.top + 34, 21, snip.category.label(), cbg, cbd, cfg, 12) + 8;
 
-    let tags_clip = Rect::new(x, hc.top + 35, layout::btn_pin_rect().left - 8, hc.bottom - 4);
+    let tags_clip = Rect::new(x, hc.top + 34, layout::btn_pin_rect().left - 8, hc.bottom - 4);
     if !snip.tags.is_empty() {
         let mut tag_str = String::new();
         for (i, t) in snip.tags.iter().take(3).enumerate() {
@@ -639,7 +640,7 @@ fn draw_expand_workspace(
             Weight::Regular,
             12,
             tags_clip.left,
-            hc.top + 38,
+            hc.top + 37,
             &tag_str,
             TEXT_MUTED,
             tags_clip,
@@ -690,7 +691,7 @@ fn draw_expand_workspace(
     let vc = layout::vars_card_rect();
     surf.fill_rounded_rect(vc, 8, BG_CARD);
     surf.draw_rounded_outline(vc, 8, BORDER_SUBTLE);
-    surf.fill_rect(Rect::new(vc.left + 1, vc.top + 28, vc.right - 1, vc.top + 29), BORDER_SUBTLE);
+    surf.fill_rect(Rect::new(vc.left + 1, vc.top + 26, vc.right - 1, vc.top + 27), BORDER_SUBTLE);
 
     fonts::draw_text(
         surf,
@@ -698,22 +699,31 @@ fn draw_expand_workspace(
         Weight::Bold,
         12,
         vc.left + 12,
-        vc.top + 7,
+        vc.top + 6,
         "LIVE {{VARIABLES}}",
         VIOLET_BRIGHT,
         vc,
     );
-    let vbadge = format!(
-        "{}/{} filled · Tab to cycle",
-        stats.vars_filled, stats.vars_total
-    );
+    let vbadge = if state.var_specs.len() > MAX_VISIBLE_VARS {
+        format!(
+            "{}/{} filled (+{} more)",
+            stats.vars_filled,
+            stats.vars_total,
+            state.var_specs.len() - MAX_VISIBLE_VARS
+        )
+    } else {
+        format!(
+            "{}/{} filled · Tab to cycle",
+            stats.vars_filled, stats.vars_total
+        )
+    };
     fonts::draw_text(
         surf,
         font,
         Weight::Regular,
         12,
         vc.left + 148,
-        vc.top + 7,
+        vc.top + 6,
         &vbadge,
         TEXT_MUTED,
         vc,
@@ -855,7 +865,7 @@ fn draw_expand_workspace(
             BORDER_SUBTLE
         },
     );
-    surf.fill_rect(Rect::new(tc.left + 1, tc.top + 26, tc.right - 1, tc.top + 27), BORDER_SUBTLE);
+    surf.fill_rect(Rect::new(tc.left + 1, tc.top + 25, tc.right - 1, tc.top + 26), BORDER_SUBTLE);
 
     fonts::draw_text(
         surf,
@@ -863,7 +873,7 @@ fn draw_expand_workspace(
         Weight::Bold,
         12,
         tc.left + 12,
-        tc.top + 6,
+        tc.top + 5,
         "TEMPLATE SOURCE",
         TEXT_MUTED,
         tc,
@@ -874,7 +884,7 @@ fn draw_expand_workspace(
         Weight::Regular,
         12,
         tc.left + 140,
-        tc.top + 6,
+        tc.top + 5,
         "Click to edit · Highlighted {{tokens}}",
         TEXT_DIM,
         tc,
@@ -897,16 +907,16 @@ fn draw_expand_workspace(
     let pc = layout::preview_card_rect();
     surf.fill_rounded_rect(pc, 8, BG_CARD);
     surf.draw_rounded_outline(pc, 8, Color::rgb(38, 86, 78));
-    surf.fill_rect(Rect::new(pc.left + 1, pc.top + 28, pc.right - 1, pc.top + 29), BORDER_SUBTLE);
+    surf.fill_rect(Rect::new(pc.left + 1, pc.top + 25, pc.right - 1, pc.top + 26), BORDER_SUBTLE);
 
-    surf.fill_circle(pc.left + 14, pc.top + 14, 4, EMERALD_BORDER, pc);
+    surf.fill_circle(pc.left + 14, pc.top + 13, 4, EMERALD_BORDER, pc);
     fonts::draw_text(
         surf,
         font,
         Weight::Bold,
         12,
         pc.left + 24,
-        pc.top + 7,
+        pc.top + 6,
         "LIVE EXPANDED OUTPUT",
         EMERALD_TEXT,
         pc,
@@ -922,7 +932,7 @@ fn draw_expand_workspace(
         Weight::Regular,
         12,
         pc.left + 188,
-        pc.top + 7,
+        pc.top + 6,
         &stats_str,
         TEXT_MUTED,
         pc,
@@ -943,6 +953,13 @@ fn draw_expand_workspace(
     draw_expanded_preview(surf, font, &segs, pb);
 }
 
+fn draw_overflow_badge(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, area: Rect) {
+    let badge = Rect::from_xywh(area.right - 34, area.bottom - 18, 30, 15);
+    surf.fill_rounded_rect(badge, 4, BG_CARD_HEADER);
+    surf.draw_rounded_outline(badge, 4, BORDER_CARD);
+    surf.draw_text_8x16(font, badge.left + 3, badge.top - 1, "...", TEXT_MUTED, None, badge);
+}
+
 fn draw_highlighted_template(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
@@ -952,34 +969,86 @@ fn draw_highlighted_template(
     let segs = parse_template(body);
     let pad_x = area.left + 8;
     let max_x = area.right - 8;
+    let line_w = (max_x - pad_x).max(FONT_W);
     let mut x = pad_x;
-    let mut y = area.top + 5;
-    let line_h = 17;
+    let mut y = area.top + 4;
+    let line_h = 18;
     let max_y = area.bottom - 16;
+    let mut soft_wrapped = false;
+    let mut overflowed = false;
 
-    for seg in segs {
+    'outer: for seg in segs {
         match seg {
             TemplateSegment::Literal(lit) => {
-                for ch in lit.chars() {
+                let chars: Vec<char> = lit.chars().collect();
+                let mut i = 0usize;
+                while i < chars.len() {
+                    let ch = chars[i];
                     if ch == '\n' {
                         x = pad_x;
                         y += line_h;
+                        soft_wrapped = false;
+                        i += 1;
                         if y > max_y {
-                            return;
+                            if i < chars.len() {
+                                overflowed = true;
+                            }
+                            break 'outer;
                         }
                         continue;
                     }
-                    if x + FONT_W > max_x {
+                    if ch == ' ' || ch == '\t' {
+                        i += 1;
+                        if x == pad_x && soft_wrapped {
+                            continue;
+                        }
+                        if x + FONT_W > max_x {
+                            x = pad_x;
+                            y += line_h;
+                            soft_wrapped = true;
+                            if y > max_y {
+                                overflowed = true;
+                                break 'outer;
+                            }
+                        } else {
+                            x += FONT_W;
+                        }
+                        continue;
+                    }
+                    // Collect a contiguous non-whitespace word.
+                    let start = i;
+                    while i < chars.len()
+                        && chars[i] != ' '
+                        && chars[i] != '\t'
+                        && chars[i] != '\n'
+                    {
+                        i += 1;
+                    }
+                    let word = &chars[start..i];
+                    let word_w = (word.len() as i32) * FONT_W;
+                    if x > pad_x && x + word_w > max_x && word_w <= line_w {
                         x = pad_x;
                         y += line_h;
                         if y > max_y {
-                            return;
+                            overflowed = true;
+                            break 'outer;
                         }
                     }
-                    let mut buf = [0u8; 4];
-                    let s = ch.encode_utf8(&mut buf);
-                    surf.draw_text_8x16(font, x, y, s, TEXT_BODY, None, area);
-                    x += FONT_W;
+                    for &wc in word {
+                        if x + FONT_W > max_x {
+                            x = pad_x;
+                            y += line_h;
+                            if y > max_y {
+                                overflowed = true;
+                                break 'outer;
+                            }
+                        }
+                        let mut buf = [0u8; 4];
+                        let s = wc.encode_utf8(&mut buf);
+                        surf.draw_text_8x16(font, x, y, s, TEXT_BODY, None, area);
+                        x += FONT_W;
+                        soft_wrapped = false;
+                    }
                 }
             }
             TemplateSegment::Variable { raw, .. } => {
@@ -988,16 +1057,25 @@ fn draw_highlighted_template(
                     x = pad_x;
                     y += line_h;
                     if y > max_y {
-                        return;
+                        overflowed = true;
+                        break 'outer;
                     }
+                }
+                if y > max_y {
+                    overflowed = true;
+                    break 'outer;
                 }
                 let pill = Rect::from_xywh(x, y, w.min(max_x - x), 16);
                 surf.fill_rounded_rect(pill, 4, VIOLET_BG);
                 surf.draw_rounded_outline(pill, 4, VIOLET_BORDER);
                 surf.draw_text_8x16(font, x + 2, y, &raw, VIOLET_LIGHT, None, pill);
                 x += w + 1;
+                soft_wrapped = false;
             }
         }
+    }
+    if overflowed {
+        draw_overflow_badge(surf, font, area);
     }
 }
 
@@ -1007,36 +1085,15 @@ fn draw_expanded_preview(
     segs: &[ExpandedSegment],
     area: Rect,
 ) {
-    let pad_x = area.left + 8;
-    let max_x = area.right - 8;
-    let mut x = pad_x;
-    let mut y = area.top + 6;
-    let line_h = 18;
-    let max_y = area.bottom - 16;
-
+    // Flatten into (char, style) so word-aware wrapping keeps attached punctuation
+    // and compound tokens (e.g. `compose.production.yml`, `cases.`) unbroken.
+    // style: 0 = literal, 1 = substituted value, 2 = unfilled placeholder
+    let mut styled: Vec<(char, u8)> = Vec::new();
     for seg in segs {
         match seg {
             ExpandedSegment::Literal(lit) => {
                 for ch in lit.chars() {
-                    if ch == '\n' {
-                        x = pad_x;
-                        y += line_h;
-                        if y > max_y {
-                            return;
-                        }
-                        continue;
-                    }
-                    if x + FONT_W > max_x {
-                        x = pad_x;
-                        y += line_h;
-                        if y > max_y {
-                            return;
-                        }
-                    }
-                    let mut buf = [0u8; 4];
-                    let s = ch.encode_utf8(&mut buf);
-                    surf.draw_text_8x16(font, x, y, s, TEXT_PRIMARY, None, area);
-                    x += FONT_W;
+                    styled.push((ch, 0));
                 }
             }
             ExpandedSegment::Substituted {
@@ -1044,36 +1101,115 @@ fn draw_expanded_preview(
                 is_placeholder,
                 ..
             } => {
-                let (bg, fg) = if *is_placeholder {
-                    (AMBER_BG, AMBER_TEXT)
-                } else {
-                    (EMERALD_BG, EMERALD_TEXT)
-                };
+                let st = if *is_placeholder { 2 } else { 1 };
                 for ch in value.chars() {
-                    if ch == '\n' {
-                        x = pad_x;
-                        y += line_h;
-                        if y > max_y {
-                            return;
-                        }
-                        continue;
-                    }
-                    if x + FONT_W > max_x {
-                        x = pad_x;
-                        y += line_h;
-                        if y > max_y {
-                            return;
-                        }
-                    }
-                    let cell = Rect::from_xywh(x, y, FONT_W, 16);
-                    surf.fill_rect(cell.intersect(area), bg);
-                    let mut buf = [0u8; 4];
-                    let s = ch.encode_utf8(&mut buf);
-                    surf.draw_text_8x16(font, x, y, s, fg, None, area);
-                    x += FONT_W;
+                    styled.push((ch, st));
                 }
             }
         }
+    }
+
+    let pad_x = area.left + 8;
+    let max_x = area.right - 8;
+    let line_w = (max_x - pad_x).max(FONT_W);
+    let mut x = pad_x;
+    let mut y = area.top + 5;
+    let line_h = 18;
+    let max_y = area.bottom - 16;
+    let mut soft_wrapped = false;
+    let mut overflowed = false;
+
+    let mut i = 0usize;
+    while i < styled.len() {
+        let (ch, st) = styled[i];
+        if ch == '\n' {
+            x = pad_x;
+            y += line_h;
+            soft_wrapped = false;
+            i += 1;
+            if y > max_y {
+                if i < styled.len() {
+                    overflowed = true;
+                }
+                break;
+            }
+            continue;
+        }
+        if ch == ' ' || ch == '\t' {
+            i += 1;
+            if x == pad_x && soft_wrapped {
+                continue;
+            }
+            if x + FONT_W > max_x {
+                x = pad_x;
+                y += line_h;
+                soft_wrapped = true;
+                if y > max_y {
+                    overflowed = true;
+                    break;
+                }
+            } else {
+                if st != 0 {
+                    let bg = if st == 2 { AMBER_BG } else { EMERALD_BG };
+                    let cell = Rect::from_xywh(x, y, FONT_W, 16);
+                    surf.fill_rect(cell.intersect(area), bg);
+                }
+                x += FONT_W;
+            }
+            continue;
+        }
+        let start = i;
+        while i < styled.len()
+            && styled[i].0 != ' '
+            && styled[i].0 != '\t'
+            && styled[i].0 != '\n'
+        {
+            i += 1;
+        }
+        let word = &styled[start..i];
+        let word_w = (word.len() as i32) * FONT_W;
+        if x > pad_x && x + word_w > max_x && word_w <= line_w {
+            x = pad_x;
+            y += line_h;
+            if y > max_y {
+                overflowed = true;
+                break;
+            }
+        }
+        for &(wc, wst) in word {
+            if x + FONT_W > max_x {
+                x = pad_x;
+                y += line_h;
+                if y > max_y {
+                    overflowed = true;
+                    break;
+                }
+            }
+            let fg = match wst {
+                1 => {
+                    let cell = Rect::from_xywh(x, y, FONT_W, 16);
+                    surf.fill_rect(cell.intersect(area), EMERALD_BG);
+                    EMERALD_TEXT
+                }
+                2 => {
+                    let cell = Rect::from_xywh(x, y, FONT_W, 16);
+                    surf.fill_rect(cell.intersect(area), AMBER_BG);
+                    AMBER_TEXT
+                }
+                _ => TEXT_PRIMARY,
+            };
+            let mut buf = [0u8; 4];
+            let s = wc.encode_utf8(&mut buf);
+            surf.draw_text_8x16(font, x, y, s, fg, None, area);
+            x += FONT_W;
+            soft_wrapped = false;
+        }
+        if overflowed {
+            break;
+        }
+    }
+    if overflowed {
+        draw_overflow_badge(surf, font, area);
     }
 }
 
@@ -1211,7 +1347,9 @@ fn draw_editor_workspace(
     surf.fill_rounded_rect(br, 6, BG_CODE_WELL);
     surf.draw_rounded_outline(br, 6, if bfocus { VIOLET_BRIGHT } else { BORDER_CARD });
 
-    let lines = layout::wrap_mono_lines(&ed.body, 58, 11);
+    let all_lines = layout::wrap_mono_lines(&ed.body, 58, 0);
+    let visible_start = all_lines.len().saturating_sub(11);
+    let lines = &all_lines[visible_start..];
     let gutter_w = 26;
     surf.fill_rect(Rect::new(br.left + 1, br.top + 1, br.left + gutter_w, br.bottom - 1), BG_INSET);
     surf.fill_rect(Rect::new(br.left + gutter_w, br.top + 1, br.left + gutter_w + 1, br.bottom - 1), BORDER_SUBTLE);
@@ -1219,7 +1357,7 @@ fn draw_editor_workspace(
     let text_clip = Rect::new(br.left + gutter_w + 6, br.top + 6, br.right - 6, br.bottom - 6);
     for (idx, line) in lines.iter().enumerate() {
         let ly = br.top + 7 + (idx as i32) * 17;
-        let ln_str = format!("{:>2}", idx + 1);
+        let ln_str = format!("{:>2}", visible_start + idx + 1);
         surf.draw_text_8x16(font, br.left + 4, ly, &ln_str, TEXT_DIM, None, br);
         surf.draw_text_8x16(font, text_clip.left, ly, line, TEXT_PRIMARY, None, text_clip);
     }
@@ -1330,7 +1468,11 @@ fn draw_status_bar(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &AppSt
     };
     surf.fill_circle(sb.left + 14, sb.top + 14, 4, dot_col, sb);
 
-    let hints = "Tab:Var  Ctrl+Enter:Copy  Ctrl+F:Find  Ctrl+N:New  Ctrl+E:Edit";
+    let hints = if state.editor.is_some() {
+        "Tab:Field  Ctrl+S:Save  Ctrl+V:Paste  Esc:Cancel"
+    } else {
+        "Tab:Var  Ctrl+C:Copy  Ctrl+F:Find  Ctrl+N:New  Ctrl+E:Edit"
+    };
     let hw = fonts::text_width(Weight::Regular, 12, hints);
     let hint_x = (sb.right - hw - 10).max(sb.left + 320);
 

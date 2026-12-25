@@ -16,6 +16,7 @@ mod engine;
 mod layout;
 #[cfg(target_os = "none")]
 mod render;
+mod semantic;
 
 #[cfg(target_os = "none")]
 mod app {
@@ -28,13 +29,15 @@ mod app {
     use userlib::{io, syscall};
     use winproto::{
         CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_CTRL, MOD_SHIFT, POINTER_KIND_DOWN,
-        POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DOWN, VK_ESCAPE,
-        VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP, WS_VISIBLE,
+        POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN,
+        VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE,
+        VK_TAB, VK_UP, WS_VISIBLE,
     };
 
     use crate::engine::{EditFocus, PlayerState};
     use crate::layout::{HitTarget, InspectorTab, Layout, WIN_H, WIN_W, WIN_X, WIN_Y};
     use crate::render::{self, UiInteract};
+    use crate::semantic::{self, SemanticEffect};
 
     const APPDATA_ROOT: &str = "/home/.appdata";
     const APPDATA_DIR: &str = "/home/.appdata/mediaplay";
@@ -124,6 +127,21 @@ mod app {
             st.status_msg = String::from("Saved session, playlist.m3u & active.srt to /home/.appdata/mediaplay");
         } else {
             st.status_msg = String::from("Partial save warning (check /home write permissions)");
+        }
+    }
+
+    fn persist_session_quiet(st: &mut PlayerState) {
+        if !st.dirty || !ensure_appdata_dir() {
+            return;
+        }
+        let state_txt = st.serialize_state();
+        let m3u_txt = st.export_playlist_m3u();
+        let srt_txt = st.export_active_srt();
+        if write_file_safe(STATE_PATH, state_txt.as_bytes())
+            && write_file_safe(PLAYLIST_PATH, m3u_txt.as_bytes())
+            && write_file_safe(ACTIVE_SRT_PATH, srt_txt.as_bytes())
+        {
+            st.dirty = false;
         }
     }
 
@@ -309,6 +327,10 @@ mod app {
         mods: u32,
         last_tick_ns: &mut u64,
     ) -> (bool, bool) {
+        if app_semantic::is_alt_f4(vk, mods) {
+            return (false, true);
+        }
+
         let ctrl = (mods & MOD_CTRL) != 0;
         let shift = (mods & MOD_SHIFT) != 0;
 
@@ -317,20 +339,37 @@ mod app {
                 save_session(st);
                 return (true, false);
             }
+            if vk == b'E' as u16 {
+                export_active_srt_file(st);
+                return (true, false);
+            }
             if vk == b'Q' as u16 {
                 return (false, true);
             }
+            if vk == b'U' as u16 && st.edit_focus != EditFocus::None {
+                st.edit_clear();
+                return (true, false);
+            }
             return (false, false);
+        }
+
+        if vk == VK_TAB {
+            st.cycle_tab_focus(shift);
+            return (true, false);
         }
 
         if st.edit_focus != EditFocus::None {
             match vk {
                 VK_ESCAPE => {
-                    st.edit_focus = EditFocus::None;
+                    st.cancel_edit();
                     return (true, false);
                 }
                 VK_BACK => {
                     st.edit_backspace();
+                    return (true, false);
+                }
+                VK_DELETE => {
+                    st.edit_clear();
                     return (true, false);
                 }
                 VK_RETURN => {
@@ -360,6 +399,17 @@ mod app {
                 *last_tick_ns = syscall::clock_ns();
                 (true, false)
             }
+            VK_RETURN => {
+                match st.tab {
+                    InspectorTab::Playlist => {
+                        st.toggle_play();
+                        *last_tick_ns = syscall::clock_ns();
+                    }
+                    InspectorTab::Subtitles => st.focus_edit(EditFocus::SubtitleText),
+                    InspectorTab::Chapters => st.focus_edit(EditFocus::ChapterTitle),
+                }
+                (true, false)
+            }
             VK_LEFT => {
                 st.seek_rel(if shift { -15_000 } else { -5_000 });
                 (true, false)
@@ -369,11 +419,30 @@ mod app {
                 (true, false)
             }
             VK_UP => {
-                st.adjust_volume(5);
+                if shift {
+                    st.adjust_volume(5);
+                } else {
+                    st.step_active_list(-1);
+                }
                 (true, false)
             }
             VK_DOWN => {
-                st.adjust_volume(-5);
+                if shift {
+                    st.adjust_volume(-5);
+                } else {
+                    st.step_active_list(1);
+                }
+                (true, false)
+            }
+            VK_HOME => {
+                st.seek_to(0);
+                st.status_msg = String::from("Seek -> 00:00.0 (start)");
+                (true, false)
+            }
+            VK_END => {
+                if let Some(last_ch) = st.current().and_then(|c| c.chapters.len().checked_sub(1)) {
+                    st.jump_to_chapter(last_ch);
+                }
                 (true, false)
             }
             VK_PRIOR => {
@@ -384,7 +453,7 @@ mod app {
                 st.next_chapter();
                 (true, false)
             }
-            VK_ESCAPE => (false, false),
+            VK_ESCAPE => (st.clear_or_escape(), false),
             _ => {
                 let Some(ch) = vk_to_ascii(vk, mods) else {
                     return (false, false);
@@ -402,6 +471,8 @@ mod app {
                     b'b' | b'B' => st.prev_chapter(),
                     b'z' | b'Z' => st.adjust_sub_delay(-100),
                     b'x' | b'X' => st.adjust_sub_delay(100),
+                    b'+' | b'=' => st.adjust_volume(5),
+                    b'-' => st.adjust_volume(-5),
                     b',' => st.frame_step(false),
                     b'.' => st.frame_step(true),
                     b'[' => st.step_speed(false),
@@ -455,8 +526,15 @@ mod app {
         let mut ui = UiInteract::default();
         let mut drag = DragMode::None;
         let mut last_tick_ns = syscall::clock_ns();
+        let mut semantic_hash: u64 = 0;
+        let mut last_win_pos = (win.x, win.y);
 
         draw_frame(&mut client, &mut win, &font, &lo, &st, ui);
+        semantic::build_semantic_tree(&lo, &st).commit_if_changed(
+            &mut client,
+            &win,
+            &mut semantic_hash,
+        );
 
         loop {
             let mut redraw = false;
@@ -490,12 +568,45 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
+                        if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            let _ = client.destroy_window(win.wid);
+                            return 0;
+                        }
                         let (r, quit) = handle_key(&mut st, k.vk, k.modifiers, &mut last_tick_ns);
                         if quit {
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
                         redraw |= r;
+                    }
+                    UiEvent::SemanticAct(act) => {
+                        let mut effect = SemanticEffect::None;
+                        let mutated = app_semantic::dispatch_semantic_act(
+                            act,
+                            &win,
+                            &mut client,
+                            |nid, action| {
+                                let (outcome, eff) =
+                                    semantic::handle_semantic_act_with_effect(&mut st, nid, action);
+                                effect = eff;
+                                outcome
+                            },
+                        );
+                        if mutated {
+                            match effect {
+                                SemanticEffect::None => {}
+                                SemanticEffect::ScanHome => scan_home_media(&mut st),
+                                SemanticEffect::SaveSession => save_session(&mut st),
+                                SemanticEffect::ExportSrt => export_active_srt_file(&mut st),
+                                SemanticEffect::ResetPlayClock => {
+                                    last_tick_ns = syscall::clock_ns();
+                                }
+                            }
+                            if st.dirty && effect != SemanticEffect::SaveSession {
+                                persist_session_quiet(&mut st);
+                            }
+                            redraw = true;
+                        }
                     }
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if (p.buttons & MK_LBUTTON) != 0 => {
@@ -589,6 +700,14 @@ mod app {
 
             if redraw {
                 draw_frame(&mut client, &mut win, &font, &lo, &st, ui);
+            }
+            if redraw || (win.x, win.y) != last_win_pos {
+                last_win_pos = (win.x, win.y);
+                semantic::build_semantic_tree(&lo, &st).commit_if_changed(
+                    &mut client,
+                    &win,
+                    &mut semantic_hash,
+                );
             }
 
             client.maybe_send_idle_ack(win.pending_commit);

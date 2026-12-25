@@ -13,7 +13,7 @@ use uitk::{
 
 use crate::engine::{
     DevKitState, FocusField, HitTarget, Layout, TextBox, Tool, ToolbarButton, UrlHexMode,
-    WIN_H, WIN_W,
+    GUTTER_W, REGEX_VISIBLE_MATCH_ROWS, WIN_H, WIN_W,
 };
 use crate::json::{tokenize_json_line, JsonTokKind};
 
@@ -136,7 +136,7 @@ pub fn render(
         Tool::UrlHex => draw_url_hex_view(surf, font, state, &col),
         Tool::Hash => draw_hash_view(surf, font, state, ptr, &col),
         Tool::Uuid => draw_uuid_view(surf, font, state, ptr, &col),
-        Tool::Regex => draw_regex_view(surf, font, state, &col),
+        Tool::Regex => draw_regex_view(surf, font, state, ptr, &col),
         Tool::Jwt => draw_jwt_view(surf, font, state, &col),
         Tool::Time => draw_time_view(surf, font, state, ptr, &col),
     }
@@ -237,7 +237,7 @@ fn draw_sidebar(
     surf.fill_rounded_rect(hint, 6, col.inset);
     surf.draw_rounded_outline(hint, 6, col.line);
     fonts::draw_text(surf, font, Weight::Bold, 12, hint.left + 8, hint.top + 4, "Alt+1..8  Tools", col.accent, hint);
-    fonts::draw_text(surf, font, Weight::Regular, 12, hint.left + 8, hint.top + 21, "Ctrl+C/V/S  Clip", col.muted, hint);
+    fonts::draw_text(surf, font, Weight::Regular, 12, hint.left + 8, hint.top + 21, "^C/V Clip  ^S Save", col.muted, hint);
 }
 
 fn draw_header(
@@ -355,6 +355,9 @@ fn draw_card_frame(
     let hdr = Rect::new(rect.left + 1, rect.top + 1, rect.right - 1, rect.top + 22);
     surf.fill_rect(hdr, col.card_hdr);
     surf.fill_rect(Rect::new(rect.left + 1, rect.top + 22, rect.right - 1, rect.top + 23), col.line);
+    if focused {
+        surf.fill_rect(Rect::new(rect.left + 6, rect.top + 1, rect.right - 6, rect.top + 3), col.accent);
+    }
     surf.draw_rounded_outline(rect, 6, if focused { col.accent } else { col.line });
 
     fonts::draw_text(surf, font, Weight::Bold, 12, rect.left + 9, rect.top + 3, title, col.accent, hdr);
@@ -406,7 +409,7 @@ fn draw_editable_textbox(
     show_line_nums: bool,
     col: &Colors,
 ) {
-    let gutter_w = if show_line_nums { 30 } else { 4 };
+    let gutter_w = if show_line_nums { GUTTER_W } else { 4 };
     if show_line_nums {
         surf.fill_rect(Rect::new(body.left, body.top, body.left + gutter_w - 2, body.bottom), col.bar);
         surf.fill_rect(Rect::new(body.left + gutter_w - 2, body.top, body.left + gutter_w - 1, body.bottom), col.line);
@@ -428,9 +431,9 @@ fn draw_editable_textbox(
         }
         let py = body.top + 2 + (row as i32) * line_h;
         if show_line_nums {
-            let num = format!("{:>2}", li + 1);
+            let num = format!("{:>3}", li + 1);
             let nfg = if focused && li == cur_line { col.accent } else { col.muted };
-            surf.draw_text_8x16(font, body.left + 4, py, &num, nfg, None, body);
+            surf.draw_text_8x16(font, body.left + 2, py, &num, nfg, None, body);
         }
         let line_str = lines[li];
         let h_scroll = if focused && li == cur_line && cur_col + 2 > vis_cols {
@@ -531,7 +534,7 @@ fn draw_json_colored_lines(
     show_line_nums: bool,
     col: &Colors,
 ) {
-    let gutter_w = if show_line_nums { 30 } else { 4 };
+    let gutter_w = if show_line_nums { GUTTER_W } else { 4 };
     if show_line_nums {
         surf.fill_rect(Rect::new(body.left, body.top, body.left + gutter_w - 2, body.bottom), col.bar);
         surf.fill_rect(Rect::new(body.left + gutter_w - 2, body.top, body.left + gutter_w - 1, body.bottom), col.line);
@@ -549,8 +552,8 @@ fn draw_json_colored_lines(
         }
         let py = body.top + 2 + (row as i32) * line_h;
         if show_line_nums {
-            let num = format!("{:>2}", li + 1);
-            surf.draw_text_8x16(font, body.left + 4, py, &num, col.muted, None, body);
+            let num = format!("{:>3}", li + 1);
+            surf.draw_text_8x16(font, body.left + 2, py, &num, col.muted, None, body);
         }
         let line = lines[li];
         let mut cx = text_x;
@@ -954,8 +957,8 @@ fn draw_hash_view(
         let cw = fonts::text_width(Weight::Regular, 12, copy_hint);
         fonts::draw_text(surf, font, Weight::Regular, 12, r.right - cw - 10, r.top + 2, copy_hint, meta_fg, r);
 
-        let val_clip = Rect::new(r.left + 10, r.top + 18, r.right - 10, r.bottom - 1);
-        surf.draw_text_8x16(font, r.left + 10, r.top + 19, digest, val_fg, None, val_clip);
+        let val_clip = Rect::new(r.left + 10, r.top + 17, r.right - 10, r.bottom - 1);
+        surf.draw_text_8x16(font, r.left + 10, r.top + 18, digest, val_fg, None, val_clip);
     }
 }
 
@@ -1063,6 +1066,7 @@ fn draw_regex_view(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
     state: &DevKitState,
+    ptr: PointerUi,
     col: &Colors,
 ) {
     let pat_r = Layout::regex_pattern_rect();
@@ -1150,19 +1154,30 @@ fn draw_regex_view(
         fonts::draw_text(surf, font, Weight::Bold, 12, mat_body.left + 116, th_y + 1, "Match", col.muted, mat_body);
         fonts::draw_text(surf, font, Weight::Bold, 12, mat_body.left + 320, th_y + 1, "Capture Groups", col.muted, mat_body);
 
-        let vis_rows = ((mat_body.height() - 24) / 19).max(1) as usize;
+        let vis_rows = ((mat_body.height() - 24) / 19).max(1).min(REGEX_VISIBLE_MATCH_ROWS as i32) as usize;
         for row in 0..vis_rows {
             let mi = state.regex_out_scroll + row;
             let Some(m) = state.regex_matches.get(mi) else { break };
-            let py = th_y + 21 + (row as i32) * 19;
-            if row % 2 == 1 {
-                surf.fill_rect(Rect::new(mat_body.left, py - 1, mat_body.right - 6, py + 17), col.bar);
+            let row_rect = Layout::regex_match_row_rect(row);
+            let py = row_rect.top + 1;
+            let hovered = ptr.hover == Some(HitTarget::RegexMatchRow(row));
+            let pressed = ptr.pressed == Some(HitTarget::RegexMatchRow(row));
+            if pressed {
+                surf.fill_rounded_rect(row_rect, 3, col.selection);
+            } else if hovered {
+                surf.fill_rounded_rect(row_rect, 3, col.hover_bg);
+            } else if row % 2 == 1 {
+                surf.fill_rect(row_rect, col.bar);
             }
+            let num_fg = if pressed { col.on_selection } else { col.muted };
+            let rng_fg = if pressed { col.on_selection } else { col.num_fg };
+            let txt_fg = if pressed { col.on_selection } else { col.str_fg };
+            let grp_fg = if pressed { col.on_selection } else { col.key_fg };
             let num_s = format!("{:>2}", mi + 1);
             let rng_s = format!("{}..{}", m.start, m.end);
-            surf.draw_text_8x16(font, mat_body.left + 8, py, &num_s, col.muted, None, mat_body);
-            surf.draw_text_8x16(font, mat_body.left + 40, py, &rng_s, col.num_fg, None, Rect::new(mat_body.left + 40, py, mat_body.left + 112, py + 17));
-            surf.draw_text_8x16(font, mat_body.left + 116, py, &m.text, col.str_fg, None, Rect::new(mat_body.left + 116, py, mat_body.left + 314, py + 17));
+            surf.draw_text_8x16(font, mat_body.left + 8, py, &num_s, num_fg, None, mat_body);
+            surf.draw_text_8x16(font, mat_body.left + 40, py, &rng_s, rng_fg, None, Rect::new(mat_body.left + 40, py, mat_body.left + 112, py + 17));
+            surf.draw_text_8x16(font, mat_body.left + 116, py, &m.text, txt_fg, None, Rect::new(mat_body.left + 116, py, mat_body.left + 314, py + 17));
             let grp_str = if m.groups.is_empty() {
                 String::from("—")
             } else {
@@ -1174,7 +1189,7 @@ fn draw_regex_view(
                 }
                 if parts.is_empty() { String::from("—") } else { parts.join("  ") }
             };
-            surf.draw_text_8x16(font, mat_body.left + 320, py, &grp_str, col.key_fg, None, Rect::new(mat_body.left + 320, py, mat_body.right - 8, py + 17));
+            surf.draw_text_8x16(font, mat_body.left + 320, py, &grp_str, grp_fg, None, Rect::new(mat_body.left + 320, py, mat_body.right - 8, py + 17));
         }
         draw_scrollbar(surf, mat_body, state.regex_matches.len(), vis_rows, state.regex_out_scroll, col);
     }
@@ -1189,7 +1204,7 @@ fn draw_regex_highlighted_textbox(
     col: &Colors,
 ) {
     let tb = &state.regex_text;
-    let gutter_w = 30;
+    let gutter_w = GUTTER_W;
     surf.fill_rect(Rect::new(body.left, body.top, body.left + gutter_w - 2, body.bottom), col.bar);
     surf.fill_rect(Rect::new(body.left + gutter_w - 2, body.top, body.left + gutter_w - 1, body.bottom), col.line);
 
@@ -1214,9 +1229,9 @@ fn draw_regex_highlighted_textbox(
         let li = tb.scroll_y + row;
         let Some(&(ls, le)) = line_spans.get(li) else { break };
         let py = body.top + 2 + (row as i32) * line_h;
-        let num = format!("{:>2}", li + 1);
+        let num = format!("{:>3}", li + 1);
         let nfg = if focused && li == cur_line { col.accent } else { col.muted };
-        surf.draw_text_8x16(font, body.left + 4, py, &num, nfg, None, body);
+        surf.draw_text_8x16(font, body.left + 2, py, &num, nfg, None, body);
 
         let line = &tb.text[ls..le];
         // Draw match highlights overlapping this line
@@ -1274,7 +1289,15 @@ fn draw_jwt_view(
     let mut col_idx = 0usize;
     let mut row_idx = 0usize;
     let max_rows = 3usize;
-    for ch in state.jwt_input.text.chars() {
+    let target_cursor = state.jwt_input.cursor.min(state.jwt_input.text.len());
+    let mut caret_pos: Option<(i32, i32)> = None;
+    for (bi, ch) in state.jwt_input.text.char_indices() {
+        if caret_pos.is_none() && bi >= target_cursor && row_idx <= max_rows {
+            caret_pos = Some((
+                in_body.left + 8 + (col_idx as i32) * FONT_W,
+                in_body.top + 2 + (row_idx as i32) * 16,
+            ));
+        }
         if ch == '\n' || ch == '\r' {
             continue;
         }
@@ -1302,10 +1325,23 @@ fn draw_jwt_view(
             row_idx += 1;
         }
     }
-    if focused && row_idx <= max_rows {
-        let cx = in_body.left + 8 + (col_idx as i32) * FONT_W;
-        let cy = in_body.top + 2 + (row_idx as i32) * 16;
-        surf.fill_rect(Rect::from_xywh(cx, cy, 2, FONT_H), col.accent);
+    if focused {
+        let pos = caret_pos.or_else(|| {
+            if row_idx <= max_rows {
+                Some((
+                    in_body.left + 8 + (col_idx as i32) * FONT_W,
+                    in_body.top + 2 + (row_idx as i32) * 16,
+                ))
+            } else {
+                None
+            }
+        });
+        if let Some((cx, cy)) = pos {
+            let caret = Rect::from_xywh(cx, cy, 2, FONT_H).intersect(in_body);
+            if !caret.is_empty() {
+                surf.fill_rect(caret, col.accent);
+            }
+        }
     }
 
     // Claims Summary Strip
@@ -1469,14 +1505,7 @@ fn draw_statusbar(
         msg_clip,
     );
 
-    let right_info = if let Some(tb) = state.active_textbox() {
-        let (ln, c) = tb.cursor_line_col();
-        let save_tag = if state.dirty_persist { "Modified" } else { "Saved" };
-        format!("Ln {}, Col {}  |  {} B  |  {save_tag}", ln + 1, c + 1, tb.text.len())
-    } else {
-        let save_tag = if state.dirty_persist { "Modified" } else { "Saved" };
-        format!("{} items  |  {save_tag}", state.uuids.len())
-    };
+    let right_info = state.status_right_info();
     let rw = fonts::text_width(Weight::Regular, 12, &right_info);
     fonts::draw_text(
         surf,

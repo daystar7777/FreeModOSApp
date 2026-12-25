@@ -623,6 +623,7 @@ impl InspectorTab {
 pub enum FocusField {
     None,
     UrlInput,
+    SearchInput,
     ExpectedSha,
 }
 
@@ -916,6 +917,8 @@ pub struct QueueState {
     pub focus: FocusField,
     pub url_input: String,
     pub url_cursor: usize,
+    pub search_query: String,
+    pub search_cursor: usize,
     pub sha_cursor: usize,
     pub default_conns: u8,
     pub speed_limit: SpeedLimit,
@@ -945,6 +948,8 @@ impl QueueState {
                     focus: FocusField::None,
                     url_input: String::from("http://example.com/"),
                     url_cursor: "http://example.com/".len(),
+                    search_query: String::new(),
+                    search_cursor: 0,
                     sha_cursor: 0,
                     default_conns: p.default_conns.clamp(4, 16),
                     speed_limit: p.speed_limit,
@@ -1198,6 +1203,8 @@ impl QueueState {
             focus: FocusField::None,
             url_input: String::from("http://example.com/"),
             url_cursor: "http://example.com/".len(),
+            search_query: String::new(),
+            search_cursor: 0,
             sha_cursor: 0,
             default_conns: 8,
             speed_limit: SpeedLimit::Unlimited,
@@ -1206,7 +1213,7 @@ impl QueueState {
             fetching_live: false,
             dirty: false,
             status_msg: String::from(
-                "Ready • Space: Pause/Resume • S: Step Queue • V: Verify SHA • F5: Fetch Live",
+                "Ready • Tab: Focus • Ctrl+F: Filter • Space/Enter: Pause • S: Step • F5: Fetch",
             ),
             global_speed_history_kib: global_hist,
             global_peak_bps: global_peak,
@@ -1214,12 +1221,117 @@ impl QueueState {
     }
 
     pub fn visible_indices(&self) -> Vec<usize> {
+        let query = self.search_query.trim().to_lowercase();
         self.items
             .iter()
             .enumerate()
-            .filter(|(_, item)| self.filter.matches(item.status))
+            .filter(|(_, item)| {
+                if !self.filter.matches(item.status) {
+                    return false;
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                item.name.to_lowercase().contains(&query)
+                    || item.url.to_lowercase().contains(&query)
+                    || item
+                        .status
+                        .badge_label(item.checksum_state)
+                        .to_lowercase()
+                        .contains(&query)
+            })
             .map(|(idx, _)| idx)
             .collect()
+    }
+
+    pub fn set_search_query(&mut self, query: &str) {
+        let mut clean = String::new();
+        for ch in query.chars() {
+            if ch.is_ascii() && !ch.is_ascii_control() {
+                clean.push(ch);
+                if clean.len() >= 64 {
+                    break;
+                }
+            }
+        }
+        self.search_query = clean;
+        self.search_cursor = self.search_query.len();
+        self.queue_scroll = 0;
+        self.ensure_valid_selection();
+        let matches = self.visible_indices().len();
+        if self.search_query.is_empty() {
+            self.status_msg = format!("Search cleared ({matches} items)");
+        } else {
+            self.status_msg = format!("Search '{}': {} match(es)", self.search_query, matches);
+        }
+    }
+
+    pub fn clear_search(&mut self) -> bool {
+        if self.search_query.is_empty() {
+            return false;
+        }
+        self.search_query.clear();
+        self.search_cursor = 0;
+        self.queue_scroll = 0;
+        self.ensure_valid_selection();
+        self.status_msg = format!("Search filter cleared ({} items)", self.visible_indices().len());
+        true
+    }
+
+    pub fn cycle_focus(&mut self, reverse: bool) {
+        let has_sha_input =
+            self.inspector_tab == InspectorTab::Checksum && self.selected_item().is_some();
+        self.focus = if !reverse {
+            match self.focus {
+                FocusField::None => FocusField::UrlInput,
+                FocusField::UrlInput => FocusField::SearchInput,
+                FocusField::SearchInput => {
+                    if has_sha_input {
+                        FocusField::ExpectedSha
+                    } else {
+                        FocusField::None
+                    }
+                }
+                FocusField::ExpectedSha => FocusField::None,
+            }
+        } else {
+            match self.focus {
+                FocusField::None => {
+                    if has_sha_input {
+                        FocusField::ExpectedSha
+                    } else {
+                        FocusField::SearchInput
+                    }
+                }
+                FocusField::ExpectedSha => FocusField::SearchInput,
+                FocusField::SearchInput => FocusField::UrlInput,
+                FocusField::UrlInput => FocusField::None,
+            }
+        };
+        match self.focus {
+            FocusField::None => {
+                self.status_msg =
+                    String::from("Focus: Queue Table (Up/Down to select, Enter/Space to toggle)");
+            }
+            FocusField::UrlInput => {
+                self.url_cursor = self.url_input.len();
+                self.status_msg =
+                    String::from("Focus: Download URL (Enter to enqueue, Tab for next, Esc to exit)");
+            }
+            FocusField::SearchInput => {
+                self.search_cursor = self.search_query.len();
+                self.status_msg =
+                    String::from("Focus: Queue Search Filter (type to filter, Esc to clear)");
+            }
+            FocusField::ExpectedSha => {
+                self.sha_cursor = self
+                    .selected_item()
+                    .map(|i| i.expected_sha256.len())
+                    .unwrap_or(0);
+                self.status_msg =
+                    String::from("Focus: Expected SHA-256 (Enter to verify, Esc to exit)");
+            }
+        }
     }
 
     pub fn count_for_filter(&self, tab: FilterTab) -> usize {
@@ -1312,6 +1424,38 @@ impl QueueState {
         } else if next_pos >= self.queue_scroll + crate::layout::QUEUE_VISIBLE_ROWS {
             self.queue_scroll = next_pos + 1 - crate::layout::QUEUE_VISIBLE_ROWS;
         }
+        self.status_msg = format!(
+            "Selected {} ({}% — {})",
+            self.items[item_idx].name,
+            self.items[item_idx].percent(),
+            self.items[item_idx]
+                .status
+                .badge_label(self.items[item_idx].checksum_state)
+        );
+    }
+
+    pub fn select_edge(&mut self, first: bool) {
+        let vis = self.visible_indices();
+        if vis.is_empty() {
+            return;
+        }
+        let target_pos = if first { 0 } else { vis.len() - 1 };
+        let item_idx = vis[target_pos];
+        self.selected_id = Some(self.items[item_idx].id);
+        self.sha_cursor = self.items[item_idx].expected_sha256.len();
+        if first {
+            self.queue_scroll = 0;
+        } else {
+            self.queue_scroll = vis.len().saturating_sub(crate::layout::QUEUE_VISIBLE_ROWS);
+        }
+        self.status_msg = format!(
+            "Selected {} ({}% — {})",
+            self.items[item_idx].name,
+            self.items[item_idx].percent(),
+            self.items[item_idx]
+                .status
+                .badge_label(self.items[item_idx].checksum_state)
+        );
     }
 
     pub fn scroll_queue(&mut self, delta: isize) {
@@ -1401,6 +1545,8 @@ impl QueueState {
         };
         self.items.insert(0, item);
         self.filter = FilterTab::All;
+        self.search_query.clear();
+        self.search_cursor = 0;
         self.selected_id = Some(id);
         self.queue_scroll = 0;
         self.dirty = true;
@@ -1478,6 +1624,7 @@ impl QueueState {
             }
         }
         self.dirty |= started > 0;
+        self.ensure_valid_selection();
         self.status_msg = format!("Started {started} queued/paused downloads");
     }
 
@@ -1495,22 +1642,40 @@ impl QueueState {
             }
         }
         self.dirty |= paused > 0;
+        self.ensure_valid_selection();
         self.status_msg = format!("Paused {paused} active downloads");
     }
 
     pub fn move_selected_order(&mut self, up: bool) {
-        let Some(idx) = self.selected_index() else {
+        let Some(sel_id) = self.selected_id else {
             return;
         };
-        if up && idx > 0 {
-            self.items.swap(idx, idx - 1);
-            self.dirty = true;
-            self.status_msg = format!("Moved {} up in queue", self.items[idx - 1].name);
-        } else if !up && idx + 1 < self.items.len() {
-            self.items.swap(idx, idx + 1);
-            self.dirty = true;
-            self.status_msg = format!("Moved {} down in queue", self.items[idx + 1].name);
+        let vis = self.visible_indices();
+        let Some(vis_pos) = vis.iter().position(|&idx| self.items[idx].id == sel_id) else {
+            return;
+        };
+        let target_vis_pos = if up {
+            if vis_pos == 0 {
+                return;
+            }
+            vis_pos - 1
+        } else {
+            if vis_pos + 1 >= vis.len() {
+                return;
+            }
+            vis_pos + 1
+        };
+        let a = vis[vis_pos];
+        let b = vis[target_vis_pos];
+        self.items.swap(a, b);
+        self.dirty = true;
+        if target_vis_pos < self.queue_scroll {
+            self.queue_scroll = target_vis_pos;
+        } else if target_vis_pos >= self.queue_scroll + crate::layout::QUEUE_VISIBLE_ROWS {
+            self.queue_scroll = target_vis_pos + 1 - crate::layout::QUEUE_VISIBLE_ROWS;
         }
+        let dir = if up { "up" } else { "down" };
+        self.status_msg = format!("Moved {} {dir} in queue", self.items[b].name);
     }
 
     pub fn remove_selected(&mut self) {
@@ -1696,6 +1861,7 @@ impl QueueState {
             self.global_peak_bps = agg_bps;
         }
         self.dirty = true;
+        self.ensure_valid_selection();
 
         if !completed_names.is_empty() {
             self.status_msg = format!(
@@ -1871,7 +2037,7 @@ impl QueueState {
         self.global_peak_bps = peak;
     }
 
-    // --- Text Input Editing (URL Input & Expected SHA-256) ---
+    // --- Text Input Editing (URL Input, Queue Search & Expected SHA-256) ---
 
     pub fn insert_char(&mut self, ch: char) -> bool {
         if !ch.is_ascii() || ch.is_ascii_control() {
@@ -1885,6 +2051,19 @@ impl QueueState {
                 let pos = self.url_cursor.min(self.url_input.len());
                 self.url_input.insert(pos, ch);
                 self.url_cursor = pos + 1;
+                true
+            }
+            FocusField::SearchInput => {
+                if self.search_query.len() >= 64 {
+                    return false;
+                }
+                let pos = self.search_cursor.min(self.search_query.len());
+                self.search_query.insert(pos, ch);
+                self.search_cursor = pos + 1;
+                self.queue_scroll = 0;
+                self.ensure_valid_selection();
+                let matches = self.visible_indices().len();
+                self.status_msg = format!("Search '{}': {} match(es)", self.search_query, matches);
                 true
             }
             FocusField::ExpectedSha => {
@@ -1939,6 +2118,23 @@ impl QueueState {
                 self.url_cursor = prev;
                 true
             }
+            FocusField::SearchInput => {
+                let pos = self.search_cursor.min(self.search_query.len());
+                if pos == 0 {
+                    return false;
+                }
+                self.search_query.remove(pos - 1);
+                self.search_cursor = pos - 1;
+                self.queue_scroll = 0;
+                self.ensure_valid_selection();
+                let matches = self.visible_indices().len();
+                self.status_msg = if self.search_query.is_empty() {
+                    format!("Search cleared ({matches} items)")
+                } else {
+                    format!("Search '{}': {} match(es)", self.search_query, matches)
+                };
+                true
+            }
             FocusField::ExpectedSha => {
                 let Some(idx) = self.selected_index() else {
                     return false;
@@ -1957,11 +2153,62 @@ impl QueueState {
         }
     }
 
+    pub fn delete_char(&mut self) -> bool {
+        match self.focus {
+            FocusField::UrlInput => {
+                let pos = self.url_cursor.min(self.url_input.len());
+                if pos >= self.url_input.len() {
+                    return false;
+                }
+                self.url_input.remove(pos);
+                true
+            }
+            FocusField::SearchInput => {
+                let pos = self.search_cursor.min(self.search_query.len());
+                if pos >= self.search_query.len() {
+                    return false;
+                }
+                self.search_query.remove(pos);
+                self.queue_scroll = 0;
+                self.ensure_valid_selection();
+                let matches = self.visible_indices().len();
+                self.status_msg = if self.search_query.is_empty() {
+                    format!("Search cleared ({matches} items)")
+                } else {
+                    format!("Search '{}': {} match(es)", self.search_query, matches)
+                };
+                true
+            }
+            FocusField::ExpectedSha => {
+                let Some(idx) = self.selected_index() else {
+                    return false;
+                };
+                let pos = self.sha_cursor.min(self.items[idx].expected_sha256.len());
+                if pos >= self.items[idx].expected_sha256.len() {
+                    return false;
+                }
+                self.items[idx].expected_sha256.remove(pos);
+                self.items[idx].evaluate_checksum();
+                self.dirty = true;
+                true
+            }
+            FocusField::None => false,
+        }
+    }
+
     pub fn move_cursor_left(&mut self) -> bool {
         match self.focus {
             FocusField::UrlInput => {
                 if self.url_cursor > 0 {
                     self.url_cursor -= 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            FocusField::SearchInput => {
+                if self.search_cursor > 0 {
+                    self.search_cursor -= 1;
                     true
                 } else {
                     false
@@ -1984,6 +2231,14 @@ impl QueueState {
             FocusField::UrlInput => {
                 if self.url_cursor < self.url_input.len() {
                     self.url_cursor += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            FocusField::SearchInput => {
+                if self.search_cursor < self.search_query.len() {
+                    self.search_cursor += 1;
                     true
                 } else {
                     false

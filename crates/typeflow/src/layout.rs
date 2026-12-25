@@ -76,6 +76,14 @@ pub fn tab_rect(tab: ActiveTab) -> Rect {
     Rect::from_xywh(232 + idx * 98, 41, 94, 26)
 }
 
+pub fn header_pb_chip_rect() -> Rect {
+    Rect::from_xywh(546, 42, 92, 24)
+}
+
+pub fn header_runs_chip_rect() -> Rect {
+    Rect::from_xywh(644, 42, 76, 24)
+}
+
 pub fn header_restart_rect() -> Rect {
     Rect::from_xywh(728, 41, 74, 26)
 }
@@ -136,12 +144,24 @@ pub fn typing_card_rect() -> Rect {
     Rect::from_xywh(18, 206, 784, 182)
 }
 
+pub fn typing_header_rect() -> Rect {
+    Rect::from_xywh(32, 214, 756, 22)
+}
+
+pub fn typing_viewport_rect() -> Rect {
+    Rect::from_xywh(32, 242, 756, 134)
+}
+
 pub fn practice_chart_card_rect() -> Rect {
     Rect::from_xywh(18, 398, 514, 128)
 }
 
 pub fn practice_side_card_rect() -> Rect {
     Rect::from_xywh(544, 398, 258, 128)
+}
+
+pub fn practice_side_content_rect() -> Rect {
+    Rect::from_xywh(556, 404, 234, 80)
 }
 
 pub fn quick_action_primary_rect() -> Rect {
@@ -172,22 +192,34 @@ pub fn analytics_runs_rect() -> Rect {
     Rect::from_xywh(18, 342, 408, 184)
 }
 
+pub fn analytics_runs_header_rect() -> Rect {
+    Rect::from_xywh(26, 348, 392, 32)
+}
+
 pub fn analytics_run_row_rect(row: usize) -> Rect {
-    Rect::from_xywh(26, 376 + (row as i32) * 24, 392, 22)
+    Rect::from_xywh(26, 385 + (row as i32) * 23, 392, 21)
 }
 
 pub fn analytics_heatmap_rect() -> Rect {
     Rect::from_xywh(438, 342, 364, 184)
 }
 
+pub fn analytics_heatmap_body_rect() -> Rect {
+    Rect::from_xywh(448, 378, 344, 140)
+}
+
 pub fn analytics_clear_btn_rect() -> Rect {
-    Rect::from_xywh(694, 348, 98, 22)
+    Rect::from_xywh(686, 348, 108, 22)
 }
 
 // ── Drills view geometry ───────────────────────────────────────────────────
 
 pub fn drills_list_panel_rect() -> Rect {
     Rect::from_xywh(18, 84, 346, 442)
+}
+
+pub fn drills_list_header_rect() -> Rect {
+    Rect::from_xywh(28, 90, 326, 22)
 }
 
 pub fn drill_filter_rect(idx: usize) -> Rect {

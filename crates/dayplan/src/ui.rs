@@ -147,17 +147,19 @@ fn draw_header(
         p,
         false,
     );
-    draw_pill_button(
-        s,
-        font,
-        layout::BTN_EXPORT_TOP,
-        ".ics",
-        false,
-        ptr,
-        Hit::TopExport,
-        p,
-        true,
-    );
+    let exp_hover = ptr.hover == Some(Hit::TopExport);
+    let exp_down = exp_hover && ptr.pressed == Some(Hit::TopExport);
+    let exp_r = if exp_down {
+        Rect::new(
+            layout::BTN_EXPORT_TOP.left,
+            layout::BTN_EXPORT_TOP.top + 1,
+            layout::BTN_EXPORT_TOP.right,
+            layout::BTN_EXPORT_TOP.bottom + 1,
+        )
+    } else {
+        layout::BTN_EXPORT_TOP
+    };
+    draw_colored_pill(s, font, exp_r, "Save .ics", COL_DONE, exp_hover || exp_down);
 }
 
 fn draw_planner_tab(
@@ -378,9 +380,10 @@ fn draw_agenda_card(
     let (total, done, _) = state.day_counts(state.selected_date);
     let pct = if total > 0 { (done * 100) / total } else { 0 };
     let prog_label = format!("{done}/{total} ({pct}%)");
-    let badge_x = (322 + title_w + 10).min(520);
-    let badge_r = Rect::from_xywh(badge_x, 91, 76, 20);
-    if badge_r.right < 600 {
+    let badge_w = (fonts::text_width(Weight::Bold, 12, &prog_label) + 14).max(74);
+    let badge_x = (322 + title_w + 10).min(598 - badge_w);
+    let badge_r = Rect::from_xywh(badge_x, 91, badge_w, 20);
+    if badge_r.right < 602 {
         s.fill_rounded_rect_alpha(badge_r, 4, COL_DONE, 32);
         draw_centered_text(s, font, badge_r, Weight::Bold, 12, &prog_label, COL_DONE);
     }
@@ -403,6 +406,9 @@ fn draw_agenda_card(
     // Quick-add input row
     let ir = layout::QUICK_INPUT_RECT;
     s.fill_rounded_rect(ir, 5, c(p.inset));
+    if state.draft_focused {
+        s.fill_rounded_rect_alpha(ir, 5, c(p.accent), 20);
+    }
     let input_border = if state.draft_focused {
         c(p.accent)
     } else if ptr.hover == Some(Hit::QuickInput) {
@@ -411,6 +417,10 @@ fn draw_agenda_card(
         c(p.line)
     };
     s.draw_rounded_outline(ir, 5, input_border);
+    if state.draft_focused {
+        let inner = Rect::new(ir.left + 1, ir.top + 1, ir.right - 1, ir.bottom - 1);
+        s.draw_rounded_outline(inner, 4, c(p.accent));
+    }
     let text_clip = Rect::new(ir.left + 8, ir.top + 2, ir.right - 8, ir.bottom - 2);
     let ty = ir.top + (ir.height() - FONT_H) / 2;
     if state.draft_title.is_empty() && !state.draft_focused {
@@ -422,6 +432,19 @@ fn draw_agenda_card(
             text_clip.left,
             ty,
             "Add task (e.g. 14:30 Design sync)...",
+            c(p.muted),
+            text_clip,
+        );
+    } else if state.draft_title.is_empty() && state.draft_focused {
+        s.fill_rect(Rect::from_xywh(text_clip.left, ir.top + 6, 2, ir.height() - 12), c(p.accent));
+        fonts::draw_text(
+            s,
+            font,
+            Weight::Regular,
+            14,
+            text_clip.left + 6,
+            ty,
+            "Type task title, Enter to add...",
             c(p.muted),
             text_clip,
         );
@@ -557,6 +580,9 @@ fn draw_agenda_card(
             s.fill_rounded_rect(r, 5, bg);
             if selected {
                 s.draw_rounded_outline(r, 5, c(p.accent));
+                if !state.draft_focused {
+                    s.fill_rounded_rect_alpha(r, 5, c(p.accent), 14);
+                }
             } else if row_hover {
                 s.draw_rounded_outline(r, 5, c(p.line));
             }
@@ -845,7 +871,7 @@ fn draw_focus_tab(
         draw_small_btn(s, font, r, preset.label(), ptr, Hit::FocusPreset(preset), p, active);
     }
 
-    let tip = "Shortcuts: Space or P to start/pause · R reset · 1 Planner · 3 Export";
+    let tip = "Space/Enter: Start · R: Reset · Up/Down: Task · Left/Right: Phase";
     draw_centered_text(
         s,
         font,

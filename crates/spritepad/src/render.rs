@@ -7,6 +7,7 @@ use uitk::{fonts, fonts::Weight, widgets};
 use crate::engine::{Frame, SpriteEngine, Tool};
 use crate::layout::{self, HitTarget, MAX_FRAMES};
 use crate::presets::{PaletteKind, PresetKind};
+use crate::semantic::{FocusZone, UiState};
 
 // Cohesive SpritePad studio dark theme (harmonized with brand magenta #F472B6 & cyan #22D3EE)
 const BG_WINDOW: Color = Color::rgb(17, 23, 35);
@@ -25,12 +26,15 @@ const ACCENT_PINK_HOVER: Color = Color::rgb(157, 23, 77);
 
 const ACCENT_CYAN: Color = Color::rgb(34, 211, 238);
 const ACCENT_CYAN_FILL: Color = Color::rgb(14, 74, 102);
+const ACCENT_CYAN_HOVER: Color = Color::rgb(20, 96, 130);
 
 const ACCENT_GREEN: Color = Color::rgb(52, 211, 153);
 const ACCENT_GREEN_FILL: Color = Color::rgb(17, 94, 69);
+const ACCENT_GREEN_HOVER: Color = Color::rgb(22, 118, 86);
 
 const ACCENT_DANGER: Color = Color::rgb(251, 113, 133);
 const ACCENT_DANGER_FILL: Color = Color::rgb(127, 29, 58);
+const ACCENT_DANGER_HOVER: Color = Color::rgb(154, 36, 70);
 
 const TEXT_PRIMARY: Color = Color::rgb(241, 246, 252);
 const TEXT_MUTED: Color = Color::rgb(148, 168, 196);
@@ -63,6 +67,11 @@ enum BtnStyle {
 fn draw_panel(surf: &mut SurfaceMut<'_>, rect: Rect) {
     surf.fill_rounded_rect(rect, 6, PANEL_BG);
     surf.draw_rounded_outline(rect, 6, PANEL_BORDER);
+}
+
+fn draw_panel_focused(surf: &mut SurfaceMut<'_>, rect: Rect, focused: bool) {
+    surf.fill_rounded_rect(rect, 6, PANEL_BG);
+    surf.draw_rounded_outline(rect, 6, if focused { ACCENT_CYAN } else { PANEL_BORDER });
 }
 
 fn draw_centered_text(
@@ -103,19 +112,19 @@ fn draw_btn(
             Weight::Bold,
         ),
         BtnStyle::ActiveCyan => (
-            ACCENT_CYAN_FILL,
+            if hovered { ACCENT_CYAN_HOVER } else { ACCENT_CYAN_FILL },
             ACCENT_CYAN,
             Color::rgb(236, 254, 255),
             Weight::Bold,
         ),
         BtnStyle::PlayGreen => (
-            ACCENT_GREEN_FILL,
+            if hovered { ACCENT_GREEN_HOVER } else { ACCENT_GREEN_FILL },
             ACCENT_GREEN,
             Color::rgb(236, 253, 245),
             Weight::Bold,
         ),
         BtnStyle::StopRed => (
-            ACCENT_DANGER_FILL,
+            if hovered { ACCENT_DANGER_HOVER } else { ACCENT_DANGER_FILL },
             ACCENT_DANGER,
             Color::rgb(255, 241, 242),
             Weight::Bold,
@@ -225,6 +234,7 @@ pub fn paint(
     font: &Font8x16<'_>,
     active: bool,
     engine: &SpriteEngine,
+    ui: &UiState,
     hover: Option<HitTarget>,
 ) {
     let mod_mark = if engine.modified { " *" } else { "" };
@@ -239,12 +249,12 @@ pub fn paint(
     surf.fill_rect(client, BG_WINDOW);
 
     draw_toolbar(surf, font, engine, hover);
-    draw_left_panel(surf, font, engine, hover);
-    draw_canvas_panel(surf, font, engine, hover);
+    draw_left_panel(surf, font, active, engine, ui, hover);
+    draw_canvas_panel(surf, font, active, engine, ui, hover);
     draw_preview_panel(surf, font, engine, hover);
-    draw_palette_panel(surf, font, engine, hover);
-    draw_timeline_panel(surf, font, engine, hover);
-    draw_status_bar(surf, font, engine);
+    draw_palette_panel(surf, font, active, engine, ui, hover);
+    draw_timeline_panel(surf, font, active, engine, ui, hover);
+    draw_status_bar(surf, font, engine, ui);
 }
 
 fn draw_toolbar(
@@ -323,25 +333,40 @@ fn draw_toolbar(
 fn draw_left_panel(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
+    active: bool,
     engine: &SpriteEngine,
+    ui: &UiState,
     hover: Option<HitTarget>,
 ) {
-    draw_panel(surf, layout::LEFT_PANEL_RECT);
+    let tools_focused = active && ui.focus == FocusZone::Tools;
+    draw_panel_focused(surf, layout::LEFT_PANEL_RECT, tools_focused);
     let clip = layout::LEFT_PANEL_RECT;
-    fonts::draw_text(surf, font, Weight::Bold, 12, 16, 78, "TOOLS", TEXT_MUTED, clip);
+    fonts::draw_text(
+        surf,
+        font,
+        Weight::Bold,
+        12,
+        16,
+        78,
+        "TOOLS",
+        if tools_focused { ACCENT_CYAN } else { TEXT_MUTED },
+        clip,
+    );
 
     for (i, &tool) in Tool::ALL.iter().enumerate() {
         let rect = layout::tool_btn_rect(i);
-        let active = engine.tool == tool;
+        let active_tool = engine.tool == tool;
         let hov = hover == Some(HitTarget::Tool(i));
-        let bg = if active {
+        let bg = if active_tool {
             if hov { ACCENT_PINK_HOVER } else { ACCENT_PINK_FILL }
         } else if hov {
             BTN_HOVER
         } else {
             BTN_BG
         };
-        let border = if active {
+        let border = if active_tool && tools_focused {
+            ACCENT_CYAN
+        } else if active_tool {
             ACCENT_PINK
         } else if hov {
             ACCENT_CYAN
@@ -351,20 +376,20 @@ fn draw_left_panel(
         surf.fill_rounded_rect(rect, 5, bg);
         surf.draw_rounded_outline(rect, 5, border);
 
-        let icon_ink = if active { TEXT_PRIMARY } else { Color::rgb(206, 220, 238) };
-        let icon_acc = if active { ACCENT_CYAN } else { ACCENT_PINK };
+        let icon_ink = if active_tool { TEXT_PRIMARY } else { Color::rgb(206, 220, 238) };
+        let icon_acc = if active_tool { ACCENT_CYAN } else { ACCENT_PINK };
         draw_tool_icon(surf, tool, rect.left + 8, rect.top + 7, icon_ink, icon_acc);
 
         let ty = rect.top + (rect.height() - FONT_H) / 2;
         fonts::draw_text(
             surf,
             font,
-            if active { Weight::Bold } else { Weight::Regular },
+            if active_tool { Weight::Bold } else { Weight::Regular },
             12,
             rect.left + 28,
             ty,
             tool.name(),
-            if active { Color::rgb(255, 241, 248) } else { TEXT_PRIMARY },
+            if active_tool { Color::rgb(255, 241, 248) } else { TEXT_PRIMARY },
             rect,
         );
 
@@ -378,7 +403,7 @@ fn draw_left_panel(
             Weight::Bold,
             12,
             tool.shortcut(),
-            if active { ACCENT_PINK } else { TEXT_MUTED },
+            if active_tool { ACCENT_PINK } else { TEXT_MUTED },
         );
     }
 
@@ -421,13 +446,30 @@ fn draw_left_panel(
     );
 
     // Zoom stepper
-    draw_btn(surf, font, layout::BTN_ZOOM_OUT, "-", BtnStyle::Normal, hover == Some(HitTarget::ZoomOut), 14);
+    let can_out = engine.can_zoom_out();
+    let can_in = engine.can_zoom_in();
+    draw_btn(
+        surf,
+        font,
+        layout::BTN_ZOOM_OUT,
+        "-",
+        if can_out { BtnStyle::Normal } else { BtnStyle::Disabled },
+        hover == Some(HitTarget::ZoomOut) && can_out,
+        14,
+    );
     let zoom_label = format!("{}px", engine.cell_px);
-    let zoom_box = Rect::from_xywh(48, 399, 76, 26);
-    surf.fill_rounded_rect(zoom_box, 5, WELL_BG);
-    surf.draw_rounded_outline(zoom_box, 5, WELL_BORDER);
-    draw_centered_text(surf, font, zoom_box, Weight::Bold, 12, &zoom_label, TEXT_PRIMARY);
-    draw_btn(surf, font, layout::BTN_ZOOM_IN, "+", BtnStyle::Normal, hover == Some(HitTarget::ZoomIn), 14);
+    surf.fill_rounded_rect(layout::ZOOM_READOUT_RECT, 5, WELL_BG);
+    surf.draw_rounded_outline(layout::ZOOM_READOUT_RECT, 5, WELL_BORDER);
+    draw_centered_text(surf, font, layout::ZOOM_READOUT_RECT, Weight::Bold, 12, &zoom_label, TEXT_PRIMARY);
+    draw_btn(
+        surf,
+        font,
+        layout::BTN_ZOOM_IN,
+        "+",
+        if can_in { BtnStyle::Normal } else { BtnStyle::Disabled },
+        hover == Some(HitTarget::ZoomIn) && can_in,
+        14,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -485,10 +527,13 @@ fn draw_option_toggle(
 fn draw_canvas_panel(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
+    active: bool,
     engine: &SpriteEngine,
+    ui: &UiState,
     hover: Option<HitTarget>,
 ) {
-    draw_panel(surf, layout::CANVAS_PANEL_RECT);
+    let canvas_focused = active && ui.focus == FocusZone::Canvas;
+    draw_panel_focused(surf, layout::CANVAS_PANEL_RECT, canvas_focused);
 
     // Active mode pills on right of canvas header
     let mut rx = 602;
@@ -701,17 +746,51 @@ fn draw_preview_panel(
     }
 
     // FPS stepper
-    draw_btn(surf, font, layout::BTN_FPS_DOWN, "-", BtnStyle::Normal, hover == Some(HitTarget::FpsDown), 14);
-    let fps_box = Rect::from_xywh(748, 134, 46, 24);
-    surf.fill_rounded_rect(fps_box, 4, WELL_BG);
-    surf.draw_rounded_outline(fps_box, 4, WELL_BORDER);
+    let can_down = engine.can_fps_down();
+    let can_up = engine.can_fps_up();
+    draw_btn(
+        surf,
+        font,
+        layout::BTN_FPS_DOWN,
+        "-",
+        if can_down { BtnStyle::Normal } else { BtnStyle::Disabled },
+        hover == Some(HitTarget::FpsDown) && can_down,
+        14,
+    );
+    surf.fill_rounded_rect(layout::FPS_READOUT_RECT, 4, WELL_BG);
+    surf.draw_rounded_outline(layout::FPS_READOUT_RECT, 4, WELL_BORDER);
     let fps_txt = format!("{} FPS", engine.fps);
-    draw_centered_text(surf, font, fps_box, Weight::Bold, 12, &fps_txt, TEXT_PRIMARY);
-    draw_btn(surf, font, layout::BTN_FPS_UP, "+", BtnStyle::Normal, hover == Some(HitTarget::FpsUp), 14);
+    draw_centered_text(surf, font, layout::FPS_READOUT_RECT, Weight::Bold, 12, &fps_txt, TEXT_PRIMARY);
+    draw_btn(
+        surf,
+        font,
+        layout::BTN_FPS_UP,
+        "+",
+        if can_up { BtnStyle::Normal } else { BtnStyle::Disabled },
+        hover == Some(HitTarget::FpsUp) && can_up,
+        14,
+    );
 
     // Prev / Next frame buttons
-    draw_btn(surf, font, layout::BTN_PREV_FRAME, "< Prev", BtnStyle::Normal, hover == Some(HitTarget::PrevFrame), 12);
-    draw_btn(surf, font, layout::BTN_NEXT_FRAME, "Next >", BtnStyle::Normal, hover == Some(HitTarget::NextFrame), 12);
+    let multi = engine.frames.len() > 1;
+    draw_btn(
+        surf,
+        font,
+        layout::BTN_PREV_FRAME,
+        "< Prev",
+        if multi { BtnStyle::Normal } else { BtnStyle::Disabled },
+        hover == Some(HitTarget::PrevFrame) && multi,
+        12,
+    );
+    draw_btn(
+        surf,
+        font,
+        layout::BTN_NEXT_FRAME,
+        "Next >",
+        if multi { BtnStyle::Normal } else { BtnStyle::Disabled },
+        hover == Some(HitTarget::NextFrame) && multi,
+        12,
+    );
 
     // Bottom playback status line
     let dot_col = if engine.playing { ACCENT_GREEN } else { TEXT_DIM };
@@ -737,20 +816,42 @@ fn draw_preview_panel(
 fn draw_palette_panel(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
+    active: bool,
     engine: &SpriteEngine,
+    ui: &UiState,
     hover: Option<HitTarget>,
 ) {
-    draw_panel(surf, layout::PALETTE_PANEL_RECT);
+    let pal_focused = active && ui.focus == FocusZone::Palette;
+    let hex_focused = active && ui.focus == FocusZone::HexInput;
+    draw_panel_focused(surf, layout::PALETTE_PANEL_RECT, pal_focused);
     let clip = layout::PALETTE_PANEL_RECT;
-    fonts::draw_text(surf, font, Weight::Bold, 12, 630, 217, "PALETTE", TEXT_MUTED, clip);
+    fonts::draw_text(
+        surf,
+        font,
+        Weight::Bold,
+        12,
+        630,
+        217,
+        "PALETTE",
+        if pal_focused || hex_focused { ACCENT_CYAN } else { TEXT_MUTED },
+        clip,
+    );
     fonts::draw_text(surf, font, Weight::Regular, 12, 738, 217, "L:FG  R:BG", TEXT_DIM, clip);
 
     // FG & BG active swatches
     surf.fill_rounded_rect(layout::SWATCH_FG_RECT, 4, argb_to_color(engine.fg_color));
-    surf.draw_rounded_outline(layout::SWATCH_FG_RECT, 4, Color::rgb(255, 255, 255));
+    surf.draw_rounded_outline(
+        layout::SWATCH_FG_RECT,
+        4,
+        if hover == Some(HitTarget::SwatchFg) { ACCENT_CYAN } else { Color::rgb(255, 255, 255) },
+    );
 
     surf.fill_rounded_rect(layout::SWATCH_BG_RECT, 4, argb_to_color(engine.bg_color));
-    surf.draw_rounded_outline(layout::SWATCH_BG_RECT, 4, TEXT_MUTED);
+    surf.draw_rounded_outline(
+        layout::SWATCH_BG_RECT,
+        4,
+        if hover == Some(HitTarget::SwatchBg) { ACCENT_CYAN } else { TEXT_MUTED },
+    );
 
     draw_btn(
         surf,
@@ -762,11 +863,26 @@ fn draw_palette_panel(
         12,
     );
 
-    let hex = format!("#{:06X}", engine.fg_color & 0x00FF_FFFF);
-    let hex_rect = Rect::from_xywh(744, 240, 80, 24);
-    surf.fill_rounded_rect(hex_rect, 4, WELL_BG);
-    surf.draw_rounded_outline(hex_rect, 4, WELL_BORDER);
-    draw_centered_text(surf, font, hex_rect, Weight::Bold, 12, &hex, TEXT_PRIMARY);
+    // Editable FG Hex Color Textbox
+    let hex_rect = layout::HEX_INPUT_RECT;
+    let hex_hov = hover == Some(HitTarget::HexInput);
+    let hex_bg = if hex_focused { Color::rgb(18, 30, 48) } else { WELL_BG };
+    let hex_border = if hex_focused || hex_hov { ACCENT_CYAN } else { WELL_BORDER };
+    surf.fill_rounded_rect(hex_rect, 4, hex_bg);
+    surf.draw_rounded_outline(hex_rect, 4, hex_border);
+    if hex_focused {
+        let inner = Rect::new(hex_rect.left + 1, hex_rect.top + 1, hex_rect.right - 1, hex_rect.bottom - 1);
+        surf.draw_rect_outline(inner, ACCENT_CYAN, 1);
+        let ty = hex_rect.top + (hex_rect.height() - FONT_H) / 2;
+        let tx = hex_rect.left + 7;
+        fonts::draw_text(surf, font, Weight::Bold, 12, tx, ty, &ui.hex_draft, TEXT_PRIMARY, hex_rect);
+        let w = fonts::text_width(Weight::Bold, 12, &ui.hex_draft);
+        let cx = (tx + w + 1).min(hex_rect.right - 5);
+        surf.fill_rect(Rect::from_xywh(cx, hex_rect.top + 5, 2, hex_rect.height() - 10), ACCENT_CYAN);
+    } else {
+        let hex = engine.fg_hex_string();
+        draw_centered_text(surf, font, hex_rect, Weight::Bold, 12, &hex, TEXT_PRIMARY);
+    }
 
     // 24 Color Swatches (6 cols x 4 rows)
     let colors = engine.palette_colors();
@@ -775,8 +891,13 @@ fn draw_palette_panel(
         let is_fg = c == engine.fg_color;
         let is_bg = c == engine.bg_color;
         let is_hov = hover == Some(HitTarget::Swatch(i));
+        let is_key_focus = pal_focused && ui.palette_cursor == i;
         surf.fill_rounded_rect(r, 4, argb_to_color(c));
-        if is_fg {
+        if is_key_focus {
+            surf.draw_rounded_outline(r, 4, ACCENT_CYAN);
+            let inner = Rect::new(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1);
+            surf.draw_rect_outline(inner, Color::rgb(255, 255, 255), 1);
+        } else if is_fg {
             surf.draw_rounded_outline(r, 4, Color::rgb(255, 255, 255));
             let inner = Rect::new(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1);
             surf.draw_rect_outline(inner, Color::rgb(12, 16, 26), 1);
@@ -810,14 +931,27 @@ fn draw_palette_panel(
 fn draw_timeline_panel(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
+    active: bool,
     engine: &SpriteEngine,
+    ui: &UiState,
     hover: Option<HitTarget>,
 ) {
-    draw_panel(surf, layout::TIMELINE_PANEL_RECT);
+    let timeline_focused = active && ui.focus == FocusZone::Timeline;
+    draw_panel_focused(surf, layout::TIMELINE_PANEL_RECT, timeline_focused);
     let clip = layout::TIMELINE_PANEL_RECT;
 
     let label = format!("FRAMES ({}/{})", engine.frames.len(), MAX_FRAMES);
-    fonts::draw_text(surf, font, Weight::Bold, 12, 16, 445, &label, TEXT_MUTED, clip);
+    fonts::draw_text(
+        surf,
+        font,
+        Weight::Bold,
+        12,
+        16,
+        445,
+        &label,
+        if timeline_focused { ACCENT_CYAN } else { TEXT_MUTED },
+        clip,
+    );
 
     let can_add = engine.frames.len() < MAX_FRAMES;
     let can_del = engine.frames.len() > 1;
@@ -914,16 +1048,38 @@ fn draw_timeline_panel(
         surf.draw_rect_outline(thumb_box, Color::rgb(46, 62, 88), 1);
     }
 
-    // Subtle dashed placeholders for remaining frame slots up to 8
+    // Interactive placeholders for remaining frame slots up to 8
     for i in engine.frames.len()..MAX_FRAMES {
         let card = layout::frame_card_rect(i);
-        surf.fill_rounded_rect(card, 5, Color::rgb(16, 22, 33));
-        surf.draw_rounded_outline(card, 5, Color::rgb(32, 43, 62));
-        draw_centered_text(surf, font, card, Weight::Regular, 12, "+", TEXT_DIM);
+        let is_hov = hover == Some(HitTarget::EmptyFrameSlot(i));
+        surf.fill_rounded_rect(
+            card,
+            5,
+            if is_hov { Color::rgb(26, 38, 58) } else { Color::rgb(16, 22, 33) },
+        );
+        surf.draw_rounded_outline(
+            card,
+            5,
+            if is_hov { ACCENT_CYAN } else { Color::rgb(32, 43, 62) },
+        );
+        draw_centered_text(
+            surf,
+            font,
+            card,
+            Weight::Regular,
+            12,
+            "+",
+            if is_hov { TEXT_PRIMARY } else { TEXT_DIM },
+        );
     }
 }
 
-fn draw_status_bar(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, engine: &SpriteEngine) {
+fn draw_status_bar(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    engine: &SpriteEngine,
+    ui: &UiState,
+) {
     surf.fill_rounded_rect(layout::STATUS_BAR_RECT, 4, WELL_BG);
     surf.draw_rounded_outline(layout::STATUS_BAR_RECT, 4, WELL_BORDER);
 
@@ -942,7 +1098,13 @@ fn draw_status_bar(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, engine: &Spri
         layout::STATUS_BAR_RECT.right - 8,
         layout::STATUS_BAR_RECT.bottom,
     );
-    let hints = "B/E/G/I/L/R Tools | M Mirror | O Onion | Space Play";
+    let hints = match ui.focus {
+        FocusZone::HexInput => "Type #RRGGBB | Enter Apply | Esc Cancel",
+        FocusZone::Tools => "Up/Down Tool | Enter Canvas | Tab Next",
+        FocusZone::Palette => "Arrows Pick Color | [/] Palette | Tab Next",
+        FocusZone::Timeline => "Left/Right Frame | Up/Down Move | Space Play",
+        FocusZone::Canvas => "B/E/G/I/L/R | M Mirror | O Onion | Tab | Space",
+    };
     let w = fonts::text_width(Weight::Regular, 12, hints);
     let rx = (right_clip.right - w).max(right_clip.left);
     fonts::draw_text(surf, font, Weight::Regular, 12, rx, ty, hints, TEXT_MUTED, right_clip);

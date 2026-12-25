@@ -103,61 +103,61 @@ pub const fn workspace_rect() -> Rect {
 }
 
 pub const fn header_card_rect() -> Rect {
-    Rect::from_xywh(268, 80, 540, 64)
+    Rect::from_xywh(268, 80, 540, 62)
 }
 
 pub const fn btn_pin_rect() -> Rect {
-    Rect::from_xywh(538, 96, 46, 30)
+    Rect::from_xywh(532, 95, 52, 30)
 }
 
 pub const fn btn_dup_rect() -> Rect {
-    Rect::from_xywh(590, 96, 44, 30)
+    Rect::from_xywh(590, 95, 44, 30)
 }
 
 pub const fn btn_del_rect() -> Rect {
-    Rect::from_xywh(640, 96, 44, 30)
+    Rect::from_xywh(640, 95, 44, 30)
 }
 
 pub const fn btn_copy_expanded_rect() -> Rect {
-    Rect::from_xywh(690, 96, 108, 30)
+    Rect::from_xywh(690, 95, 108, 30)
 }
 
 pub const fn vars_card_rect() -> Rect {
-    Rect::from_xywh(268, 152, 540, 120)
+    Rect::from_xywh(268, 148, 540, 118)
 }
 
 pub const fn btn_paste_clip_rect() -> Rect {
-    Rect::from_xywh(618, 156, 86, 22)
+    Rect::from_xywh(618, 152, 86, 21)
 }
 
 pub const fn btn_reset_vars_rect() -> Rect {
-    Rect::from_xywh(710, 156, 88, 22)
+    Rect::from_xywh(710, 152, 88, 21)
 }
 
 pub const fn var_field_rect(idx: usize) -> Rect {
     let col = (idx % 2) as i32;
     let row = (idx / 2) as i32;
     let x = 280 + col * 264;
-    let y = 198 + row * 44;
+    let y = 193 + row * 44;
     Rect::from_xywh(x, y, 252, 24)
 }
 
 pub const fn var_label_pos(idx: usize) -> (i32, i32) {
     let col = (idx % 2) as i32;
     let row = (idx / 2) as i32;
-    (282 + col * 264, 182 + row * 44)
+    (282 + col * 264, 177 + row * 44)
 }
 
 pub const fn template_card_rect() -> Rect {
-    Rect::from_xywh(268, 280, 540, 104)
+    Rect::from_xywh(268, 272, 540, 114)
 }
 
 pub const fn btn_copy_raw_rect() -> Rect {
-    Rect::from_xywh(716, 284, 82, 20)
+    Rect::from_xywh(716, 275, 82, 20)
 }
 
 pub const fn template_body_rect() -> Rect {
-    Rect::from_xywh(278, 308, 520, 70)
+    Rect::from_xywh(278, 300, 520, 80)
 }
 
 pub const fn preview_card_rect() -> Rect {
@@ -165,11 +165,11 @@ pub const fn preview_card_rect() -> Rect {
 }
 
 pub const fn btn_export_txt_rect() -> Rect {
-    Rect::from_xywh(716, 396, 82, 20)
+    Rect::from_xywh(716, 395, 82, 20)
 }
 
 pub const fn preview_body_rect() -> Rect {
-    Rect::from_xywh(278, 422, 520, 96)
+    Rect::from_xywh(278, 420, 520, 100)
 }
 
 // --- Right workspace geometry (Editor Mode) ---
@@ -314,13 +314,14 @@ pub fn hit_test(state: &AppState, x: i32, y: i32) -> Option<Hit> {
 }
 
 /// Wraps monospace text to a fixed maximum character width per line, preserving explicit `\n`.
+/// When `max_lines` is `0`, returns all wrapped lines without truncation.
 pub fn wrap_mono_lines(text: &str, max_cols: usize, max_lines: usize) -> Vec<String> {
     let cols = max_cols.max(8);
     let mut lines = Vec::new();
     for raw_line in text.split('\n') {
         if raw_line.is_empty() {
             lines.push(String::new());
-            if lines.len() >= max_lines {
+            if max_lines > 0 && lines.len() >= max_lines {
                 return lines;
             }
             continue;
@@ -331,7 +332,7 @@ pub fn wrap_mono_lines(text: &str, max_cols: usize, max_lines: usize) -> Vec<Str
             if cur_len >= cols {
                 lines.push(core::mem::take(&mut current));
                 cur_len = 0;
-                if lines.len() >= max_lines {
+                if max_lines > 0 && lines.len() >= max_lines {
                     return lines;
                 }
             }
@@ -339,7 +340,7 @@ pub fn wrap_mono_lines(text: &str, max_cols: usize, max_lines: usize) -> Vec<Str
             cur_len += 1;
         }
         lines.push(current);
-        if lines.len() >= max_lines {
+        if max_lines > 0 && lines.len() >= max_lines {
             return lines;
         }
     }

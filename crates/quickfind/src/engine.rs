@@ -1062,6 +1062,22 @@ pub fn parse_app_manifest(text: &str) -> AppManifest {
     m
 }
 
+/// Format an app version cleanly without producing "vsystem" or "vinstalled".
+pub fn format_app_version(version: &str) -> String {
+    let v = version.trim();
+    if v.is_empty() {
+        String::from("--")
+    } else if v.eq_ignore_ascii_case("system")
+        || v.eq_ignore_ascii_case("installed")
+        || v.starts_with('v')
+        || v.starts_with('V')
+    {
+        String::from(v)
+    } else {
+        format!("v{v}")
+    }
+}
+
 /// Format raw file bytes into either a readable UTF-8 text preview or an 8-byte hex dump.
 pub fn format_bytes_preview(data: &[u8], total_size: u64, max_lines: usize, max_cols: usize) -> PreviewContent {
     if data.is_empty() {
@@ -1123,23 +1139,26 @@ pub fn format_bytes_preview(data: &[u8], total_size: u64, max_lines: usize, max_
             continue;
         }
         let clean = raw_line.trim_end_matches('\r');
-        let mut rendered = String::new();
-        let mut cols = 0usize;
+        let mut expanded = Vec::new();
         for ch in clean.chars() {
             if ch == '\t' {
-                for _ in 0..2 {
-                    if cols < max_cols {
-                        rendered.push(' ');
-                        cols += 1;
-                    }
-                }
+                expanded.push(' ');
+                expanded.push(' ');
             } else if ch.is_control() {
                 continue;
-            } else if cols < max_cols {
-                rendered.push(ch);
-                cols += 1;
             } else {
-                break;
+                expanded.push(ch);
+            }
+        }
+        let mut rendered = String::new();
+        if expanded.len() > max_cols && max_cols >= 6 {
+            for &ch in &expanded[..(max_cols - 3)] {
+                rendered.push(ch);
+            }
+            rendered.push_str("...");
+        } else {
+            for &ch in expanded.iter().take(max_cols) {
+                rendered.push(ch);
             }
         }
         lines.push(rendered);
@@ -1301,7 +1320,7 @@ pub fn starter_workspace_files() -> &'static [(&'static str, &'static [u8])] {
     &[
         (
             "welcome_guide.md",
-            b"# QuickFind Search Guide\n\nInstant Everything + Raycast search for FreeModOS.\n\n## Power Query Syntax\n- ext:rs,md     Filter by extension\n- >10kb / <5kb  Filter by file size\n- app:calc      Search installed apps\n- in:workspace  Match folder path\n- !csv          Exclude matching items\n\n## Keyboard Shortcuts\n- Up / Down     Navigate results\n- Enter         Open or Launch selected\n- Tab           Cycle filter scope\n- Ctrl+P        Pin / Unpin favorite\n- F5            Reindex /home & /home/apps\n",
+            b"# QuickFind Search Guide\n\nInstant Everything + Raycast search for FreeModOS.\n\n## Power Query Syntax\n- ext:rs,md     Filter by extension\n- >10kb / <5kb  Filter by file size\n- app:calc      Search installed apps\n- in:workspace  Match folder path\n- !csv          Exclude matching items\n\n## Keyboard Shortcuts\n- Up / Down     Navigate results\n- Enter         Open or Launch selected\n- Tab           Cycle filter scope\n- Ctrl+F / K    Focus search input\n- Ctrl+P        Pin / Unpin favorite\n- F5 / Ctrl+R   Reindex /home & /home/apps\n",
         ),
         (
             "fuzzy_scorer.rs",
@@ -1313,7 +1332,7 @@ pub fn starter_workspace_files() -> &'static [(&'static str, &'static [u8])] {
         ),
         (
             "keymap.toml",
-            b"[quickfind]\nfocus_search = \"Ctrl+K\"\npin_selected = \"Ctrl+P\"\ncopy_path = \"Ctrl+C\"\nreindex = \"F5\"\ncycle_scope = \"Tab\"\n\n[index]\nroots = [\"/home\", \"/home/apps\"]\nmax_depth = 6\nmax_entries = 1200\n",
+            b"[quickfind]\nfocus_search = \"Ctrl+F / Ctrl+K\"\npin_selected = \"Ctrl+P\"\ncopy_path = \"Ctrl+C\"\nreindex = \"F5 / Ctrl+R\"\ncycle_scope = \"Tab\"\ntoggle_queries = \"Ctrl+Q\"\n\n[index]\nroots = [\"/home\", \"/home/apps\"]\nmax_depth = 6\nmax_entries = 1200\n",
         ),
         (
             "project_meta.json",
@@ -1337,7 +1356,7 @@ pub fn starter_workspace_files() -> &'static [(&'static str, &'static [u8])] {
         ),
         (
             "docs/changelog.md",
-            b"# Changelog\n\n## v0.1.0\n- Instant fuzzy, exact, and wildcard glob search\n- Power DSL filters: ext:, app:, type:, in:, >size\n- Live text, hex, directory, and app inspector\n- Persistent favorites & recent searches\n",
+            b"# Changelog\n\n## v0.2.0\n- Full OS-native Semantic UI & direct OP_SEMANTIC_ACT\n- Ctrl+F focus, Alt+F4 close, horizontal query scroll\n- Clean preview ellipsis & accurate app version metadata\n\n## v0.1.0\n- Instant fuzzy, exact, and wildcard glob search\n- Power DSL filters: ext:, app:, type:, in:, >size\n- Live text, hex, directory, and app inspector\n- Persistent favorites & recent searches\n",
         ),
     ]
 }
@@ -1359,7 +1378,7 @@ pub fn fallback_sample_entries() -> Vec<IndexedEntry> {
     out.push(IndexedEntry::from_app(
         String::from("quickfind"),
         String::from("QuickFind"),
-        String::from("0.1.0"),
+        String::from("0.2.0"),
         String::from("Instant Everything-style file search indexer and app launcher"),
         String::from("/home/apps/quickfind"),
         String::from("/home/apps/quickfind/bin/quickfind.elf"),
@@ -1670,5 +1689,23 @@ caps home-files
             s = s.next();
         }
         assert_eq!(s, Scope::All);
+    }
+
+    #[test]
+    fn formats_app_versions_and_preview_ellipsis_cleanly() {
+        assert_eq!(format_app_version("system"), "system");
+        assert_eq!(format_app_version("installed"), "installed");
+        assert_eq!(format_app_version("0.2.0"), "v0.2.0");
+        assert_eq!(format_app_version("v1.0.0"), "v1.0.0");
+        assert_eq!(format_app_version(""), "--");
+
+        let long_line = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        match format_bytes_preview(long_line, long_line.len() as u64, 4, 15) {
+            PreviewContent::Text { lines, .. } => {
+                assert_eq!(lines[0].len(), 15);
+                assert!(lines[0].ends_with("..."));
+            }
+            other => panic!("expected text preview, got {other:?}"),
+        }
     }
 }

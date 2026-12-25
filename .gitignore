@@ -2,6 +2,7 @@
 keys/
 *.key
 *.pem
+tools/setup_store_ssh_server.sh
 
 # Build artifacts, VM images, venv & caches
 build/
@@ -20,11 +21,15 @@ dist/*/*.fmp
 dist/*/*.sig
 dist/*/package.json
 dist/*/verify_report.json
+dist/*/semantic_tree.json
 dist/*/screenshots/
 dist/*/verify_com2.log
 dist/*/verify_serial.log
 dist/*/unresolved_imports.tsv
 dist/*/.check
 dist/store_portal_e2e/
+dist/live_prod_qemu_e2e/
 dist/workflow_summary.json
 dist/wave2_summary.json
+dist/qa_semantic_*.json
+dist/host_tests_all31.json

@@ -8,6 +8,7 @@ extern crate alloc;
 mod engine;
 mod layout;
 mod samples;
+mod semantic;
 mod xml;
 
 #[cfg(target_os = "none")]
@@ -17,6 +18,7 @@ mod app {
     use alloc::vec::Vec;
 
     use abi::{Errno, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY};
+    use app_semantic::{dispatch_semantic_act, is_alt_f4};
     use fetch::http::{parse_response_head, parse_url, resolve_redirect, ChunkedDecoder};
     use fetch::net::NetClient;
     use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
@@ -25,22 +27,21 @@ mod app {
     };
     use userlib::{io, syscall};
     use winproto::{
-        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, MOD_SHIFT,
+        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_CTRL, MOD_SHIFT,
         POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK,
-        VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE,
-        VK_UP, WS_VISIBLE,
+        VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN,
+        VK_RIGHT, VK_SPACE, VK_TAB, VK_UP, WS_VISIBLE,
     };
-
-    const VK_F4: u16 = 0x73;
 
     use crate::engine::{
         truncate_to_width, wrap_article_body, wrap_single_paragraph, Article, FilterMode,
-        InputFocus, ReaderState, SidebarView, StyledLineKind, SyncBadge,
+        FocusPane, InputFocus, ReaderState, SidebarView, StyledLineKind, SyncBadge,
     };
     use crate::layout::{
         HitTarget, Layout, Pane, CARD_STEP, FEED_ROW_STEP, HEIGHT, WIDTH, WIN_X, WIN_Y,
     };
     use crate::samples::QUICK_PRESET_FEEDS;
+    use crate::semantic::{apply_semantic_act, build_semantic_tree, SemanticEffect};
     use crate::xml::parse_feed_xml;
 
     const APPDATA_ROOT: &str = "/home/.appdata";
@@ -105,6 +106,7 @@ mod app {
         drag: Option<(i32, i32)>,
         last_mouse: (i32, i32),
         last_reader_max_scroll: i32,
+        semantic_hash: u64,
     }
 
     impl RssApp {
@@ -117,6 +119,37 @@ mod app {
                 drag: None,
                 last_mouse: (0, 0),
                 last_reader_max_scroll: 0,
+                semantic_hash: 0,
+            }
+        }
+
+        fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
+            let tree = build_semantic_tree(&self.state);
+            tree.commit_if_changed(client, win, &mut self.semantic_hash);
+        }
+
+        fn execute_semantic_effect(
+            &mut self,
+            eff: SemanticEffect,
+            client: &mut GuiClient,
+            win: &mut ShmWindow,
+            font: &Font8x16<'_>,
+        ) {
+            match eff {
+                SemanticEffect::None => {}
+                SemanticEffect::Persist => self.save(),
+                SemanticEffect::RefreshActiveFeed => self.refresh_active_feed(client, win, font),
+                SemanticEffect::FetchFeed(fid, is_new) => {
+                    self.fetch_and_merge_feed(fid, client, win, font);
+                    if !is_new && self.state.sync_badge == SyncBadge::Offline {
+                        self.state.status_msg =
+                            String::from("Already subscribed • offline mode (using local cache)");
+                    }
+                    self.save();
+                }
+                SemanticEffect::ExportOpml => self.do_export_opml(),
+                SemanticEffect::ImportOpml => self.do_import_opml(),
+                SemanticEffect::CopySelectedLink => self.copy_selected_link(client),
             }
         }
 
@@ -211,6 +244,7 @@ mod app {
                             String::from("Enter RSS 2.0 or Atom feed URL, or pick a quick preset");
                     } else {
                         self.state.input_focus = InputFocus::None;
+                        self.state.status_msg = String::from("Closed add feed bar");
                     }
                     true
                 }
@@ -232,15 +266,12 @@ mod app {
                 }
                 HitTarget::SearchInput => {
                     self.state.input_focus = InputFocus::Search;
+                    self.state.status_msg =
+                        String::from("Search focused: type to filter articles, Esc to cancel");
                     true
                 }
                 HitTarget::SearchClear => {
-                    if !self.state.search_query.is_empty() {
-                        self.state.search_query.clear();
-                        self.state.list_scroll = 0;
-                        self.state.ensure_valid_selection();
-                        self.state.status_msg = String::from("Cleared search filter");
-                    }
+                    self.state.set_search_query("");
                     self.state.input_focus = InputFocus::None;
                     true
                 }
@@ -255,6 +286,7 @@ mod app {
                 HitTarget::AddCancel => {
                     self.state.show_add_bar = false;
                     self.state.input_focus = InputFocus::None;
+                    self.state.status_msg = String::from("Cancelled adding feed");
                     true
                 }
                 HitTarget::AddPreset(idx) => {
@@ -268,17 +300,18 @@ mod app {
                 }
                 HitTarget::SmartView(idx) => {
                     self.state.input_focus = InputFocus::None;
+                    self.state.focus_pane = FocusPane::Sidebar;
                     let view = match idx {
                         0 => SidebarView::All,
                         1 => SidebarView::Unread,
                         _ => SidebarView::Starred,
                     };
                     self.state.select_view(view);
-                    self.state.status_msg = format!("Viewing {}", self.state.active_view_title());
                     true
                 }
                 HitTarget::FeedRow(idx) => {
                     self.state.input_focus = InputFocus::None;
+                    self.state.focus_pane = FocusPane::Sidebar;
                     if let Some(feed) = self.state.feeds.get(idx) {
                         let fid = feed.id;
                         let title = feed.title.clone();
@@ -290,6 +323,7 @@ mod app {
                 }
                 HitTarget::SidebarRemoveFeed => {
                     self.state.input_focus = InputFocus::None;
+                    self.state.focus_pane = FocusPane::Sidebar;
                     if self.state.remove_selected_feed().is_some() {
                         self.save();
                     }
@@ -297,6 +331,7 @@ mod app {
                 }
                 HitTarget::SidebarRestoreSamples => {
                     self.state.input_focus = InputFocus::None;
+                    self.state.focus_pane = FocusPane::Sidebar;
                     let before = self.state.feeds.len();
                     self.state.load_built_in_samples();
                     let added = self.state.feeds.len().saturating_sub(before);
@@ -311,6 +346,7 @@ mod app {
                 }
                 HitTarget::FilterTab(idx) => {
                     self.state.input_focus = InputFocus::None;
+                    self.state.focus_pane = FocusPane::ArticleList;
                     let filter = match idx {
                         0 => FilterMode::All,
                         1 => FilterMode::Unread,
@@ -321,18 +357,14 @@ mod app {
                 }
                 HitTarget::ArticleCard(vis_idx) => {
                     self.state.input_focus = InputFocus::None;
-                    let vis = self.state.visible_article_ids();
-                    if let Some(&aid) = vis.get(vis_idx) {
-                        self.state.select_article(aid, true);
-                        if let Some(a) = self.state.selected_article() {
-                            self.state.status_msg = format!("Reading: {}", a.title);
-                        }
-                        self.save();
-                    }
+                    self.state.focus_pane = FocusPane::ArticleList;
+                    self.state.select_article_by_visible_index(vis_idx, true);
+                    self.save();
                     true
                 }
                 HitTarget::ArticleStar(vis_idx) => {
                     self.state.input_focus = InputFocus::None;
+                    self.state.focus_pane = FocusPane::ArticleList;
                     let vis = self.state.visible_article_ids();
                     if let Some(&aid) = vis.get(vis_idx) {
                         self.state.toggle_star(aid);
@@ -342,6 +374,7 @@ mod app {
                 }
                 HitTarget::ReaderStar => {
                     self.state.input_focus = InputFocus::None;
+                    self.state.focus_pane = FocusPane::Reader;
                     if self.state.toggle_star_selected().is_some() {
                         self.save();
                     }
@@ -349,6 +382,7 @@ mod app {
                 }
                 HitTarget::ReaderToggleRead => {
                     self.state.input_focus = InputFocus::None;
+                    self.state.focus_pane = FocusPane::Reader;
                     if self.state.toggle_read_selected().is_some() {
                         self.save();
                     }
@@ -356,11 +390,13 @@ mod app {
                 }
                 HitTarget::ReaderCopyLink => {
                     self.state.input_focus = InputFocus::None;
+                    self.state.focus_pane = FocusPane::Reader;
                     self.copy_selected_link(client);
                     true
                 }
                 HitTarget::ReaderPrev => {
                     self.state.input_focus = InputFocus::None;
+                    self.state.focus_pane = FocusPane::ArticleList;
                     if self.state.step_article(-1) {
                         self.save();
                     }
@@ -368,6 +404,7 @@ mod app {
                 }
                 HitTarget::ReaderNext => {
                     self.state.input_focus = InputFocus::None;
+                    self.state.focus_pane = FocusPane::ArticleList;
                     if self.state.step_article(1) {
                         self.save();
                     }
@@ -387,20 +424,26 @@ mod app {
             let ctrl = (mods & MOD_CTRL) != 0;
             let shift = (mods & MOD_SHIFT) != 0;
 
+            if vk == VK_TAB && !ctrl {
+                self.state.cycle_focus(shift);
+                return true;
+            }
+
             if vk == VK_ESCAPE {
                 if self.state.show_add_bar {
                     self.state.show_add_bar = false;
                     self.state.input_focus = InputFocus::None;
+                    self.state.status_msg = String::from("Cancelled adding feed");
                     return true;
                 }
                 if self.state.input_focus != InputFocus::None {
                     self.state.input_focus = InputFocus::None;
+                    self.state.status_msg =
+                        format!("Focus: {}", self.state.focus_pane.label());
                     return true;
                 }
                 if !self.state.search_query.is_empty() {
-                    self.state.search_query.clear();
-                    self.state.ensure_valid_selection();
-                    self.state.status_msg = String::from("Cleared search filter");
+                    self.state.set_search_query("");
                     return true;
                 }
                 return false;
@@ -412,12 +455,23 @@ mod app {
                     0x46 => {
                         // Ctrl+F -> Search
                         self.state.input_focus = InputFocus::Search;
+                        self.state.status_msg =
+                            String::from("Search focused: type to filter articles, Esc to cancel");
                         return true;
                     }
                     0x4E => {
                         // Ctrl+N -> Add Feed
                         self.state.show_add_bar = true;
                         self.state.input_focus = InputFocus::AddUrl;
+                        self.state.status_msg =
+                            String::from("Enter RSS 2.0 or Atom feed URL, or pick a quick preset");
+                        return true;
+                    }
+                    0x53 => {
+                        // Ctrl+S -> Save local state cache immediately
+                        self.save();
+                        self.state.status_msg =
+                            String::from("Saved feeds & reading state to local cache");
                         return true;
                     }
                     0x45 => {
@@ -450,12 +504,14 @@ mod app {
                                 .collect();
                             match self.state.input_focus {
                                 InputFocus::Search => {
-                                    self.state.search_query.push_str(&clean);
-                                    self.state.list_scroll = 0;
-                                    self.state.ensure_valid_selection();
+                                    let mut next = self.state.search_query.clone();
+                                    next.push_str(&clean);
+                                    self.state.set_search_query(&next);
                                 }
                                 InputFocus::AddUrl => {
-                                    self.state.add_url_input.push_str(&clean);
+                                    let mut next = self.state.add_url_input.clone();
+                                    next.push_str(&clean);
+                                    self.state.set_add_url_input(&next);
                                 }
                                 InputFocus::None => {}
                             }
@@ -466,12 +522,8 @@ mod app {
                     0x55 if self.state.input_focus != InputFocus::None => {
                         // Ctrl+U -> Clear active input
                         match self.state.input_focus {
-                            InputFocus::Search => {
-                                self.state.search_query.clear();
-                                self.state.list_scroll = 0;
-                                self.state.ensure_valid_selection();
-                            }
-                            InputFocus::AddUrl => self.state.add_url_input.clear(),
+                            InputFocus::Search => self.state.set_search_query(""),
+                            InputFocus::AddUrl => self.state.set_add_url_input(""),
                             InputFocus::None => {}
                         }
                         return true;
@@ -486,12 +538,14 @@ mod app {
                     VK_BACK => {
                         match self.state.input_focus {
                             InputFocus::Search => {
-                                self.state.search_query.pop();
-                                self.state.list_scroll = 0;
-                                self.state.ensure_valid_selection();
+                                let mut next = self.state.search_query.clone();
+                                next.pop();
+                                self.state.set_search_query(&next);
                             }
                             InputFocus::AddUrl => {
-                                self.state.add_url_input.pop();
+                                let mut next = self.state.add_url_input.clone();
+                                next.pop();
+                                self.state.set_add_url_input(&next);
                             }
                             InputFocus::None => {}
                         }
@@ -502,7 +556,18 @@ mod app {
                             InputFocus::AddUrl => self.submit_add_feed(client, win, font),
                             InputFocus::Search => {
                                 self.state.input_focus = InputFocus::None;
+                                self.state.focus_pane = FocusPane::ArticleList;
                                 self.state.ensure_valid_selection();
+                                let count = self.state.visible_article_ids().len();
+                                self.state.status_msg = if self.state.search_query.trim().is_empty() {
+                                    String::from("Focus: Article List")
+                                } else {
+                                    format!(
+                                        "Filter applied: {} matching article{}",
+                                        count,
+                                        if count == 1 { "" } else { "s" }
+                                    )
+                                };
                             }
                             InputFocus::None => {}
                         }
@@ -515,14 +580,16 @@ mod app {
                                 match self.state.input_focus {
                                     InputFocus::Search => {
                                         if self.state.search_query.len() < 80 {
-                                            self.state.search_query.push(ch);
-                                            self.state.list_scroll = 0;
-                                            self.state.ensure_valid_selection();
+                                            let mut next = self.state.search_query.clone();
+                                            next.push(ch);
+                                            self.state.set_search_query(&next);
                                         }
                                     }
                                     InputFocus::AddUrl => {
                                         if self.state.add_url_input.len() < 240 {
-                                            self.state.add_url_input.push(ch);
+                                            let mut next = self.state.add_url_input.clone();
+                                            next.push(ch);
+                                            self.state.set_add_url_input(&next);
                                         }
                                     }
                                     InputFocus::None => {}
@@ -535,26 +602,110 @@ mod app {
                 }
             }
 
-            // Navigation & reader shortcuts
+            // Navigation & reader shortcuts (pane-aware arrows + universal J/K/M/S/R shortcuts)
             match vk {
                 VK_DOWN => {
-                    if self.state.step_article(1) {
-                        self.save();
+                    match self.state.focus_pane {
+                        FocusPane::Sidebar => self.state.step_sidebar_feed(1),
+                        FocusPane::Reader => {
+                            self.state.reader_scroll = (self.state.reader_scroll + 42)
+                                .min(self.last_reader_max_scroll.max(0));
+                        }
+                        FocusPane::ArticleList => {
+                            if self.state.step_article(1) {
+                                self.save();
+                            }
+                        }
                     }
                     return true;
                 }
                 VK_UP => {
-                    if self.state.step_article(-1) {
-                        self.save();
+                    match self.state.focus_pane {
+                        FocusPane::Sidebar => self.state.step_sidebar_feed(-1),
+                        FocusPane::Reader => {
+                            self.state.reader_scroll = (self.state.reader_scroll - 42).max(0);
+                        }
+                        FocusPane::ArticleList => {
+                            if self.state.step_article(-1) {
+                                self.save();
+                            }
+                        }
+                    }
+                    return true;
+                }
+                VK_HOME => {
+                    match self.state.focus_pane {
+                        FocusPane::Sidebar => self.state.select_view(SidebarView::All),
+                        FocusPane::Reader => self.state.reader_scroll = 0,
+                        FocusPane::ArticleList => {
+                            if self.state.select_article_by_visible_index(0, true) {
+                                self.save();
+                            }
+                        }
+                    }
+                    return true;
+                }
+                VK_END => {
+                    match self.state.focus_pane {
+                        FocusPane::Sidebar => {
+                            if let Some(last_feed) = self.state.feeds.last() {
+                                let fid = last_feed.id;
+                                self.state.select_view(SidebarView::Feed(fid));
+                            }
+                        }
+                        FocusPane::Reader => {
+                            self.state.reader_scroll = self.last_reader_max_scroll.max(0);
+                        }
+                        FocusPane::ArticleList => {
+                            let len = self.state.visible_article_ids().len();
+                            if len > 0 && self.state.select_article_by_visible_index(len - 1, true)
+                            {
+                                self.save();
+                            }
+                        }
+                    }
+                    return true;
+                }
+                VK_RETURN => {
+                    match self.state.focus_pane {
+                        FocusPane::Sidebar => {
+                            self.state.focus_pane = FocusPane::ArticleList;
+                            self.state.status_msg = String::from("Focus: Article List");
+                        }
+                        FocusPane::ArticleList => {
+                            if let Some(aid) = self.state.selected_article_id {
+                                self.state.select_article(aid, true);
+                                self.save();
+                            }
+                            self.state.focus_pane = FocusPane::Reader;
+                            self.state.status_msg =
+                                String::from("Focus: Reader (Up/Down or Space scrolls article)");
+                        }
+                        FocusPane::Reader => {
+                            self.state.reader_scroll = (self.state.reader_scroll + 140)
+                                .min(self.last_reader_max_scroll.max(0));
+                        }
                     }
                     return true;
                 }
                 VK_RIGHT => {
-                    self.state.step_sidebar_feed(1);
+                    if self.state.focus_pane == FocusPane::Reader {
+                        if self.state.step_article(1) {
+                            self.save();
+                        }
+                    } else {
+                        self.state.step_sidebar_feed(1);
+                    }
                     return true;
                 }
                 VK_LEFT => {
-                    self.state.step_sidebar_feed(-1);
+                    if self.state.focus_pane == FocusPane::Reader {
+                        if self.state.step_article(-1) {
+                            self.save();
+                        }
+                    } else {
+                        self.state.step_sidebar_feed(-1);
+                    }
                     return true;
                 }
                 VK_NEXT | VK_SPACE => {
@@ -619,10 +770,14 @@ mod app {
                     b'n' | b'N' => {
                         self.state.show_add_bar = true;
                         self.state.input_focus = InputFocus::AddUrl;
+                        self.state.status_msg =
+                            String::from("Enter RSS 2.0 or Atom feed URL, or pick a quick preset");
                         return true;
                     }
                     b'/' => {
                         self.state.input_focus = InputFocus::Search;
+                        self.state.status_msg =
+                            String::from("Search focused: type to filter articles, Esc to cancel");
                         return true;
                     }
                     b'e' | b'E' => {
@@ -831,12 +986,13 @@ mod app {
             }
             self.draw_sidebar(&mut surf, font, &lo, &pal);
             self.draw_article_list(&mut surf, font, &lo, &pal, &vis_ids);
-            let reader_max = self.draw_reader_pane(&mut surf, font, &lo, &pal);
+            let reader_max = self.draw_reader_pane(&mut surf, font, &lo, &pal, &vis_ids);
             self.last_reader_max_scroll = reader_max;
             self.draw_status_bar(&mut surf, font, &lo, &pal);
 
             drop(surf);
             let _ = client.commit_full(win);
+            self.publish_semantic(client, win);
         }
 
         fn draw_toolbar(
@@ -879,7 +1035,7 @@ mod app {
                 surf,
                 font,
                 lo.btn_mark_read,
-                "Mark Read",
+                "Mark All Read",
                 false,
                 self.hover == Some(HitTarget::BtnMarkAllRead),
                 self.pressed == Some(HitTarget::BtnMarkAllRead),
@@ -906,7 +1062,7 @@ mod app {
                 pal,
             );
 
-            // Search input box
+            // Search input box (2px focus outline + tail-scroll for long queries)
             let focused = self.state.input_focus == InputFocus::Search;
             surf.fill_rounded_rect(lo.search_input, 5, pal.inset);
             surf.draw_rounded_outline(
@@ -914,6 +1070,15 @@ mod app {
                 5,
                 if focused { pal.accent } else { pal.line },
             );
+            if focused {
+                let inner_ring = Rect::new(
+                    lo.search_input.left + 1,
+                    lo.search_input.top + 1,
+                    lo.search_input.right - 1,
+                    lo.search_input.bottom - 1,
+                );
+                surf.draw_rounded_outline(inner_ring, 4, pal.accent);
+            }
             let inner = Rect::new(
                 lo.search_input.left + 8,
                 lo.search_input.top + 2,
@@ -934,6 +1099,9 @@ mod app {
                     inner,
                 );
             } else {
+                let visible_q = tail_for_width(&self.state.search_query, inner.width() - 6, |s| {
+                    fonts::text_width(fonts::Weight::Regular, 14, s)
+                });
                 let end_x = fonts::draw_text(
                     surf,
                     font,
@@ -941,7 +1109,7 @@ mod app {
                     14,
                     inner.left,
                     ty,
-                    &self.state.search_query,
+                    visible_q,
                     pal.text,
                     inner,
                 );
@@ -951,12 +1119,13 @@ mod app {
                 }
             }
 
-            // Clear search button
-            draw_action_btn(
+            // Clear search button (dimmed when query is empty)
+            draw_action_btn_opt(
                 surf,
                 font,
                 lo.search_clear,
                 "x",
+                !self.state.search_query.is_empty(),
                 !self.state.search_query.is_empty(),
                 self.hover == Some(HitTarget::SearchClear),
                 self.pressed == Some(HitTarget::SearchClear),
@@ -997,6 +1166,15 @@ mod app {
                 5,
                 if focused { AMBER_BRIGHT } else { pal.line },
             );
+            if focused {
+                let inner_ring = Rect::new(
+                    lo.add_url_input.left + 1,
+                    lo.add_url_input.top + 1,
+                    lo.add_url_input.right - 1,
+                    lo.add_url_input.bottom - 1,
+                );
+                surf.draw_rounded_outline(inner_ring, 4, AMBER_BRIGHT);
+            }
             let inner = Rect::new(
                 lo.add_url_input.left + 8,
                 lo.add_url_input.top + 2,
@@ -1016,6 +1194,9 @@ mod app {
                     inner,
                 );
             } else {
+                let visible_u = tail_for_width(&self.state.add_url_input, inner.width() - 6, |s| {
+                    fonts::text_width(fonts::Weight::Regular, 14, s)
+                });
                 let end_x = fonts::draw_text(
                     surf,
                     font,
@@ -1023,7 +1204,7 @@ mod app {
                     14,
                     inner.left,
                     ty,
-                    &self.state.add_url_input,
+                    visible_u,
                     pal.text,
                     inner,
                 );
@@ -1105,6 +1286,14 @@ mod app {
             pal: &PaletteColors,
         ) {
             surf.fill_rect(lo.sidebar, pal.bar);
+            if self.state.input_focus == InputFocus::None
+                && self.state.focus_pane == FocusPane::Sidebar
+            {
+                surf.fill_rect(
+                    Rect::new(lo.sidebar.left, lo.sidebar.top, lo.sidebar.right, lo.sidebar.top + 2),
+                    pal.accent,
+                );
+            }
             surf.fill_rect(
                 Rect::new(lo.sidebar.right, lo.sidebar.top, lo.sidebar.right + 1, lo.sidebar.bottom),
                 pal.line,
@@ -1288,6 +1477,17 @@ mod app {
                 }
             }
 
+            // Sidebar feeds scrollbar (shown when subscriptions exceed viewport height)
+            let feeds_total_h = (self.state.feeds.len() as i32) * FEED_ROW_STEP + 8;
+            draw_scrollbar(
+                surf,
+                Rect::new(lo.sidebar.right - 7, vp.top + 2, lo.sidebar.right - 2, vp.bottom - 2),
+                self.state.sidebar_scroll,
+                vp.height(),
+                feeds_total_h,
+                pal,
+            );
+
             // Sidebar footer button
             surf.fill_rect(
                 Rect::new(
@@ -1341,6 +1541,19 @@ mod app {
 
             // Header background
             surf.fill_rect(lo.list_header, pal.surface);
+            if self.state.input_focus == InputFocus::None
+                && self.state.focus_pane == FocusPane::ArticleList
+            {
+                surf.fill_rect(
+                    Rect::new(
+                        lo.list_header.left,
+                        lo.list_header.top,
+                        lo.list_header.right,
+                        lo.list_header.top + 2,
+                    ),
+                    pal.accent,
+                );
+            }
             surf.fill_rect(
                 Rect::new(lo.list_header.left, lo.list_header.bottom, lo.list_header.right, lo.list_header.bottom + 1),
                 pal.line,
@@ -1588,7 +1801,7 @@ mod app {
             let total_h = (vis_ids.len() as i32) * CARD_STEP + 12;
             draw_scrollbar(
                 surf,
-                Rect::new(lo.list_pane.right - 7, vp.top + 4, lo.list_pane.right - 3, vp.bottom - 4),
+                Rect::new(lo.list_pane.right - 7, vp.top + 4, lo.list_pane.right - 2, vp.bottom - 4),
                 self.state.list_scroll,
                 vp.height(),
                 total_h,
@@ -1602,10 +1815,24 @@ mod app {
             font: &Font8x16<'_>,
             lo: &Layout,
             pal: &PaletteColors,
+            vis_ids: &[u64],
         ) -> i32 {
             surf.fill_rect(lo.reader_pane, pal.surface);
 
             let Some(art) = self.state.selected_article().cloned() else {
+                if self.state.input_focus == InputFocus::None
+                    && self.state.focus_pane == FocusPane::Reader
+                {
+                    surf.fill_rect(
+                        Rect::new(
+                            lo.reader_pane.left,
+                            lo.reader_pane.top,
+                            lo.reader_pane.right,
+                            lo.reader_pane.top + 2,
+                        ),
+                        pal.accent,
+                    );
+                }
                 fonts::draw_text(
                     surf,
                     font,
@@ -1640,6 +1867,19 @@ mod app {
 
             // Reader Header card
             surf.fill_rect(lo.reader_header, pal.bar);
+            if self.state.input_focus == InputFocus::None
+                && self.state.focus_pane == FocusPane::Reader
+            {
+                surf.fill_rect(
+                    Rect::new(
+                        lo.reader_header.left,
+                        lo.reader_header.top,
+                        lo.reader_header.right,
+                        lo.reader_header.top + 2,
+                    ),
+                    pal.accent,
+                );
+            }
             surf.fill_rect(
                 Rect::new(
                     lo.reader_header.left,
@@ -1811,22 +2051,29 @@ mod app {
                 self.pressed == Some(HitTarget::ReaderCopyLink),
                 pal,
             );
-            draw_action_btn(
+            let cur_pos = vis_ids.iter().position(|&id| id == art.id);
+            let has_prev = cur_pos.map(|p| p > 0).unwrap_or(false);
+            let has_next = cur_pos
+                .map(|p| p + 1 < vis_ids.len())
+                .unwrap_or(!vis_ids.is_empty());
+            draw_action_btn_opt(
                 surf,
                 font,
                 lo.reader_prev_btn,
                 "<",
                 false,
+                has_prev,
                 self.hover == Some(HitTarget::ReaderPrev),
                 self.pressed == Some(HitTarget::ReaderPrev),
                 pal,
             );
-            draw_action_btn(
+            draw_action_btn_opt(
                 surf,
                 font,
                 lo.reader_next_btn,
                 ">",
                 false,
+                has_next,
                 self.hover == Some(HitTarget::ReaderNext),
                 self.pressed == Some(HitTarget::ReaderNext),
                 pal,
@@ -1999,7 +2246,7 @@ mod app {
             let max_scroll = (total_h - vp.height()).max(0);
             draw_scrollbar(
                 surf,
-                Rect::new(vp.right - 7, vp.top + 4, vp.right - 3, vp.bottom - 4),
+                Rect::new(vp.right - 7, vp.top + 4, vp.right - 2, vp.bottom - 4),
                 self.state.reader_scroll,
                 vp.height(),
                 total_h,
@@ -2098,7 +2345,24 @@ mod app {
         pressed: bool,
         pal: &PaletteColors,
     ) {
-        let bg = if pressed {
+        draw_action_btn_opt(surf, font, rect, label, primary, true, hovered, pressed, pal);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_action_btn_opt(
+        surf: &mut SurfaceMut<'_>,
+        font: &Font8x16<'_>,
+        rect: Rect,
+        label: &str,
+        primary: bool,
+        enabled: bool,
+        hovered: bool,
+        pressed: bool,
+        pal: &PaletteColors,
+    ) {
+        let bg = if !enabled {
+            pal.inset
+        } else if pressed {
             pal.inset
         } else if primary {
             pal.selection
@@ -2109,12 +2373,16 @@ mod app {
         } else {
             pal.raised
         };
-        let border = if primary || hovered {
+        let border = if !enabled {
+            pal.line
+        } else if primary || hovered {
             pal.accent
         } else {
             pal.line
         };
-        let ink = if primary && !pressed {
+        let ink = if !enabled {
+            pal.muted
+        } else if primary && !pressed {
             pal.on_selection
         } else {
             pal.text
@@ -2125,6 +2393,24 @@ mod app {
         let tx = rect.left + ((rect.width() - tw) / 2).max(3);
         let ty = rect.top + (rect.height() - FONT_H) / 2;
         fonts::draw_text(surf, font, fonts::Weight::Regular, 12, tx, ty, label, ink, rect);
+    }
+
+    /// Returns the suffix slice of `text` that fits inside `max_px` so long text inputs
+    /// keep the typed tail and caret visible.
+    fn tail_for_width<'a, F>(text: &'a str, max_px: i32, measure: F) -> &'a str
+    where
+        F: Fn(&str) -> i32,
+    {
+        if max_px <= 16 || measure(text) <= max_px {
+            return text;
+        }
+        for (byte_idx, _) in text.char_indices() {
+            let slice = &text[byte_idx..];
+            if measure(slice) <= max_px {
+                return slice;
+            }
+        }
+        ""
     }
 
     fn draw_amber_btn(
@@ -2317,15 +2603,15 @@ mod app {
         if content_h <= viewport_h || track.height() <= 12 {
             return;
         }
-        surf.fill_rounded_rect(track, 2, pal.inset);
+        surf.fill_rounded_rect(track, 2, pal.bar);
         let th = ((track.height() as i64 * viewport_h as i64) / content_h.max(1) as i64)
-            .clamp(20, track.height() as i64) as i32;
+            .clamp(22, track.height() as i64) as i32;
         let max_scroll = (content_h - viewport_h).max(1);
         let travel = (track.height() - th).max(0);
         let ty = track.top
             + ((scroll.clamp(0, max_scroll) as i64 * travel as i64) / max_scroll as i64) as i32;
         let thumb = Rect::from_xywh(track.left, ty, track.width(), th);
-        surf.fill_rounded_rect(thumb, 2, pal.line);
+        surf.fill_rounded_rect(thumb, 2, pal.muted);
     }
 
     // --- Persistence helpers (/home/.appdata/rssreader/) ----------------------------------------
@@ -2436,7 +2722,7 @@ mod app {
                 write_u16_ascii(url.port, &mut req);
             }
             req.extend_from_slice(
-                b"\r\nUser-Agent: FreeModOS-RSSReader/0.1\r\nAccept: application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.1\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+                b"\r\nUser-Agent: FreeModOS-RSSReader/0.2\r\nAccept: application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.1\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
             );
 
             if let Err(e) = cli.send_all(sock, &req) {
@@ -2609,6 +2895,7 @@ mod app {
             return 2;
         };
         app.draw(&mut client, &mut win, &font);
+        let mut last_win_pos = (win.x, win.y);
 
         loop {
             let mut redraw = false;
@@ -2624,6 +2911,18 @@ mod app {
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
+                    UiEvent::SemanticAct(act) => {
+                        let mut effect = SemanticEffect::None;
+                        let handled = dispatch_semantic_act(act, &win, &mut client, |nid, action| {
+                            let (outcome, eff) = apply_semantic_act(&mut app.state, nid, action);
+                            effect = eff;
+                            outcome
+                        });
+                        if handled {
+                            app.execute_semantic_effect(effect, &mut client, &mut win, &font);
+                            redraw = true;
+                        }
+                    }
                     UiEvent::ThemeChanged(_) => redraw = true,
                     UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
                         if !win.focused {
@@ -2633,7 +2932,7 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
-                        if k.vk == VK_F4 && (k.modifiers & MOD_ALT) != 0 {
+                        if is_alt_f4(k.vk, k.modifiers) {
                             app.save();
                             let _ = client.destroy_window(win.wid);
                             return 0;
@@ -2655,6 +2954,13 @@ mod app {
                                 app.drag = Some((p.x, p.y));
                             } else if hit.is_none() {
                                 app.state.input_focus = InputFocus::None;
+                                if let Some(pane) = app.layout().pane_at(p.x, p.y) {
+                                    app.state.focus_pane = match pane {
+                                        Pane::Sidebar => FocusPane::Sidebar,
+                                        Pane::ArticleList => FocusPane::ArticleList,
+                                        Pane::Reader => FocusPane::Reader,
+                                    };
+                                }
                             }
                             redraw = true;
                         }
@@ -2703,6 +3009,10 @@ mod app {
 
             if redraw {
                 app.draw(&mut client, &mut win, &font);
+                last_win_pos = (win.x, win.y);
+            } else if (win.x, win.y) != last_win_pos {
+                app.publish_semantic(&mut client, &win);
+                last_win_pos = (win.x, win.y);
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {

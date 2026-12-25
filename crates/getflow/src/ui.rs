@@ -176,9 +176,26 @@ fn draw_mono_input(
     placeholder: &str,
     focused: bool,
     cursor: usize,
+    accent_when_nonempty: bool,
 ) {
-    surf.fill_rounded_rect(rect, 5, BG_INSET);
-    surf.draw_rounded_outline(rect, 5, if focused { BORDER_FOCUS } else { BORDER_SUBTLE });
+    let bg = if focused {
+        Color::rgb(14, 24, 36)
+    } else {
+        BG_INSET
+    };
+    let border = if focused {
+        BORDER_FOCUS
+    } else if accent_when_nonempty && !text.is_empty() {
+        CYAN
+    } else {
+        BORDER_SUBTLE
+    };
+    surf.fill_rounded_rect(rect, 5, bg);
+    surf.draw_rounded_outline(rect, 5, border);
+    if focused {
+        let inner_ring = Rect::new(rect.left + 1, rect.top + 1, rect.right - 1, rect.bottom - 1);
+        surf.draw_rounded_outline(inner_ring, 4, BORDER_FOCUS);
+    }
     let inner = Rect::new(rect.left + 6, rect.top + 2, rect.right - 6, rect.bottom - 2);
     let ty = rect.top + (rect.height() - FONT_H) / 2;
     let max_chars = ((inner.width() / 8).max(1)) as usize;
@@ -244,7 +261,7 @@ pub fn paint(
     paint_sidebar(surf, font, state, hover);
 
     // 5. Upper Right Panel: Download Queue Table
-    paint_queue_table(surf, font, state, hover);
+    paint_queue_table(surf, font, active, state, hover);
 
     // 6. Lower Right Panel: Aria2 Inspector (Speed Chart / Segments / SHA-256 / Details)
     paint_inspector(surf, font, state, hover);
@@ -378,6 +395,7 @@ fn paint_url_bar(
         "https://example.com/archive.tar.gz",
         state.focus == FocusField::UrlInput,
         state.url_cursor,
+        false,
     );
 
     draw_btn(
@@ -405,6 +423,17 @@ fn paint_url_bar(
         "Preset",
         BtnStyle::Neutral,
         hover == Some(HitTarget::CyclePresetUrl),
+    );
+
+    draw_mono_input(
+        surf,
+        font,
+        layout::rect_search_input(),
+        &state.search_query,
+        "Filter... (Ctrl+F)",
+        state.focus == FocusField::SearchInput,
+        state.search_cursor,
+        true,
     );
 }
 
@@ -501,7 +530,7 @@ fn paint_sidebar(
         sb,
     );
 
-    let tele_box = Rect::from_xywh(sb.left + 6, 326, sb.width() - 12, 132);
+    let tele_box = layout::rect_session_stats_box();
     surf.fill_rounded_rect(tele_box, 5, BG_INSET);
     surf.draw_rounded_outline(tele_box, 5, BORDER_SUBTLE);
 
@@ -585,12 +614,18 @@ fn paint_sidebar(
 fn paint_queue_table(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
+    active: bool,
     state: &QueueState,
     hover: Option<HitTarget>,
 ) {
     let panel = layout::rect_queue_panel();
     surf.fill_rounded_rect(panel, 6, BG_PANEL);
-    surf.draw_rounded_outline(panel, 6, BORDER_SUBTLE);
+    let panel_border = if active && state.focus == FocusField::None {
+        Color::rgb(54, 96, 122)
+    } else {
+        BORDER_SUBTLE
+    };
+    surf.draw_rounded_outline(panel, 6, panel_border);
 
     // Table header bar
     let hdr = layout::rect_queue_header();
@@ -610,10 +645,18 @@ fn paint_queue_table(
 
     let vis = state.visible_indices();
     if vis.is_empty() {
-        let msg = "No downloads match this filter — click 'All Downloads' or '+ Enqueue'";
-        let tw = fonts::text_width(Weight::Regular, 14, msg);
+        let msg = if !state.search_query.is_empty() {
+            format!(
+                "No downloads match '{}' — press Esc to clear search filter",
+                state.search_query
+            )
+        } else {
+            String::from("No downloads match this filter — click 'All Downloads' or '+ Enqueue'")
+        };
+        let fitted = fit_text(Weight::Regular, 14, &msg, panel.width() - 24);
+        let tw = fonts::text_width(Weight::Regular, 14, &fitted);
         let cx = panel.left + ((panel.width() - tw) / 2).max(12);
-        fonts::draw_text(surf, font, Weight::Regular, 14, cx, panel.top + 100, msg, TEXT_MUTED, panel);
+        fonts::draw_text(surf, font, Weight::Regular, 14, cx, panel.top + 100, &fitted, TEXT_MUTED, panel);
         return;
     }
 
@@ -649,7 +692,7 @@ fn paint_queue_table(
         };
         surf.fill_circle(r.left + 11, r.top + 15, 3, pri_col, r);
 
-        let name_clip = Rect::new(190, r.top, 386, r.bottom);
+        let name_clip = Rect::new(190, r.top, 384, r.bottom);
         let name_fit = fit_text(
             if is_sel { Weight::Bold } else { Weight::Regular },
             12,
@@ -675,9 +718,9 @@ fn paint_queue_table(
             format_bytes_compact(item.downloaded_bytes),
             format_bytes_compact(item.total_bytes)
         );
-        let size_clip = Rect::new(390, r.top, 476, r.bottom);
+        let size_clip = Rect::new(392, r.top, 476, r.bottom);
         let size_fit = fit_text(Weight::Regular, 12, &size_str, size_clip.width());
-        fonts::draw_text(surf, font, Weight::Regular, 12, 390, row_ty, &size_fit, TEXT_MUTED, size_clip);
+        fonts::draw_text(surf, font, Weight::Regular, 12, 392, row_ty, &size_fit, TEXT_MUTED, size_clip);
 
         // Progress bar + %
         let pct = item.percent();
@@ -819,9 +862,19 @@ fn paint_inspector(
     };
 
     // Selected filename badge + priority button in inspector header
-    let name_clip = Rect::new(528, panel.top + 6, 708, panel.top + 28);
-    let short_name = fit_text(Weight::Bold, 12, &item.name, name_clip.width());
-    fonts::draw_text(surf, font, Weight::Bold, 12, 530, panel.top + 10, &short_name, CYAN, name_clip);
+    let name_clip = layout::rect_inspector_title();
+    let short_name = fit_text(Weight::Bold, 12, &item.name, name_clip.width() - 4);
+    fonts::draw_text(
+        surf,
+        font,
+        Weight::Bold,
+        12,
+        name_clip.left + 2,
+        name_clip.top + (name_clip.height() - FONT_H) / 2,
+        &short_name,
+        CYAN,
+        name_clip,
+    );
 
     draw_btn(
         surf,
@@ -890,10 +943,10 @@ fn paint_tab_speed_chart(
         }
     }
 
-    // Draw legend in top-left of chart
-    surf.fill_rect(Rect::from_xywh(plot.left + 4, chart_box.top + 5, 10, 4), CYAN);
+    // Draw legend in top-left of chart (cleanly above plot.top)
+    surf.fill_rect(Rect::from_xywh(plot.left + 4, chart_box.top + 6, 10, 4), CYAN);
     fonts::draw_text(surf, font, Weight::Regular, 12, plot.left + 18, chart_box.top + 1, "Aggregate", TEXT_MUTED, chart_box);
-    surf.fill_rect(Rect::from_xywh(plot.left + 92, chart_box.top + 5, 10, 4), EMERALD);
+    surf.fill_rect(Rect::from_xywh(plot.left + 92, chart_box.top + 6, 10, 4), EMERALD);
     fonts::draw_text(surf, font, Weight::Regular, 12, plot.left + 106, chart_box.top + 1, "Selected Item", TEXT_MUTED, chart_box);
 
     // Plot aggregate throughput as subtle vertical bars + cyan curve
@@ -942,7 +995,7 @@ fn paint_tab_speed_chart(
     surf.fill_rounded_rect(tb, 5, BG_INSET);
     surf.draw_rounded_outline(tb, 5, BORDER_SUBTLE);
 
-    fonts::draw_text(surf, font, Weight::Bold, 12, tb.left + 8, tb.top + 6, "ITEM TELEMETRY", TEXT_MUTED, tb);
+    fonts::draw_text(surf, font, Weight::Bold, 12, tb.left + 8, tb.top + 5, "ITEM TELEMETRY", TEXT_MUTED, tb);
 
     let metrics = [
         ("Rate", format_speed(item.speed_bps), if item.speed_bps > 0 { EMERALD } else { TEXT_MUTED }),
@@ -951,7 +1004,7 @@ fn paint_tab_speed_chart(
         ("ETA", format_eta(item.remaining_bytes(), item.speed_bps), AMBER),
     ];
     for (i, (k, v, col)) in metrics.iter().enumerate() {
-        let y = tb.top + 26 + (i as i32) * 19;
+        let y = tb.top + 23 + (i as i32) * 18;
         fonts::draw_text(surf, font, Weight::Regular, 12, tb.left + 8, y, k, TEXT_DIM, tb);
         let vw = fonts::text_width(Weight::Bold, 12, v);
         fonts::draw_text(surf, font, Weight::Bold, 12, (tb.right - 8 - vw).max(tb.left + 48), y, v, *col, tb);
@@ -964,7 +1017,7 @@ fn paint_tab_speed_chart(
         Weight::Regular,
         12,
         tb.left + 8,
-        tb.top + 104,
+        tb.top + 97,
         &format!("Segments ({})", item.segments.len()),
         TEXT_DIM,
         tb,
@@ -976,7 +1029,7 @@ fn paint_tab_speed_chart(
     let cell_w = ((strip_w - gap * (seg_count as i32 - 1)) / (seg_count as i32)).max(4);
     for (i, seg) in item.segments.iter().enumerate() {
         let x = strip_x + (i as i32) * (cell_w + gap);
-        let cell = Rect::from_xywh(x, tb.top + 120, cell_w, 8);
+        let cell = Rect::from_xywh(x, tb.top + 114, cell_w, 7);
         surf.fill_rect(cell, BG_PANEL);
         let fill = ((cell.width()) * (seg.percent() as i32)) / 100;
         if fill > 0 {
@@ -985,7 +1038,7 @@ fn paint_tab_speed_chart(
         }
     }
 
-    // Mini checksum line
+    // Mini checksum line (with comfortable bottom padding inside telemetry box)
     let chk_col = match item.checksum_state {
         ChecksumState::Verified => EMERALD,
         ChecksumState::Mismatch => ROSE,
@@ -998,7 +1051,7 @@ fn paint_tab_speed_chart(
         Weight::Bold,
         12,
         tb.left + 8,
-        tb.top + 132,
+        tb.top + 126,
         &format!("SHA: {}", item.checksum_state.short_label()),
         chk_col,
         tb,
@@ -1204,6 +1257,7 @@ fn paint_tab_checksum(
         "Click to type or paste 64-char expected SHA-256 hex...",
         state.focus == FocusField::ExpectedSha,
         state.sha_cursor,
+        false,
     );
     draw_btn(
         surf,
@@ -1258,6 +1312,8 @@ fn paint_tab_checksum(
             item.expected_sha256.len()
         )
     };
+    let note_clip = Rect::new(178, 498, 802, 520);
+    let note_fit = fit_text(Weight::Regular, 12, &hex_note, note_clip.width());
     fonts::draw_text(
         surf,
         font,
@@ -1265,9 +1321,9 @@ fn paint_tab_checksum(
         12,
         178,
         500,
-        &hex_note,
+        &note_fit,
         TEXT_DIM,
-        Rect::new(178, 498, 802, 520),
+        note_clip,
     );
 }
 
@@ -1316,19 +1372,33 @@ fn paint_tab_details(
     surf.fill_rounded_rect(log_box, 5, BG_INSET);
     surf.draw_rounded_outline(log_box, 5, BORDER_SUBTLE);
 
-    let max_lines = 4usize;
-    let start = item.logs.len().saturating_sub(max_lines);
-    for (idx, line) in item.logs[start..].iter().enumerate() {
-        let y = log_box.top + 6 + (idx as i32) * 18;
-        let col = if line.contains("Error:") || line.contains("MISMATCH") {
-            ROSE
-        } else if line.contains("MATCH") || line.contains("Completed") || line.contains("[done]") {
-            EMERALD
-        } else {
-            TEXT_BODY
-        };
-        let clipped = fit_text(Weight::Regular, 12, line, log_box.width() - 16);
-        fonts::draw_text(surf, font, Weight::Regular, 12, log_box.left + 8, y, &clipped, col, log_box);
+    if item.logs.is_empty() {
+        fonts::draw_text(
+            surf,
+            font,
+            Weight::Regular,
+            12,
+            log_box.left + 8,
+            log_box.top + 6,
+            "(no activity log entries yet)",
+            TEXT_DIM,
+            log_box,
+        );
+    } else {
+        let max_lines = 4usize;
+        let start = item.logs.len().saturating_sub(max_lines);
+        for (idx, line) in item.logs[start..].iter().enumerate() {
+            let y = log_box.top + 6 + (idx as i32) * 18;
+            let col = if line.contains("Error:") || line.contains("MISMATCH") {
+                ROSE
+            } else if line.contains("MATCH") || line.contains("Completed") || line.contains("[done]") {
+                EMERALD
+            } else {
+                TEXT_BODY
+            };
+            let clipped = fit_text(Weight::Regular, 12, line, log_box.width() - 16);
+            fonts::draw_text(surf, font, Weight::Regular, 12, log_box.left + 8, y, &clipped, col, log_box);
+        }
     }
 }
 

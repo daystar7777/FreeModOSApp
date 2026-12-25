@@ -8,25 +8,30 @@ extern crate alloc;
 
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod engine;
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod semantic;
 #[cfg(target_os = "none")]
 mod render;
 
 #[cfg(target_os = "none")]
 mod app {
     use alloc::vec::Vec;
+    use app_semantic::{SemanticAction, SemanticOutcome};
     use gui_core::Font8x16;
     use uitk::{vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use userlib::syscall;
     use winproto::{
         CLIENT_FLAG_NONE, KEY_FLAG_DOWN, KEY_FLAG_REPEAT, MK_LBUTTON, MOD_ALT, MOD_CTRL,
-        POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP, VK_BACK, VK_DOWN, VK_ESCAPE,
-        VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP, WS_VISIBLE,
+        MOD_SHIFT, POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP, VK_BACK, VK_DOWN,
+        VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP, WS_VISIBLE,
     };
 
     use crate::engine::{
-        ArcadeState, Dir2048, GameTab, HighScores, HitTarget, Layout, WIN_H, WIN_W, WIN_X, WIN_Y,
+        ArcadeState, Dir2048, GameTab, GomokuOutcome, HighScores, HitTarget, Layout, WIN_H, WIN_W,
+        WIN_X, WIN_Y,
     };
     use crate::render::{self, PointerState};
+    use crate::semantic::{build_semantic_tree, handle_semantic_act_with_clock};
 
     const APPDATA_ROOT: &[u8] = b"/home/.appdata";
     const APP_DIR: &[u8] = b"/home/.appdata/arcadepack";
@@ -81,8 +86,34 @@ mod app {
 
     fn handle_key(state: &mut ArcadeState, vk: u16, mods: u32, repeat: bool) -> (bool, bool) {
         // Returns (changed, reset_tetris_clock)
+        let ascii = vk_to_ascii(vk, mods & !MOD_CTRL).map(|b| b.to_ascii_lowercase());
+
         if mods & MOD_CTRL != 0 {
-            return (false, false);
+            if repeat {
+                return (false, false);
+            }
+            return match ascii {
+                Some(b's') => {
+                    state.saved_ok = save_scores(&state.scores);
+                    state.scores_dirty = false;
+                    state.status_override = Some(if state.saved_ok {
+                        "High Scores Saved"
+                    } else {
+                        "Save Failed (Mem Only)"
+                    });
+                    (true, false)
+                }
+                Some(b'n') => {
+                    let changed = state.new_game();
+                    (changed, state.tab == GameTab::Tetris)
+                }
+                Some(b'z') => match state.tab {
+                    GameTab::Game2048 => (state.apply_hit(HitTarget::HeaderAction1), false),
+                    GameTab::Gomoku => (state.apply_hit(HitTarget::GomokuUndo), false),
+                    GameTab::Tetris => (false, false),
+                },
+                _ => (false, false),
+            };
         }
 
         // Global game switching (ignore auto-repeat)
@@ -95,14 +126,25 @@ mod app {
             }
         }
         if !repeat && vk == VK_TAB {
-            let next = state.tab.next();
+            let next = if mods & MOD_SHIFT != 0 {
+                state.tab.prev()
+            } else {
+                state.tab.next()
+            };
             let changed = state.switch_tab(next);
             return (changed, next == GameTab::Tetris);
         }
 
-        let ascii = vk_to_ascii(vk, mods).map(|b| b.to_ascii_lowercase());
+        // If a non-board control has explicit keyboard/semantic focus, Enter activates it.
+        if !repeat && vk == VK_RETURN && state.focused_node != ArcadeState::default_board_node(state.tab) {
+            let (out, rclk) =
+                handle_semantic_act_with_clock(state, state.focused_node, SemanticAction::Invoke);
+            if out == SemanticOutcome::Ok {
+                return (true, rclk);
+            }
+        }
 
-        if !repeat && matches!(ascii, Some(b'n') | Some(b'r')) {
+        if !repeat && ascii == Some(b'n') {
             let changed = state.new_game();
             return (changed, state.tab == GameTab::Tetris);
         }
@@ -112,13 +154,26 @@ mod app {
                 (VK_LEFT, _) | (_, Some(b'a')) => (state.apply_hit(HitTarget::TetrisLeft), false),
                 (VK_RIGHT, _) | (_, Some(b'd')) => (state.apply_hit(HitTarget::TetrisRight), false),
                 (VK_DOWN, _) | (_, Some(b's')) => (state.apply_hit(HitTarget::TetrisSoftDrop), true),
-                (VK_UP, _) | (_, Some(b'w')) | (_, Some(b'x')) if !repeat => {
+                (VK_UP, _) | (_, Some(b'w')) | (_, Some(b'x')) | (_, Some(b'r')) if !repeat => {
                     (state.apply_hit(HitTarget::TetrisRotate), false)
                 }
-                (_, Some(b'z')) if !repeat => (state.tetris.rotate(false), false),
+                (_, Some(b'z')) if !repeat => {
+                    state.status_override = None;
+                    (state.tetris.rotate(false), false)
+                }
                 (VK_SPACE, _) if !repeat => (state.apply_hit(HitTarget::TetrisHardDrop), true),
                 (_, Some(b'c')) if !repeat => (state.apply_hit(HitTarget::TetrisHold), false),
+                (VK_RETURN, _) if !repeat => {
+                    if state.tetris.game_over {
+                        (state.new_game(), true)
+                    } else if state.tetris.paused {
+                        (state.apply_hit(HitTarget::HeaderAction1), true)
+                    } else {
+                        (false, false)
+                    }
+                }
                 (VK_ESCAPE, _) | (_, Some(b'p')) if !repeat => {
+                    state.focused_node = ArcadeState::default_board_node(GameTab::Tetris);
                     (state.apply_hit(HitTarget::HeaderAction1), true)
                 }
                 _ => (false, false),
@@ -139,36 +194,76 @@ mod app {
                 (VK_BACK, _) | (_, Some(b'u')) | (_, Some(b'z')) => {
                     (state.apply_hit(HitTarget::HeaderAction1), false)
                 }
+                (VK_RETURN, _) if !repeat && state.g2048.game_over => (state.new_game(), false),
+                (VK_ESCAPE, _) if !repeat => {
+                    let def = ArcadeState::default_board_node(GameTab::Game2048);
+                    if state.focused_node != def {
+                        state.focused_node = def;
+                        (true, false)
+                    } else {
+                        (false, false)
+                    }
+                }
                 _ => (false, false),
             },
             GameTab::Gomoku => match (vk, ascii) {
                 (VK_LEFT, _) | (_, Some(b'a')) => {
                     state.gomoku.move_cursor(0, -1);
+                    state.focused_node = ArcadeState::default_board_node(GameTab::Gomoku);
                     (true, false)
                 }
                 (VK_RIGHT, _) | (_, Some(b'd')) => {
                     state.gomoku.move_cursor(0, 1);
+                    state.focused_node = ArcadeState::default_board_node(GameTab::Gomoku);
                     (true, false)
                 }
                 (VK_UP, _) | (_, Some(b'w')) => {
                     state.gomoku.move_cursor(-1, 0);
+                    state.focused_node = ArcadeState::default_board_node(GameTab::Gomoku);
                     (true, false)
                 }
                 (VK_DOWN, _) | (_, Some(b's')) => {
                     state.gomoku.move_cursor(1, 0);
+                    state.focused_node = ArcadeState::default_board_node(GameTab::Gomoku);
                     (true, false)
                 }
                 (VK_SPACE, _) | (VK_RETURN, _) => {
-                    let (r, c) = state.gomoku.cursor;
-                    (state.apply_hit(HitTarget::GomokuCell(r, c)), false)
+                    if state.gomoku.outcome != GomokuOutcome::Ongoing {
+                        (state.new_game(), false)
+                    } else {
+                        let (r, c) = state.gomoku.cursor;
+                        (state.apply_hit(HitTarget::GomokuCell(r, c)), false)
+                    }
                 }
                 (_, Some(b'h')) => (state.apply_hit(HitTarget::GomokuHint), false),
                 (VK_BACK, _) | (_, Some(b'u')) | (_, Some(b'z')) => {
                     (state.apply_hit(HitTarget::GomokuUndo), false)
                 }
+                (VK_ESCAPE, _) if !repeat => {
+                    if state.gomoku.clear_hint() {
+                        (true, false)
+                    } else {
+                        let def = ArcadeState::default_board_node(GameTab::Gomoku);
+                        if state.focused_node != def {
+                            state.focused_node = def;
+                            (true, false)
+                        } else {
+                            (false, false)
+                        }
+                    }
+                }
                 _ => (false, false),
             },
         }
+    }
+
+    fn sync_semantic(
+        client: &mut GuiClient,
+        win: &ShmWindow,
+        state: &ArcadeState,
+        semantic_hash: &mut u64,
+    ) {
+        build_semantic_tree(state, win.active).commit_if_changed(client, win, semantic_hash);
     }
 
     fn draw(
@@ -209,8 +304,11 @@ mod app {
         let mut ptr = PointerState::default();
         let mut drag: Option<(i32, i32)> = None;
         let mut last_drop_ns = syscall::clock_ns();
+        let mut semantic_hash: u64 = 0;
+        let mut last_win_pos = (win.x, win.y);
 
         draw(&mut client, &mut win, &font, &state, ptr);
+        sync_semantic(&mut client, &win, &state, &mut semantic_hash);
 
         loop {
             let mut redraw = false;
@@ -229,6 +327,26 @@ mod app {
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
+                    UiEvent::SemanticAct(act) => {
+                        let mut reset_clk = false;
+                        let handled = app_semantic::dispatch_semantic_act(
+                            act,
+                            &win,
+                            &mut client,
+                            |nid, action| {
+                                let (outcome, rclk) =
+                                    handle_semantic_act_with_clock(&mut state, nid, action);
+                                reset_clk |= rclk;
+                                outcome
+                            },
+                        );
+                        if handled {
+                            if reset_clk {
+                                last_drop_ns = syscall::clock_ns();
+                            }
+                            redraw = true;
+                        }
+                    }
                     UiEvent::ThemeChanged(_) => redraw = true,
                     UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
                         if !win.focused {
@@ -238,6 +356,11 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
+                        if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            flush_scores(&mut state);
+                            let _ = client.destroy_window(win.wid);
+                            return 0;
+                        }
                         let repeat = (k.flags & KEY_FLAG_REPEAT) != 0;
                         let (changed, reset_clk) =
                             handle_key(&mut state, k.vk, k.modifiers, repeat);
@@ -283,6 +406,7 @@ mod app {
                                 if now_hit == Some(target) {
                                     let prev_tab = state.tab;
                                     let _ = state.apply_hit(target);
+                                    state.focused_node = ArcadeState::default_board_node(state.tab);
                                     if state.tab == GameTab::Tetris
                                         && (prev_tab != GameTab::Tetris
                                             || matches!(
@@ -322,6 +446,11 @@ mod app {
 
             if redraw {
                 draw(&mut client, &mut win, &font, &state, ptr);
+                sync_semantic(&mut client, &win, &state, &mut semantic_hash);
+                last_win_pos = (win.x, win.y);
+            } else if (win.x, win.y) != last_win_pos {
+                sync_semantic(&mut client, &win, &state, &mut semantic_hash);
+                last_win_pos = (win.x, win.y);
             }
 
             client.maybe_send_idle_ack(win.pending_commit);

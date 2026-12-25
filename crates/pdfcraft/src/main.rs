@@ -10,6 +10,7 @@ mod engine;
 mod pdf;
 #[cfg(target_os = "none")]
 mod render;
+mod semantic;
 #[cfg(target_os = "none")]
 mod storage;
 
@@ -18,10 +19,10 @@ mod app {
     use gui_core::Font8x16;
     use uitk::{vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use winproto::{
-        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_CONTROL, MK_LBUTTON, MK_SHIFT, MOD_CTRL, MOD_SHIFT,
-        POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK,
-        VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_UP,
-        WS_VISIBLE,
+        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_CONTROL, MK_LBUTTON, MK_SHIFT, MOD_ALT, MOD_CTRL,
+        MOD_SHIFT, POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL,
+        VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR,
+        VK_RETURN, VK_RIGHT, VK_TAB, VK_UP, WS_VISIBLE,
     };
 
     use crate::{
@@ -29,8 +30,10 @@ mod app {
             FocusField, HitTarget, PendingFsOp, Workbench, GRID_COLS, LAYOUT, WIN_H, WIN_W, WIN_X,
             WIN_Y,
         },
-        render, storage,
+        render, semantic, storage,
     };
+
+    const VK_F2: u16 = 0x71;
 
     struct App {
         wb: Workbench,
@@ -108,11 +111,60 @@ mod app {
         fn handle_key(&mut self, vk: u16, mods: u32) -> bool {
             let ctrl = (mods & MOD_CTRL) != 0;
             let shift = (mods & MOD_SHIFT) != 0;
+            let alt = (mods & MOD_ALT) != 0;
+
+            if alt {
+                return false;
+            }
+
+            if vk == VK_TAB {
+                self.wb.cycle_focus_field(shift);
+                return true;
+            }
+
+            // Global Ctrl+S export works even while editing filename or page title.
+            if ctrl {
+                if let Some(ch) = vk_to_ascii(vk, mods) {
+                    if ch.to_ascii_lowercase() == b's' {
+                        self.wb.focus_field = FocusField::None;
+                        if let Some(op) = self.wb.build_full_export() {
+                            self.execute_fs_op(op);
+                        }
+                        return true;
+                    }
+                    if ch.to_ascii_lowercase() == b'l' {
+                        self.wb.focus_doc_name();
+                        return true;
+                    }
+                    if self.wb.focus_field != FocusField::None && ch.to_ascii_lowercase() == b'u' {
+                        match self.wb.focus_field {
+                            FocusField::DocName => self.wb.doc_name.clear(),
+                            FocusField::PageTitle => {
+                                if let Some(p) = self.wb.pages.get_mut(self.wb.focused_page) {
+                                    p.spec.title.clear();
+                                    self.wb.dirty = true;
+                                }
+                            }
+                            FocusField::None => {}
+                        }
+                        return true;
+                    }
+                }
+            }
+
+            if vk == VK_F2 {
+                self.wb.focus_page_title();
+                return true;
+            }
 
             if self.wb.focus_field != FocusField::None {
                 match vk {
                     VK_ESCAPE => {
                         self.wb.focus_field = FocusField::None;
+                        self.wb.set_status(
+                            crate::engine::StatusKind::Info,
+                            alloc::string::String::from("Finished editing"),
+                        );
                         return true;
                     }
                     VK_BACK => return self.wb.handle_text_char(0x7F),
@@ -153,12 +205,25 @@ mod app {
                     self.wb.navigate(GRID_COLS as isize);
                     return true;
                 }
+                VK_HOME => {
+                    self.wb.select_single(0);
+                    return true;
+                }
+                VK_END => {
+                    let last = self.wb.pages.len().saturating_sub(1);
+                    self.wb.select_single(last);
+                    return true;
+                }
                 VK_PRIOR => {
                     self.wb.scroll_by(-1);
                     return true;
                 }
                 VK_NEXT => {
                     self.wb.scroll_by(1);
+                    return true;
+                }
+                VK_RETURN => {
+                    self.wb.focus_page_title();
                     return true;
                 }
                 VK_DELETE | VK_BACK => {
@@ -190,6 +255,7 @@ mod app {
                 y,
                 self.wb.scroll_row,
                 self.wb.pages.len(),
+                self.wb.lib_scroll,
                 self.wb.library.len(),
             )
         }
@@ -199,6 +265,15 @@ mod app {
             render::paint(&mut surf, font, win.active, &self.wb);
             drop(surf);
             let _ = client.commit_full(win);
+        }
+
+        fn publish_semantic(
+            &self,
+            client: &mut GuiClient,
+            win: &ShmWindow,
+            semantic_hash: &mut u64,
+        ) {
+            semantic::build_semantic_tree(&self.wb).commit_if_changed(client, win, semantic_hash);
         }
     }
 
@@ -216,7 +291,10 @@ mod app {
 
         let font = Font8x16::embedded();
         let mut app = App::new();
+        let mut semantic_hash: u64 = 0;
+        let mut last_win_pos = (win.x, win.y);
         app.draw(&mut client, &mut win, &font);
+        app.publish_semantic(&mut client, &win, &mut semantic_hash);
 
         loop {
             let mut redraw = false;
@@ -232,6 +310,23 @@ mod app {
                         return 0;
                     }
                     UiEvent::ThemeChanged(_) => redraw = true,
+                    UiEvent::SemanticAct(act) => {
+                        if app_semantic::dispatch_semantic_act(
+                            act,
+                            &win,
+                            &mut client,
+                            |nid, action| {
+                                let (outcome, op) =
+                                    semantic::handle_semantic_act(&mut app.wb, nid, action);
+                                if let Some(fs_op) = op {
+                                    app.execute_fs_op(fs_op);
+                                }
+                                outcome
+                            },
+                        ) {
+                            redraw = true;
+                        }
+                    }
                     UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
                         if !win.focused {
                             app.wb.hover = None;
@@ -244,6 +339,10 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
+                        if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            let _ = client.destroy_window(win.wid);
+                            return 0;
+                        }
                         redraw |= app.handle_key(k.vk, k.modifiers);
                     }
                     UiEvent::Pointer(p) => match p.kind {
@@ -330,7 +429,13 @@ mod app {
                             }
                         }
                         POINTER_KIND_WHEEL => {
-                            if p.wheel > 0 {
+                            if LAYOUT.left_panel.contains_point(p.x, p.y) {
+                                if p.wheel > 0 {
+                                    app.wb.scroll_lib_by(-1);
+                                } else if p.wheel < 0 {
+                                    app.wb.scroll_lib_by(1);
+                                }
+                            } else if p.wheel > 0 {
                                 app.wb.scroll_by(-1);
                             } else if p.wheel < 0 {
                                 app.wb.scroll_by(1);
@@ -345,6 +450,11 @@ mod app {
 
             if redraw {
                 app.draw(&mut client, &mut win, &font);
+                app.publish_semantic(&mut client, &win, &mut semantic_hash);
+                last_win_pos = (win.x, win.y);
+            } else if (win.x, win.y) != last_win_pos {
+                last_win_pos = (win.x, win.y);
+                app.publish_semantic(&mut client, &win, &mut semantic_hash);
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {

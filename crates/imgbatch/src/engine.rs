@@ -18,7 +18,48 @@ pub const WIN_W: u32 = 820;
 pub const WIN_H: u32 = 560;
 
 pub const SCALES: [u32; 6] = [25, 50, 75, 100, 150, 200];
-pub const QUEUE_VISIBLE_ROWS: usize = 7;
+pub const QUEUE_VISIBLE_ROWS: usize = 6;
+pub const FILTER_MAX_LEN: usize = 48;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusArea {
+    QueueList,
+    QueueFilter,
+    Preview,
+    Tone(ToneSlider),
+}
+
+impl FocusArea {
+    pub const ORDER: [Self; 6] = [
+        Self::QueueList,
+        Self::QueueFilter,
+        Self::Preview,
+        Self::Tone(ToneSlider::Contrast),
+        Self::Tone(ToneSlider::Brightness),
+        Self::Tone(ToneSlider::Saturation),
+    ];
+
+    pub fn next(self) -> Self {
+        let idx = Self::ORDER.iter().position(|&f| f == self).unwrap_or(0);
+        Self::ORDER[(idx + 1) % Self::ORDER.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ORDER.iter().position(|&f| f == self).unwrap_or(0);
+        Self::ORDER[(idx + Self::ORDER.len() - 1) % Self::ORDER.len()]
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::QueueList => "Queue List",
+            Self::QueueFilter => "Queue Filter",
+            Self::Preview => "Preview",
+            Self::Tone(ToneSlider::Contrast) => "Contrast",
+            Self::Tone(ToneSlider::Brightness) => "Brightness",
+            Self::Tone(ToneSlider::Saturation) => "Saturation",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Preset {
@@ -807,15 +848,38 @@ pub struct AppState {
     pub queue: Vec<QueueItem>,
     pub selected: usize,
     pub scroll: usize,
+    pub filter_text: String,
+    pub focus: FocusArea,
     pub config: PipelineConfig,
     pub view_mode: ViewMode,
-    /// Split divider position in permille (100..=900, default 500).
+    /// Split divider position in permille (80..=920, default 500).
     pub split_permille: i32,
     pub preview: Option<PreviewCache>,
     pub status: String,
     pub total_exported_files: usize,
     pub total_exported_bytes: usize,
     pub extra_sample_seq: usize,
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    for start in 0..=(hb.len() - nb.len()) {
+        if hb[start..start + nb.len()]
+            .iter()
+            .zip(nb.iter())
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 impl AppState {
@@ -835,6 +899,8 @@ impl AppState {
             queue,
             selected: 0,
             scroll: 0,
+            filter_text: String::new(),
+            focus: FocusArea::QueueList,
             config: PipelineConfig::default(),
             view_mode: ViewMode::Split,
             split_permille: 500,
@@ -848,6 +914,95 @@ impl AppState {
         };
         state.rebuild_preview();
         state
+    }
+
+    /// Indices into `self.queue` matching the current `filter_text` (case-insensitive substring
+    /// match against filename or source format label).
+    pub fn filtered_indices(&self) -> Vec<usize> {
+        let q = self.filter_text.trim();
+        if q.is_empty() {
+            return (0..self.queue.len()).collect();
+        }
+        let mut out = Vec::new();
+        for (i, item) in self.queue.iter().enumerate() {
+            if contains_ascii_case_insensitive(&item.name, q)
+                || contains_ascii_case_insensitive(item.source_format.label(), q)
+            {
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    pub fn set_filter(&mut self, text: &str) {
+        let mut clean = String::new();
+        for ch in text.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            if clean.len() + ch.len_utf8() > FILTER_MAX_LEN {
+                break;
+            }
+            clean.push(ch);
+        }
+        self.filter_text = clean;
+        self.scroll = 0;
+        let filtered = self.filtered_indices();
+        if !filtered.is_empty() && !filtered.contains(&self.selected) {
+            self.selected = filtered[0];
+            self.rebuild_preview();
+        }
+        let q = self.filter_text.trim();
+        if q.is_empty() {
+            self.status = format!("Filter cleared ({} items in queue)", self.queue.len());
+        } else if filtered.is_empty() {
+            self.status = format!("Filter '{}': 0 matches (Esc to clear)", q);
+        } else {
+            self.status = format!(
+                "Filter '{}': {} of {} items matched",
+                q,
+                filtered.len(),
+                self.queue.len()
+            );
+        }
+    }
+
+    pub fn push_filter_char(&mut self, ch: char) {
+        if ch.is_control() || self.filter_text.len() + ch.len_utf8() > FILTER_MAX_LEN {
+            return;
+        }
+        let mut next = self.filter_text.clone();
+        next.push(ch);
+        self.set_filter(&next);
+    }
+
+    pub fn pop_filter_char(&mut self) {
+        if self.filter_text.is_empty() {
+            return;
+        }
+        let mut next = self.filter_text.clone();
+        next.pop();
+        self.set_filter(&next);
+    }
+
+    pub fn clear_filter(&mut self) {
+        if !self.filter_text.is_empty() {
+            self.set_filter("");
+        }
+    }
+
+    pub fn set_focus(&mut self, area: FocusArea) {
+        self.focus = area;
+        self.status = format!("Focus: {}", area.label());
+    }
+
+    pub fn cycle_focus(&mut self, forward: bool) {
+        let next = if forward {
+            self.focus.next()
+        } else {
+            self.focus.prev()
+        };
+        self.set_focus(next);
     }
 
     pub fn selected_item(&self) -> Option<&QueueItem> {
@@ -925,10 +1080,13 @@ impl AppState {
         let clamped = idx.min(self.queue.len() - 1);
         if clamped != self.selected || self.preview.is_none() {
             self.selected = clamped;
-            if self.selected < self.scroll {
-                self.scroll = self.selected;
-            } else if self.selected >= self.scroll + QUEUE_VISIBLE_ROWS {
-                self.scroll = self.selected + 1 - QUEUE_VISIBLE_ROWS;
+            let filtered = self.filtered_indices();
+            if let Some(pos) = filtered.iter().position(|&i| i == self.selected) {
+                if pos < self.scroll {
+                    self.scroll = pos;
+                } else if pos >= self.scroll + QUEUE_VISIBLE_ROWS {
+                    self.scroll = pos + 1 - QUEUE_VISIBLE_ROWS;
+                }
             }
             self.rebuild_preview();
             if let Some(item) = self.selected_item() {
@@ -944,15 +1102,21 @@ impl AppState {
     }
 
     pub fn move_selection(&mut self, delta: i32) {
-        if self.queue.is_empty() {
+        let filtered = self.filtered_indices();
+        if filtered.is_empty() {
             return;
         }
-        let next = (self.selected as i32 + delta).clamp(0, (self.queue.len() - 1) as i32) as usize;
-        self.select_index(next);
+        let cur_pos = filtered
+            .iter()
+            .position(|&i| i == self.selected)
+            .unwrap_or(0) as i32;
+        let next_pos = (cur_pos + delta).clamp(0, (filtered.len() - 1) as i32) as usize;
+        self.select_index(filtered[next_pos]);
     }
 
     pub fn scroll_queue(&mut self, delta: i32) {
-        let max_scroll = self.queue.len().saturating_sub(QUEUE_VISIBLE_ROWS);
+        let vis_len = self.filtered_indices().len();
+        let max_scroll = vis_len.saturating_sub(QUEUE_VISIBLE_ROWS);
         let next = (self.scroll as i32 + delta).clamp(0, max_scroll as i32) as usize;
         self.scroll = next;
     }
@@ -973,15 +1137,23 @@ impl AppState {
     }
 
     pub fn toggle_all_enabled(&mut self) {
-        if self.queue.is_empty() {
+        let targets = self.filtered_indices();
+        if targets.is_empty() {
             return;
         }
-        let any_disabled = self.queue.iter().any(|q| !q.enabled);
-        for item in &mut self.queue {
-            item.enabled = any_disabled;
+        let any_disabled = targets.iter().any(|&i| !self.queue[i].enabled);
+        for &i in &targets {
+            self.queue[i].enabled = any_disabled;
         }
+        let filtered_note = !self.filter_text.trim().is_empty();
         self.status = if any_disabled {
-            format!("Selected all {} images for batch export", self.queue.len())
+            if filtered_note {
+                format!("Included {} matching images for batch export", targets.len())
+            } else {
+                format!("Selected all {} images for batch export", self.queue.len())
+            }
+        } else if filtered_note {
+            format!("Unchecked {} matching images in queue", targets.len())
         } else {
             String::from("Unchecked all images in queue")
         };
@@ -995,12 +1167,21 @@ impl AppState {
         self.queue
             .push(QueueItem::from_image(s.name, None, s.format, raw_est, s.image));
         let new_idx = self.queue.len() - 1;
+        if !self.filter_text.trim().is_empty() && !self.filtered_indices().contains(&new_idx) {
+            self.filter_text.clear();
+            self.scroll = 0;
+        }
         self.select_index(new_idx);
         self.status = format!("Added procedural sample {} ({} in queue)", name, self.queue.len());
     }
 
     pub fn remove_selected(&mut self) {
         if self.queue.is_empty() {
+            return;
+        }
+        let cur_filtered = self.filtered_indices();
+        if !self.filter_text.trim().is_empty() && !cur_filtered.contains(&self.selected) {
+            self.status = String::from("No matching item selected to remove (Esc to clear filter)");
             return;
         }
         let removed = self.queue.remove(self.selected);
@@ -1010,9 +1191,18 @@ impl AppState {
             self.preview = None;
             self.status = format!("Removed {} - click + Sample or Scan /home to add images", removed.name);
         } else {
-            let next = self.selected.min(self.queue.len() - 1);
+            let filtered = self.filtered_indices();
+            let next = if !filtered.is_empty() {
+                filtered
+                    .iter()
+                    .copied()
+                    .find(|&i| i >= self.selected)
+                    .unwrap_or_else(|| filtered[filtered.len() - 1])
+            } else {
+                self.selected.min(self.queue.len() - 1)
+            };
             self.selected = next;
-            let max_scroll = self.queue.len().saturating_sub(QUEUE_VISIBLE_ROWS);
+            let max_scroll = filtered.len().saturating_sub(QUEUE_VISIBLE_ROWS);
             self.scroll = self.scroll.min(max_scroll);
             self.rebuild_preview();
             self.status = format!("Removed {} ({} remaining)", removed.name, self.queue.len());
@@ -1168,6 +1358,13 @@ impl AppState {
     }
 
     pub fn toggle_oxi_opt(&mut self) {
+        if self.config.format != ImageFormat::Png {
+            self.status = format!(
+                "OxiOpt applies to PNG only (current format: {})",
+                self.config.format.label()
+            );
+            return;
+        }
         self.config.oxi_opt = !self.config.oxi_opt;
         self.config.preset = None;
         self.invalidate_exports();
@@ -1191,6 +1388,11 @@ impl AppState {
     pub fn set_view_mode(&mut self, mode: ViewMode) {
         self.view_mode = mode;
         self.status = format!("Preview mode: {}", mode.label());
+    }
+
+    pub fn set_split_permille(&mut self, permille: i32) {
+        self.split_permille = permille.clamp(80, 920);
+        self.status = format!("Split divider: {}%", (self.split_permille + 5) / 10);
     }
 
     pub fn set_split_from_x(&mut self, x: i32, viewport: Rect) {
@@ -1404,6 +1606,11 @@ pub struct Layout {
     pub export_btn: Rect,
 
     pub queue_panel: Rect,
+    pub queue_header: Rect,
+    pub queue_scroll_up: Rect,
+    pub queue_scroll_down: Rect,
+    pub filter_box: Rect,
+    pub filter_clear_btn: Rect,
     pub queue_rows: [Rect; QUEUE_VISIBLE_ROWS],
     pub queue_checks: [Rect; QUEUE_VISIBLE_ROWS],
     pub queue_summary: Rect,
@@ -1414,6 +1621,9 @@ pub struct Layout {
     pub view_tabs: [Rect; 4],
     pub viewport: Rect,
     pub metrics_bar: Rect,
+    pub metrics_c1: Rect,
+    pub metrics_c2: Rect,
+    pub metrics_c3: Rect,
     pub histogram_box: Rect,
     pub histogram_bars: Rect,
 
@@ -1426,8 +1636,20 @@ pub struct Layout {
     pub sliders: [SliderRects; 3],
     pub format_btns: [Rect; 3],
     pub oxi_btn: Rect,
+    pub pipeline_out_rect: Rect,
 
     pub status_bar: Rect,
+}
+
+impl Layout {
+    /// Exact rectangle of the draggable split-view grip pill inside `self.viewport`.
+    pub fn split_grip_rect(&self, split_permille: i32) -> Rect {
+        let vp = self.viewport;
+        let p = split_permille.clamp(80, 920);
+        let split_x = (vp.left + (vp.width() * p) / 1000).clamp(vp.left + 14, vp.right - 14);
+        let mid_y = (vp.top + vp.bottom) / 2;
+        Rect::from_xywh(split_x - 11, mid_y - 12, 22, 24)
+    }
 }
 
 pub fn layout() -> Layout {
@@ -1442,9 +1664,9 @@ pub fn layout() -> Layout {
     let mut queue_rows = [Rect::EMPTY; QUEUE_VISIBLE_ROWS];
     let mut queue_checks = [Rect::EMPTY; QUEUE_VISIBLE_ROWS];
     for i in 0..QUEUE_VISIBLE_ROWS {
-        let top = 108 + (i as i32) * 46;
-        queue_rows[i] = Rect::from_xywh(14, top, 194, 42);
-        queue_checks[i] = Rect::from_xywh(18, top + 11, 20, 20);
+        let top = 132 + (i as i32) * 48;
+        queue_rows[i] = Rect::from_xywh(14, top, 194, 44);
+        queue_checks[i] = Rect::from_xywh(18, top + 12, 20, 20);
     }
 
     let view_tabs = [
@@ -1487,6 +1709,11 @@ pub fn layout() -> Layout {
         Rect::from_xywh(736, 440, 68, 26),
     ];
 
+    let metrics_bar = Rect::new(228, 390, 568, 426);
+    let metrics_c1 = Rect::new(metrics_bar.left + 8, metrics_bar.top, metrics_bar.left + 142, metrics_bar.bottom);
+    let metrics_c2 = Rect::new(metrics_bar.left + 146, metrics_bar.top, metrics_bar.left + 250, metrics_bar.bottom);
+    let metrics_c3 = Rect::new(metrics_bar.left + 254, metrics_bar.top, metrics_bar.right - 6, metrics_bar.bottom);
+
     Layout {
         toolbar: Rect::new(8, 36, 812, 72),
         preset_btns,
@@ -1496,16 +1723,24 @@ pub fn layout() -> Layout {
         export_btn: Rect::from_xywh(688, 41, 116, 26),
 
         queue_panel: Rect::new(8, 78, 214, 524),
+        queue_header: Rect::new(14, 81, 146, 99),
+        queue_scroll_up: Rect::from_xywh(170, 81, 18, 18),
+        queue_scroll_down: Rect::from_xywh(190, 81, 18, 18),
+        filter_box: Rect::from_xywh(14, 103, 194, 24),
+        filter_clear_btn: Rect::from_xywh(186, 106, 19, 18),
         queue_rows,
         queue_checks,
-        queue_summary: Rect::new(14, 434, 208, 488),
-        add_sample_btn: Rect::from_xywh(14, 493, 94, 25),
-        remove_btn: Rect::from_xywh(114, 493, 94, 25),
+        queue_summary: Rect::new(14, 426, 208, 486),
+        add_sample_btn: Rect::from_xywh(14, 492, 94, 26),
+        remove_btn: Rect::from_xywh(114, 492, 94, 26),
 
         center_panel: Rect::new(222, 78, 574, 524),
         view_tabs,
         viewport: Rect::new(228, 114, 568, 384),
-        metrics_bar: Rect::new(228, 390, 568, 426),
+        metrics_bar,
+        metrics_c1,
+        metrics_c2,
+        metrics_c3,
         histogram_box: Rect::new(228, 432, 568, 518),
         histogram_bars: Rect::new(236, 456, 560, 512),
 
@@ -1518,6 +1753,7 @@ pub fn layout() -> Layout {
         sliders,
         format_btns,
         oxi_btn: Rect::from_xywh(590, 472, 214, 24),
+        pipeline_out_rect: Rect::new(590, 500, 804, 518),
 
         status_bar: Rect::new(8, 530, 812, 554),
     }
@@ -1530,6 +1766,10 @@ pub enum Hit {
     ScanHome,
     ToggleAll,
     ExportBatch,
+    QueueScrollUp,
+    QueueScrollDown,
+    FilterBox,
+    FilterClear,
     QueueCheck(usize),
     QueueRow(usize),
     AddSample,
@@ -1548,7 +1788,14 @@ pub enum Hit {
     OxiToggle,
 }
 
-pub fn hit_test(l: &Layout, x: i32, y: i32, scroll: usize, queue_len: usize) -> Option<Hit> {
+pub fn hit_test(
+    l: &Layout,
+    x: i32,
+    y: i32,
+    scroll: usize,
+    filtered: &[usize],
+    has_filter: bool,
+) -> Option<Hit> {
     for (i, &r) in l.preset_btns.iter().enumerate() {
         if r.contains_point(x, y) {
             return Some(Hit::Preset(Preset::ALL[i]));
@@ -1567,11 +1814,25 @@ pub fn hit_test(l: &Layout, x: i32, y: i32, scroll: usize, queue_len: usize) -> 
         return Some(Hit::ExportBatch);
     }
 
-    for i in 0..QUEUE_VISIBLE_ROWS {
-        let idx = scroll + i;
-        if idx >= queue_len {
-            break;
+    if filtered.len() > QUEUE_VISIBLE_ROWS {
+        if l.queue_scroll_up.contains_point(x, y) {
+            return Some(Hit::QueueScrollUp);
         }
+        if l.queue_scroll_down.contains_point(x, y) {
+            return Some(Hit::QueueScrollDown);
+        }
+    }
+    if has_filter && l.filter_clear_btn.contains_point(x, y) {
+        return Some(Hit::FilterClear);
+    }
+    if l.filter_box.contains_point(x, y) {
+        return Some(Hit::FilterBox);
+    }
+
+    for i in 0..QUEUE_VISIBLE_ROWS {
+        let Some(&idx) = filtered.get(scroll + i) else {
+            break;
+        };
         if l.queue_checks[i].contains_point(x, y) {
             return Some(Hit::QueueCheck(idx));
         }
@@ -1629,10 +1890,9 @@ pub fn hit_test(l: &Layout, x: i32, y: i32, scroll: usize, queue_len: usize) -> 
         }
     }
 
-    const FORMATS: [ImageFormat; 3] = [ImageFormat::Png, ImageFormat::Bmp, ImageFormat::Ppm];
     for (i, &r) in l.format_btns.iter().enumerate() {
         if r.contains_point(x, y) {
-            return Some(Hit::Format(FORMATS[i]));
+            return Some(Hit::Format(ImageFormat::ALL[i]));
         }
     }
     if l.oxi_btn.contains_point(x, y) {
@@ -1844,34 +2104,44 @@ mod tests {
         assert!(l.center_panel.intersect(l.status_bar).is_empty());
 
         // Hit-test key interactive controls
+        let idx5 = [0usize, 1, 2, 3, 4];
         let sepia_btn = l.preset_btns[2];
         assert_eq!(
-            hit_test(&l, (sepia_btn.left + sepia_btn.right) / 2, (sepia_btn.top + sepia_btn.bottom) / 2, 0, 5),
+            hit_test(&l, (sepia_btn.left + sepia_btn.right) / 2, (sepia_btn.top + sepia_btn.bottom) / 2, 0, &idx5, false),
             Some(Hit::Preset(Preset::Sepia))
         );
         let export_btn = l.export_btn;
         assert_eq!(
-            hit_test(&l, (export_btn.left + export_btn.right) / 2, (export_btn.top + export_btn.bottom) / 2, 0, 5),
+            hit_test(&l, (export_btn.left + export_btn.right) / 2, (export_btn.top + export_btn.bottom) / 2, 0, &idx5, false),
             Some(Hit::ExportBatch)
+        );
+        let filter_box = l.filter_box;
+        assert_eq!(
+            hit_test(&l, filter_box.left + 10, filter_box.top + 10, 0, &idx5, false),
+            Some(Hit::FilterBox)
+        );
+        assert_eq!(
+            hit_test(&l, l.filter_clear_btn.left + 4, l.filter_clear_btn.top + 4, 0, &idx5, true),
+            Some(Hit::FilterClear)
         );
         let check0 = l.queue_checks[0];
         assert_eq!(
-            hit_test(&l, check0.left + 4, check0.top + 4, 0, 5),
+            hit_test(&l, check0.left + 4, check0.top + 4, 0, &idx5, false),
             Some(Hit::QueueCheck(0))
         );
         let row2 = l.queue_rows[2];
         assert_eq!(
-            hit_test(&l, row2.right - 10, row2.top + 10, 0, 5),
+            hit_test(&l, row2.right - 10, row2.top + 10, 0, &idx5, false),
             Some(Hit::QueueRow(2))
         );
         let sharp = l.filter_btns[3];
         assert_eq!(
-            hit_test(&l, sharp.left + 10, sharp.top + 10, 0, 5),
+            hit_test(&l, sharp.left + 10, sharp.top + 10, 0, &idx5, false),
             Some(Hit::Filter(FilterKind::Sharpen))
         );
         let track0 = l.sliders[0].track;
         assert_eq!(
-            hit_test(&l, (track0.left + track0.right) / 2, track0.top + 5, 0, 5),
+            hit_test(&l, (track0.left + track0.right) / 2, track0.top + 5, 0, &idx5, false),
             Some(Hit::SliderTrack(ToneSlider::Contrast))
         );
         assert_eq!(slider_value_from_x(ToneSlider::Contrast, track0, track0.left), -60);

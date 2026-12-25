@@ -2,8 +2,8 @@
 
 use crate::engine::{
     format_delta_pct, format_iops, format_latency_us, format_mbps_x100, format_metric_primary,
-    format_metric_secondary, format_u64_commas, layout, AppState, DisplayUnit, Hit, Tab, TestKind,
-    REFERENCE_TIERS, VISIBLE_HISTORY_ROWS, WIN_H, WIN_W,
+    format_metric_secondary, format_u64_commas, layout, sem_id, AppState, DisplayUnit, Hit, Tab,
+    TestKind, REFERENCE_TIERS, VISIBLE_HISTORY_ROWS, WIN_H, WIN_W,
 };
 use alloc::format;
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
@@ -50,6 +50,14 @@ const CTA_TOP: Color = Color::rgb(245, 158, 11);
 const CTA_BOT: Color = Color::rgb(180, 83, 9);
 const CTA_HOV_TOP: Color = Color::rgb(251, 191, 36);
 const CTA_HOV_BOT: Color = Color::rgb(217, 119, 6);
+const FOCUS_RING: Color = Color::rgb(125, 211, 252);
+
+#[inline]
+fn draw_focus_ring(surf: &mut SurfaceMut<'_>, rect: Rect, radius: i32) {
+    let outer = Rect::new(rect.left - 1, rect.top - 1, rect.right + 1, rect.bottom + 1);
+    surf.draw_rounded_outline(outer, radius + 1, FOCUS_RING);
+    surf.draw_rounded_outline(rect, radius, READ_HI);
+}
 
 #[inline]
 fn text_cy(r: Rect) -> i32 {
@@ -93,8 +101,12 @@ fn draw_pill_btn(
     label: &str,
     hovered: bool,
     accent: bool,
+    disabled: bool,
+    focused: bool,
 ) {
-    let (top, bot, border, ink) = if accent {
+    let (top, bot, border, ink) = if disabled {
+        (BG_CARD, BG_CARD, BORDER, INK_MUTED)
+    } else if accent {
         if hovered {
             (CTA_HOV_TOP, CTA_HOV_BOT, WRITE_HI, INK_DARK)
         } else {
@@ -107,6 +119,9 @@ fn draw_pill_btn(
     };
     surf.fill_rounded_vgrad(rect, 6, top, bot);
     surf.draw_rounded_outline(rect, 6, border);
+    if focused {
+        draw_focus_ring(surf, rect, 6);
+    }
     draw_centered_text(
         surf,
         font,
@@ -118,13 +133,23 @@ fn draw_pill_btn(
     );
 }
 
-fn draw_stop_btn(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, rect: Rect, hovered: bool) {
+fn draw_stop_btn(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    rect: Rect,
+    hovered: bool,
+    focused: bool,
+) {
     let top = if hovered { Color::rgb(251, 113, 133) } else { DANGER_HI };
     surf.fill_rounded_vgrad(rect, 6, top, DANGER_LO);
     surf.draw_rounded_outline(rect, 6, Color::rgb(253, 164, 175));
+    if focused {
+        draw_focus_ring(surf, rect, 6);
+    }
     draw_centered_text(surf, font, Weight::Bold, 14, rect, "Stop", INK_PRI);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_kv_btn(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
@@ -133,6 +158,7 @@ fn draw_kv_btn(
     v: &str,
     hovered: bool,
     disabled: bool,
+    focused: bool,
 ) {
     let (top, bot, border) = if disabled {
         (BG_CARD, BG_CARD, BORDER)
@@ -143,6 +169,9 @@ fn draw_kv_btn(
     };
     surf.fill_rounded_vgrad(rect, 6, top, bot);
     surf.draw_rounded_outline(rect, 6, border);
+    if focused {
+        draw_focus_ring(surf, rect, 6);
+    }
     let top_rect = Rect::new(rect.left + 8, rect.top + 2, rect.right - 6, rect.top + 17);
     let bot_rect = Rect::new(rect.left + 8, rect.top + 16, rect.right - 6, rect.bottom - 2);
     fonts::draw_text(
@@ -177,11 +206,20 @@ fn draw_unit_switch(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &AppS
         let seg = layout::unit_seg_rect(u);
         let active = state.config.unit == u;
         let hovered = state.hover == Some(Hit::UnitSeg(u));
+        let seg_id = match u {
+            DisplayUnit::Mbps => sem_id::UNIT_MBPS,
+            DisplayUnit::Iops => sem_id::UNIT_IOPS,
+            DisplayUnit::LatencyUs => sem_id::UNIT_LAT,
+        };
+        let focused = state.focused_node == Some(seg_id);
         let inner = Rect::new(seg.left + 2, seg.top + 2, seg.right - 2, seg.bottom - 2);
         if active {
             surf.fill_rounded_vgrad(inner, 4, READ_HI, READ_LO);
         } else if hovered {
             surf.fill_rounded_rect(inner, 4, BG_CARD_ALT);
+        }
+        if focused {
+            surf.draw_rounded_outline(inner, 4, FOCUS_RING);
         }
         let lbl = match u {
             DisplayUnit::Mbps => "MB/s",
@@ -227,14 +265,22 @@ fn draw_header(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &AppState)
         let r = layout::tab_rect(t);
         let selected = state.tab == t;
         let hovered = state.hover == Some(Hit::Tab(t));
+        let tab_id = match t {
+            Tab::Benchmark => sem_id::TAB_BENCH,
+            Tab::Charts => sem_id::TAB_CHARTS,
+            Tab::History => sem_id::TAB_HISTORY,
+        };
+        let focused = state.focused_node == Some(tab_id);
         if selected {
             surf.fill_rounded_rect(r, 6, BG_CARD_ALT);
-            surf.draw_rounded_outline(r, 6, READ_HI);
+            surf.draw_rounded_outline(r, 6, if focused { FOCUS_RING } else { READ_HI });
             // Active bottom accent bar
             surf.fill_rect(Rect::new(r.left + 10, r.bottom - 3, r.right - 10, r.bottom - 1), READ_HI);
         } else if hovered {
             surf.fill_rounded_rect(r, 6, BG_CARD);
             surf.draw_rounded_outline(r, 6, BORDER);
+        } else if focused {
+            surf.draw_rounded_outline(r, 6, FOCUS_RING);
         }
         draw_centered_text(
             surf,
@@ -250,8 +296,9 @@ fn draw_header(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &AppState)
     // Live Volume Badge on right of header
     let vb = layout::VOLUME_BADGE;
     let hovered = state.hover == Some(Hit::VolumeBadge);
+    let vol_focused = state.focused_node == Some(sem_id::VOLUME_BTN);
     surf.fill_rounded_rect(vb, 6, BG_WELL);
-    surf.draw_rounded_outline(vb, 6, if hovered { READ_HI } else { BORDER });
+    surf.draw_rounded_outline(vb, 6, if vol_focused { FOCUS_RING } else if hovered { READ_HI } else { BORDER });
     let dot_col = if state.volume.read_only {
         DANGER_HI
     } else if state.volume.live {
@@ -283,8 +330,9 @@ fn draw_header(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &AppState)
 
 fn draw_benchmark_tab(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &AppState) {
     // 1. Control toolbar
+    let run_focused = state.focused_node == Some(sem_id::RUN_ALL);
     if state.progress.running {
-        draw_stop_btn(surf, font, layout::RUN_ALL_BTN, state.hover == Some(Hit::RunAll));
+        draw_stop_btn(surf, font, layout::RUN_ALL_BTN, state.hover == Some(Hit::RunAll), run_focused);
     } else {
         draw_pill_btn(
             surf,
@@ -293,6 +341,8 @@ fn draw_benchmark_tab(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &Ap
             "Run All",
             state.hover == Some(Hit::RunAll),
             true,
+            false,
+            run_focused,
         );
     }
     let disabled = state.progress.running;
@@ -304,6 +354,7 @@ fn draw_benchmark_tab(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &Ap
         &format!("{}x", state.config.passes),
         state.hover == Some(Hit::PassesBtn),
         disabled,
+        state.focused_node == Some(sem_id::PASSES),
     );
     draw_kv_btn(
         surf,
@@ -313,6 +364,7 @@ fn draw_benchmark_tab(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &Ap
         &format!("{} MiB", state.config.size_mib),
         state.hover == Some(Hit::SizeBtn),
         disabled,
+        state.focused_node == Some(sem_id::SIZE),
     );
     draw_kv_btn(
         surf,
@@ -322,6 +374,7 @@ fn draw_benchmark_tab(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &Ap
         state.config.pattern.label(),
         state.hover == Some(Hit::PatternBtn),
         disabled,
+        state.focused_node == Some(sem_id::PATTERN),
     );
     draw_unit_switch(surf, font, state);
     draw_pill_btn(
@@ -331,6 +384,8 @@ fn draw_benchmark_tab(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &Ap
         "Copy Report",
         state.hover == Some(Hit::ExportBtn),
         false,
+        false,
+        state.focused_node == Some(sem_id::EXPORT),
     );
 
     // 2. Column headers (y = 120..138)
@@ -357,15 +412,19 @@ fn draw_benchmark_tab(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &Ap
         // Left clickable profile trigger button
         let btn = layout::row_btn_rect(kind);
         let hovered = state.hover == Some(Hit::RunSingle(kind));
+        let row_focused = state.focused_node == Some(sem_id::RUN_SEQ1M + kind.index() as u32);
         let (top, bot, border) = if is_active_row {
             (READ_SOFT, BG_CARD, READ_HI)
-        } else if hovered {
+        } else if hovered || row_focused {
             (BTN_HOV_TOP, BTN_HOV_BOT, BORDER_BRIGHT)
         } else {
             (BG_CARD_ALT, BG_CARD, BORDER)
         };
         surf.fill_rounded_vgrad(btn, 6, top, bot);
         surf.draw_rounded_outline(btn, 6, border);
+        if row_focused {
+            draw_focus_ring(surf, btn, 6);
+        }
 
         // Left colored accent stripe
         let stripe_col = if is_active_row {
@@ -479,7 +538,7 @@ fn draw_metric_card(
         if metric.is_measured() { INK_PRI } else { INK_MUTED },
         val_clip,
     );
-    fonts::draw_text(
+    let suffix_end = fonts::draw_text(
         surf,
         font,
         Weight::Regular,
@@ -491,20 +550,26 @@ fn draw_metric_card(
         Rect::new(end_x + 2, rect.top + 2, rect.right - 8, rect.top + 32),
     );
 
-    // Secondary telemetry right-aligned on top row
+    // Secondary telemetry right-aligned on top row (clipped safely away from primary readout)
     let sec = if is_active_phase {
         format!("Testing {phase_pct}%...")
     } else {
         format_metric_secondary(metric, unit)
     };
+    let sec_clip = Rect::new(
+        (suffix_end + 6).min(rect.right - 20),
+        rect.top + 2,
+        rect.right - 2,
+        rect.top + 32,
+    );
     draw_right_text(
         surf,
         font,
         Weight::Regular,
         12,
-        rect,
+        sec_clip,
         rect.top + 10,
-        10,
+        8,
         &sec,
         if is_active_phase { bar_hi } else { INK_MUTED },
     );
@@ -689,7 +754,8 @@ fn draw_bench_health_card(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state:
         state.volume.label,
         (state.volume.cluster_bytes / 1024).max(1)
     );
-    fonts::draw_text(surf, font, Weight::Regular, 12, card.left + 12, card.top + 72, &cap_lbl, INK_SEC, card);
+    let cap_clip = Rect::new(card.left + 12, card.top + 70, card.right - 74, card.top + 88);
+    fonts::draw_text(surf, font, Weight::Regular, 12, cap_clip.left, card.top + 72, &cap_lbl, INK_SEC, cap_clip);
     let pct = state.volume.used_pct();
     draw_right_text(
         surf,
@@ -753,14 +819,26 @@ fn draw_charts_tab(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &AppSt
         surf,
         font,
         layout::CHARTS_BASELINE_BTN,
-        "COMPARE BASELINE (CLICK TO CYCLE)",
+        "COMPARE BASELINE  [B]",
         &format!("vs {}", base.label),
         state.hover == Some(Hit::CycleBaseline),
+        state.history.is_empty(),
+        state.focused_node == Some(sem_id::CHARTS_BASELINE),
+    );
+    draw_pill_btn(
+        surf,
+        font,
+        layout::CHARTS_EXPORT_BTN,
+        "Copy Report",
+        state.hover == Some(Hit::ExportBtn),
         false,
+        false,
+        state.focused_node == Some(sem_id::EXPORT),
     );
     draw_unit_switch(surf, font, state);
+    let run_focused = state.focused_node == Some(sem_id::RUN_ALL);
     if state.progress.running {
-        draw_stop_btn(surf, font, layout::CHARTS_RUN_BTN, state.hover == Some(Hit::RunAll));
+        draw_stop_btn(surf, font, layout::CHARTS_RUN_BTN, state.hover == Some(Hit::RunAll), run_focused);
     } else {
         draw_pill_btn(
             surf,
@@ -769,6 +847,8 @@ fn draw_charts_tab(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &AppSt
             "Run All",
             state.hover == Some(Hit::RunAll),
             true,
+            false,
+            run_focused,
         );
     }
 
@@ -862,12 +942,13 @@ fn draw_charts_tab(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &AppSt
             surf.fill_rounded_rect(Rect::from_xywh(xs[3], base_y - hs[3], bar_w, hs[3]), 3, base_w_col);
         }
 
-        // Delta badge above bar group
+        // Delta badge above bar group (lower latency is better; higher MB/s & IOPS is better)
         let delta = format_delta_pct(ar, br);
+        let lower_is_better = state.config.unit == DisplayUnit::LatencyUs;
         let d_col = if delta.starts_with('+') {
-            EMERALD
+            if lower_is_better { DANGER_HI } else { EMERALD }
         } else if delta.starts_with('-') {
-            DANGER_HI
+            if lower_is_better { EMERALD } else { DANGER_HI }
         } else {
             INK_MUTED
         };
@@ -970,7 +1051,7 @@ fn draw_charts_tab(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &AppSt
             if *is_curr { WRITE_HI } else { INK_SEC },
             lbl_r,
         );
-        let track = Rect::new(tc.left + 134, ry + 6, tc.right - 84, ry + 18);
+        let track = Rect::new(tc.left + 134, ry + 6, tc.right - 98, ry + 18);
         surf.fill_rounded_rect(track, 4, BG_WELL);
         let bw = if *mb100 > 0 {
             ((track.width() as u128 * (*mb100 as u128)) / scale as u128).clamp(4, track.width() as u128) as i32
@@ -985,7 +1066,7 @@ fn draw_charts_tab(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &AppSt
                 surf.fill_rounded_vgrad(fill, 4, READ_HI, READ_LO);
             }
         }
-        let vr = Rect::new(tc.right - 80, ry, tc.right - 10, ry + 24);
+        let vr = Rect::new(tc.right - 94, ry, tc.right - 10, ry + 24);
         let vtxt = if show_rnd4k {
             format!("{} MB/s", format_mbps_x100(*mb100))
         } else {
@@ -1006,38 +1087,48 @@ fn draw_charts_tab(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &AppSt
 }
 
 fn draw_history_tab(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &AppState) {
+    let has_hist = !state.history.is_empty();
+    let can_del = state.history.len() > 1;
     // Action toolbar
     draw_pill_btn(
         surf,
         font,
         layout::HIST_LOAD_BTN,
-        "Load to View",
+        "Load View",
         state.hover == Some(Hit::HistoryLoad),
         false,
+        !has_hist,
+        state.focused_node == Some(sem_id::HIST_LOAD),
     );
     draw_pill_btn(
         surf,
         font,
         layout::HIST_BASE_BTN,
-        "Set Baseline",
+        "Baseline",
         state.hover == Some(Hit::HistorySetBaseline),
         false,
+        !has_hist,
+        state.focused_node == Some(sem_id::HIST_BASE),
     );
     draw_pill_btn(
         surf,
         font,
         layout::HIST_DEL_BTN,
-        "Delete Row",
+        "Delete",
         state.hover == Some(Hit::HistoryDelete),
         false,
+        !can_del,
+        state.focused_node == Some(sem_id::HIST_DEL),
     );
     draw_pill_btn(
         surf,
         font,
         layout::HIST_EXPORT_BTN,
-        "Export Report",
+        "Export",
         state.hover == Some(Hit::HistoryExport),
         false,
+        !has_hist,
+        state.focused_node == Some(sem_id::HIST_EXPORT),
     );
     draw_pill_btn(
         surf,
@@ -1046,9 +1137,85 @@ fn draw_history_tab(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &AppS
         "Restore Refs",
         state.hover == Some(Hit::HistoryRestorePresets),
         false,
+        false,
+        state.focused_node == Some(sem_id::HIST_PRESETS),
     );
+
+    // Live History Filter Textbox (Ctrl+F)
+    let fbox = layout::HIST_FILTER_BOX;
+    let filter_focused = state.focused_node == Some(sem_id::HIST_FILTER);
+    let filter_hovered = matches!(
+        state.hover,
+        Some(Hit::HistoryFilter) | Some(Hit::HistoryFilterClear)
+    );
+    surf.fill_rounded_rect(fbox, 6, BG_WELL);
+    surf.draw_rounded_outline(
+        fbox,
+        6,
+        if filter_focused {
+            READ_HI
+        } else if filter_hovered {
+            BORDER_BRIGHT
+        } else {
+            BORDER
+        },
+    );
+    if filter_focused {
+        draw_focus_ring(surf, fbox, 6);
+    }
+    let ftxt_clip = Rect::new(
+        fbox.left + 8,
+        fbox.top + 2,
+        if state.history_filter.is_empty() {
+            fbox.right - 8
+        } else {
+            layout::HIST_FILTER_CLEAR.left - 4
+        },
+        fbox.bottom - 2,
+    );
+    if state.history_filter.is_empty() {
+        let placeholder = if filter_focused {
+            "Type to filter...|"
+        } else {
+            "Filter (Ctrl+F)..."
+        };
+        fonts::draw_text(
+            surf,
+            font,
+            Weight::Regular,
+            12,
+            ftxt_clip.left,
+            text_cy(ftxt_clip),
+            placeholder,
+            if filter_focused { INK_SEC } else { INK_MUTED },
+            ftxt_clip,
+        );
+    } else {
+        let disp = if filter_focused {
+            format!("{}|", state.history_filter)
+        } else {
+            state.history_filter.clone()
+        };
+        fonts::draw_text(
+            surf,
+            font,
+            Weight::Regular,
+            12,
+            ftxt_clip.left,
+            text_cy(ftxt_clip),
+            &disp,
+            INK_PRI,
+            ftxt_clip,
+        );
+        let clr = layout::HIST_FILTER_CLEAR;
+        let clr_hov = state.hover == Some(Hit::HistoryFilterClear);
+        surf.fill_rounded_rect(clr, 4, if clr_hov { BG_CARD_ALT } else { BG_CARD });
+        draw_centered_text(surf, font, Weight::Bold, 12, clr, "x", INK_SEC);
+    }
+
+    let run_focused = state.focused_node == Some(sem_id::RUN_ALL);
     if state.progress.running {
-        draw_stop_btn(surf, font, layout::HIST_RUN_BTN, state.hover == Some(Hit::RunAll));
+        draw_stop_btn(surf, font, layout::HIST_RUN_BTN, state.hover == Some(Hit::RunAll), run_focused);
     } else {
         draw_pill_btn(
             surf,
@@ -1057,6 +1224,8 @@ fn draw_history_tab(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &AppS
             "Run All",
             state.hover == Some(Hit::RunAll),
             true,
+            false,
+            run_focused,
         );
     }
 
@@ -1066,7 +1235,7 @@ fn draw_history_tab(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &AppS
     surf.draw_rounded_outline(tbl, 8, BORDER);
 
     // Table header row
-    let th = Rect::new(tbl.left + 6, tbl.top + 4, tbl.right - 38, tbl.top + 26);
+    let th = layout::HIST_TABLE_HEADER;
     surf.fill_rounded_rect(th, 4, BG_WELL);
     fonts::draw_text(surf, font, Weight::Bold, 12, tbl.left + 14, text_cy(th), "TYPE", INK_MUTED, th);
     fonts::draw_text(surf, font, Weight::Bold, 12, tbl.left + 68, text_cy(th), "RUN LABEL", INK_MUTED, th);
@@ -1075,28 +1244,83 @@ fn draw_history_tab(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &AppS
     fonts::draw_text(surf, font, Weight::Bold, 12, tbl.left + 516, text_cy(th), "RND4K R/W", WRITE_HI, th);
     fonts::draw_text(surf, font, Weight::Bold, 12, tbl.left + 668, text_cy(th), "SCORE", INK_MUTED, th);
 
-    // Scroll buttons
-    draw_pill_btn(surf, font, layout::HIST_SCROLL_UP, "^", state.hover == Some(Hit::HistoryScrollUp), false);
-    draw_pill_btn(surf, font, layout::HIST_SCROLL_DOWN, "v", state.hover == Some(Hit::HistoryScrollDown), false);
+    let filtered = state.filtered_history_indices();
+    let can_up = state.history_scroll > 0;
+    let can_down = state.history_scroll + VISIBLE_HISTORY_ROWS < filtered.len();
+
+    // Scroll buttons + subtle scrollbar track
+    draw_pill_btn(
+        surf,
+        font,
+        layout::HIST_SCROLL_UP,
+        "^",
+        state.hover == Some(Hit::HistoryScrollUp),
+        false,
+        !can_up,
+        state.focused_node == Some(sem_id::HIST_SCROLL_UP),
+    );
+    draw_pill_btn(
+        surf,
+        font,
+        layout::HIST_SCROLL_DOWN,
+        "v",
+        state.hover == Some(Hit::HistoryScrollDown),
+        false,
+        !can_down,
+        state.focused_node == Some(sem_id::HIST_SCROLL_DOWN),
+    );
+    let sb_track = Rect::new(761, 148, 771, 357);
+    surf.fill_rounded_rect(sb_track, 4, BG_WELL);
+    if !filtered.is_empty() {
+        let total = filtered.len().max(1);
+        let vis_frac = VISIBLE_HISTORY_ROWS.min(total);
+        let thumb_h = ((sb_track.height() as usize * vis_frac) / total).max(20) as i32;
+        let max_scroll = total.saturating_sub(VISIBLE_HISTORY_ROWS);
+        let travel = (sb_track.height() - thumb_h).max(0);
+        let thumb_y = if max_scroll == 0 {
+            sb_track.top
+        } else {
+            sb_track.top + ((travel as usize * state.history_scroll) / max_scroll) as i32
+        };
+        let thumb = Rect::from_xywh(sb_track.left + 2, thumb_y, sb_track.width() - 4, thumb_h);
+        surf.fill_rounded_rect(thumb, 3, BORDER_BRIGHT);
+    }
+
+    if filtered.is_empty() {
+        let empty_r = Rect::new(tbl.left + 20, tbl.top + 80, tbl.right - 46, tbl.top + 130);
+        draw_centered_text(
+            surf,
+            font,
+            Weight::Regular,
+            14,
+            empty_r,
+            "No saved runs match filter  •  Press Esc to clear",
+            INK_MUTED,
+        );
+    }
 
     for vis in 0..VISIBLE_HISTORY_ROWS {
-        let idx = state.history_scroll + vis;
-        if idx >= state.history.len() {
+        let pos = state.history_scroll + vis;
+        let Some(&idx) = filtered.get(pos) else {
             break;
-        }
+        };
         let run = &state.history[idx];
         let rr = layout::hist_row_rect(vis);
         let selected = idx == state.selected_history;
-        let hovered = state.hover == Some(Hit::HistoryRow(idx));
+        let hovered = state.hover == Some(Hit::HistoryRow(pos));
+        let row_focused = state.focused_node == Some(sem_id::HIST_ROW_BASE + vis as u32);
         let is_base = idx == state.baseline_idx;
 
         if selected {
             surf.fill_rounded_rect(rr, 5, READ_SOFT);
-            surf.draw_rounded_outline(rr, 5, READ_HI);
+            surf.draw_rounded_outline(rr, 5, if row_focused { FOCUS_RING } else { READ_HI });
         } else if hovered {
             surf.fill_rounded_rect(rr, 5, BG_CARD_ALT);
         } else if vis % 2 == 1 {
             surf.fill_rounded_rect(rr, 5, Color::rgb(20, 29, 44));
+        }
+        if row_focused && !selected {
+            surf.draw_rounded_outline(rr, 5, FOCUS_RING);
         }
 
         // Tag pill
@@ -1163,7 +1387,8 @@ fn draw_history_tab(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &AppS
             format_u64_commas(run.composite_score() as u64),
             run.storage_tier()
         );
-        fonts::draw_text(surf, font, Weight::Bold, 12, dc.left + 12, dc.top + 8, &hdr, INK_PRI, dc);
+        let hdr_clip = Rect::new(dc.left + 12, dc.top + 4, dc.right - 12, dc.top + 26);
+        fonts::draw_text(surf, font, Weight::Bold, 12, hdr_clip.left, dc.top + 8, &hdr, INK_PRI, hdr_clip);
 
         let col_w = (dc.width() - 24) / 4;
         for (i, kind) in TestKind::ALL.iter().enumerate() {
@@ -1214,7 +1439,14 @@ fn draw_status_bar(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &AppSt
     surf.fill_rect(sb, BG_STATUS);
     surf.fill_rect(Rect::new(sb.left, sb.top, sb.right, sb.top + 1), BORDER);
 
-    let msg_clip = Rect::new(sb.left + 12, sb.top + 2, sb.right - 310, sb.bottom - 1);
+    let hints = match state.tab {
+        Tab::Benchmark => "[Space] Run  [1-4] Test  [U] Unit  [Tab] View",
+        Tab::Charts => "[B] Baseline  [U] Unit  [Ctrl+S] Save  [Tab] View",
+        Tab::History => "[Up/Dn] Row  [Enter] Load  [Ctrl+F] Filter  [Tab] View",
+    };
+    let hints_w = fonts::text_width(Weight::Regular, 12, hints);
+    let msg_right = (sb.right - hints_w - 22).max(sb.left + 120);
+    let msg_clip = Rect::new(sb.left + 12, sb.top + 2, msg_right, sb.bottom - 1);
     fonts::draw_text(
         surf,
         font,
@@ -1227,6 +1459,5 @@ fn draw_status_bar(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &AppSt
         msg_clip,
     );
 
-    let hints = "[Space] Run  [1-4] Test  [U] Unit  [Tab] View";
     draw_right_text(surf, font, Weight::Regular, 12, sb, text_cy(sb), 12, hints, INK_MUTED);
 }

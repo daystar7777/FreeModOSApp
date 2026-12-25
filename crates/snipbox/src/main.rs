@@ -9,6 +9,7 @@ mod engine;
 mod layout;
 #[cfg(target_os = "none")]
 mod render;
+mod semantic;
 #[cfg(target_os = "none")]
 mod storage;
 
@@ -16,19 +17,22 @@ mod storage;
 mod app {
     use alloc::format;
     use alloc::string::String;
+    use app_semantic::{dispatch_semantic_act, is_alt_f4, SemanticOutcome};
     use gui_core::Font8x16;
     use uitk::{key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use winproto::{
-        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, POINTER_KIND_DOWN,
+        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_CTRL, MOD_SHIFT, POINTER_KIND_DOWN,
         POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DOWN, VK_ESCAPE,
         VK_RETURN, VK_TAB, VK_UP, WS_VISIBLE,
     };
 
     use crate::engine::{AppState, FocusTarget, StatusKind};
     use crate::layout::{self, Hit, HEIGHT, SIDEBAR_ROWS, WIDTH, WIN_X, WIN_Y};
+    use crate::semantic::{self, SemanticSideEffect};
     use crate::{render, storage};
 
-    const VK_F4: u16 = 0x73;
+    const VK_PRIOR: u16 = 0x21;
+    const VK_NEXT: u16 = 0x22;
 
     struct Ui {
         state: AppState,
@@ -100,18 +104,36 @@ mod app {
             text
         }
 
+        fn export_expanded_txt(&mut self) {
+            let (expanded, _, _) =
+                self.state.expand_selected(self.clipboard_cache.as_deref());
+            match storage::export_expanded_text(&expanded) {
+                Ok(path) => {
+                    self.state.set_status(
+                        StatusKind::Success,
+                        format!("Saved expanded text ({} chars) to {}", expanded.len(), path),
+                    );
+                }
+                Err(_) => {
+                    self.state.set_status(
+                        StatusKind::Warning,
+                        String::from("Could not write export file under /home/.appdata/snipbox"),
+                    );
+                }
+            }
+        }
+
         fn handle_click(&mut self, hit: Hit, client: &mut GuiClient) {
             match hit {
                 Hit::SearchBox => {
                     self.state.focus = FocusTarget::Search;
+                    self.state.set_status(
+                        StatusKind::Info,
+                        String::from("Search focused · Type :trigger, title, or #tag (Esc to clear)"),
+                    );
                 }
                 Hit::SearchClear => {
-                    self.state.search.clear();
-                    self.state.list_scroll = 0;
-                    self.state.ensure_valid_selection();
-                    self.state.focus = FocusTarget::Search;
-                    self.state
-                        .set_status(StatusKind::Info, String::from("Cleared search filter"));
+                    self.state.set_search("");
                 }
                 Hit::FilterTab(tab) => {
                     self.state.set_filter(tab);
@@ -188,22 +210,7 @@ mod app {
                     self.state.start_edit_selected();
                 }
                 Hit::BtnExportTxt => {
-                    let (expanded, _, _) =
-                        self.state.expand_selected(self.clipboard_cache.as_deref());
-                    match storage::export_expanded_text(&expanded) {
-                        Ok(path) => {
-                            self.state.set_status(
-                                StatusKind::Success,
-                                format!("Saved expanded text ({} chars) to {}", expanded.len(), path),
-                            );
-                        }
-                        Err(_) => {
-                            self.state.set_status(
-                                StatusKind::Warning,
-                                String::from("Could not write export file under /home/.appdata/snipbox"),
-                            );
-                        }
-                    }
+                    self.export_expanded_txt();
                 }
                 Hit::EditSave => {
                     if self.state.save_editor() {
@@ -215,23 +222,41 @@ mod app {
                 }
                 Hit::EditTitleField => {
                     self.state.focus = FocusTarget::EditTitle;
+                    self.state
+                        .set_status(StatusKind::Info, String::from("Editing snippet title"));
                 }
                 Hit::EditTriggerField => {
                     self.state.focus = FocusTarget::EditTrigger;
+                    self.state.set_status(
+                        StatusKind::Info,
+                        String::from("Editing trigger keyword (e.g. :deploy)"),
+                    );
                 }
                 Hit::EditCat(cat) => {
                     if let Some(ed) = self.state.editor.as_mut() {
                         ed.category = cat;
                     }
+                    self.state.set_status(
+                        StatusKind::Info,
+                        format!("Editor category set to {}", cat.label()),
+                    );
                 }
                 Hit::EditTagsField => {
                     self.state.focus = FocusTarget::EditTags;
+                    self.state.set_status(
+                        StatusKind::Info,
+                        String::from("Editing comma-separated tags"),
+                    );
                 }
                 Hit::EditInsertVar => {
                     self.state.insert_var_placeholder_in_editor();
                 }
                 Hit::EditBodyField => {
                     self.state.focus = FocusTarget::EditBody;
+                    self.state.set_status(
+                        StatusKind::Info,
+                        String::from("Editing template body · Use {{name=default}}"),
+                    );
                 }
             }
         }
@@ -244,15 +269,27 @@ mod app {
             client: &mut GuiClient,
         ) -> (bool, bool) {
             // Alt+F4 exits cleanly.
-            if (mods & MOD_ALT) != 0 && vk == VK_F4 {
+            if is_alt_f4(vk, mods) {
                 return (false, true);
             }
 
             if (mods & MOD_CTRL) != 0 {
                 match vk {
+                    0x43 => {
+                        // Ctrl+C -> Copy expanded result in expand mode
+                        if self.state.editor.is_none() {
+                            self.copy_to_clipboard(client, false);
+                            return (true, false);
+                        }
+                        return (false, false);
+                    }
                     0x46 => {
                         // Ctrl+F -> Search
                         self.state.focus = FocusTarget::Search;
+                        self.state.set_status(
+                            StatusKind::Info,
+                            String::from("Search focused · Type :trigger, title, or #tag (Esc to clear)"),
+                        );
                         return (true, false);
                     }
                     0x4E => {
@@ -268,6 +305,14 @@ mod app {
                             self.state.start_edit_selected();
                         }
                         return (true, false);
+                    }
+                    0x52 => {
+                        // Ctrl+R -> Reset variables in expand mode
+                        if self.state.editor.is_none() && !self.state.var_specs.is_empty() {
+                            self.state.reset_variables();
+                            return (true, false);
+                        }
+                        return (false, false);
                     }
                     0x53 => {
                         // Ctrl+S -> Save
@@ -321,16 +366,27 @@ mod app {
                         return (true, false);
                     }
                     if !self.state.search.is_empty() && self.state.focus == FocusTarget::Search {
-                        self.state.search.clear();
-                        self.state.list_scroll = 0;
-                        self.state.ensure_valid_selection();
+                        self.state.set_search("");
                         return (true, false);
                     }
-                    self.state.focus = FocusTarget::None;
-                    return (true, false);
+                    if self.state.focus != FocusTarget::None {
+                        self.state.focus = FocusTarget::None;
+                        self.state
+                            .set_status(StatusKind::Info, String::from("Cleared input focus"));
+                        return (true, false);
+                    }
+                    if !self.state.search.is_empty() {
+                        self.state.set_search("");
+                        return (true, false);
+                    }
+                    return (false, false);
                 }
                 VK_TAB => {
-                    self.state.focus_next_var();
+                    if (mods & MOD_SHIFT) != 0 {
+                        self.state.focus_prev_var();
+                    } else {
+                        self.state.focus_next_var();
+                    }
                     return (true, false);
                 }
                 VK_UP if self.state.editor.is_none() => {
@@ -341,6 +397,18 @@ mod app {
                     self.state.step_selection(1, SIDEBAR_ROWS);
                     return (true, false);
                 }
+                VK_PRIOR if self.state.editor.is_none() => {
+                    return (
+                        self.state.scroll_list(-(SIDEBAR_ROWS as i32), SIDEBAR_ROWS),
+                        false,
+                    );
+                }
+                VK_NEXT if self.state.editor.is_none() => {
+                    return (
+                        self.state.scroll_list(SIDEBAR_ROWS as i32, SIDEBAR_ROWS),
+                        false,
+                    );
+                }
                 VK_BACK => {
                     return (self.state.backspace(), false);
                 }
@@ -349,6 +417,15 @@ mod app {
                         return (self.state.type_char('\n'), false);
                     }
                     if self.state.editor.is_none() {
+                        if self.state.focus == FocusTarget::Search
+                            && self.state.filtered_ids().is_empty()
+                        {
+                            self.state.set_status(
+                                StatusKind::Warning,
+                                String::from("No matching snippets to copy"),
+                            );
+                            return (true, false);
+                        }
                         self.copy_to_clipboard(client, false);
                         return (true, false);
                     }
@@ -381,6 +458,16 @@ mod app {
             drop(surf);
             let _ = client.commit_full(win);
         }
+
+        fn publish_semantic(
+            &self,
+            client: &mut GuiClient,
+            win: &ShmWindow,
+            semantic_hash: &mut u64,
+        ) {
+            semantic::build_semantic_tree(&self.state, self.clipboard_cache.as_deref())
+                .commit_if_changed(client, win, semantic_hash);
+        }
     }
 
     pub fn main(_args: &[u8]) -> i32 {
@@ -403,7 +490,10 @@ mod app {
 
         let font = Font8x16::embedded();
         let mut ui = Ui::new();
+        let mut semantic_hash: u64 = 0;
+        let mut last_win_pos = (win.x, win.y);
         ui.draw(&mut client, &mut win, &font);
+        ui.publish_semantic(&mut client, &win, &mut semantic_hash);
 
         loop {
             let mut redraw = false;
@@ -421,6 +511,41 @@ mod app {
                         ui.flush_storage();
                         let _ = client.destroy_window(win.wid);
                         return 0;
+                    }
+                    UiEvent::SemanticAct(act) => {
+                        let mut pending_effect = SemanticSideEffect::None;
+                        if dispatch_semantic_act(act, &win, &mut client, |nid, action| {
+                            let (outcome, effect) =
+                                semantic::handle_semantic_act_with_effect(&mut ui.state, nid, action);
+                            if outcome == SemanticOutcome::Ok {
+                                pending_effect = effect;
+                            }
+                            outcome
+                        }) {
+                            match pending_effect {
+                                SemanticSideEffect::None => {}
+                                SemanticSideEffect::Persist => ui.flush_storage(),
+                                SemanticSideEffect::CopyExpanded => {
+                                    ui.copy_to_clipboard(&mut client, false);
+                                }
+                                SemanticSideEffect::CopyRaw => {
+                                    ui.copy_to_clipboard(&mut client, true);
+                                }
+                                SemanticSideEffect::PasteClipboard => {
+                                    if let Some(clip) = ui.read_clipboard(&mut client) {
+                                        ui.state.paste_into_focused(&clip);
+                                    } else {
+                                        ui.state.set_status(
+                                            StatusKind::Warning,
+                                            String::from("FreeModOS clipboard is empty"),
+                                        );
+                                    }
+                                }
+                                SemanticSideEffect::ExportTxt => ui.export_expanded_txt(),
+                            }
+                            ui.flush_storage();
+                            redraw = true;
+                        }
                     }
                     UiEvent::ThemeChanged(_) | UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
                         if !win.focused {
@@ -482,8 +607,9 @@ mod app {
                         POINTER_KIND_WHEEL => {
                             if layout::sidebar_panel_rect().contains_point(p.x, p.y) {
                                 let delta = if p.wheel > 0 { -1 } else { 1 };
-                                ui.state.scroll_list(delta, SIDEBAR_ROWS);
-                                redraw = true;
+                                if ui.state.scroll_list(delta, SIDEBAR_ROWS) {
+                                    redraw = true;
+                                }
                             }
                         }
                         _ => {}
@@ -493,6 +619,11 @@ mod app {
             }
             if redraw {
                 ui.draw(&mut client, &mut win, &font);
+            }
+            let win_pos = (win.x, win.y);
+            if redraw || win_pos != last_win_pos {
+                last_win_pos = win_pos;
+                ui.publish_semantic(&mut client, &win, &mut semantic_hash);
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {

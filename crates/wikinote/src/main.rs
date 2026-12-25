@@ -9,12 +9,14 @@ extern crate alloc;
 
 mod engine;
 mod layout;
+mod semantic;
 #[cfg(target_os = "none")]
 mod storage;
 
 #[cfg(target_os = "none")]
 mod app {
     use alloc::{format, string::String, vec::Vec};
+    use app_semantic::{SemanticAction, SemanticOutcome};
     use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
     use uitk::{clipboard, fonts, key_char, vk_to_ascii, widgets, GuiClient, ShmWindow, UiEvent};
     use winproto::{
@@ -23,8 +25,6 @@ mod app {
         POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
         VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP, WS_VISIBLE,
     };
-
-    const VK_F4: u16 = 0x73;
 
     use crate::{
         engine::{
@@ -37,6 +37,7 @@ mod app {
             INSPECTOR_VISIBLE_BACKLINKS, INSPECTOR_VISIBLE_OUTGOING, INSPECTOR_VISIBLE_OUTLINE,
             SIDEBAR_VISIBLE_NOTES, SIDEBAR_VISIBLE_TAGS, WIN_H, WIN_W, WIN_X, WIN_Y,
         },
+        semantic::{self, SemanticEffect},
         storage,
     };
 
@@ -175,6 +176,93 @@ mod app {
                 }
             }
             let _ = storage::save_config(&self.eng.serialize_config());
+        }
+
+        fn handle_semantic_act(
+            &mut self,
+            node_id: u32,
+            action: SemanticAction<'_>,
+        ) -> SemanticOutcome {
+            let (outcome, effect) = semantic::dispatch_with_effect(&mut self.eng, node_id, action);
+            if outcome != SemanticOutcome::Ok {
+                return outcome;
+            }
+            match effect {
+                SemanticEffect::None => {}
+                SemanticEffect::SyncScroll => {
+                    self.sync_cursor_scroll();
+                }
+                SemanticEffect::SaveConfig => {
+                    let _ = storage::save_config(&self.eng.serialize_config());
+                }
+                SemanticEffect::SaveActiveAndConfig => {
+                    if storage::save_note(self.eng.active_note()) {
+                        self.eng.active_note_mut().dirty = false;
+                    }
+                    let _ = storage::save_config(&self.eng.serialize_config());
+                    self.sync_cursor_scroll();
+                }
+                SemanticEffect::SaveActiveNow => {
+                    self.save_active_to_disk();
+                }
+                SemanticEffect::RenameAndSave { old_slug, new_slug } => {
+                    storage::rename_note_file(&old_slug, &new_slug);
+                    self.save_active_to_disk();
+                }
+                SemanticEffect::DeleteFile { slug } => {
+                    storage::delete_note_file(&slug);
+                    let _ = storage::save_config(&self.eng.serialize_config());
+                }
+            }
+            outcome
+        }
+
+        fn cycle_focus(&mut self, reverse: bool) {
+            // Commit pending title rename when leaving Title
+            if self.eng.focus == FocusArea::Title {
+                if let Some((old_slug, new_slug)) = self.eng.commit_title_rename() {
+                    storage::rename_note_file(&old_slug, &new_slug);
+                    let _ = storage::save_note(self.eng.active_note());
+                    let _ = storage::save_config(&self.eng.serialize_config());
+                }
+            }
+            let next = match self.eng.view_mode {
+                ViewMode::Graph => match self.eng.focus {
+                    FocusArea::Search => FocusArea::None,
+                    _ => FocusArea::Search,
+                },
+                ViewMode::Preview => match self.eng.focus {
+                    FocusArea::Search => {
+                        if reverse { FocusArea::None } else { FocusArea::Title }
+                    }
+                    FocusArea::Title => {
+                        if reverse { FocusArea::Search } else { FocusArea::None }
+                    }
+                    _ => {
+                        if reverse { FocusArea::Title } else { FocusArea::Search }
+                    }
+                },
+                ViewMode::Split | ViewMode::Edit => match self.eng.focus {
+                    FocusArea::Search => {
+                        if reverse { FocusArea::Editor } else { FocusArea::Title }
+                    }
+                    FocusArea::Title => {
+                        if reverse { FocusArea::Search } else { FocusArea::Editor }
+                    }
+                    FocusArea::Editor => {
+                        if reverse { FocusArea::Title } else { FocusArea::Search }
+                    }
+                    FocusArea::None => FocusArea::Search,
+                },
+            };
+            self.eng.focus = next;
+            let label = match next {
+                FocusArea::Search => "Focus: Search Notes",
+                FocusArea::Title => "Focus: Note Title (Enter to rename, Esc to cancel)",
+                FocusArea::Editor => "Focus: Markdown Editor",
+                FocusArea::None => "Focus: Workspace",
+            };
+            self.eng.set_status(label, true);
         }
 
         fn refresh_editor_rows(&mut self) {
@@ -457,12 +545,30 @@ mod app {
                     0x34 => { self.eng.set_view_mode(ViewMode::Graph); return true; }
                     VK_LEFT => return self.eng.nav_back(),
                     VK_RIGHT => return self.eng.nav_forward(),
+                    VK_UP => {
+                        if self.eng.select_filtered_delta(-1) {
+                            let _ = storage::save_config(&self.eng.serialize_config());
+                            return true;
+                        }
+                        return false;
+                    }
+                    VK_DOWN => {
+                        if self.eng.select_filtered_delta(1) {
+                            let _ = storage::save_config(&self.eng.serialize_config());
+                            return true;
+                        }
+                        return false;
+                    }
                     _ => return false,
                 }
             }
 
             if ctrl {
                 match vk {
+                    VK_TAB => {
+                        self.cycle_focus(shift);
+                        return true;
+                    }
                     0x53 => { self.save_active_to_disk(); return true; } // Ctrl+S
                     0x4E => {
                         self.eng.create_new_note();
@@ -554,7 +660,13 @@ mod app {
             match self.eng.focus {
                 FocusArea::Search => match vk {
                     VK_ESCAPE => {
-                        self.eng.search_query.clear();
+                        if !self.eng.search_query.is_empty() {
+                            self.eng.search_query.clear();
+                            self.eng.set_status("Cleared search filter", true);
+                        } else if self.eng.active_tag.is_some() {
+                            self.eng.active_tag = None;
+                            self.eng.set_status("Cleared tag filter", true);
+                        }
                         self.eng.focus = if matches!(self.eng.view_mode, ViewMode::Split | ViewMode::Edit) {
                             FocusArea::Editor
                         } else {
@@ -562,12 +674,37 @@ mod app {
                         };
                         return true;
                     }
+                    VK_TAB => {
+                        self.cycle_focus(shift);
+                        return true;
+                    }
+                    VK_UP => {
+                        if self.eng.select_filtered_delta(-1) {
+                            let _ = storage::save_config(&self.eng.serialize_config());
+                            return true;
+                        }
+                        return false;
+                    }
+                    VK_DOWN => {
+                        if self.eng.select_filtered_delta(1) {
+                            let _ = storage::save_config(&self.eng.serialize_config());
+                            return true;
+                        }
+                        return false;
+                    }
                     VK_RETURN => {
                         let filtered = self.eng.filtered_note_indices();
-                        if let Some(&idx) = filtered.first() {
-                            self.eng.select_note(idx, true);
+                        if !filtered.contains(&self.eng.active_idx) {
+                            if let Some(&idx) = filtered.first() {
+                                self.eng.select_note(idx, true);
+                                let _ = storage::save_config(&self.eng.serialize_config());
+                            }
                         }
-                        self.eng.focus = FocusArea::Editor;
+                        self.eng.focus = if matches!(self.eng.view_mode, ViewMode::Split | ViewMode::Edit) {
+                            FocusArea::Editor
+                        } else {
+                            FocusArea::None
+                        };
                         return true;
                     }
                     VK_BACK => {
@@ -589,8 +726,16 @@ mod app {
                 FocusArea::Title => match vk {
                     VK_ESCAPE => {
                         self.eng.title_draft = self.eng.active_note().title.clone();
-                        self.eng.focus = FocusArea::Editor;
+                        self.eng.focus = if matches!(self.eng.view_mode, ViewMode::Split | ViewMode::Edit) {
+                            FocusArea::Editor
+                        } else {
+                            FocusArea::None
+                        };
                         self.eng.set_status("Title edit cancelled", true);
+                        return true;
+                    }
+                    VK_TAB => {
+                        self.cycle_focus(shift);
                         return true;
                     }
                     VK_RETURN => {
@@ -599,7 +744,11 @@ mod app {
                         }
                         let _ = storage::save_note(self.eng.active_note());
                         let _ = storage::save_config(&self.eng.serialize_config());
-                        self.eng.focus = FocusArea::Editor;
+                        self.eng.focus = if matches!(self.eng.view_mode, ViewMode::Split | ViewMode::Edit) {
+                            FocusArea::Editor
+                        } else {
+                            FocusArea::None
+                        };
                         return true;
                     }
                     VK_BACK => {
@@ -619,7 +768,15 @@ mod app {
                 FocusArea::Editor => {
                     match vk {
                         VK_ESCAPE => {
-                            self.eng.delete_armed = false;
+                            if self.eng.delete_armed {
+                                self.eng.delete_armed = false;
+                                self.eng.set_status("Delete cancelled", true);
+                            } else if !self.eng.search_query.is_empty() || self.eng.active_tag.is_some() {
+                                self.eng.search_query.clear();
+                                self.eng.active_tag = None;
+                                self.eng.note_list_scroll = 0;
+                                self.eng.set_status("Cleared active filters", true);
+                            }
                             return true;
                         }
                         VK_RETURN => {
@@ -628,6 +785,10 @@ mod app {
                             return ok;
                         }
                         VK_TAB => {
+                            if shift {
+                                self.cycle_focus(true);
+                                return true;
+                            }
                             let ok = self.eng.insert_text("  ");
                             if ok { self.sync_cursor_scroll(); }
                             return ok;
@@ -669,11 +830,58 @@ mod app {
                     }
                 }
                 FocusArea::None => match vk {
+                    VK_TAB => {
+                        self.cycle_focus(shift);
+                        return true;
+                    }
+                    VK_ESCAPE => {
+                        if self.eng.delete_armed {
+                            self.eng.delete_armed = false;
+                            self.eng.set_status("Delete cancelled", true);
+                            return true;
+                        }
+                        if !self.eng.search_query.is_empty() || self.eng.active_tag.is_some() {
+                            self.eng.search_query.clear();
+                            self.eng.active_tag = None;
+                            self.eng.note_list_scroll = 0;
+                            self.eng.set_status("Cleared active filters", true);
+                            return true;
+                        }
+                        return false;
+                    }
+                    VK_LEFT if self.eng.view_mode == ViewMode::Graph => {
+                        if self.eng.select_filtered_delta(-1) {
+                            let _ = storage::save_config(&self.eng.serialize_config());
+                            return true;
+                        }
+                        return false;
+                    }
+                    VK_RIGHT if self.eng.view_mode == ViewMode::Graph => {
+                        if self.eng.select_filtered_delta(1) {
+                            let _ = storage::save_config(&self.eng.serialize_config());
+                            return true;
+                        }
+                        return false;
+                    }
                     VK_UP => {
+                        if self.eng.view_mode == ViewMode::Graph {
+                            if self.eng.select_filtered_delta(-1) {
+                                let _ = storage::save_config(&self.eng.serialize_config());
+                                return true;
+                            }
+                            return false;
+                        }
                         self.eng.preview_scroll = (self.eng.preview_scroll - 28).max(0);
                         return true;
                     }
                     VK_DOWN => {
+                        if self.eng.view_mode == ViewMode::Graph {
+                            if self.eng.select_filtered_delta(1) {
+                                let _ = storage::save_config(&self.eng.serialize_config());
+                                return true;
+                            }
+                            return false;
+                        }
                         self.scroll_preview(28);
                         return true;
                     }
@@ -687,6 +895,7 @@ mod app {
                     }
                     VK_RETURN if self.eng.view_mode == ViewMode::Graph => {
                         self.eng.set_view_mode(ViewMode::Split);
+                        let _ = storage::save_config(&self.eng.serialize_config());
                         return true;
                     }
                     _ => {
@@ -1017,16 +1226,18 @@ mod app {
                         deg_r,
                     );
 
-                    let title_lbl = if note.dirty {
+                    let title_raw = if note.dirty {
                         format!("{}*", note.title)
                     } else {
                         note.title.clone()
                     };
-                    let t_clip = Rect::new(r.left + 13, r.top, deg_r.left - 2, r.bottom);
+                    let weight = if active { fonts::Weight::Bold } else { fonts::Weight::Regular };
+                    let t_clip = Rect::new(r.left + 13, r.top, deg_r.left - 4, r.bottom);
+                    let title_lbl = fit_text_width(weight, 12, &title_raw, t_clip.width());
                     fonts::draw_text(
                         surf,
                         font,
-                        if active { fonts::Weight::Bold } else { fonts::Weight::Regular },
+                        weight,
                         12,
                         r.left + 13,
                         r.top + (r.height() - FONT_H) / 2,
@@ -1068,18 +1279,34 @@ mod app {
                 let border = if active { CYAN } else { BORDER_SUBTLE };
                 surf.fill_rounded_rect(r, 5, bg);
                 surf.draw_rounded_outline(r, 5, border);
-                let lbl = format!("#{} {}", tc.tag, tc.count);
-                let inner = Rect::new(r.left + 4, r.top, r.right - 3, r.bottom);
+                let weight = if active { fonts::Weight::Bold } else { fonts::Weight::Regular };
+                let cnt_lbl = format!("{}", tc.count);
+                let cnt_w = fonts::text_width(fonts::Weight::Bold, 12, &cnt_lbl);
+                let cnt_x = r.right - cnt_w - 5;
                 fonts::draw_text(
                     surf,
                     font,
-                    if active { fonts::Weight::Bold } else { fonts::Weight::Regular },
+                    fonts::Weight::Bold,
+                    12,
+                    cnt_x,
+                    r.top + (r.height() - FONT_H) / 2,
+                    &cnt_lbl,
+                    if active { TEXT_MAIN } else { TEXT_DIM },
+                    r,
+                );
+                let tag_raw = format!("#{}", tc.tag);
+                let tag_clip = Rect::new(r.left + 4, r.top, (cnt_x - 3).max(r.left + 12), r.bottom);
+                let tag_lbl = fit_text_width(weight, 12, &tag_raw, tag_clip.width());
+                fonts::draw_text(
+                    surf,
+                    font,
+                    weight,
                     12,
                     r.left + 4,
                     r.top + (r.height() - FONT_H) / 2,
-                    &lbl,
+                    &tag_lbl,
                     if active { TEXT_MAIN } else { CYAN },
-                    inner,
+                    tag_clip,
                 );
             }
 
@@ -1125,12 +1352,17 @@ mod app {
                 5,
                 if title_focused { LAVENDER } else { BORDER_SUBTLE },
             );
+            let title_clip = Rect::new(tr.left + 8, tr.top + 1, tr.right - 6, tr.bottom - 1);
             let title_disp = if title_focused {
                 format!("{}|", self.eng.title_draft)
             } else {
-                self.eng.active_note().title.clone()
+                fit_text_width(
+                    fonts::Weight::Bold,
+                    14,
+                    &self.eng.active_note().title,
+                    title_clip.width(),
+                )
             };
-            let title_clip = Rect::new(tr.left + 8, tr.top + 1, tr.right - 6, tr.bottom - 1);
             fonts::draw_text(
                 surf,
                 font,
@@ -1144,19 +1376,20 @@ mod app {
             );
 
             // Slug badge
-            let fname = if self.eng.active_note().dirty {
+            let fname_raw = if self.eng.active_note().dirty {
                 format!("{} *", self.eng.active_note().filename())
             } else {
                 self.eng.active_note().filename()
             };
-            let fname_clip = Rect::new(474, 84, 594, 108);
+            let fname_clip = layout::active_file_rect();
+            let fname = fit_text_width(fonts::Weight::Regular, 12, &fname_raw, fname_clip.width() - 4);
             fonts::draw_text(
                 surf,
                 font,
                 fonts::Weight::Regular,
                 12,
-                476,
-                84 + (24 - FONT_H) / 2,
+                fname_clip.left + 2,
+                fname_clip.top + (fname_clip.height() - FONT_H) / 2,
                 &fname,
                 if self.eng.active_note().dirty { AMBER } else { TEXT_DIM },
                 fname_clip,
@@ -1166,7 +1399,7 @@ mod app {
                 surf,
                 font,
                 layout::undo_rect(),
-                "U",
+                "Undo",
                 false,
                 self.eng.can_undo(),
                 self.hover == Some(HitTarget::Undo),
@@ -1175,7 +1408,7 @@ mod app {
                 surf,
                 font,
                 layout::redo_rect(),
-                "R",
+                "Redo",
                 false,
                 self.eng.can_redo(),
                 self.hover == Some(HitTarget::Redo),
@@ -1206,7 +1439,7 @@ mod app {
             surf.draw_rounded_outline(
                 pane,
                 6,
-                if focused { VIOLET_PRIMARY } else { BORDER_SUBTLE },
+                if focused { LAVENDER } else { BORDER_SUBTLE },
             );
 
             // Micro header bar
@@ -1332,6 +1565,18 @@ mod app {
                     }
                 }
             }
+
+            // Subtle vertical scrollbar when content exceeds viewport
+            if self.editor_rows.len() > visible_rows {
+                draw_scrollbar(
+                    surf,
+                    Rect::new(pane.right - 5, text_r.top + 2, pane.right - 2, text_r.bottom - 2),
+                    self.eng.editor_scroll as i32,
+                    visible_rows as i32,
+                    self.editor_rows.len() as i32,
+                    if focused { LAVENDER } else { BORDER_BRIGHT },
+                );
+            }
         }
 
         fn draw_preview(&mut self, surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, mode: ViewMode) {
@@ -1454,8 +1699,7 @@ mod app {
                     }
                     MdBlock::TaskItem { checked, text, line_idx } => {
                         let cb_r = Rect::from_xywh(content_x, y + 2, 14, 14);
-                        let vis_cb = cb_r.intersect(body_r);
-                        if !vis_cb.is_empty() {
+                        if cb_r.top >= body_r.top && cb_r.bottom <= body_r.bottom {
                             surf.fill_rounded_rect(cb_r, 3, if checked { EMERALD_BG } else { BG_INPUT });
                             surf.draw_rounded_outline(cb_r, 3, if checked { EMERALD } else { BORDER_BRIGHT });
                             if checked {
@@ -1468,7 +1712,7 @@ mod app {
                                 }
                             }
                             self.preview_hits.push(PreviewHit::Checkbox {
-                                rect: vis_cb,
+                                rect: cb_r,
                                 line_idx,
                             });
                         }
@@ -1549,6 +1793,16 @@ mod app {
             }
 
             self.preview_content_h = (y + self.eng.preview_scroll - body_r.top + 16).max(0);
+            if self.preview_content_h > body_r.height() {
+                draw_scrollbar(
+                    surf,
+                    Rect::new(pane.right - 5, body_r.top + 2, pane.right - 2, body_r.bottom - 2),
+                    self.eng.preview_scroll,
+                    body_r.height(),
+                    self.preview_content_h,
+                    CYAN,
+                );
+            }
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1660,7 +1914,7 @@ mod app {
                         }
                         let r = Rect::from_xywh(x, y, pill_w, 16);
                         let vis = r.intersect(clip);
-                        if !vis.is_empty() {
+                        if r.top >= clip.top && r.bottom <= clip.bottom && !vis.is_empty() {
                             surf.fill_rounded_rect(vis, 4, BG_CODE);
                             surf.draw_rounded_outline(vis, 4, BORDER_SUBTLE);
                             fonts::draw_text(surf, font, fonts::Weight::Regular, 12, x + 4, y, code, CYAN, vis);
@@ -1682,7 +1936,7 @@ mod app {
                         }
                         let r = Rect::from_xywh(x, y, pill_w, 16);
                         let vis = r.intersect(clip);
-                        if !vis.is_empty() {
+                        if r.top >= clip.top && r.bottom <= clip.bottom && !vis.is_empty() {
                             let bg = if exists { VIOLET_BG } else { AMBER_BG };
                             let border = if exists { LAVENDER } else { AMBER };
                             let fg = if exists { LAVENDER_BRIGHT } else { AMBER };
@@ -1706,7 +1960,7 @@ mod app {
                         }
                         let r = Rect::from_xywh(x, y, pill_w, 16);
                         let vis = r.intersect(clip);
-                        if !vis.is_empty() {
+                        if r.top >= clip.top && r.bottom <= clip.bottom && !vis.is_empty() {
                             surf.fill_rounded_rect(vis, 4, CYAN_BG);
                             surf.draw_rounded_outline(vis, 4, CYAN);
                             fonts::draw_text(surf, font, fonts::Weight::Bold, 12, x + 4, y, &label, CYAN, vis);
@@ -1731,7 +1985,7 @@ mod app {
                 ("LINKS", format!("{}", stats.total_links), CYAN, CYAN_BG),
                 ("TAGS", format!("{}", stats.unique_tags), EMERALD, EMERALD_BG),
                 (
-                    "STUBS / ORPH",
+                    "STUB / ORPHAN",
                     format!("{} / {}", stats.unresolved_count, stats.orphan_count),
                     AMBER,
                     AMBER_BG,
@@ -1866,35 +2120,38 @@ mod app {
 
             let out_n = self.eng.outgoing_links_for(self.eng.active_idx).len();
             let bl_n = self.eng.backlinks_for(self.eng.active_idx).len();
-            let sel_line = format!(
-                "Selected: {}  ({} out, {} backlinks)",
+            let info_r = layout::graph_footer_info_rect();
+            let left_clip = Rect::new(info_r.left + 10, info_r.top + 4, info_r.right - 4, info_r.bottom - 4);
+            let sel_raw = format!(
+                "Selected: {} ({} out · {} backlinks)",
                 self.eng.active_note().title,
                 out_n,
                 bl_n
             );
-            let left_clip = Rect::new(foot.left + 10, foot.top + 4, 528, foot.bottom - 4);
+            let sel_line = fit_text_width(fonts::Weight::Bold, 12, &sel_raw, left_clip.width());
             fonts::draw_text(
                 surf,
                 font,
                 fonts::Weight::Bold,
                 12,
-                foot.left + 10,
+                left_clip.left,
                 foot.top + 6,
                 &sel_line,
                 LAVENDER_BRIGHT,
                 left_clip,
             );
 
-            let hub_line = format!(
-                "Top Hub: {} ({} links)  ·  Click node to inspect",
+            let hub_raw = format!(
+                "Top Hub: {} ({}L) · Click node or ←/→",
                 stats.top_hub_title, stats.top_hub_degree
             );
+            let hub_line = fit_text_width(fonts::Weight::Regular, 12, &hub_raw, left_clip.width());
             fonts::draw_text(
                 surf,
                 font,
                 fonts::Weight::Regular,
                 12,
-                foot.left + 10,
+                left_clip.left,
                 foot.top + 24,
                 &hub_line,
                 TEXT_SUB,
@@ -1928,23 +2185,24 @@ mod app {
             surf.fill_rounded_rect(panel, 8, BG_PANEL);
             surf.draw_rounded_outline(panel, 8, BORDER_SUBTLE);
 
-            // 1. BACKLINKS
+            // 1. BACKLINKS (up to 5 visible)
             let bl = self.eng.backlinks_for(self.eng.active_idx);
-            draw_section_header(surf, font, 672, 84, 154, "BACKLINKS", bl.len(), EMERALD);
+            draw_section_header(surf, font, 672, 82, 154, "BACKLINKS", bl.len(), EMERALD);
             if bl.is_empty() {
-                let empty = Rect::from_xywh(672, 106, 154, 42);
+                let empty = Rect::from_xywh(672, 102, 154, 42);
                 surf.fill_rounded_rect(empty, 5, BG_INPUT);
                 surf.draw_rounded_outline(empty, 5, BORDER_SUBTLE);
-                fonts::draw_text(surf, font, fonts::Weight::Regular, 12, 680, 112, "No backlinks yet", TEXT_DIM, empty);
-                fonts::draw_text(surf, font, fonts::Weight::Regular, 12, 680, 128, "Link via [[Title]]", TEXT_DIM, empty);
+                fonts::draw_text(surf, font, fonts::Weight::Regular, 12, 680, 108, "No backlinks yet", TEXT_DIM, empty);
+                fonts::draw_text(surf, font, fonts::Weight::Regular, 12, 680, 124, "Link via [[Title]]", TEXT_DIM, empty);
             } else {
                 for (row, b) in bl.iter().take(INSPECTOR_VISIBLE_BACKLINKS).enumerate() {
                     let r = layout::backlink_row_rect(row);
                     let hovered = self.hover == Some(HitTarget::BacklinkRow(row));
                     surf.fill_rounded_rect(r, 5, if hovered { BG_HOVER } else { BG_CARD });
                     surf.draw_rounded_outline(r, 5, if hovered { EMERALD } else { BORDER_SUBTLE });
-                    surf.fill_rect(Rect::from_xywh(r.left + 1, r.top + 4, 3, r.height() - 8), EMERALD);
+                    surf.fill_rect(Rect::from_xywh(r.left + 1, r.top + 3, 3, r.height() - 6), EMERALD);
                     let clip = Rect::new(r.left + 8, r.top + 1, r.right - 4, r.bottom - 1);
+                    let lbl = fit_text_width(fonts::Weight::Bold, 12, &b.source_title, clip.width());
                     fonts::draw_text(
                         surf,
                         font,
@@ -1952,23 +2210,23 @@ mod app {
                         12,
                         r.left + 8,
                         r.top + (r.height() - FONT_H) / 2,
-                        &b.source_title,
+                        &lbl,
                         TEXT_MAIN,
                         clip,
                     );
                 }
             }
 
-            surf.fill_rect(Rect::from_xywh(672, 238, 154, 1), DIVIDER);
+            surf.fill_rect(Rect::from_xywh(672, 223, 154, 1), DIVIDER);
 
-            // 2. OUTGOING LINKS
+            // 2. OUTGOING LINKS (up to 5 visible)
             let out = self.eng.outgoing_links_for(self.eng.active_idx);
-            draw_section_header(surf, font, 672, 244, 154, "OUTGOING", out.len(), LAVENDER);
+            draw_section_header(surf, font, 672, 228, 154, "OUTGOING", out.len(), LAVENDER);
             if out.is_empty() {
-                let empty = Rect::from_xywh(672, 266, 154, 38);
+                let empty = Rect::from_xywh(672, 248, 154, 38);
                 surf.fill_rounded_rect(empty, 5, BG_INPUT);
                 surf.draw_rounded_outline(empty, 5, BORDER_SUBTLE);
-                fonts::draw_text(surf, font, fonts::Weight::Regular, 12, 680, 276, "No [[wikilinks]]", TEXT_DIM, empty);
+                fonts::draw_text(surf, font, fonts::Weight::Regular, 12, 680, 258, "No [[wikilinks]]", TEXT_DIM, empty);
             } else {
                 for (row, link) in out.iter().take(INSPECTOR_VISIBLE_OUTGOING).enumerate() {
                     let r = layout::outgoing_row_rect(row);
@@ -1992,12 +2250,13 @@ mod app {
                     surf.draw_rounded_outline(r, 5, border);
                     let dot = if resolved { LAVENDER } else { AMBER };
                     surf.fill_circle(r.left + 9, r.top + r.height() / 2, 3, dot, r);
-                    let lbl = if resolved {
+                    let raw_lbl = if resolved {
                         link.target.clone()
                     } else {
                         format!("+ {}", link.target)
                     };
                     let clip = Rect::new(r.left + 16, r.top, r.right - 4, r.bottom);
+                    let lbl = fit_text_width(fonts::Weight::Regular, 12, &raw_lbl, clip.width());
                     fonts::draw_text(
                         surf,
                         font,
@@ -2012,11 +2271,11 @@ mod app {
                 }
             }
 
-            surf.fill_rect(Rect::from_xywh(672, 386, 154, 1), DIVIDER);
+            surf.fill_rect(Rect::from_xywh(672, 369, 154, 1), DIVIDER);
 
             // 3. OUTLINE & NOTE STATS
             let outline = extract_outline(&self.eng.active_note().body);
-            draw_section_header(surf, font, 672, 392, 154, "OUTLINE", outline.len(), CYAN);
+            draw_section_header(surf, font, 672, 374, 154, "OUTLINE", outline.len(), CYAN);
             for (row, item) in outline.iter().take(INSPECTOR_VISIBLE_OUTLINE).enumerate() {
                 let r = layout::outline_row_rect(row);
                 let hovered = self.hover == Some(HitTarget::OutlineRow(row));
@@ -2033,14 +2292,17 @@ mod app {
                     2 => LAVENDER,
                     _ => CYAN,
                 };
+                let weight = if item.level == 1 { fonts::Weight::Bold } else { fonts::Weight::Regular };
+                let avail_w = (r.width() - indent - 2).max(16);
+                let lbl = fit_text_width(weight, 12, &item.text, avail_w);
                 fonts::draw_text(
                     surf,
                     font,
-                    if item.level == 1 { fonts::Weight::Bold } else { fonts::Weight::Regular },
+                    weight,
                     12,
                     r.left + indent,
                     r.top + 1,
-                    &item.text,
+                    &lbl,
                     col,
                     r,
                 );
@@ -2053,7 +2315,7 @@ mod app {
             let note = self.eng.active_note();
             let (done, total) = note.task_counts();
             let top_txt = format!("{}w · {} lines", note.word_count(), note.line_count());
-            fonts::draw_text(surf, font, fonts::Weight::Regular, 12, st_r.left + 8, st_r.top + 4, &top_txt, TEXT_SUB, st_r);
+            fonts::draw_text(surf, font, fonts::Weight::Regular, 12, st_r.left + 8, st_r.top + 5, &top_txt, TEXT_SUB, st_r);
             let task_txt = if total > 0 {
                 format!("Tasks {done}/{total}")
             } else {
@@ -2065,14 +2327,14 @@ mod app {
                 fonts::Weight::Bold,
                 12,
                 st_r.left + 8,
-                st_r.top + 19,
+                st_r.top + 23,
                 &task_txt,
                 if total > 0 && done == total { EMERALD } else { CYAN },
                 st_r,
             );
             // Mini task progress bar
             if total > 0 {
-                let bar_bg = Rect::from_xywh(st_r.right - 56, st_r.top + 24, 48, 6);
+                let bar_bg = Rect::from_xywh(st_r.right - 56, st_r.top + 28, 48, 6);
                 surf.fill_rounded_rect(bar_bg, 3, BG_CARD);
                 let fill_w = ((bar_bg.width() * (done as i32)) / (total as i32)).max(0);
                 if fill_w > 0 {
@@ -2089,7 +2351,13 @@ mod app {
             let dot_col = if self.eng.status_ok { EMERALD } else { ROSE };
             surf.fill_circle(14, bar.top + bar.height() / 2, 4, dot_col, bar);
 
-            let left_clip = Rect::new(24, bar.top + 1, 448, bar.bottom - 1);
+            let left_clip = Rect::new(24, bar.top + 1, 446, bar.bottom - 1);
+            let status_disp = fit_text_width(
+                fonts::Weight::Regular,
+                12,
+                &self.eng.status_msg,
+                left_clip.width(),
+            );
             fonts::draw_text(
                 surf,
                 font,
@@ -2097,7 +2365,7 @@ mod app {
                 12,
                 24,
                 bar.top + (bar.height() - FONT_H) / 2,
-                &self.eng.status_msg,
+                &status_disp,
                 if self.eng.status_ok { TEXT_MAIN } else { ROSE },
                 left_clip,
             );
@@ -2183,6 +2451,51 @@ mod app {
         let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
         out.push('…');
         out
+    }
+
+    /// Truncate `text` with `'…'` based on exact measured pixel width so it never clips mid-glyph.
+    fn fit_text_width(weight: fonts::Weight, px: u16, text: &str, max_w: i32) -> String {
+        let limit = max_w.max(8);
+        if fonts::text_width(weight, px, text) <= limit {
+            return String::from(text);
+        }
+        let ell = "…";
+        let ell_w = fonts::text_width(weight, px, ell);
+        let budget = (limit - ell_w).max(0);
+        let mut last_fit = 0usize;
+        for (off, ch) in text.char_indices() {
+            let next = off + ch.len_utf8();
+            if fonts::text_width(weight, px, &text[..next]) > budget {
+                break;
+            }
+            last_fit = next;
+        }
+        let mut out = String::from(text[..last_fit].trim_end());
+        out.push('…');
+        out
+    }
+
+    fn draw_scrollbar(
+        surf: &mut SurfaceMut<'_>,
+        track: Rect,
+        scroll: i32,
+        visible: i32,
+        total: i32,
+        thumb_col: Color,
+    ) {
+        if track.height() <= 8 || total <= visible || visible <= 0 {
+            return;
+        }
+        surf.fill_rounded_rect(track, 1, BG_CARD);
+        let max_scroll = (total - visible).max(1);
+        let thumb_h = ((track.height() * visible) / total).clamp(16, track.height());
+        let avail = (track.height() - thumb_h).max(0);
+        let thumb_y = track.top + ((avail * scroll.clamp(0, max_scroll)) / max_scroll);
+        surf.fill_rounded_rect(
+            Rect::from_xywh(track.left, thumb_y, track.width(), thumb_h),
+            1,
+            thumb_col,
+        );
     }
 
     /// Draw one wrapped Markdown editor line segment with inline `[[wikilink]]` & `#tag` tinting.
@@ -2556,7 +2869,14 @@ mod app {
         };
 
         let font = Font8x16::embedded();
+        let mut semantic_hash: u64 = 0;
+        let mut last_win_pos = (win.x, win.y);
         app.draw(&mut client, &mut win, &font);
+        semantic::build_semantic_tree(&app.eng).commit_if_changed(
+            &mut client,
+            &win,
+            &mut semantic_hash,
+        );
 
         loop {
             let mut redraw = false;
@@ -2579,8 +2899,18 @@ mod app {
                         }
                         redraw = true;
                     }
+                    UiEvent::SemanticAct(act) => {
+                        if app_semantic::dispatch_semantic_act(
+                            act,
+                            &win,
+                            &mut client,
+                            |nid, action| app.handle_semantic_act(nid, action),
+                        ) {
+                            redraw = true;
+                        }
+                    }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
-                        if k.vk == VK_F4 && (k.modifiers & MOD_ALT) != 0 {
+                        if app_semantic::is_alt_f4(k.vk, k.modifiers) {
                             app.persist_all_dirty();
                             let _ = client.destroy_window(win.wid);
                             return 0;
@@ -2719,8 +3049,17 @@ mod app {
                 }
             }
 
+            let win_moved = (win.x, win.y) != last_win_pos;
             if redraw {
                 app.draw(&mut client, &mut win, &font);
+            }
+            if redraw || win_moved {
+                last_win_pos = (win.x, win.y);
+                semantic::build_semantic_tree(&app.eng).commit_if_changed(
+                    &mut client,
+                    &win,
+                    &mut semantic_hash,
+                );
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {

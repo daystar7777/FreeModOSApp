@@ -130,26 +130,37 @@ fn draw_input(
     cursor: usize,
     pal: &PaletteColors,
 ) {
-    surf.fill_rounded_rect(rect, 5, pal.inset);
+    surf.fill_rounded_rect(rect, 5, if focused { pal.raised } else { pal.inset });
     surf.draw_rounded_outline(rect, 5, if focused { SKY } else { pal.line });
+    if focused {
+        let inner_ring = Rect::new(rect.left + 1, rect.top + 1, rect.right - 1, rect.bottom - 1);
+        surf.draw_rounded_outline(inner_ring, 4, SKY);
+        surf.fill_rect(Rect::from_xywh(rect.left + 2, rect.top + 5, 2, rect.height() - 10), SKY);
+    }
     let inner = Rect::new(rect.left + 8, rect.top + 2, rect.right - 8, rect.bottom - 2);
     let ty = rect.top + (rect.height() - FONT_H) / 2;
 
     if text.is_empty() && !focused {
         fonts::draw_text(surf, font, Weight::Regular, 12, inner.left, ty, placeholder, pal.muted, inner);
     } else {
-        // Horizontal scroll so cursor is always visible for long URLs
+        // Horizontal scroll so cursor is always visible for long URLs (UTF-8 boundary safe)
         let max_chars = ((inner.width() - 4) / 8).max(4) as usize;
-        let cur = cursor.min(text.len());
-        let start = if focused && cur > max_chars {
+        let mut cur = cursor.min(text.len());
+        while cur > 0 && !text.is_char_boundary(cur) {
+            cur -= 1;
+        }
+        let mut start = if focused && cur > max_chars {
             cur - max_chars
         } else {
             0
         };
+        while start < text.len() && !text.is_char_boundary(start) {
+            start += 1;
+        }
         let visible = &text[start..];
         surf.draw_text_8x16(font, inner.left, ty, visible, pal.text, None, inner);
         if focused {
-            let caret_x = inner.left + ((cur - start) as i32) * 8;
+            let caret_x = inner.left + ((cur.saturating_sub(start)) as i32) * 8;
             if caret_x >= inner.left && caret_x < inner.right {
                 surf.fill_rect(Rect::from_xywh(caret_x, rect.top + 6, 2, rect.height() - 12), SKY);
             }
@@ -383,8 +394,23 @@ fn draw_sidebar(
 
     let hdr_clip = Rect::new(18, 86, 194, 106);
     fonts::draw_text(surf, font, Weight::Bold, 12, 20, 88, "TARGETS", pal.muted, hdr_clip);
-    let cnt = format!("{}", state.targets.len());
-    draw_badge(surf, font, Rect::from_xywh(162, 86, 30, 18), &cnt, pal.inset, SKY, pal.line);
+    let cnt = if state.targets.len() > layout::SIDEBAR_VISIBLE_ROWS {
+        let first = state.sidebar_scroll + 1;
+        let last = (state.sidebar_scroll + layout::SIDEBAR_VISIBLE_ROWS).min(state.targets.len());
+        format!("{first}-{last}/{}", state.targets.len())
+    } else {
+        format!("{}", state.targets.len())
+    };
+    let badge_w = if state.targets.len() > layout::SIDEBAR_VISIBLE_ROWS { 54 } else { 30 };
+    draw_badge(
+        surf,
+        font,
+        Rect::from_xywh(192 - badge_w, 86, badge_w, 18),
+        &cnt,
+        pal.inset,
+        SKY,
+        pal.line,
+    );
 
     let start = state.sidebar_scroll;
     for vis_i in 0..layout::SIDEBAR_VISIBLE_ROWS {
@@ -585,7 +611,7 @@ fn draw_latency_tab(
 
     let ok_pct = 100u32.saturating_sub(stats.loss_pct);
     let reach_main = if stats.total > 0 { format!("{ok_pct}%") } else { "--".into() };
-    let reach_sub = format!("{}/{} OK ({}% loss)", stats.ok_count, stats.total, stats.loss_pct);
+    let reach_sub = format!("{}/{} ({}% loss)", stats.ok_count, stats.total, stats.loss_pct);
     let reach_col = if stats.total == 0 {
         pal.muted
     } else if stats.loss_pct == 0 {
@@ -781,6 +807,13 @@ fn draw_latency_tab(
 
     // Show newest samples first!
     let total = target.samples.len();
+    if total > layout::PROBE_TABLE_VISIBLE_ROWS {
+        let first = state.probe_scroll + 1;
+        let last = (state.probe_scroll + layout::PROBE_TABLE_VISIBLE_ROWS).min(total);
+        let rng = format!("{first}-{last}/{total}");
+        let rw = fonts::text_width(Weight::Regular, 12, &rng);
+        fonts::draw_text(surf, font, Weight::Regular, 12, pt.right - rw - 8, pt.top + 5, &rng, SKY, hdr_r);
+    }
     for vis_i in 0..layout::PROBE_TABLE_VISIBLE_ROWS {
         let rev_off = state.probe_scroll + vis_i;
         if rev_off >= total {
@@ -911,18 +944,29 @@ fn draw_scanner_tab(
         pal.muted,
         Rect::new(220, 124, 274, 148),
     );
-    for (i, &(name, _)) in SCAN_PROFILES.iter().enumerate() {
+    for (i, &(name, spec)) in SCAN_PROFILES.iter().enumerate() {
         draw_chip(
             surf,
             font,
             layout::scan_profile_rect(i),
             name,
-            state.scan_profile_idx == i,
+            state.scan_ports.trim() == spec,
             hover == Some(HitTarget::ScanProfile(i)),
             pal,
         );
     }
 
+    fonts::draw_text(
+        surf,
+        font,
+        Weight::Bold,
+        12,
+        562,
+        128,
+        "Filter:",
+        pal.muted,
+        Rect::new(560, 124, 608, 148),
+    );
     const FILTER_LABELS: [&str; 3] = ["All", "Open", "Closed"];
     for (i, &lbl) in FILTER_LABELS.iter().enumerate() {
         draw_chip(
@@ -1207,12 +1251,17 @@ fn draw_cidr_tab(
     }
 
     let canon = format!("{}/{}", format_ipv4(info.network), info.prefix);
+    let short_class = match info.ip_class {
+        "Class D (Multicast)" => "Class D",
+        "Class E (Reserved)" => "Class E",
+        other => other,
+    };
     let right_rows = [
         ("First Usable", format_ipv4(info.first_host), EMERALD),
         ("Last Usable", format_ipv4(info.last_host), EMERALD),
         ("Total IPs", format_count(info.total_addrs), pal.text),
         ("Usable Hosts", format_count(info.usable_hosts), SKY),
-        ("Canonical", format!("{} ({})", canon, info.ip_class), VIOLET),
+        ("Canonical", format!("{} ({})", canon, short_class), VIOLET),
     ];
     for (i, (k, v, col)) in right_rows.iter().enumerate() {
         let y = rc.top + 10 + (i as i32) * 24;
@@ -1249,6 +1298,23 @@ fn draw_cidr_tab(
     }
 
     let children = state.cidr_child_subnets();
+    if children.len() > layout::CIDR_SPLIT_VISIBLE_ROWS {
+        let first = state.cidr_split_scroll + 1;
+        let last = (state.cidr_split_scroll + layout::CIDR_SPLIT_VISIBLE_ROWS).min(children.len());
+        let rng = format!("{first}-{last}/{}", children.len());
+        let rw = fonts::text_width(Weight::Regular, 12, &rng);
+        fonts::draw_text(
+            surf,
+            font,
+            Weight::Regular,
+            12,
+            638 - rw,
+            sc.top + 10,
+            &rng,
+            SKY,
+            Rect::new(560, sc.top + 4, 640, sc.top + 30),
+        );
+    }
     if children.is_empty() {
         fonts::draw_text(
             surf,
@@ -1336,6 +1402,13 @@ fn draw_reference_tab(
     fonts::draw_text(surf, font, Weight::Bold, 12, 566, tbl.top + 5, "DESCRIPTION", pal.muted, hdr_r);
 
     let filtered = state.filtered_ref_indices();
+    if filtered.len() > layout::REF_TABLE_VISIBLE_ROWS {
+        let first = state.ref_scroll + 1;
+        let last = (state.ref_scroll + layout::REF_TABLE_VISIBLE_ROWS).min(filtered.len());
+        let rng = format!("{first}-{last}/{}", filtered.len());
+        let rw = fonts::text_width(Weight::Regular, 12, &rng);
+        fonts::draw_text(surf, font, Weight::Regular, 12, tbl.right - rw - 8, tbl.top + 5, &rng, SKY, hdr_r);
+    }
     if filtered.is_empty() {
         fonts::draw_text(
             surf,
@@ -1441,7 +1514,7 @@ fn draw_statusbar(
         Rect::new(sb.left + 10, sb.top + 2, 560, sb.bottom - 2),
     );
 
-    let hints = "1-4 Tabs • Ctrl+S Save • Ctrl+C Copy";
+    let hints = "1-4 Tabs • Ctrl+F Input • Ctrl+S Save";
     let hw = fonts::text_width(Weight::Regular, 12, hints);
     fonts::draw_text(
         surf,

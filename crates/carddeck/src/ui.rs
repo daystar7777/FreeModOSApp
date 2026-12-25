@@ -6,8 +6,8 @@ use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use uitk::{desktop_theme, fonts, widgets};
 
 use crate::engine::{
-    format_days, format_tenths, fsrs, truncate_to_width, wrap_lines, AppState, CardState,
-    FocusField, Rating,
+    format_count, format_days, format_tenths, fsrs, truncate_to_width, wrap_lines, AppState,
+    CardState, FocusField, Rating,
 };
 use crate::layout::*;
 
@@ -211,11 +211,12 @@ fn draw_topbar(
         surf.fill_rounded_rect(r, 6, fill);
         surf.draw_rounded_outline(r, 6, border);
         let lbl = tab.label();
-        let w = fonts::text_width(fonts::Weight::Bold, 14, lbl);
+        let weight = if selected { fonts::Weight::Bold } else { fonts::Weight::Regular };
+        let w = fonts::text_width(weight, 14, lbl);
         fonts::draw_text(
             surf,
             font,
-            if selected { fonts::Weight::Bold } else { fonts::Weight::Regular },
+            weight,
             14,
             r.left + (r.width() - w) / 2,
             r.top + (r.height() - FONT_H) / 2,
@@ -285,6 +286,12 @@ fn draw_sidebar(
     surf.fill_rect(side, c.sidebar);
 
     // Header
+    let max_vis = if state.adding_deck { 4 } else { 5 };
+    let decks_hdr = if state.decks.len() > max_vis {
+        format!("DECKS ({})", state.decks.len())
+    } else {
+        String::from("DECKS")
+    };
     fonts::draw_text(
         surf,
         font,
@@ -292,7 +299,7 @@ fn draw_sidebar(
         12,
         14,
         82,
-        "DECKS",
+        &decks_hdr,
         c.muted,
         Rect::new(10, 76, 144, 102),
     );
@@ -334,7 +341,6 @@ fn draw_sidebar(
 
     // Deck rows
     let area = deck_list_area(state.adding_deck);
-    let max_vis = if state.adding_deck { 4 } else { 5 };
     for vis in 0..max_vis {
         let idx = state.deck_scroll + vis;
         let Some(deck) = state.decks.get(idx) else {
@@ -402,10 +408,17 @@ fn draw_sidebar(
             badge_r,
         );
 
-        // Subline: N new · L lrn · R rev
-        let sub = format!(
-            "{} new · {} rev · {} tot",
-            counts.new_due, counts.review_due + counts.learn_due, counts.total
+        // Subline: N new · R rev · T tot
+        let sub_clip = Rect::new(r.left + 14, r.top + 24, r.right - 8, r.bottom - 8);
+        let sub = truncate_to_width(
+            &format!(
+                "{} new · {} rev · {} tot",
+                counts.new_due,
+                counts.review_due + counts.learn_due,
+                counts.total
+            ),
+            sub_clip.width(),
+            |s| fonts::text_width(fonts::Weight::Regular, 12, s),
         );
         fonts::draw_text(
             surf,
@@ -416,7 +429,7 @@ fn draw_sidebar(
             r.top + 25,
             &sub,
             c.muted,
-            Rect::new(r.left + 14, r.top + 24, r.right - 8, r.bottom - 8),
+            sub_clip,
         );
 
         // Mini mastery progress bar at bottom of row
@@ -433,6 +446,17 @@ fn draw_sidebar(
                 );
             }
         }
+    }
+
+    // Subtle scroll indicator when more decks exist than fit vertically
+    if state.decks.len() > max_vis {
+        let track = Rect::new(212, area.top + 2, 215, area.bottom - 2);
+        surf.fill_rounded_rect(track, 1, c.inset);
+        let max_scroll = state.decks.len() - max_vis;
+        let thumb_h = ((track.height() * max_vis as i32) / state.decks.len() as i32).max(20);
+        let travel = (track.height() - thumb_h).max(0);
+        let thumb_y = track.top + (travel * state.deck_scroll as i32) / (max_scroll.max(1) as i32);
+        surf.fill_rounded_rect(Rect::from_xywh(track.left, thumb_y, track.width(), thumb_h), 1, c.accent);
     }
 
     // Bottom Deck FSRS Telemetry Card
@@ -473,7 +497,7 @@ fn draw_sidebar(
             sum_r.right - 10,
             sum_r.top + 88,
             "Reviewed Today",
-            &format!("{} cards", state.reviewed_today),
+            &format_count(state.reviewed_today as usize, "card", "cards"),
             c.violet,
         );
     }
@@ -674,16 +698,21 @@ fn draw_study_view(
             }
 
             // Unflipped action dock: Hint | Show Answer | Skip
+            let has_hint = !card.hint.is_empty();
             draw_pill_btn(
                 surf,
                 font,
                 c,
                 study_hint_btn_rect(),
-                if state.showing_hint { "Hide Hint" } else { "Hint [H]" },
+                if state.showing_hint && has_hint {
+                    "Hide Hint"
+                } else {
+                    "Hint [H]"
+                },
                 false,
-                ptr.hover == Some(Hit::ToggleHint),
-                ptr.pressed == Some(Hit::ToggleHint),
-                c.amber,
+                has_hint && ptr.hover == Some(Hit::ToggleHint),
+                has_hint && ptr.pressed == Some(Hit::ToggleHint),
+                if has_hint { c.amber } else { c.muted },
             );
 
             let show_r = study_show_answer_rect();
@@ -698,7 +727,7 @@ fn draw_study_view(
             };
             surf.fill_rounded_rect(show_r, 8, show_fill);
             surf.draw_rounded_outline(show_r, 8, c.accent);
-            let lbl = "Show Answer   [Space]";
+            let lbl = "Show Answer [Space]";
             let lw = fonts::text_width(fonts::Weight::Bold, 16, lbl);
             fonts::draw_text(
                 surf,
@@ -790,7 +819,7 @@ fn draw_study_view(
                 );
                 ay += 21;
             }
-            if !card.hint.is_empty() && ay + 18 <= ans_r.bottom {
+            if !card.hint.is_empty() && ay + 22 <= ans_r.bottom {
                 let note = truncate_to_width(&card.hint, ans_r.width() - 24, |s| {
                     fonts::text_width(fonts::Weight::Regular, 12, s)
                 });
@@ -835,7 +864,10 @@ fn draw_study_view(
                         r,
                     );
 
-                    let ivl = format!("{} · S={}d", prev.format_interval(), format_tenths(prev.next_stability));
+                    let ivl_raw = format!("{} · S={}d", prev.format_interval(), format_tenths(prev.next_stability));
+                    let ivl = truncate_to_width(&ivl_raw, r.width() - 10, |s| {
+                        fonts::text_width(fonts::Weight::Bold, 12, s)
+                    });
                     let iw = fonts::text_width(fonts::Weight::Bold, 12, &ivl);
                     fonts::draw_text(
                         surf,
@@ -876,8 +908,8 @@ fn draw_study_view(
         );
 
         let sub1 = format!(
-            "Reviewed {} cards today · {}% retention · Study Day {}",
-            state.reviewed_today,
+            "Reviewed {} today · {}% retention · Study Day {}",
+            format_count(state.reviewed_today as usize, "card", "cards"),
             state.overall_retention_rate_pct(),
             state.current_day
         );
@@ -966,6 +998,9 @@ fn draw_browse_view(
     state: &AppState,
     ptr: PointerState,
 ) {
+    let filtered = state.filtered_card_indices();
+    let has_sel = filtered.get(state.browse_selected).is_some();
+
     // Toolbar
     draw_input_box(
         surf,
@@ -973,7 +1008,7 @@ fn draw_browse_view(
         c,
         browse_search_rect(),
         &state.search_query,
-        "Filter cards by front, back, or hint...",
+        "Search cards (Ctrl+F)...",
         state.focus == FocusField::BrowseSearch,
     );
     draw_pill_btn(
@@ -994,9 +1029,9 @@ fn draw_browse_view(
         browse_edit_btn_rect(),
         "Edit",
         false,
-        ptr.hover == Some(Hit::BrowseEditBtn),
-        ptr.pressed == Some(Hit::BrowseEditBtn),
-        c.text,
+        has_sel && ptr.hover == Some(Hit::BrowseEditBtn),
+        has_sel && ptr.pressed == Some(Hit::BrowseEditBtn),
+        if has_sel { c.text } else { c.muted },
     );
     draw_pill_btn(
         surf,
@@ -1005,9 +1040,9 @@ fn draw_browse_view(
         browse_reset_btn_rect(),
         "Reset",
         false,
-        ptr.hover == Some(Hit::BrowseResetBtn),
-        ptr.pressed == Some(Hit::BrowseResetBtn),
-        c.amber,
+        has_sel && ptr.hover == Some(Hit::BrowseResetBtn),
+        has_sel && ptr.pressed == Some(Hit::BrowseResetBtn),
+        if has_sel { c.amber } else { c.muted },
     );
     draw_pill_btn(
         surf,
@@ -1016,21 +1051,26 @@ fn draw_browse_view(
         browse_delete_btn_rect(),
         "Delete",
         false,
-        ptr.hover == Some(Hit::BrowseDeleteBtn),
-        ptr.pressed == Some(Hit::BrowseDeleteBtn),
-        c.rose,
+        has_sel && ptr.hover == Some(Hit::BrowseDeleteBtn),
+        has_sel && ptr.pressed == Some(Hit::BrowseDeleteBtn),
+        if has_sel { c.rose } else { c.muted },
     );
 
     // Table header
     let hdr = browse_table_header_rect();
     surf.fill_rounded_rect(hdr, 5, c.inset);
-    fonts::draw_text(surf, font, fonts::Weight::Bold, 12, 245, hdr.top + 4, "FRONT / QUESTION", c.muted, hdr);
+    let total_cards = state.active_deck().map(|d| d.cards.len()).unwrap_or(0);
+    let q_hdr = if state.search_query.trim().is_empty() {
+        format!("FRONT / QUESTION ({})", filtered.len())
+    } else {
+        format!("FRONT / QUESTION ({}/{})", filtered.len(), total_cards)
+    };
+    fonts::draw_text(surf, font, fonts::Weight::Bold, 12, 245, hdr.top + 4, &q_hdr, c.muted, hdr);
     fonts::draw_text(surf, font, fonts::Weight::Bold, 12, 575, hdr.top + 4, "STATE", c.muted, hdr);
     fonts::draw_text(surf, font, fonts::Weight::Bold, 12, 642, hdr.top + 4, "STAB", c.muted, hdr);
     fonts::draw_text(surf, font, fonts::Weight::Bold, 12, 698, hdr.top + 4, "DIFF", c.muted, hdr);
     fonts::draw_text(surf, font, fonts::Weight::Bold, 12, 750, hdr.top + 4, "DUE", c.muted, hdr);
 
-    let filtered = state.filtered_card_indices();
     let Some(deck) = state.active_deck() else {
         return;
     };
@@ -1116,8 +1156,31 @@ fn draw_browse_view(
     }
 
     if filtered.is_empty() {
-        let msg = "No matching cards in this deck. Click '+ Add Card' to create one.";
-        fonts::draw_text(surf, font, fonts::Weight::Regular, 14, 250, 180, msg, c.muted, Rect::new(235, 146, 803, 350));
+        let msg = if state.search_query.trim().is_empty() {
+            "No cards in this deck yet. Click '+ Add Card' or use CSV Import."
+        } else {
+            "No cards match your filter. Press Esc to clear search."
+        };
+        fonts::draw_text(
+            surf,
+            font,
+            fonts::Weight::Regular,
+            14,
+            250,
+            180,
+            msg,
+            c.muted,
+            Rect::new(235, 146, 803, 350),
+        );
+    } else if filtered.len() > BROWSE_VISIBLE_ROWS {
+        // Subtle browse list scrollbar indicator
+        let track = Rect::new(806, 148, 810, 352);
+        surf.fill_rounded_rect(track, 2, c.inset);
+        let max_scroll = filtered.len() - BROWSE_VISIBLE_ROWS;
+        let thumb_h = ((track.height() * BROWSE_VISIBLE_ROWS as i32) / filtered.len() as i32).max(20);
+        let travel = (track.height() - thumb_h).max(0);
+        let thumb_y = track.top + (travel * state.browse_scroll as i32) / (max_scroll.max(1) as i32);
+        surf.fill_rounded_rect(Rect::from_xywh(track.left, thumb_y, track.width(), thumb_h), 2, c.accent);
     }
 
     // Bottom detail or inline editor panel
@@ -1230,6 +1293,34 @@ fn draw_browse_view(
                 fonts::draw_text(surf, font, fonts::Weight::Regular, 12, det.left + 14, det.bottom - 24, &h, c.amber, det);
             }
         }
+    } else {
+        fonts::draw_text(
+            surf,
+            font,
+            fonts::Weight::Bold,
+            12,
+            det.left + 14,
+            det.top + 12,
+            "SELECTED CARD INSPECTOR",
+            c.muted,
+            det,
+        );
+        let hint_msg = if state.search_query.trim().is_empty() {
+            "Select a card above, or press N / click '+ Add Card' to create one."
+        } else {
+            "No matching cards — press Esc to clear search filter or Ctrl+F to refine."
+        };
+        fonts::draw_text(
+            surf,
+            font,
+            fonts::Weight::Regular,
+            14,
+            det.left + 14,
+            det.top + 48,
+            hint_msg,
+            c.muted,
+            det,
+        );
     }
 }
 
@@ -1610,6 +1701,11 @@ fn draw_csv_view(
     surf.draw_rounded_outline(prev, 8, c.line);
 
     let deck_name = state.active_deck().map(|d| d.name.as_str()).unwrap_or("Deck");
+    let preview_title = truncate_to_width(
+        &format!("LIVE CSV PREVIEW — {} (persistent dir: /home/.appdata/carddeck/)", deck_name),
+        prev.width() - 24,
+        |s| fonts::text_width(fonts::Weight::Bold, 12, s),
+    );
     fonts::draw_text(
         surf,
         font,
@@ -1617,7 +1713,7 @@ fn draw_csv_view(
         12,
         prev.left + 12,
         prev.top + 8,
-        &format!("LIVE CSV PREVIEW — {} (persistent dir: /home/.appdata/carddeck/)", deck_name),
+        &preview_title,
         c.accent,
         prev,
     );
@@ -1773,12 +1869,19 @@ fn draw_input_box(
     placeholder: &str,
     focused: bool,
 ) {
-    surf.fill_rounded_rect(rect, 6, c.inset);
+    surf.fill_rounded_rect(rect, 6, if focused { c.tint_bg(c.accent, false) } else { c.inset });
     surf.draw_rounded_outline(rect, 6, if focused { c.accent } else { c.line });
+    if focused {
+        let inner_ring = Rect::new(rect.left + 1, rect.top + 1, rect.right - 1, rect.bottom - 1);
+        surf.draw_rounded_outline(inner_ring, 5, c.accent);
+    }
     let inner = Rect::new(rect.left + 8, rect.top + 2, rect.right - 8, rect.bottom - 2);
     let ty = rect.top + (rect.height() - FONT_H) / 2;
     if text.is_empty() && !focused {
-        fonts::draw_text(surf, font, fonts::Weight::Regular, 14, inner.left, ty, placeholder, c.muted, inner);
+        let ph = truncate_to_width(placeholder, inner.width(), |s| {
+            fonts::text_width(fonts::Weight::Regular, 14, s)
+        });
+        fonts::draw_text(surf, font, fonts::Weight::Regular, 14, inner.left, ty, &ph, c.muted, inner);
     } else {
         // Tail-truncate if input exceeds width so user always sees the caret end
         let mut display = text;

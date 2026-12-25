@@ -11,6 +11,8 @@ mod codecs;
 mod engine;
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod samples;
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod semantic;
 
 #[cfg(target_os = "none")]
 mod app {
@@ -18,23 +20,26 @@ mod app {
     use alloc::string::String;
     use alloc::vec::Vec;
 
+    use app_semantic::{dispatch_semantic_act, is_alt_f4, SemanticOutcome};
     use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
     use uitk::{
         fonts, fonts::Weight, theme, vk_to_ascii, widgets, GuiClient, ShmWindow, UiEvent,
     };
     use userlib::{io, syscall};
     use winproto::{
-        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_CTRL, POINTER_KIND_DOWN,
-        POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_DOWN, VK_ESCAPE, VK_LEFT,
-        VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP, WS_VISIBLE,
+        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, MOD_SHIFT,
+        POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK,
+        VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE,
+        VK_TAB, VK_UP, WS_VISIBLE,
     };
 
     use crate::codecs::{decode_image, Image, ImageFormat};
     use crate::engine::{
         format_bytes, hit_test, layout, savings_pct, slider_value_from_x, AppState, FilterKind,
-        Hit, Layout, Preset, ToneSlider, ViewMode, QUEUE_VISIBLE_ROWS, SCALES, WIN_H, WIN_W,
-        WIN_X, WIN_Y,
+        FocusArea, Hit, Layout, Preset, ToneSlider, ViewMode, QUEUE_VISIBLE_ROWS, SCALES, WIN_H,
+        WIN_W, WIN_X, WIN_Y,
     };
+    use crate::semantic::{build_semantic_tree, handle_semantic_act_with_effect, SemanticEffect};
 
     const APP_DATA_ROOT: &str = "/home/.appdata";
     const APP_DATA_DIR: &str = "/home/.appdata/imgbatch";
@@ -229,9 +234,12 @@ mod app {
         active: bool,
         hovered: bool,
         primary: bool,
+        enabled: bool,
         pal: &UiPalette,
     ) {
-        let (bg, border, fg) = if primary {
+        let (bg, border, fg) = if !enabled {
+            (pal.inset, Color::rgb(42, 54, 72), Color::rgb(96, 112, 134))
+        } else if primary {
             (
                 if hovered { Color::rgb(126, 34, 206) } else { pal.violet_bg },
                 pal.violet,
@@ -391,7 +399,8 @@ mod app {
         match state.view_mode {
             ViewMode::Split => {
                 let target = fit_rect_centered(vp, after.width, after.height, 10);
-                let split_x = vp.left + (vp.width() * state.split_permille) / 1000;
+                let grip = l.split_grip_rect(state.split_permille);
+                let split_x = (grip.left + grip.right) / 2;
                 let left_clip = Rect::new(vp.left, vp.top, split_x, vp.bottom);
                 let right_clip = Rect::new(split_x, vp.top, vp.right, vp.bottom);
                 blit_image_fit(surf, before, target, left_clip);
@@ -400,8 +409,6 @@ mod app {
 
                 // Crisp interactive vertical split bar + handle pill
                 surf.fill_rect(Rect::new(split_x - 1, vp.top + 1, split_x + 1, vp.bottom - 1), pal.accent);
-                let mid_y = (vp.top + vp.bottom) / 2;
-                let grip = Rect::from_xywh(split_x - 11, mid_y - 12, 22, 24);
                 surf.fill_rounded_rect(grip, 6, Color::rgb(15, 24, 40));
                 surf.draw_rounded_outline(grip, 6, pal.accent);
                 fonts::draw_text(surf, font, Weight::Bold, 12, grip.left + 4, grip.top + 4, "<>", pal.accent, grip);
@@ -466,7 +473,12 @@ mod app {
                 );
             }
         }
-        surf.draw_rounded_outline(vp, 6, pal.line);
+        let border_col = if state.focus == FocusArea::Preview {
+            pal.accent
+        } else {
+            pal.line
+        };
+        surf.draw_rounded_outline(vp, 6, border_col);
     }
 
     fn draw_histogram(
@@ -564,21 +576,26 @@ mod app {
         slider: ToneSlider,
         value: i32,
         rects: crate::engine::SliderRects,
+        focused: bool,
         hovered: Option<Hit>,
         pal: &UiPalette,
     ) {
         let (lo, hi, _) = slider.range();
         let lbl_y = rects.track.top - 16;
         let clip_row = Rect::new(588, lbl_y, 806, rects.track.bottom + 2);
+        if focused {
+            let focus_box = Rect::new(586, lbl_y - 1, 808, rects.track.bottom + 1);
+            surf.draw_rounded_outline(focus_box, 4, pal.accent);
+        }
         fonts::draw_text(
             surf,
             font,
-            Weight::Regular,
+            if focused { Weight::Bold } else { Weight::Regular },
             12,
             590,
             lbl_y,
             slider.label(),
-            pal.text,
+            if focused { pal.accent } else { pal.text },
             clip_row,
         );
         let val_str = if value > 0 {
@@ -607,6 +624,7 @@ mod app {
             false,
             hovered == Some(Hit::SliderMinus(slider)),
             false,
+            value > lo,
             pal,
         );
         draw_pill(
@@ -617,6 +635,7 @@ mod app {
             false,
             hovered == Some(Hit::SliderPlus(slider)),
             false,
+            value < hi,
             pal,
         );
 
@@ -624,7 +643,7 @@ mod app {
         let cy = (rects.track.top + rects.track.bottom) / 2;
         let groove = Rect::new(rects.track.left + 4, cy - 3, rects.track.right - 4, cy + 3);
         surf.fill_rounded_rect(groove, 3, pal.inset);
-        surf.draw_rounded_outline(groove, 3, pal.line);
+        surf.draw_rounded_outline(groove, 3, if focused { pal.accent } else { pal.line });
 
         let gw = groove.width().max(1);
         let zero_x = groove.left + ((0 - lo) * gw) / (hi - lo);
@@ -639,7 +658,7 @@ mod app {
         // Center zero tick
         surf.fill_rect(Rect::new(zero_x, groove.top - 2, zero_x + 1, groove.bottom + 2), pal.muted);
         // Thumb knob
-        let knob_color = if hovered == Some(Hit::SliderTrack(slider)) {
+        let knob_color = if focused || hovered == Some(Hit::SliderTrack(slider)) {
             Color::rgb(255, 255, 255)
         } else {
             pal.accent
@@ -657,6 +676,8 @@ mod app {
     ) {
         let l = layout();
         let pal = ui_palette();
+        let filtered = state.filtered_indices();
+        let has_filter = !state.filter_text.is_empty();
         let mut surf = client.surface_mut(win);
 
         widgets::draw_window_frame(
@@ -693,6 +714,7 @@ mod app {
                 state.config.preset == Some(preset),
                 hovered == Some(Hit::Preset(preset)),
                 false,
+                true,
                 &pal,
             );
         }
@@ -704,6 +726,7 @@ mod app {
             false,
             hovered == Some(Hit::Reset),
             false,
+            true,
             &pal,
         );
 
@@ -715,6 +738,7 @@ mod app {
             false,
             hovered == Some(Hit::ScanHome),
             false,
+            true,
             &pal,
         );
         draw_pill(
@@ -725,6 +749,7 @@ mod app {
             false,
             hovered == Some(Hit::ToggleAll),
             false,
+            !filtered.is_empty(),
             &pal,
         );
         draw_pill(
@@ -735,14 +760,19 @@ mod app {
             false,
             hovered == Some(Hit::ExportBatch),
             true,
+            state.enabled_count() > 0,
             &pal,
         );
 
         // --------------------------------------------------------------------
-        // Left Panel: Batch Queue
+        // Left Panel: Batch Queue + Filter Input
         // --------------------------------------------------------------------
         surf.fill_rounded_rect(l.queue_panel, 7, pal.panel);
-        surf.draw_rounded_outline(l.queue_panel, 7, pal.line);
+        surf.draw_rounded_outline(
+            l.queue_panel,
+            7,
+            if state.focus == FocusArea::QueueList { pal.accent } else { pal.line },
+        );
 
         let q_title = format!("QUEUE ({}/{})", state.enabled_count(), state.queue.len());
         fonts::draw_text(
@@ -751,109 +781,270 @@ mod app {
             Weight::Bold,
             12,
             16,
-            84,
+            83,
             &q_title,
             pal.accent,
-            l.queue_panel,
+            l.queue_header,
         );
-        if state.queue.len() > QUEUE_VISIBLE_ROWS {
-            let page = format!("{}-{}", state.scroll + 1, (state.scroll + QUEUE_VISIBLE_ROWS).min(state.queue.len()));
+        if filtered.len() > QUEUE_VISIBLE_ROWS {
+            let page = format!(
+                "{}-{}",
+                state.scroll + 1,
+                (state.scroll + QUEUE_VISIBLE_ROWS).min(filtered.len())
+            );
             let pw = fonts::text_width(Weight::Regular, 12, &page);
             fonts::draw_text(
                 &mut surf,
                 font,
                 Weight::Regular,
                 12,
-                l.queue_panel.right - pw - 8,
-                84,
+                (l.queue_scroll_up.left - pw - 4).max(122),
+                83,
                 &page,
                 pal.muted,
                 l.queue_panel,
             );
-        }
-
-        for row_i in 0..QUEUE_VISIBLE_ROWS {
-            let idx = state.scroll + row_i;
-            if idx >= state.queue.len() {
-                break;
-            }
-            let item = &state.queue[idx];
-            let r = l.queue_rows[row_i];
-            let chk = l.queue_checks[row_i];
-            let is_sel = idx == state.selected;
-            let is_hov = hovered == Some(Hit::QueueRow(idx)) || hovered == Some(Hit::QueueCheck(idx));
-
-            let row_bg = if is_sel {
-                Color::rgb(38, 56, 84)
-            } else if is_hov {
-                Color::rgb(30, 42, 62)
-            } else {
-                pal.inset
-            };
-            let row_border = if is_sel { pal.accent } else { pal.line };
-            surf.fill_rounded_rect(r, 5, row_bg);
-            surf.draw_rounded_outline(r, 5, row_border);
-
-            // Checkbox
-            let box_r = Rect::from_xywh(chk.left + 2, chk.top + 2, 16, 16);
-            surf.fill_rounded_rect(
-                box_r,
-                3,
-                if item.enabled { pal.violet_bg } else { pal.panel },
-            );
-            surf.draw_rounded_outline(
-                box_r,
-                3,
-                if item.enabled { pal.violet } else { pal.line },
-            );
-            if item.enabled {
-                // Crisp checkmark glyph
-                surf.fill_rect(Rect::from_xywh(box_r.left + 4, box_r.top + 8, 3, 2), pal.emerald);
-                surf.fill_rect(Rect::from_xywh(box_r.left + 6, box_r.top + 10, 2, 2), pal.emerald);
-                surf.fill_rect(Rect::from_xywh(box_r.left + 8, box_r.top + 7, 2, 3), pal.emerald);
-                surf.fill_rect(Rect::from_xywh(box_r.left + 10, box_r.top + 5, 2, 3), pal.emerald);
-            }
-
-            // Live 28x28 color thumbnail
-            let thumb_box = Rect::from_xywh(42, r.top + 7, 28, 28);
-            surf.fill_rect(thumb_box, Color::rgb(12, 16, 24));
-            let fit_t = fit_rect_centered(thumb_box, item.thumb.width, item.thumb.height, 1);
-            blit_image_fit(&mut surf, &item.thumb, fit_t, thumb_box);
-            surf.draw_rect_outline(thumb_box, pal.line, 1);
-
-            // Filename + dimensions / export status
-            let text_clip = Rect::new(75, r.top + 2, r.right - 5, r.bottom - 2);
-            fonts::draw_text(
+            draw_pill(
                 &mut surf,
                 font,
-                if is_sel { Weight::Bold } else { Weight::Regular },
-                12,
-                76,
-                r.top + 4,
-                &item.name,
-                if item.enabled { pal.text } else { pal.muted },
-                text_clip,
+                l.queue_scroll_up,
+                "^",
+                false,
+                hovered == Some(Hit::QueueScrollUp),
+                false,
+                state.scroll > 0,
+                &pal,
             );
-            let (ow, oh) = state.config.output_dims(item.image.width, item.image.height);
-            let (sub, sub_col) = if let Some(exp_b) = item.last_export_bytes {
-                (format!("OK {} {}", state.config.format.label(), format_bytes(exp_b)), pal.emerald)
-            } else {
-                (
-                    format!("{}x{} -> {}x{}", item.image.width, item.image.height, ow, oh),
-                    pal.muted,
-                )
-            };
+            draw_pill(
+                &mut surf,
+                font,
+                l.queue_scroll_down,
+                "v",
+                false,
+                hovered == Some(Hit::QueueScrollDown),
+                false,
+                state.scroll + QUEUE_VISIBLE_ROWS < filtered.len(),
+                &pal,
+            );
+        }
+
+        // Queue Filter textbox
+        let filter_focused = state.focus == FocusArea::QueueFilter;
+        let filter_border = if filter_focused {
+            pal.accent
+        } else if hovered == Some(Hit::FilterBox) {
+            Color::rgb(96, 132, 180)
+        } else {
+            pal.line
+        };
+        surf.fill_rounded_rect(l.filter_box, 5, pal.inset);
+        surf.draw_rounded_outline(l.filter_box, 5, filter_border);
+        if filter_focused {
+            let inner = Rect::new(
+                l.filter_box.left + 1,
+                l.filter_box.top + 1,
+                l.filter_box.right - 1,
+                l.filter_box.bottom - 1,
+            );
+            surf.draw_rounded_outline(inner, 4, pal.accent);
+        }
+        let filter_text_right = if has_filter {
+            l.filter_clear_btn.left - 4
+        } else {
+            l.filter_box.right - 6
+        };
+        let filter_clip = Rect::new(
+            l.filter_box.left + 6,
+            l.filter_box.top + 2,
+            filter_text_right,
+            l.filter_box.bottom - 2,
+        );
+        let filter_ty = l.filter_box.top + (l.filter_box.height() - FONT_H) / 2;
+        if state.filter_text.is_empty() {
             fonts::draw_text(
                 &mut surf,
                 font,
                 Weight::Regular,
                 12,
-                76,
-                r.top + 21,
-                &sub,
-                sub_col,
-                text_clip,
+                l.filter_box.left + 8,
+                filter_ty,
+                "Filter queue (Ctrl+F)...",
+                pal.muted,
+                filter_clip,
             );
+            if filter_focused {
+                surf.fill_rect(
+                    Rect::new(
+                        l.filter_box.left + 7,
+                        l.filter_box.top + 5,
+                        l.filter_box.left + 9,
+                        l.filter_box.bottom - 5,
+                    ),
+                    pal.accent,
+                );
+            }
+        } else {
+            fonts::draw_text(
+                &mut surf,
+                font,
+                Weight::Regular,
+                12,
+                l.filter_box.left + 8,
+                filter_ty,
+                &state.filter_text,
+                pal.text,
+                filter_clip,
+            );
+            if filter_focused {
+                let tw = fonts::text_width(Weight::Regular, 12, &state.filter_text);
+                let cx = (l.filter_box.left + 8 + tw + 1).min(filter_text_right - 2);
+                surf.fill_rect(
+                    Rect::new(cx, l.filter_box.top + 5, cx + 2, l.filter_box.bottom - 5),
+                    pal.accent,
+                );
+            }
+            draw_pill(
+                &mut surf,
+                font,
+                l.filter_clear_btn,
+                "x",
+                false,
+                hovered == Some(Hit::FilterClear),
+                false,
+                true,
+                &pal,
+            );
+        }
+
+        if filtered.is_empty() {
+            let empty_area = Rect::new(14, 140, 208, 416);
+            let msg1 = if state.queue.is_empty() {
+                "Queue is empty"
+            } else {
+                "No matching images"
+            };
+            let msg2 = if state.queue.is_empty() {
+                "Click + Sample or Scan"
+            } else {
+                "Press Esc to clear filter"
+            };
+            let w1 = fonts::text_width(Weight::Bold, 12, msg1);
+            let w2 = fonts::text_width(Weight::Regular, 12, msg2);
+            fonts::draw_text(
+                &mut surf,
+                font,
+                Weight::Bold,
+                12,
+                empty_area.left + (empty_area.width() - w1) / 2,
+                224,
+                msg1,
+                pal.muted,
+                empty_area,
+            );
+            fonts::draw_text(
+                &mut surf,
+                font,
+                Weight::Regular,
+                12,
+                empty_area.left + (empty_area.width() - w2) / 2,
+                244,
+                msg2,
+                pal.muted,
+                empty_area,
+            );
+        } else {
+            for row_i in 0..QUEUE_VISIBLE_ROWS {
+                let Some(&idx) = filtered.get(state.scroll + row_i) else {
+                    break;
+                };
+                let item = &state.queue[idx];
+                let r = l.queue_rows[row_i];
+                let chk = l.queue_checks[row_i];
+                let is_sel = idx == state.selected;
+                let is_hov =
+                    hovered == Some(Hit::QueueRow(idx)) || hovered == Some(Hit::QueueCheck(idx));
+
+                let row_bg = if is_sel {
+                    Color::rgb(38, 56, 84)
+                } else if is_hov {
+                    Color::rgb(30, 42, 62)
+                } else {
+                    pal.inset
+                };
+                let row_border = if is_sel { pal.accent } else { pal.line };
+                surf.fill_rounded_rect(r, 5, row_bg);
+                surf.draw_rounded_outline(r, 5, row_border);
+                if is_sel && state.focus == FocusArea::QueueList {
+                    surf.fill_rect(
+                        Rect::new(r.left + 1, r.top + 5, r.left + 4, r.bottom - 5),
+                        pal.accent,
+                    );
+                }
+
+                // Checkbox
+                let box_r = Rect::from_xywh(chk.left + 2, chk.top + 2, 16, 16);
+                surf.fill_rounded_rect(
+                    box_r,
+                    3,
+                    if item.enabled { pal.violet_bg } else { pal.panel },
+                );
+                surf.draw_rounded_outline(
+                    box_r,
+                    3,
+                    if item.enabled { pal.violet } else { pal.line },
+                );
+                if item.enabled {
+                    // Crisp checkmark glyph
+                    surf.fill_rect(Rect::from_xywh(box_r.left + 4, box_r.top + 8, 3, 2), pal.emerald);
+                    surf.fill_rect(Rect::from_xywh(box_r.left + 6, box_r.top + 10, 2, 2), pal.emerald);
+                    surf.fill_rect(Rect::from_xywh(box_r.left + 8, box_r.top + 7, 2, 3), pal.emerald);
+                    surf.fill_rect(Rect::from_xywh(box_r.left + 10, box_r.top + 5, 2, 3), pal.emerald);
+                }
+
+                // Live 28x28 color thumbnail
+                let thumb_box = Rect::from_xywh(42, r.top + 8, 28, 28);
+                surf.fill_rect(thumb_box, Color::rgb(12, 16, 24));
+                let fit_t = fit_rect_centered(thumb_box, item.thumb.width, item.thumb.height, 1);
+                blit_image_fit(&mut surf, &item.thumb, fit_t, thumb_box);
+                surf.draw_rect_outline(thumb_box, pal.line, 1);
+
+                // Filename + dimensions / export status
+                let text_clip = Rect::new(75, r.top + 2, r.right - 5, r.bottom - 2);
+                fonts::draw_text(
+                    &mut surf,
+                    font,
+                    if is_sel { Weight::Bold } else { Weight::Regular },
+                    12,
+                    76,
+                    r.top + 5,
+                    &item.name,
+                    if item.enabled { pal.text } else { pal.muted },
+                    text_clip,
+                );
+                let (ow, oh) = state.config.output_dims(item.image.width, item.image.height);
+                let (sub, sub_col) = if let Some(exp_b) = item.last_export_bytes {
+                    (
+                        format!("OK {} {}", state.config.format.label(), format_bytes(exp_b)),
+                        pal.emerald,
+                    )
+                } else {
+                    (
+                        format!("{}x{} -> {}x{}", item.image.width, item.image.height, ow, oh),
+                        pal.muted,
+                    )
+                };
+                fonts::draw_text(
+                    &mut surf,
+                    font,
+                    Weight::Regular,
+                    12,
+                    76,
+                    r.top + 22,
+                    &sub,
+                    sub_col,
+                    text_clip,
+                );
+            }
         }
 
         // Queue Summary card
@@ -868,7 +1059,7 @@ mod app {
             Weight::Regular,
             12,
             l.queue_summary.left + 8,
-            l.queue_summary.top + 4,
+            l.queue_summary.top + 6,
             &format!("Raw In:  {}", format_bytes(raw_tot)),
             pal.muted,
             l.queue_summary,
@@ -879,7 +1070,7 @@ mod app {
             Weight::Bold,
             12,
             l.queue_summary.left + 8,
-            l.queue_summary.top + 20,
+            l.queue_summary.top + 23,
             &format!("Est Out: {}", format_bytes(est_tot)),
             pal.text,
             l.queue_summary,
@@ -895,7 +1086,7 @@ mod app {
             Weight::Bold,
             12,
             l.queue_summary.left + 8,
-            l.queue_summary.top + 36,
+            l.queue_summary.top + 40,
             &delta_str,
             if pct <= 0 { pal.emerald } else { pal.amber },
             l.queue_summary,
@@ -909,6 +1100,7 @@ mod app {
             false,
             hovered == Some(Hit::AddSample),
             false,
+            true,
             &pal,
         );
         draw_pill(
@@ -919,6 +1111,7 @@ mod app {
             false,
             hovered == Some(Hit::RemoveItem),
             false,
+            !filtered.is_empty(),
             &pal,
         );
 
@@ -926,7 +1119,11 @@ mod app {
         // Center Panel: Preview + Metrics + Histogram
         // --------------------------------------------------------------------
         surf.fill_rounded_rect(l.center_panel, 7, pal.panel);
-        surf.draw_rounded_outline(l.center_panel, 7, pal.line);
+        surf.draw_rounded_outline(
+            l.center_panel,
+            7,
+            if state.focus == FocusArea::Preview { pal.accent } else { pal.line },
+        );
 
         for (i, &mode) in ViewMode::ALL.iter().enumerate() {
             draw_pill(
@@ -937,6 +1134,7 @@ mod app {
                 state.view_mode == mode,
                 hovered == Some(Hit::ViewTab(mode)),
                 false,
+                true,
                 &pal,
             );
         }
@@ -968,9 +1166,9 @@ mod app {
         surf.fill_rounded_rect(l.metrics_bar, 6, pal.inset);
         surf.draw_rounded_outline(l.metrics_bar, 6, pal.line);
         if let (Some(item), Some(prev)) = (state.selected_item(), &state.preview) {
-            let c1 = Rect::new(l.metrics_bar.left + 8, l.metrics_bar.top, l.metrics_bar.left + 142, l.metrics_bar.bottom);
-            let c2 = Rect::new(l.metrics_bar.left + 146, l.metrics_bar.top, l.metrics_bar.left + 250, l.metrics_bar.bottom);
-            let c3 = Rect::new(l.metrics_bar.left + 254, l.metrics_bar.top, l.metrics_bar.right - 6, l.metrics_bar.bottom);
+            let c1 = l.metrics_c1;
+            let c2 = l.metrics_c2;
+            let c3 = l.metrics_c3;
             surf.fill_rect(Rect::new(c1.right, l.metrics_bar.top + 6, c1.right + 1, l.metrics_bar.bottom - 6), pal.line);
             surf.fill_rect(Rect::new(c2.right, l.metrics_bar.top + 6, c2.right + 1, l.metrics_bar.bottom - 6), pal.line);
 
@@ -1026,7 +1224,11 @@ mod app {
         // Right Panel: Pipeline Inspector
         // --------------------------------------------------------------------
         surf.fill_rounded_rect(l.inspector_panel, 7, pal.panel);
-        surf.draw_rounded_outline(l.inspector_panel, 7, pal.line);
+        surf.draw_rounded_outline(
+            l.inspector_panel,
+            7,
+            if matches!(state.focus, FocusArea::Tone(_)) { pal.accent } else { pal.line },
+        );
 
         // Section 1: Resize & Transform
         fonts::draw_text(&mut surf, font, Weight::Bold, 12, 590, 84, "RESIZE & TRANSFORM", pal.accent, l.inspector_panel);
@@ -1040,6 +1242,7 @@ mod app {
                 state.config.scale_pct == pct,
                 hovered == Some(Hit::Scale(pct)),
                 false,
+                true,
                 &pal,
             );
         }
@@ -1051,6 +1254,7 @@ mod app {
             state.config.bilinear,
             hovered == Some(Hit::SamplerToggle),
             false,
+            true,
             &pal,
         );
         let rot_lbl = if state.config.rotation == 0 {
@@ -1066,6 +1270,7 @@ mod app {
             state.config.rotation != 0,
             hovered == Some(Hit::Rotate90),
             false,
+            true,
             &pal,
         );
         draw_pill(
@@ -1076,6 +1281,7 @@ mod app {
             state.config.flip_h,
             hovered == Some(Hit::FlipH),
             false,
+            true,
             &pal,
         );
 
@@ -1098,7 +1304,7 @@ mod app {
         surf.fill_rect(Rect::new(590, 281, 804, 282), pal.line);
 
         // Section 3: Tone Adjustments
-        fonts::draw_text(&mut surf, font, Weight::Bold, 12, 590, 286, "TONE ADJUSTMENTS", pal.accent, l.inspector_panel);
+        fonts::draw_text(&mut surf, font, Weight::Bold, 12, 590, 285, "TONE ADJUSTMENTS", pal.accent, l.inspector_panel);
         for (i, &slider) in ToneSlider::ALL.iter().enumerate() {
             draw_slider(
                 &mut surf,
@@ -1106,6 +1312,7 @@ mod app {
                 slider,
                 state.config.tone_value(slider),
                 l.sliders[i],
+                state.focus == FocusArea::Tone(slider),
                 hovered,
                 &pal,
             );
@@ -1115,8 +1322,7 @@ mod app {
 
         // Section 4: Export Format
         fonts::draw_text(&mut surf, font, Weight::Bold, 12, 590, 420, "EXPORT FORMAT", pal.emerald, l.inspector_panel);
-        const FORMATS: [ImageFormat; 3] = [ImageFormat::Png, ImageFormat::Bmp, ImageFormat::Ppm];
-        for (i, &fmt) in FORMATS.iter().enumerate() {
+        for (i, &fmt) in ImageFormat::ALL.iter().enumerate() {
             draw_pill(
                 &mut surf,
                 font,
@@ -1125,9 +1331,11 @@ mod app {
                 state.config.format == fmt,
                 hovered == Some(Hit::Format(fmt)),
                 false,
+                true,
                 &pal,
             );
         }
+        let is_png = state.config.format == ImageFormat::Png;
         let oxi_lbl = match state.config.format {
             ImageFormat::Png => {
                 if state.config.oxi_opt {
@@ -1144,9 +1352,10 @@ mod app {
             font,
             l.oxi_btn,
             oxi_lbl,
-            state.config.format == ImageFormat::Png && state.config.oxi_opt,
+            is_png && state.config.oxi_opt,
             hovered == Some(Hit::OxiToggle),
             false,
+            is_png,
             &pal,
         );
         fonts::draw_text(
@@ -1158,7 +1367,7 @@ mod app {
             501,
             "Out: /home/.appdata/imgbatch/out/",
             pal.muted,
-            l.inspector_panel,
+            l.pipeline_out_rect,
         );
 
         // --------------------------------------------------------------------
@@ -1167,7 +1376,10 @@ mod app {
         surf.fill_rounded_rect(l.status_bar, 5, pal.inset);
         surf.draw_rounded_outline(l.status_bar, 5, pal.line);
 
-        let status_clip = Rect::new(14, l.status_bar.top, 524, l.status_bar.bottom);
+        let hints = "Tab:Focus  ^F:Find  [/]:Scale  ^S:Export";
+        let hw = fonts::text_width(Weight::Regular, 12, hints);
+        let status_clip_r = (l.status_bar.right - hw - 16).max(l.status_bar.left + 120);
+        let status_clip = Rect::new(14, l.status_bar.top, status_clip_r, l.status_bar.bottom);
         fonts::draw_text(
             &mut surf,
             font,
@@ -1179,8 +1391,6 @@ mod app {
             pal.text,
             status_clip,
         );
-        let hints = "Up/Dn:Item  G/S/I:Filter  [/]:Scale  E:Export";
-        let hw = fonts::text_width(Weight::Regular, 12, hints);
         fonts::draw_text(
             &mut surf,
             font,
@@ -1221,24 +1431,49 @@ mod app {
                 export_batch(state);
                 config_changed = false;
             }
+            Hit::QueueScrollUp => {
+                state.scroll_queue(-1);
+                config_changed = false;
+            }
+            Hit::QueueScrollDown => {
+                state.scroll_queue(1);
+                config_changed = false;
+            }
+            Hit::FilterBox => {
+                state.set_focus(FocusArea::QueueFilter);
+                config_changed = false;
+            }
+            Hit::FilterClear => {
+                state.clear_filter();
+                state.focus = FocusArea::QueueList;
+                config_changed = false;
+            }
             Hit::QueueCheck(idx) => {
+                state.focus = FocusArea::QueueList;
                 state.toggle_item_enabled(idx);
                 config_changed = false;
             }
             Hit::QueueRow(idx) => {
+                state.focus = FocusArea::QueueList;
                 state.select_index(idx);
                 config_changed = false;
             }
             Hit::AddSample => {
+                state.focus = FocusArea::QueueList;
                 state.add_extra_sample();
                 config_changed = false;
             }
             Hit::RemoveItem => {
+                state.focus = FocusArea::QueueList;
                 state.remove_selected();
                 config_changed = false;
             }
-            Hit::ViewTab(mode) => state.set_view_mode(mode),
+            Hit::ViewTab(mode) => {
+                state.focus = FocusArea::Preview;
+                state.set_view_mode(mode);
+            }
             Hit::ViewportSplit => {
+                state.focus = FocusArea::Preview;
                 if state.view_mode == ViewMode::Split {
                     state.set_split_from_x(px, l.viewport);
                 } else {
@@ -1251,15 +1486,27 @@ mod app {
             Hit::Rotate90 => state.rotate_90(),
             Hit::FlipH => state.toggle_flip_h(),
             Hit::Filter(f) => state.toggle_filter(f),
-            Hit::SliderMinus(s) => state.nudge_tone(s, -1),
-            Hit::SliderPlus(s) => state.nudge_tone(s, 1),
+            Hit::SliderMinus(s) => {
+                state.focus = FocusArea::Tone(s);
+                state.nudge_tone(s, -1);
+            }
+            Hit::SliderPlus(s) => {
+                state.focus = FocusArea::Tone(s);
+                state.nudge_tone(s, 1);
+            }
             Hit::SliderTrack(s) => {
+                state.focus = FocusArea::Tone(s);
                 let idx = ToneSlider::ALL.iter().position(|&t| t == s).unwrap_or(0);
                 let val = slider_value_from_x(s, l.sliders[idx].track, px);
                 state.set_tone(s, val);
             }
             Hit::Format(fmt) => state.set_format(fmt),
-            Hit::OxiToggle => state.toggle_oxi_opt(),
+            Hit::OxiToggle => {
+                if state.config.format != ImageFormat::Png {
+                    config_changed = false;
+                }
+                state.toggle_oxi_opt();
+            }
         }
         if config_changed {
             save_config(state);
@@ -1269,6 +1516,78 @@ mod app {
 
     fn handle_key(state: &mut AppState, vk: u16, mods: u32) -> bool {
         let ctrl = (mods & MOD_CTRL) != 0;
+        let alt = (mods & MOD_ALT) != 0;
+        let shift = (mods & MOD_SHIFT) != 0;
+
+        // Global Ctrl shortcuts work regardless of active focus area
+        if ctrl && !alt {
+            match vk {
+                0x53 => {
+                    // Ctrl+S: Export Batch
+                    export_batch(state);
+                    return true;
+                }
+                0x46 => {
+                    // Ctrl+F: Focus Queue Filter
+                    state.set_focus(FocusArea::QueueFilter);
+                    return true;
+                }
+                0x41 => {
+                    // Ctrl+A: Toggle All queued items
+                    state.toggle_all_enabled();
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
+        // Tab / Shift+Tab switches keyboard focus across panes/controls
+        if vk == VK_TAB && !alt {
+            state.cycle_focus(!shift);
+            return true;
+        }
+
+        // Focused text input: Queue Filter
+        if state.focus == FocusArea::QueueFilter {
+            match vk {
+                VK_BACK => {
+                    state.pop_filter_char();
+                    return true;
+                }
+                VK_ESCAPE => {
+                    if !state.filter_text.is_empty() {
+                        state.clear_filter();
+                    } else {
+                        state.set_focus(FocusArea::QueueList);
+                    }
+                    return true;
+                }
+                VK_RETURN => {
+                    state.set_focus(FocusArea::QueueList);
+                    return true;
+                }
+                VK_UP => {
+                    state.move_selection(-1);
+                    return true;
+                }
+                VK_DOWN => {
+                    state.move_selection(1);
+                    return true;
+                }
+                _ => {
+                    if !alt {
+                        if let Some(ch) = vk_to_ascii(vk, mods) {
+                            if (0x20..=0x7E).contains(&ch) {
+                                state.push_filter_char(ch as char);
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+
         match vk {
             VK_UP => {
                 state.move_selection(-1);
@@ -1279,20 +1598,100 @@ mod app {
                 return true;
             }
             VK_LEFT => {
-                state.split_permille = (state.split_permille - 50).clamp(80, 920);
+                if let FocusArea::Tone(slider) = state.focus {
+                    state.nudge_tone(slider, -1);
+                    save_config(state);
+                } else {
+                    state.set_split_permille(state.split_permille - 50);
+                    save_config(state);
+                }
                 return true;
             }
             VK_RIGHT => {
-                state.split_permille = (state.split_permille + 50).clamp(80, 920);
+                if let FocusArea::Tone(slider) = state.focus {
+                    state.nudge_tone(slider, 1);
+                    save_config(state);
+                } else {
+                    state.set_split_permille(state.split_permille + 50);
+                    save_config(state);
+                }
+                return true;
+            }
+            VK_HOME => {
+                match state.focus {
+                    FocusArea::QueueList => {
+                        let filtered = state.filtered_indices();
+                        if let Some(&first) = filtered.first() {
+                            state.select_index(first);
+                        }
+                    }
+                    FocusArea::Preview => {
+                        state.set_split_permille(150);
+                        save_config(state);
+                    }
+                    FocusArea::Tone(slider) => {
+                        let (lo, _, _) = slider.range();
+                        state.set_tone(slider, lo);
+                        save_config(state);
+                    }
+                    FocusArea::QueueFilter => {}
+                }
+                return true;
+            }
+            VK_END => {
+                match state.focus {
+                    FocusArea::QueueList => {
+                        let filtered = state.filtered_indices();
+                        if let Some(&last) = filtered.last() {
+                            state.select_index(last);
+                        }
+                    }
+                    FocusArea::Preview => {
+                        state.set_split_permille(850);
+                        save_config(state);
+                    }
+                    FocusArea::Tone(slider) => {
+                        let (_, hi, _) = slider.range();
+                        state.set_tone(slider, hi);
+                        save_config(state);
+                    }
+                    FocusArea::QueueFilter => {}
+                }
+                return true;
+            }
+            VK_DELETE => {
+                state.remove_selected();
                 return true;
             }
             VK_SPACE => {
-                state.toggle_item_enabled(state.selected);
+                match state.focus {
+                    FocusArea::Preview => {
+                        let cur = ViewMode::ALL
+                            .iter()
+                            .position(|&m| m == state.view_mode)
+                            .unwrap_or(0);
+                        state.set_view_mode(ViewMode::ALL[(cur + 1) % ViewMode::ALL.len()]);
+                        save_config(state);
+                    }
+                    FocusArea::Tone(slider) => {
+                        state.set_tone(slider, 0);
+                        save_config(state);
+                    }
+                    _ => {
+                        state.toggle_item_enabled(state.selected);
+                    }
+                }
                 return true;
             }
             VK_ESCAPE => {
-                state.reset_pipeline();
-                save_config(state);
+                if !state.filter_text.is_empty() {
+                    state.clear_filter();
+                } else if state.focus != FocusArea::QueueList {
+                    state.set_focus(FocusArea::QueueList);
+                } else {
+                    state.reset_pipeline();
+                    save_config(state);
+                }
                 return true;
             }
             VK_RETURN => {
@@ -1302,6 +1701,9 @@ mod app {
             _ => {}
         }
 
+        if alt {
+            return false;
+        }
         let Some(ch) = vk_to_ascii(vk, mods) else {
             return false;
         };
@@ -1313,7 +1715,7 @@ mod app {
             b'3' => state.set_view_mode(ViewMode::After),
             b'4' => state.set_view_mode(ViewMode::Before),
             b'g' => state.toggle_filter(FilterKind::Grayscale),
-            b's' if !ctrl => state.toggle_filter(FilterKind::Sepia),
+            b's' => state.toggle_filter(FilterKind::Sepia),
             b'i' => state.toggle_filter(FilterKind::Invert),
             b'h' => state.toggle_filter(FilterKind::Sharpen),
             b'b' => state.toggle_filter(FilterKind::Blur),
@@ -1365,8 +1767,11 @@ mod app {
 
         let mut hovered: Option<Hit> = None;
         let mut drag: Option<DragMode> = None;
+        let mut semantic_hash: u64 = 0;
+        let mut last_win_pos = (win.x, win.y);
 
         draw_app(&mut client, &mut win, &font, &state, hovered);
+        build_semantic_tree(&state, &l).commit_if_changed(&mut client, &win, &mut semantic_hash);
 
         loop {
             let mut redraw = false;
@@ -1389,8 +1794,36 @@ mod app {
                         }
                         redraw = true;
                     }
+                    UiEvent::SemanticAct(act) => {
+                        let mutated =
+                            dispatch_semantic_act(act, &win, &mut client, |nid, action| {
+                                let (outcome, effect) =
+                                    handle_semantic_act_with_effect(&mut state, nid, action);
+                                if outcome == SemanticOutcome::Ok {
+                                    match effect {
+                                        SemanticEffect::None => {}
+                                        SemanticEffect::PersistConfig => save_config(&state),
+                                        SemanticEffect::ScanHome => scan_home_images(&mut state),
+                                        SemanticEffect::ExportBatch => export_batch(&mut state),
+                                    }
+                                }
+                                outcome
+                            });
+                        if mutated {
+                            redraw = true;
+                        }
+                    }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
-                        redraw |= handle_key(&mut state, k.vk, k.modifiers);
+                        if is_alt_f4(k.vk, k.modifiers) {
+                            let _ = client.destroy_window(win.wid);
+                            return 0;
+                        }
+                        if k.vk == VK_ESCAPE && drag.is_some() {
+                            drag = None;
+                            redraw = true;
+                        } else {
+                            redraw |= handle_key(&mut state, k.vk, k.modifiers);
+                        }
                     }
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
@@ -1398,7 +1831,15 @@ mod app {
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
-                            if let Some(hit) = hit_test(&l, p.x, p.y, state.scroll, state.queue.len()) {
+                            let filtered = state.filtered_indices();
+                            if let Some(hit) = hit_test(
+                                &l,
+                                p.x,
+                                p.y,
+                                state.scroll,
+                                &filtered,
+                                !state.filter_text.is_empty(),
+                            ) {
                                 redraw |= handle_click(&mut state, hit, p.x, &l);
                                 drag = match hit {
                                     Hit::ViewportSplit => Some(DragMode::Split),
@@ -1432,7 +1873,15 @@ mod app {
                                 }
                             }
                             None => {
-                                let next_h = hit_test(&l, p.x, p.y, state.scroll, state.queue.len());
+                                let filtered = state.filtered_indices();
+                                let next_h = hit_test(
+                                    &l,
+                                    p.x,
+                                    p.y,
+                                    state.scroll,
+                                    &filtered,
+                                    !state.filter_text.is_empty(),
+                                );
                                 if next_h != hovered {
                                     hovered = next_h;
                                     redraw = true;
@@ -1459,6 +1908,14 @@ mod app {
             }
             if redraw {
                 draw_app(&mut client, &mut win, &font, &state, hovered);
+            }
+            if redraw || (win.x, win.y) != last_win_pos {
+                last_win_pos = (win.x, win.y);
+                build_semantic_tree(&state, &l).commit_if_changed(
+                    &mut client,
+                    &win,
+                    &mut semantic_hash,
+                );
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {

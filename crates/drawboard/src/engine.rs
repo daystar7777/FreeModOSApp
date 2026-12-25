@@ -9,7 +9,7 @@ use alloc::{
 use core::fmt::Write as _;
 use gui_core::{Color, Rect};
 
-use crate::layout::CANVAS_RECT;
+use crate::layout::{CANVAS_RECT, MAX_VISIBLE_LAYERS};
 
 pub const GRID_STEP: i32 = 20;
 pub const MAX_HISTORY: usize = 40;
@@ -173,7 +173,14 @@ impl CanvasTheme {
     pub fn label(self) -> &'static str {
         match self {
             Self::Dark => "Paper",
-            Self::Paper => "Dark",
+            Self::Paper => "Paper",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Paper => "Paper",
         }
     }
 
@@ -243,6 +250,28 @@ pub fn fill_color(idx: u8, theme: CanvasTheme) -> Option<Color> {
         (4, CanvasTheme::Paper) => Some(Color::rgb(255, 228, 230)),
         (_, CanvasTheme::Dark) => Some(Color::rgb(46, 30, 82)),
         (_, CanvasTheme::Paper) => Some(Color::rgb(237, 233, 254)),
+    }
+}
+
+pub fn stroke_color_name(idx: u8) -> &'static str {
+    match idx % 6 {
+        0 => "Neutral",
+        1 => "Sky",
+        2 => "Emerald",
+        3 => "Amber",
+        4 => "Rose",
+        _ => "Violet",
+    }
+}
+
+pub fn fill_color_name(idx: u8) -> &'static str {
+    match idx % 6 {
+        0 => "Transparent",
+        1 => "Blue",
+        2 => "Emerald",
+        3 => "Amber",
+        4 => "Rose",
+        _ => "Violet",
     }
 }
 
@@ -397,6 +426,7 @@ pub struct Document {
     pub pan_x: i32,
     pub pan_y: i32,
     pub editing_label: bool,
+    pub label_undo_pushed: bool,
     pub drag: Option<DragOp>,
     pub undo_stack: Vec<Vec<Element>>,
     pub redo_stack: Vec<Vec<Element>>,
@@ -424,6 +454,7 @@ impl Document {
             pan_x: 0,
             pan_y: 0,
             editing_label: false,
+            label_undo_pushed: false,
             drag: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -495,7 +526,7 @@ impl Document {
             }
         }
         self.sync_inspector_from_selected();
-        self.editing_label = false;
+        self.set_editing_label(false);
         self.set_status("Undid last change", false);
         true
     }
@@ -513,7 +544,7 @@ impl Document {
             }
         }
         self.sync_inspector_from_selected();
-        self.editing_label = false;
+        self.set_editing_label(false);
         self.set_status("Redid change", false);
         true
     }
@@ -538,9 +569,14 @@ impl Document {
         }
     }
 
+    pub fn set_editing_label(&mut self, editing: bool) {
+        self.editing_label = editing;
+        self.label_undo_pushed = false;
+    }
+
     pub fn select_id(&mut self, id: Option<u32>) {
         self.selected = id;
-        self.editing_label = false;
+        self.set_editing_label(false);
         self.sync_inspector_from_selected();
     }
 
@@ -609,7 +645,7 @@ impl Document {
             self.push_undo();
             self.elements.remove(pos);
             self.selected = self.elements.last().map(|e| e.id);
-            self.editing_label = false;
+            self.set_editing_label(false);
             self.sync_inspector_from_selected();
             self.set_status("Deleted element", false);
             return true;
@@ -671,7 +707,7 @@ impl Document {
         self.push_undo();
         self.elements.clear();
         self.selected = None;
-        self.editing_label = false;
+        self.set_editing_label(false);
         self.set_status("Cleared canvas", false);
     }
 
@@ -702,6 +738,91 @@ impl Document {
         self.select_id(Some(next));
     }
 
+    pub fn cycle_selection_prev(&mut self) {
+        if self.elements.is_empty() {
+            self.selected = None;
+            return;
+        }
+        let len = self.elements.len();
+        let prev = match self.selected.and_then(|id| self.elements.iter().position(|e| e.id == id)) {
+            Some(idx) => self.elements[(idx + len - 1) % len].id,
+            None => self.elements[len - 1].id,
+        };
+        self.select_id(Some(prev));
+    }
+
+    pub fn reset_view(&mut self) {
+        self.zoom_pct = 100;
+        self.pan_x = 0;
+        self.pan_y = 0;
+        self.set_status("Reset view (100%)", false);
+    }
+
+    /// Keep `layer_scroll` clamped and scroll so the selected element is visible in the layer list.
+    pub fn ensure_layer_scroll(&self, layer_scroll: &mut usize) {
+        let len = self.elements.len();
+        let max_scroll = len.saturating_sub(MAX_VISIBLE_LAYERS);
+        if *layer_scroll > max_scroll {
+            *layer_scroll = max_scroll;
+        }
+        if let Some(sel_id) = self.selected {
+            if let Some(pos) = self.elements.iter().position(|e| e.id == sel_id) {
+                let rev_idx = len - 1 - pos;
+                if rev_idx < *layer_scroll {
+                    *layer_scroll = rev_idx;
+                } else if rev_idx >= *layer_scroll + MAX_VISIBLE_LAYERS {
+                    *layer_scroll = (rev_idx + 1 - MAX_VISIBLE_LAYERS).min(max_scroll);
+                }
+            }
+        }
+    }
+
+    /// Insert a default element for the currently active drawing tool (used by keyboard / Semantic UI).
+    pub fn quick_insert_for_active_tool(&mut self) -> bool {
+        let Some(kind) = self.tool.shape_kind() else {
+            return false;
+        };
+        let slot = (self.next_id as i32) % 6;
+        let x = self.snap(80 + slot * 40);
+        let y = self.snap(80 + (slot % 3) * 60);
+        let (w, h, default_label) = match kind {
+            ShapeKind::Rect => (132, 64, "Node"),
+            ShapeKind::Ellipse => (132, 72, "Store"),
+            ShapeKind::Diamond => (120, 84, "Check?"),
+            ShapeKind::Line => (120, 0, ""),
+            ShapeKind::Arrow => (120, 0, "flow"),
+            ShapeKind::Text => (140, 26, "Note"),
+        };
+        let el = Element {
+            id: 0,
+            kind,
+            x,
+            y,
+            w,
+            h,
+            stroke_idx: self.active_stroke,
+            fill_idx: if kind.is_linear() || kind == ShapeKind::Text {
+                0
+            } else {
+                self.active_fill
+            },
+            stroke_width: self.active_width,
+            style: if kind == ShapeKind::Text {
+                StrokeStyle::Solid
+            } else {
+                self.active_style
+            },
+            label: String::from(default_label),
+        };
+        let id = self.add_element(el, true);
+        if id == 0 {
+            return false;
+        }
+        self.tool = Tool::Select;
+        self.set_status(format!("Created {} #{}", kind.code(), id), true);
+        true
+    }
+
     pub fn zoom_in(&mut self) {
         self.zoom_pct = match self.zoom_pct {
             ..=75 => 100,
@@ -724,29 +845,118 @@ impl Document {
         let Some(id) = self.selected else {
             return false;
         };
-        let Some(el) = self.elements.iter_mut().find(|e| e.id == id) else {
-            return false;
-        };
-        if el.label.chars().count() >= MAX_LABEL_LEN {
+        let can_append = self
+            .elements
+            .iter()
+            .find(|e| e.id == id)
+            .is_some_and(|e| e.label.chars().count() < MAX_LABEL_LEN);
+        if !can_append {
             return false;
         }
-        el.label.push(ch);
-        self.dirty = true;
-        true
+        if !self.label_undo_pushed {
+            self.push_undo();
+            self.label_undo_pushed = true;
+        }
+        if let Some(el) = self.elements.iter_mut().find(|e| e.id == id) {
+            el.label.push(ch);
+            self.dirty = true;
+            return true;
+        }
+        false
     }
 
     pub fn backspace_label(&mut self) -> bool {
         let Some(id) = self.selected else {
             return false;
         };
-        let Some(el) = self.elements.iter_mut().find(|e| e.id == id) else {
+        let has_chars = self
+            .elements
+            .iter()
+            .find(|e| e.id == id)
+            .is_some_and(|e| !e.label.is_empty());
+        if !has_chars {
+            return false;
+        }
+        if !self.label_undo_pushed {
+            self.push_undo();
+            self.label_undo_pushed = true;
+        }
+        if let Some(el) = self.elements.iter_mut().find(|e| e.id == id) {
+            if el.label.pop().is_some() {
+                self.dirty = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn clear_selected_label(&mut self) -> bool {
+        let Some(id) = self.selected else {
             return false;
         };
-        if el.label.pop().is_some() {
+        let non_empty = self
+            .elements
+            .iter()
+            .find(|e| e.id == id)
+            .is_some_and(|e| !e.label.is_empty());
+        if !non_empty {
+            return false;
+        }
+        if !self.label_undo_pushed {
+            self.push_undo();
+            self.label_undo_pushed = true;
+        }
+        if let Some(el) = self.elements.iter_mut().find(|e| e.id == id) {
+            el.label.clear();
             self.dirty = true;
             return true;
         }
         false
+    }
+
+    pub fn set_selected_label(&mut self, raw: &str) -> bool {
+        if self.selected.is_none() {
+            if let Some(first) = self.elements.first() {
+                let first_id = first.id;
+                self.select_id(Some(first_id));
+            } else {
+                return false;
+            }
+        }
+        let Some(id) = self.selected else {
+            return false;
+        };
+        let mut clean = String::new();
+        for ch in raw.chars() {
+            let mapped = match ch {
+                '\n' | '\r' | '\t' => ' ',
+                c if (c as u32) < 0x20 || (c as u32) == 0x7F => continue,
+                c => c,
+            };
+            if clean.chars().count() >= MAX_LABEL_LEN {
+                break;
+            }
+            clean.push(mapped);
+        }
+        let changed = self
+            .elements
+            .iter()
+            .find(|e| e.id == id)
+            .is_some_and(|e| e.label != clean);
+        if changed {
+            self.push_undo();
+            if let Some(el) = self.elements.iter_mut().find(|e| e.id == id) {
+                el.label = clean.clone();
+            }
+            self.dirty = true;
+        }
+        self.set_editing_label(false);
+        if clean.is_empty() {
+            self.set_status("Cleared element label", true);
+        } else {
+            self.set_status(format!("Label set to '{}'", clean), true);
+        }
+        true
     }
 
     /// Screen-space resize handles for the currently selected element.
@@ -791,7 +1001,7 @@ impl Document {
     }
 
     pub fn begin_canvas_press(&mut self, sx: i32, sy: i32, middle_pan: bool) {
-        self.editing_label = false;
+        self.set_editing_label(false);
         if middle_pan {
             self.drag = Some(DragOp::Panning {
                 start_sx: sx,
@@ -851,7 +1061,7 @@ impl Document {
             };
             self.add_element(el, true);
             self.tool = Tool::Select;
-            self.editing_label = true;
+            self.set_editing_label(true);
             self.set_status("Placed text label - type to edit", true);
         } else if let Some(kind) = self.tool.shape_kind() {
             let wx = self.snap(raw_wx);
@@ -1079,7 +1289,7 @@ impl Document {
         self.pan_y = 0;
         self.zoom_pct = 100;
         self.preset = preset;
-        self.editing_label = false;
+        self.set_editing_label(false);
 
         let mut push = |kind, x, y, w, h, stroke, fill, width, style, label: &str| {
             let id = self.next_id;
@@ -1594,6 +1804,7 @@ impl Document {
         self.sync_inspector_from_selected();
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.set_editing_label(false);
         self.dirty = false;
         true
     }
@@ -2147,7 +2358,62 @@ mod tests {
         assert_eq!(hit_ui(preset_rect().left + 10, preset_rect().top + 10, 5), Some(UiTarget::PresetCycle));
         assert_eq!(hit_ui(export_svg_rect().left + 10, export_svg_rect().top + 10, 5), Some(UiTarget::ExportSvgBtn));
         assert_eq!(hit_ui(label_input_rect().left + 10, label_input_rect().top + 10, 5), Some(UiTarget::LabelInput));
+        assert_eq!(hit_ui(layer_scroll_up_rect().left + 5, layer_scroll_up_rect().top + 5, 7), Some(UiTarget::LayerScrollUp));
+        assert_eq!(hit_ui(layer_scroll_down_rect().left + 5, layer_scroll_down_rect().top + 5, 7), Some(UiTarget::LayerScrollDown));
+        assert_eq!(hit_ui(zoom_label_rect().left + 5, zoom_label_rect().top + 5, 5), Some(UiTarget::ZoomReset));
         assert_eq!(hit_ui(CANVAS_RECT.left + 40, CANVAS_RECT.top + 40, 5), Some(UiTarget::Canvas));
+
+        // Sidebar header & zoom controls have zero overlap and fit in bounds
+        let sidebar_hdr_rects = [
+            layers_header_rect(),
+            layer_scroll_up_rect(),
+            layer_scroll_down_rect(),
+            clear_btn_rect(),
+        ];
+        for (i, a) in sidebar_hdr_rects.iter().enumerate() {
+            assert_eq!(a.intersect(SIDEBAR_RECT), *a, "sidebar hdr {i} outside sidebar");
+            for (j, b) in sidebar_hdr_rects.iter().enumerate() {
+                if i < j {
+                    assert!(a.intersect(*b).is_empty(), "sidebar hdr overlap {i} vs {j}");
+                }
+            }
+        }
+        let zoom_rects = [zoom_out_rect(), zoom_label_rect(), zoom_in_rect()];
+        for (i, a) in zoom_rects.iter().enumerate() {
+            assert_eq!(a.intersect(CANVAS_RECT), *a, "zoom rect {i} outside canvas");
+            for (j, b) in zoom_rects.iter().enumerate() {
+                if i < j {
+                    assert!(a.intersect(*b).is_empty(), "zoom overlap {i} vs {j}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn label_edit_undo_grouping_and_view_reset() {
+        let mut doc = Document::new();
+        let orig = doc.selected_element().unwrap().label.clone();
+        doc.set_editing_label(true);
+        assert!(doc.append_label_char('!'));
+        assert!(doc.append_label_char('!'));
+        assert_eq!(doc.undo_stack.len(), 1, "typing session should group into one undo snapshot");
+        assert!(doc.undo());
+        assert_eq!(doc.selected_element().unwrap().label, orig);
+
+        assert!(doc.set_selected_label("Clean\nTitle\t2"));
+        assert_eq!(doc.selected_element().unwrap().label, "Clean Title 2");
+
+        let before_sel = doc.selected;
+        doc.cycle_selection();
+        assert_ne!(doc.selected, before_sel);
+        doc.cycle_selection_prev();
+        assert_eq!(doc.selected, before_sel);
+
+        doc.zoom_in();
+        doc.pan_x = 40;
+        doc.pan_y = -20;
+        doc.reset_view();
+        assert_eq!((doc.zoom_pct, doc.pan_x, doc.pan_y), (100, 0, 0));
     }
 
     #[test]

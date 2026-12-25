@@ -14,6 +14,7 @@ pub const CONTENT_BOTTOM: i32 = (HEIGHT as i32) - STATUSBAR_H; // 534
 
 // Sidebar layout (x: 1..218, y: 32..534)
 pub const SIDEBAR_RECT: Rect = Rect::new(1, TITLEBAR_H, SIDEBAR_W, CONTENT_BOTTOM);
+pub const SIDEBAR_HDR_RECT: Rect = Rect::new(10, 38, 144, 62);
 pub const NEW_BTN_RECT: Rect = Rect::from_xywh(148, 39, 62, 22);
 
 pub const FILTER_ALL_RECT: Rect = Rect::from_xywh(8, 70, 66, 22);
@@ -53,6 +54,7 @@ pub const REQ_INNER_RECT: Rect = Rect::new(229, 137, 827, 269);
 
 // Request toolbar buttons (context-dependent by active request tab)
 pub const KV_ADD_BTN_RECT: Rect = Rect::from_xywh(742, 114, 80, 20);
+pub const BODY_BADGE_RECT: Rect = Rect::from_xywh(316, 114, 96, 20);
 pub const BODY_FMT_BTN_RECT: Rect = Rect::from_xywh(618, 114, 68, 20);
 pub const BODY_MIN_BTN_RECT: Rect = Rect::from_xywh(690, 114, 64, 20);
 pub const BODY_CLR_BTN_RECT: Rect = Rect::from_xywh(758, 114, 64, 20);
@@ -79,6 +81,8 @@ pub const AUTH_TYPE_RECTS: [Rect; 4] = [
 ];
 pub const AUTH_FIELD1_RECT: Rect = Rect::from_xywh(340, 182, 472, 26);
 pub const AUTH_FIELD2_RECT: Rect = Rect::from_xywh(340, 216, 472, 26);
+pub const AUTH_INFO_RECT: Rect = Rect::from_xywh(240, 190, 560, 24);
+pub const AUTH_PREVIEW_RECT: Rect = Rect::from_xywh(240, 220, 560, 24);
 
 // Response header strip (y: 276..306)
 pub const RESP_STATUS_RECT: Rect = Rect::from_xywh(228, 279, 106, 24);
@@ -96,6 +100,7 @@ pub const RESP_COPY_BTN_RECT: Rect = Rect::from_xywh(780, 279, 48, 24);
 
 // Response body inspector (y: 309..528)
 pub const RESP_PANEL_RECT: Rect = Rect::new(228, 309, 828, 528);
+pub const RESP_DOC_RECT: Rect = Rect::new(228, 309, 804, 528);
 pub const RESP_LINE_H: i32 = 18;
 pub const RESP_VISIBLE_LINES: usize = 11;
 pub const RESP_SCROLL_UP_RECT: Rect = Rect::from_xywh(808, 313, 16, 16);

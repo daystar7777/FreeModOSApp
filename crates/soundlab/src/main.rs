@@ -7,6 +7,7 @@ extern crate alloc;
 
 mod engine;
 mod layout;
+mod semantic;
 #[cfg(target_os = "none")]
 mod storage;
 
@@ -18,21 +19,22 @@ mod app {
     use userlib::syscall;
     use winproto::{
         CLIENT_FLAG_NONE, CURSOR_ARROW, CURSOR_HAND, CURSOR_IBEAM, KEY_FLAG_DOWN, MK_LBUTTON,
-        MK_RBUTTON, MK_SHIFT, MOD_CTRL, POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP,
-        POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN,
-        VK_RIGHT, VK_SPACE, WS_VISIBLE,
+        MK_RBUTTON, MK_SHIFT, MOD_CTRL, MOD_SHIFT, POINTER_KIND_DOWN, POINTER_KIND_MOVE,
+        POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
+        VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP, WS_VISIBLE,
     };
 
     use crate::{
         engine::{
             amp_to_db_tenths, compute_waveform_columns, format_db_tenths, format_file_size,
-            format_short_sec, format_timecode, freq_note_hint, SoundLabEngine, PRESET_NAMES,
-            SAMPLE_RATES, SPECTRUM_BANDS,
+            format_short_sec, format_timecode, freq_note_hint, FocusedInput, SoundLabEngine,
+            PRESET_NAMES, SAMPLE_RATES, SPECTRUM_BANDS,
         },
         layout::{
             self, BrowseDir, DspEffect, EditAction, HitTarget, SidebarTab, WaveShape,
             EDIT_BUTTONS, FILE_VISIBLE_ROWS, WIN_H, WIN_W, WIN_X, WIN_Y,
         },
+        semantic::{self, SemanticEffect},
         storage::{self, OptionalAudioOut},
     };
 
@@ -88,6 +90,8 @@ mod app {
         drag: Option<DragMode>,
         audio: Option<OptionalAudioOut>,
         last_tick_ns: u64,
+        semantic_hash: u64,
+        last_win_pos: (i32, i32),
     }
 
     impl SoundLabApp {
@@ -104,6 +108,35 @@ mod app {
                 drag: None,
                 audio: None,
                 last_tick_ns: syscall::clock_ns(),
+                semantic_hash: 0,
+                last_win_pos: (WIN_X, WIN_Y),
+            }
+        }
+
+        fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
+            let tree = semantic::build_semantic_tree(&self.eng);
+            tree.commit_if_changed(client, win, &mut self.semantic_hash);
+            self.last_win_pos = (win.x, win.y);
+        }
+
+        fn apply_semantic_effect(&mut self, effect: SemanticEffect) {
+            match effect {
+                SemanticEffect::None => {}
+                SemanticEffect::SyncAudio => self.sync_audio_on_play(),
+                SemanticEffect::StopAudio => self.close_audio(),
+                SemanticEffect::StopAudioAndPersist => {
+                    self.close_audio();
+                    self.persist_session();
+                }
+                SemanticEffect::PersistSession => self.persist_session(),
+                SemanticEffect::RefreshFiles => self.refresh_files(),
+                SemanticEffect::SaveWav => self.save_wav(),
+                SemanticEffect::QuickExport => {
+                    self.eng.browse_dir = BrowseDir::AppData;
+                    self.save_wav();
+                }
+                SemanticEffect::LoadSelectedFile => self.load_selected_file(),
+                SemanticEffect::DeleteSelectedFile => self.delete_selected_file(),
             }
         }
 
@@ -244,8 +277,24 @@ mod app {
         }
 
         fn handle_hit(&mut self, target: HitTarget, px: i32, buttons: u32) -> bool {
-            if target != HitTarget::FilenameInput {
-                self.eng.export_focused = false;
+            let is_text_target = matches!(
+                target,
+                HitTarget::FilenameInput
+                    | HitTarget::FreqInput
+                    | HitTarget::DurInput
+                    | HitTarget::AmpInput
+            );
+            if !is_text_target {
+                if matches!(
+                    self.eng.focused_input,
+                    FocusedInput::SynthFreq | FocusedInput::SynthDur | FocusedInput::SynthAmp
+                ) {
+                    if self.eng.commit_param_input() {
+                        self.persist_session();
+                    }
+                } else {
+                    self.eng.clear_input_focus();
+                }
             }
             match target {
                 HitTarget::PlayPause => {
@@ -301,6 +350,11 @@ mod app {
                 }
                 HitTarget::Tab(tab) => {
                     self.eng.active_tab = tab;
+                    self.eng.focused_semantic_id = Some(match tab {
+                        SidebarTab::Synth => semantic::ID_TAB_SYNTH,
+                        SidebarTab::FxInfo => semantic::ID_TAB_FX_INFO,
+                        SidebarTab::Files => semantic::ID_TAB_FILES,
+                    });
                     if tab == SidebarTab::Files {
                         self.eng.file_entries = storage::list_wav_files(self.eng.browse_dir.path());
                     }
@@ -318,6 +372,11 @@ mod app {
                     self.persist_session();
                     true
                 }
+                HitTarget::FreqInput => {
+                    self.eng.focus_input(FocusedInput::SynthFreq);
+                    self.eng.focused_semantic_id = Some(semantic::ID_FREQ_INPUT);
+                    true
+                }
                 HitTarget::FreqUp => {
                     self.eng.step_freq(1);
                     self.persist_session();
@@ -328,6 +387,11 @@ mod app {
                     self.persist_session();
                     true
                 }
+                HitTarget::DurInput => {
+                    self.eng.focus_input(FocusedInput::SynthDur);
+                    self.eng.focused_semantic_id = Some(semantic::ID_DUR_INPUT);
+                    true
+                }
                 HitTarget::DurUp => {
                     self.eng.step_duration(1);
                     self.persist_session();
@@ -336,6 +400,11 @@ mod app {
                 HitTarget::AmpDown => {
                     self.eng.step_amp(-1);
                     self.persist_session();
+                    true
+                }
+                HitTarget::AmpInput => {
+                    self.eng.focus_input(FocusedInput::SynthAmp);
+                    self.eng.focused_semantic_id = Some(semantic::ID_AMP_INPUT);
                     true
                 }
                 HitTarget::AmpUp => {
@@ -424,7 +493,8 @@ mod app {
                     true
                 }
                 HitTarget::FilenameInput => {
-                    self.eng.export_focused = true;
+                    self.eng.focus_input(FocusedInput::Filename);
+                    self.eng.focused_semantic_id = Some(semantic::ID_FILENAME_INPUT);
                     true
                 }
                 HitTarget::SaveWav => {
@@ -432,14 +502,9 @@ mod app {
                     true
                 }
                 HitTarget::ToggleChannelView => {
-                    self.eng.split_stereo = !self.eng.split_stereo;
-                    self.eng.status_msg = if self.eng.split_stereo {
-                        String::from("View: Split L / R channels")
-                    } else {
-                        String::from("View: Merged waveform")
-                    };
-                    self.eng.status_ok = true;
-                    self.persist_session();
+                    if self.eng.toggle_split_stereo() {
+                        self.persist_session();
+                    }
                     true
                 }
                 HitTarget::Ruler => {
@@ -495,33 +560,193 @@ mod app {
             }
         }
 
+        fn cycle_tab_focus(&mut self, reverse: bool) {
+            // Commit any active inline synth param edit before switching focus
+            if matches!(
+                self.eng.focused_input,
+                FocusedInput::SynthFreq | FocusedInput::SynthDur | FocusedInput::SynthAmp
+            ) {
+                let cur = self.eng.focused_input;
+                if self.eng.commit_param_input() {
+                    self.persist_session();
+                }
+                if !reverse {
+                    match cur {
+                        FocusedInput::SynthFreq => {
+                            self.eng.focus_input(FocusedInput::SynthDur);
+                            self.eng.focused_semantic_id = Some(semantic::ID_DUR_INPUT);
+                            return;
+                        }
+                        FocusedInput::SynthDur => {
+                            self.eng.focus_input(FocusedInput::SynthAmp);
+                            self.eng.focused_semantic_id = Some(semantic::ID_AMP_INPUT);
+                            return;
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match cur {
+                        FocusedInput::SynthAmp => {
+                            self.eng.focus_input(FocusedInput::SynthDur);
+                            self.eng.focused_semantic_id = Some(semantic::ID_DUR_INPUT);
+                            return;
+                        }
+                        FocusedInput::SynthDur => {
+                            self.eng.focus_input(FocusedInput::SynthFreq);
+                            self.eng.focused_semantic_id = Some(semantic::ID_FREQ_INPUT);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            if self.eng.focused_input == FocusedInput::Filename || self.eng.export_focused {
+                self.eng.clear_input_focus();
+                if reverse {
+                    self.eng.active_tab = SidebarTab::Files;
+                    self.eng.focused_semantic_id = Some(semantic::ID_TAB_FILES);
+                    self.eng.status_msg = String::from("Focused Files tab");
+                    self.eng.status_ok = true;
+                } else {
+                    self.eng.active_tab = SidebarTab::Synth;
+                    self.eng.focused_semantic_id = Some(semantic::ID_TAB_SYNTH);
+                    self.eng.status_msg = String::from("Switched to Synth tab");
+                    self.eng.status_ok = true;
+                }
+                return;
+            }
+
+            if !reverse {
+                match self.eng.active_tab {
+                    SidebarTab::Synth => {
+                        self.eng.active_tab = SidebarTab::FxInfo;
+                        self.eng.focused_semantic_id = Some(semantic::ID_TAB_FX_INFO);
+                        self.eng.status_msg = String::from("Switched to FX / Info tab");
+                        self.eng.status_ok = true;
+                    }
+                    SidebarTab::FxInfo => {
+                        self.eng.active_tab = SidebarTab::Files;
+                        self.eng.focused_semantic_id = Some(semantic::ID_TAB_FILES);
+                        self.eng.file_entries = storage::list_wav_files(self.eng.browse_dir.path());
+                        self.eng.status_msg = String::from("Switched to Files tab");
+                        self.eng.status_ok = true;
+                    }
+                    SidebarTab::Files => {
+                        self.eng.focus_input(FocusedInput::Filename);
+                        self.eng.focused_semantic_id = Some(semantic::ID_FILENAME_INPUT);
+                    }
+                }
+            } else {
+                match self.eng.active_tab {
+                    SidebarTab::Synth => {
+                        self.eng.active_tab = SidebarTab::Files;
+                        self.eng.file_entries = storage::list_wav_files(self.eng.browse_dir.path());
+                        self.eng.focus_input(FocusedInput::Filename);
+                        self.eng.focused_semantic_id = Some(semantic::ID_FILENAME_INPUT);
+                    }
+                    SidebarTab::FxInfo => {
+                        self.eng.active_tab = SidebarTab::Synth;
+                        self.eng.focused_semantic_id = Some(semantic::ID_TAB_SYNTH);
+                        self.eng.status_msg = String::from("Switched to Synth tab");
+                        self.eng.status_ok = true;
+                    }
+                    SidebarTab::Files => {
+                        self.eng.active_tab = SidebarTab::FxInfo;
+                        self.eng.focused_semantic_id = Some(semantic::ID_TAB_FX_INFO);
+                        self.eng.status_msg = String::from("Switched to FX / Info tab");
+                        self.eng.status_ok = true;
+                    }
+                }
+            }
+        }
+
         fn handle_key(&mut self, vk: u16, mods: u32) -> bool {
             let ctrl = (mods & MOD_CTRL) != 0;
+            let shift = (mods & MOD_SHIFT) != 0;
 
-            if self.eng.export_focused {
+            // Global Tab / Shift+Tab focus switching
+            if vk == VK_TAB && !ctrl {
+                self.cycle_tab_focus(shift);
+                return true;
+            }
+
+            // Global Ctrl+S Save WAV (works even while editing filename or synth params)
+            if ctrl && vk == 0x53 {
+                if matches!(
+                    self.eng.focused_input,
+                    FocusedInput::SynthFreq | FocusedInput::SynthDur | FocusedInput::SynthAmp
+                ) {
+                    let _ = self.eng.commit_param_input();
+                } else {
+                    self.eng.clear_input_focus();
+                }
+                self.save_wav();
+                return true;
+            }
+
+            // Active inline text input (Export Filename or Synth Freq/Dur/Amp)
+            if self.eng.export_focused || self.eng.focused_input != FocusedInput::None {
+                let kind = if self.eng.focused_input != FocusedInput::None {
+                    self.eng.focused_input
+                } else {
+                    FocusedInput::Filename
+                };
                 match vk {
                     VK_ESCAPE => {
-                        self.eng.export_focused = false;
+                        self.eng.clear_input_focus();
+                        self.eng.status_msg = String::from("Cancelled editing");
+                        self.eng.status_ok = true;
                         return true;
                     }
                     VK_RETURN => {
-                        self.eng.export_focused = false;
-                        self.save_wav();
+                        if kind == FocusedInput::Filename {
+                            self.eng.clear_input_focus();
+                            self.save_wav();
+                        } else if self.eng.commit_param_input() {
+                            self.persist_session();
+                        }
                         return true;
                     }
                     VK_BACK => {
-                        self.eng.export_name.pop();
+                        if kind == FocusedInput::Filename {
+                            self.eng.export_name.pop();
+                        } else {
+                            self.eng.param_edit_buf.pop();
+                        }
                         return true;
                     }
                     _ => {
                         if !ctrl {
                             if let Some(ch) = vk_to_ascii(vk, mods) {
                                 let c = ch as char;
-                                if (c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-                                    && self.eng.export_name.len() < 36
-                                {
-                                    self.eng.export_name.push(c);
-                                    return true;
+                                match kind {
+                                    FocusedInput::Filename => {
+                                        if (c.is_ascii_alphanumeric()
+                                            || matches!(c, '_' | '-' | '.'))
+                                            && self.eng.export_name.len() < 36
+                                        {
+                                            self.eng.export_name.push(c);
+                                            return true;
+                                        }
+                                    }
+                                    FocusedInput::SynthFreq | FocusedInput::SynthAmp => {
+                                        if c.is_ascii_digit() && self.eng.param_edit_buf.len() < 4 {
+                                            self.eng.param_edit_buf.push(c);
+                                            return true;
+                                        }
+                                    }
+                                    FocusedInput::SynthDur => {
+                                        let ok_dot =
+                                            c == '.' && !self.eng.param_edit_buf.contains('.');
+                                        if (c.is_ascii_digit() || ok_dot)
+                                            && self.eng.param_edit_buf.len() < 5
+                                        {
+                                            self.eng.param_edit_buf.push(c);
+                                            return true;
+                                        }
+                                    }
+                                    FocusedInput::None => {}
                                 }
                             }
                         }
@@ -532,6 +757,13 @@ mod app {
 
             if ctrl {
                 match vk {
+                    0x5A if shift => {
+                        // Ctrl+Shift+Z Redo
+                        self.close_audio();
+                        self.eng.playing = false;
+                        self.eng.redo();
+                        return true;
+                    }
                     0x5A => {
                         // Ctrl+Z Undo
                         self.close_audio();
@@ -551,11 +783,6 @@ mod app {
                         self.eng.select_all();
                         return true;
                     }
-                    0x53 => {
-                        // Ctrl+S Save WAV
-                        self.save_wav();
-                        return true;
-                    }
                     _ => {}
                 }
             }
@@ -570,6 +797,73 @@ mod app {
                 VK_ESCAPE => {
                     self.eng.clear_selection();
                     true
+                }
+                VK_UP => {
+                    match self.eng.active_tab {
+                        SidebarTab::Files => {
+                            let len = self.eng.file_entries.len();
+                            if len > 0 {
+                                let next = match self.eng.selected_file {
+                                    Some(i) => i.saturating_sub(1),
+                                    None => 0,
+                                };
+                                self.eng.selected_file = Some(next);
+                                if next < self.eng.file_scroll {
+                                    self.eng.file_scroll = next;
+                                }
+                                let name = self.eng.file_entries[next].name.clone();
+                                self.eng.export_name = name.clone();
+                                self.eng.status_msg =
+                                    format!("Selected {name} — press Enter to open");
+                                self.eng.status_ok = true;
+                            }
+                            true
+                        }
+                        SidebarTab::Synth => {
+                            self.eng.step_freq(1);
+                            self.persist_session();
+                            true
+                        }
+                        SidebarTab::FxInfo => false,
+                    }
+                }
+                VK_DOWN => {
+                    match self.eng.active_tab {
+                        SidebarTab::Files => {
+                            let len = self.eng.file_entries.len();
+                            if len > 0 {
+                                let next = match self.eng.selected_file {
+                                    Some(i) => (i + 1).min(len - 1),
+                                    None => 0,
+                                };
+                                self.eng.selected_file = Some(next);
+                                if next >= self.eng.file_scroll + FILE_VISIBLE_ROWS {
+                                    self.eng.file_scroll = next + 1 - FILE_VISIBLE_ROWS;
+                                }
+                                let name = self.eng.file_entries[next].name.clone();
+                                self.eng.export_name = name.clone();
+                                self.eng.status_msg =
+                                    format!("Selected {name} — press Enter to open");
+                                self.eng.status_ok = true;
+                            }
+                            true
+                        }
+                        SidebarTab::Synth => {
+                            self.eng.step_freq(-1);
+                            self.persist_session();
+                            true
+                        }
+                        SidebarTab::FxInfo => false,
+                    }
+                }
+                VK_RETURN => {
+                    if self.eng.active_tab == SidebarTab::Files && self.eng.selected_file.is_some()
+                    {
+                        self.load_selected_file();
+                        true
+                    } else {
+                        false
+                    }
                 }
                 VK_HOME => {
                     self.eng.seek(0);
@@ -610,14 +904,17 @@ mod app {
                 }
                 0x31 => {
                     self.eng.active_tab = SidebarTab::Synth;
+                    self.eng.focused_semantic_id = Some(semantic::ID_TAB_SYNTH);
                     true
                 }
                 0x32 => {
                     self.eng.active_tab = SidebarTab::FxInfo;
+                    self.eng.focused_semantic_id = Some(semantic::ID_TAB_FX_INFO);
                     true
                 }
                 0x33 => {
                     self.eng.active_tab = SidebarTab::Files;
+                    self.eng.focused_semantic_id = Some(semantic::ID_TAB_FILES);
                     self.eng.file_entries = storage::list_wav_files(self.eng.browse_dir.path());
                     true
                 }
@@ -685,9 +982,14 @@ mod app {
 
         fn cursor_for_hover(&self) -> u32 {
             match self.hover {
-                Some(HitTarget::Waveform | HitTarget::Ruler | HitTarget::FilenameInput) => {
-                    CURSOR_IBEAM
-                }
+                Some(
+                    HitTarget::Waveform
+                    | HitTarget::Ruler
+                    | HitTarget::FilenameInput
+                    | HitTarget::FreqInput
+                    | HitTarget::DurInput
+                    | HitTarget::AmpInput,
+                ) => CURSOR_IBEAM,
                 Some(_) => CURSOR_HAND,
                 None => CURSOR_ARROW,
             }
@@ -875,8 +1177,8 @@ mod app {
             let label_w = 54;
             let meter_x = r.left + 8;
             let meter_w = (r.width() - label_w - 14).max(40);
-            let bar_top = r.top + 5;
-            let bar_h = 8;
+            let bar_top = r.top + 4;
+            let bar_h = 7;
 
             // Map -54.0 dB..0.0 dB -> 0..meter_w
             let db_to_px = |db_t: i32| -> i32 {
@@ -911,21 +1213,28 @@ mod app {
                 x += seg;
             }
 
-            // Tiny dB tick marks under meter
+            // Crisp dB tick marks centered under scale points with safe margins
+            let inner_clip = Rect::new(r.left + 2, r.top + 1, r.right - 2, r.bottom - 1);
             let ticks_y = bar_top + bar_h + 1;
-            for (db_t, txt) in [(-480, "-48"), (-240, "-24"), (-120, "-12"), (0, "0")] {
-                let tx = meter_x + db_to_px(db_t) - if db_t == 0 { 7 } else { 0 };
-                s.fill_rect(Rect::from_xywh(meter_x + db_to_px(db_t), ticks_y, 1, 2), TEXT_DIM);
+            for (db_t, txt, offset) in [
+                (-480, "-48", -8),
+                (-240, "-24", -10),
+                (-120, "-12", -12),
+                (0, "0", -7),
+            ] {
+                let tick_x = meter_x + db_to_px(db_t);
+                s.fill_rect(Rect::from_xywh(tick_x, ticks_y, 1, 2), TEXT_DIM);
+                let tx = (tick_x + offset).clamp(meter_x, meter_x + meter_w - 7);
                 fonts::draw_text(
                     s,
                     font,
                     fonts::Weight::Regular,
                     12,
-                    tx.clamp(meter_x, meter_x + meter_w - 8),
-                    r.top + 14,
+                    tx,
+                    r.top + 13,
                     txt,
                     TEXT_DIM,
-                    r,
+                    inner_clip,
                 );
             }
 
@@ -994,14 +1303,15 @@ mod app {
             s.fill_rect(Rect::new(sb.right - 1, sb.top, sb.right, sb.bottom), BORDER_SUBTLE);
 
             // Sidebar Tabs
-            for (tab, label) in [
-                (SidebarTab::Synth, "Synth"),
-                (SidebarTab::FxInfo, "FX / Info"),
-                (SidebarTab::Files, "Files"),
+            for (tab, label, sem_id) in [
+                (SidebarTab::Synth, "Synth", semantic::ID_TAB_SYNTH),
+                (SidebarTab::FxInfo, "FX / Info", semantic::ID_TAB_FX_INFO),
+                (SidebarTab::Files, "Files", semantic::ID_TAB_FILES),
             ] {
                 let tr = layout::sidebar_tab_rect(tab);
                 let active = self.eng.active_tab == tab;
                 let hovered = self.hover == Some(HitTarget::Tab(tab));
+                let focused = self.eng.focused_semantic_id == Some(sem_id);
                 let bg = if active {
                     CYAN_DARK
                 } else if hovered {
@@ -1010,7 +1320,23 @@ mod app {
                     BG_CARD
                 };
                 s.fill_rounded_rect(tr, 5, bg);
-                s.draw_rounded_outline(tr, 5, if active { CYAN_BRIGHT } else { BORDER_SUBTLE });
+                s.draw_rounded_outline(
+                    tr,
+                    5,
+                    if focused {
+                        CYAN_GLOW
+                    } else if active {
+                        CYAN_BRIGHT
+                    } else {
+                        BORDER_SUBTLE
+                    },
+                );
+                if focused {
+                    s.fill_rect(
+                        Rect::from_xywh(tr.left + 8, tr.bottom - 3, tr.width() - 16, 2),
+                        CYAN_GLOW,
+                    );
+                }
                 let tw = fonts::text_width(fonts::Weight::Bold, 12, label);
                 let tx = tr.left + ((tr.width() - tw) / 2).max(2);
                 let ty = tr.top + (tr.height() - FONT_H) / 2;
@@ -1059,8 +1385,11 @@ mod app {
             self.draw_section_label(s, font, 232, "TONE PARAMETERS");
 
             // Frequency stepper
+            let freq_focused = self.eng.focused_input == FocusedInput::SynthFreq;
             let note = freq_note_hint(self.eng.synth.freq_hz);
-            let freq_txt = if note.is_empty() {
+            let freq_txt = if freq_focused {
+                format!("{}|", self.eng.param_edit_buf)
+            } else if note.is_empty() {
                 format!("{} Hz", self.eng.synth.freq_hz)
             } else {
                 format!("{} Hz ({note})", self.eng.synth.freq_hz)
@@ -1076,10 +1405,17 @@ mod app {
                 layout::freq_plus_rect(),
                 HitTarget::FreqDown,
                 HitTarget::FreqUp,
+                freq_focused,
+                self.hover == Some(HitTarget::FreqInput),
             );
 
             // Duration stepper
-            let dur_txt = format_short_sec(self.eng.synth.duration_ms as u64);
+            let dur_focused = self.eng.focused_input == FocusedInput::SynthDur;
+            let dur_txt = if dur_focused {
+                format!("{}|", self.eng.param_edit_buf)
+            } else {
+                format_short_sec(self.eng.synth.duration_ms as u64)
+            };
             self.draw_stepper_row(
                 s,
                 font,
@@ -1091,10 +1427,17 @@ mod app {
                 layout::dur_plus_rect(),
                 HitTarget::DurDown,
                 HitTarget::DurUp,
+                dur_focused,
+                self.hover == Some(HitTarget::DurInput),
             );
 
             // Amplitude stepper
-            let amp_txt = format!("{}%", self.eng.synth.amplitude_pct);
+            let amp_focused = self.eng.focused_input == FocusedInput::SynthAmp;
+            let amp_txt = if amp_focused {
+                format!("{}|", self.eng.param_edit_buf)
+            } else {
+                format!("{}%", self.eng.synth.amplitude_pct)
+            };
             self.draw_stepper_row(
                 s,
                 font,
@@ -1106,6 +1449,8 @@ mod app {
                 layout::amp_plus_rect(),
                 HitTarget::AmpDown,
                 HitTarget::AmpUp,
+                amp_focused,
+                self.hover == Some(HitTarget::AmpInput),
             );
 
             // Sample rate selector
@@ -1202,6 +1547,8 @@ mod app {
             r_plus: Rect,
             t_minus: HitTarget,
             t_plus: HitTarget,
+            focused: bool,
+            hovered: bool,
         ) {
             fonts::draw_text(
                 s,
@@ -1215,12 +1562,33 @@ mod app {
                 Rect::from_xywh(9, y, 52, 24),
             );
             self.draw_pill_btn(s, font, r_minus, "-", t_minus, false, false, true);
-            s.fill_rounded_rect(r_val, 4, BG_INPUT);
-            s.draw_rounded_outline(r_val, 4, BORDER_SUBTLE);
+            s.fill_rounded_rect(r_val, 4, if focused { CYAN_DARK } else { BG_INPUT });
+            s.draw_rounded_outline(
+                r_val,
+                4,
+                if focused {
+                    CYAN_BRIGHT
+                } else if hovered {
+                    BORDER_BRIGHT
+                } else {
+                    BORDER_SUBTLE
+                },
+            );
             let vw = fonts::text_width(fonts::Weight::Bold, 12, value);
-            let vx = r_val.left + ((r_val.width() - vw) / 2).max(2);
+            let vx = r_val.left + ((r_val.width() - vw) / 2).max(4);
             let vy = r_val.top + (r_val.height() - FONT_H) / 2;
-            fonts::draw_text(s, font, fonts::Weight::Bold, 12, vx, vy, value, TEXT_MAIN, r_val);
+            let val_clip = Rect::new(r_val.left + 3, r_val.top + 1, r_val.right - 3, r_val.bottom - 1);
+            fonts::draw_text(
+                s,
+                font,
+                fonts::Weight::Bold,
+                12,
+                vx,
+                vy,
+                value,
+                if focused { CYAN_GLOW } else { TEXT_MAIN },
+                val_clip,
+            );
             self.draw_pill_btn(s, font, r_plus, "+", t_plus, false, false, true);
         }
 
@@ -1467,20 +1835,44 @@ mod app {
 
             self.draw_section_label(s, font, 426, "EXPORT PCM 16-BIT WAV");
             let ir = layout::filename_input_rect();
-            s.fill_rounded_rect(ir, 5, BG_INPUT);
+            let fn_focused =
+                self.eng.export_focused || self.eng.focused_input == FocusedInput::Filename;
+            s.fill_rounded_rect(ir, 5, if fn_focused { CYAN_DARK } else { BG_INPUT });
             s.draw_rounded_outline(
                 ir,
                 5,
-                if self.eng.export_focused { CYAN_BRIGHT } else { BORDER_SUBTLE },
+                if fn_focused {
+                    CYAN_BRIGHT
+                } else if self.hover == Some(HitTarget::FilenameInput) {
+                    BORDER_BRIGHT
+                } else {
+                    BORDER_SUBTLE
+                },
             );
             let inner = Rect::new(ir.left + 8, ir.top + 2, ir.right - 8, ir.bottom - 2);
             let ty = ir.top + (ir.height() - FONT_H) / 2;
-            let disp = if self.eng.export_focused {
+            let disp = if fn_focused {
                 format!("{}|", self.eng.export_name)
             } else {
                 self.eng.export_name.clone()
             };
-            fonts::draw_text(s, font, fonts::Weight::Regular, 12, inner.left, ty, &disp, TEXT_MAIN, inner);
+            let tw = fonts::text_width(fonts::Weight::Regular, 12, &disp);
+            let tx = if tw > inner.width() {
+                inner.right - tw
+            } else {
+                inner.left
+            };
+            fonts::draw_text(
+                s,
+                font,
+                fonts::Weight::Regular,
+                12,
+                tx,
+                ty,
+                &disp,
+                if fn_focused { CYAN_GLOW } else { TEXT_MAIN },
+                inner,
+            );
 
             self.draw_pill_btn(
                 s,
@@ -1640,7 +2032,12 @@ mod app {
             s.draw_rect_outline(gutter, BORDER_SUBTLE, 1);
 
             s.fill_rect(wr, BG_SCOPE);
-            s.draw_rect_outline(wr, BORDER_SUBTLE, 1);
+            let wave_border = if self.eng.focused_semantic_id == Some(semantic::ID_WAVEFORM) {
+                CYAN_BRIGHT
+            } else {
+                BORDER_SUBTLE
+            };
+            s.draw_rect_outline(wr, wave_border, 1);
 
             let split = self.eng.split_stereo && self.eng.clip.channels == 2;
             let lanes: [(Rect, usize, &str, Color); 2] = if split {
@@ -2067,6 +2464,7 @@ mod app {
         let font = Font8x16::embedded();
         let mut app = SoundLabApp::new();
         app.draw(&mut client, &mut win, &font);
+        app.publish_semantic(&mut client, &win);
 
         loop {
             let mut redraw = app.tick_playback();
@@ -2093,7 +2491,33 @@ mod app {
                         }
                         redraw = true;
                     }
+                    UiEvent::SemanticAct(act) => {
+                        if app_semantic::dispatch_semantic_act(
+                            act,
+                            &win,
+                            &mut client,
+                            |nid, action| {
+                                let (outcome, eff) = semantic::handle_semantic_act_with_effects(
+                                    &mut app.eng,
+                                    nid,
+                                    action,
+                                );
+                                if outcome == app_semantic::SemanticOutcome::Ok {
+                                    app.apply_semantic_effect(eff);
+                                }
+                                outcome
+                            },
+                        ) {
+                            redraw = true;
+                        }
+                    }
                     UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
+                        if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            app.persist_session();
+                            app.close_audio();
+                            let _ = client.destroy_window(win.wid);
+                            return 0;
+                        }
                         redraw |= app.handle_key(k.vk, k.modifiers);
                     }
                     UiEvent::Pointer(p) => {
@@ -2121,7 +2545,7 @@ mod app {
                                 if let Some(target) = hit {
                                     redraw |= app.handle_hit(target, p.x, p.buttons);
                                 } else {
-                                    app.eng.export_focused = false;
+                                    app.eng.clear_input_focus();
                                     redraw = true;
                                 }
                             }
@@ -2205,6 +2629,21 @@ mod app {
                                         app.eng.zoom_out(Some(anchor));
                                     }
                                     redraw = true;
+                                } else if app.eng.active_tab == SidebarTab::Files
+                                    && layout::file_list_box_rect().contains_point(p.x, p.y)
+                                {
+                                    let max_scroll = app
+                                        .eng
+                                        .file_entries
+                                        .len()
+                                        .saturating_sub(FILE_VISIBLE_ROWS);
+                                    if p.wheel > 0 {
+                                        app.eng.file_scroll = app.eng.file_scroll.saturating_sub(1);
+                                    } else if p.wheel < 0 {
+                                        app.eng.file_scroll =
+                                            (app.eng.file_scroll + 1).min(max_scroll);
+                                    }
+                                    redraw = true;
                                 }
                             }
                             _ => {}
@@ -2216,6 +2655,9 @@ mod app {
 
             if redraw {
                 app.draw(&mut client, &mut win, &font);
+                app.publish_semantic(&mut client, &win);
+            } else if (win.x, win.y) != app.last_win_pos {
+                app.publish_semantic(&mut client, &win);
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() {

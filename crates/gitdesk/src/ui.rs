@@ -65,8 +65,7 @@ pub fn paint(
     active: bool,
     hover: Option<HitTarget>,
 ) {
-    let repo = wb.repo();
-    let title = format!("GitDesk - {} ({})", repo.name, repo.current_branch);
+    let title = wb.window_title();
     widgets::draw_window_frame(surf, font, &title, active, true);
 
     // Fill main client area dark-glass slate
@@ -457,8 +456,32 @@ fn draw_file_row(
     surf.fill_rounded_rect(b_rect, 3, b_bg);
     draw_centered_text(surf, font, Weight::Bold, 12, b_rect, badge.letter(), b_fg);
 
-    // Compact filename display (keep tail path visible)
-    let short_name = compact_path(path, 22);
+    // Compact +N -M stat measured cleanly from left of quick button
+    let add_str = if stats.added > 0 {
+        format!("+{}", stats.added)
+    } else {
+        String::new()
+    };
+    let rem_str = if stats.removed > 0 {
+        format!("-{}", stats.removed)
+    } else {
+        String::new()
+    };
+    let add_w = if add_str.is_empty() { 0 } else { fonts::text_width(Weight::Regular, 12, &add_str) };
+    let rem_w = if rem_str.is_empty() { 0 } else { fonts::text_width(Weight::Regular, 12, &rem_str) };
+    let gap = if !add_str.is_empty() && !rem_str.is_empty() { 5 } else { 0 };
+    let stats_total_w = add_w + gap + rem_w;
+    let stats_left = qbtn.left - 6 - stats_total_w;
+
+    // Compact filename display truncated cleanly with ellipsis before stats
+    let name_max_w = (stats_left - (row.left + 26) - 6).max(40);
+    let compact = compact_path(path, 28);
+    let disp_name = fit_text_ellipsis(
+        if selected { Weight::Bold } else { Weight::Regular },
+        12,
+        &compact,
+        name_max_w,
+    );
     draw_text_clipped(
         surf,
         font,
@@ -466,35 +489,33 @@ fn draw_file_row(
         12,
         row.left + 26,
         row.top + 4,
-        &short_name,
+        &disp_name,
         if selected { INK_PRIMARY } else { INK_SECONDARY },
-        Rect::new(row.left + 26, row.top, row.right - 76, row.bottom),
+        Rect::new(row.left + 26, row.top, stats_left - 4, row.bottom),
     );
 
-    // Compact +N -M stat
-    let stat_x = row.right - 72;
-    if stats.added > 0 {
+    if !add_str.is_empty() {
         draw_text_clipped(
             surf,
             font,
             Weight::Regular,
             12,
-            stat_x,
+            stats_left,
             row.top + 4,
-            &format!("+{}", stats.added),
+            &add_str,
             EMERALD,
             row,
         );
     }
-    if stats.removed > 0 {
+    if !rem_str.is_empty() {
         draw_text_clipped(
             surf,
             font,
             Weight::Regular,
             12,
-            stat_x + 24,
+            stats_left + add_w + gap,
             row.top + 4,
-            &format!("-{}", stats.removed),
+            &rem_str,
             ROSE,
             row,
         );
@@ -704,7 +725,18 @@ fn draw_diff_panel(
     surf.fill_rounded_rect(badge_r, 4, pane_bg);
     draw_centered_text(surf, font, Weight::Bold, 12, badge_r, pane_lbl, pane_fg);
 
-    // Selected file path
+    // Stats pill measured cleanly to the left of Stage/Unstage File button
+    let (old_t, new_t) = wb.selected_diff_texts();
+    let st = crate::diff::diff_stats(old_t, new_t);
+    let add_s = format!("+{}", st.added);
+    let rem_s = format!("-{}", st.removed);
+    let add_w = fonts::text_width(Weight::Bold, 12, &add_s);
+    let rem_w = fonts::text_width(Weight::Bold, 12, &rem_s);
+    let stats_left = layout::diff_stage_toggle_rect().left - 10 - (add_w + 8 + rem_w);
+
+    // Selected file path truncated cleanly with ellipsis before stats
+    let path_max_w = (stats_left - (hdr.left + 92) - 8).max(40);
+    let disp_path = fit_text_ellipsis(Weight::Bold, 12, &wb.selected_path, path_max_w);
     draw_text_clipped(
         surf,
         font,
@@ -712,23 +744,19 @@ fn draw_diff_panel(
         12,
         hdr.left + 92,
         hdr.top + 9,
-        &wb.selected_path,
+        &disp_path,
         INK_PRIMARY,
-        Rect::new(hdr.left + 92, hdr.top, layout::diff_stage_toggle_rect().left - 66, hdr.bottom),
+        Rect::new(hdr.left + 92, hdr.top, stats_left - 4, hdr.bottom),
     );
 
-    // Stats pill
-    let (old_t, new_t) = wb.selected_diff_texts();
-    let st = crate::diff::diff_stats(old_t, new_t);
-    let stat_x = layout::diff_stage_toggle_rect().left - 62;
     draw_text_clipped(
         surf,
         font,
         Weight::Bold,
         12,
-        stat_x,
+        stats_left,
         hdr.top + 9,
-        &format!("+{}", st.added),
+        &add_s,
         EMERALD,
         hdr,
     );
@@ -737,9 +765,9 @@ fn draw_diff_panel(
         font,
         Weight::Bold,
         12,
-        stat_x + 30,
+        stats_left + add_w + 8,
         hdr.top + 9,
-        &format!("-{}", st.removed),
+        &rem_s,
         ROSE,
         hdr,
     );
@@ -764,13 +792,13 @@ fn draw_diff_panel(
     draw_pill_btn(surf, r_st, st_bg, st_bd);
     draw_centered_text(surf, font, Weight::Bold, 12, r_st, st_lbl, st_fg);
 
-    // Split / Unified toggle button
+    // Split / Unified toggle button (explicit target view label)
     let r_vw = layout::diff_view_toggle_rect();
     let vw_hov = hover == Some(HitTarget::DiffViewToggle);
     draw_pill_btn(surf, r_vw, if vw_hov { BTN_HOVER } else { BTN_IDLE }, BORDER_DIM);
     let vw_lbl = match wb.diff_mode {
-        DiffMode::Split => "Unified",
-        DiffMode::Unified => "Split",
+        DiffMode::Split => "To Unified",
+        DiffMode::Unified => "To Split",
     };
     draw_centered_text(surf, font, Weight::Bold, 12, r_vw, vw_lbl, SKY);
 
@@ -932,10 +960,12 @@ fn draw_hunk_header_row(
     surf.fill_rect(r, HUNK_BG);
     surf.fill_rect(Rect::new(r.left, r.top, r.right, r.top + 1), BORDER_DIM);
     let max_text_right = if pane == FilePane::Unstaged {
-        layout::hunk_discard_btn_rect(vis_row).left - 6
+        layout::hunk_discard_btn_rect(vis_row).left - 10
     } else {
-        layout::hunk_action_btn_rect(vis_row).left - 6
+        layout::hunk_action_btn_rect(vis_row).left - 10
     };
+    let max_w = (max_text_right - (r.left + 8)).max(24);
+    let fitted_hdr = fit_text_ellipsis(Weight::Bold, 12, header, max_w);
     draw_text_clipped(
         surf,
         font,
@@ -943,7 +973,7 @@ fn draw_hunk_header_row(
         12,
         r.left + 8,
         r.top + 2,
-        header,
+        &fitted_hdr,
         HUNK_TEXT,
         Rect::new(r.left + 6, r.top, max_text_right, r.bottom),
     );
@@ -1049,12 +1079,44 @@ fn draw_graph_tab(
         if wb.graph_filter_branch { INK_PRIMARY } else { INK_MUTED },
     );
 
+    // Inline Commit Filter search box (Ctrl+F)
+    draw_dark_input(
+        surf,
+        font,
+        layout::graph_search_rect(),
+        &wb.graph_search,
+        "Filter commits (Ctrl+F)...",
+        wb.focus == FocusField::GraphFilter,
+    );
+    if !wb.graph_search.is_empty() {
+        draw_mini_btn(
+            surf,
+            font,
+            layout::graph_search_clear_rect(),
+            "Clear",
+            hover == Some(HitTarget::GraphSearchClear),
+            ROSE_TEXT,
+        );
+    }
+
     // Scroll buttons
     draw_mini_btn(surf, font, layout::graph_scroll_up_rect(), "^", hover == Some(HitTarget::GraphScrollUp), INK_SECONDARY);
     draw_mini_btn(surf, font, layout::graph_scroll_down_rect(), "v", hover == Some(HitTarget::GraphScrollDown), INK_SECONDARY);
 
     let rows = wb.compute_graph_rows();
     let commits = &wb.repo().commits;
+
+    if rows.is_empty() {
+        draw_centered_text(
+            surf,
+            font,
+            Weight::Regular,
+            12,
+            Rect::new(top.left + 10, top.top + 40, top.right - 10, top.bottom - 10),
+            "No commits match current filter — press Esc or Clear.",
+            INK_MUTED,
+        );
+    }
 
     for vis in 0..layout::GRAPH_VISIBLE_ROWS {
         let Some(gr) = rows.get(wb.graph_scroll + vis) else {
@@ -1149,9 +1211,16 @@ fn draw_graph_tab(
             pen_x += w + 5;
         }
 
-        // Subject
+        // Subject (ellipsis-truncated before author column)
         let meta_left = r.right - 118;
         if pen_x < meta_left - 12 {
+            let subj_w = (meta_left - 8 - pen_x).max(24);
+            let subj = fit_text_ellipsis(
+                if selected { Weight::Bold } else { Weight::Regular },
+                12,
+                &c.message,
+                subj_w,
+            );
             draw_text_clipped(
                 surf,
                 font,
@@ -1159,7 +1228,7 @@ fn draw_graph_tab(
                 12,
                 pen_x,
                 r.top + 4,
-                &c.message,
+                &subj,
                 if selected { INK_PRIMARY } else { INK_SECONDARY },
                 Rect::new(pen_x, r.top, meta_left - 6, r.bottom),
             );
@@ -1190,6 +1259,14 @@ fn draw_graph_tab(
         );
     }
 
+    draw_scrollbar(
+        surf,
+        Rect::new(top.left + 2, top.top + 28, top.right - 2, top.bottom - 2),
+        wb.graph_scroll,
+        layout::GRAPH_VISIBLE_ROWS,
+        rows.len(),
+    );
+
     // Bottom commit detail & diff inspector
     draw_commit_detail_panel(surf, font, wb, hover);
 }
@@ -1207,8 +1284,10 @@ fn draw_commit_detail_panel(
         return;
     };
 
-    // Header info
+    // Header info (clean ellipsis before Copy SHA)
     let hdr_text = format!("{}  {}  ({} | {})", short_sha(&c.sha), c.message, c.author, c.time_label);
+    let hdr_max_w = (layout::commit_copy_sha_rect().left - 10 - (panel.left + 12)).max(60);
+    let hdr_fit = fit_text_ellipsis(Weight::Bold, 12, &hdr_text, hdr_max_w);
     draw_text_clipped(
         surf,
         font,
@@ -1216,7 +1295,7 @@ fn draw_commit_detail_panel(
         12,
         panel.left + 12,
         panel.top + 8,
-        &hdr_text,
+        &hdr_fit,
         INK_PRIMARY,
         Rect::new(panel.left + 10, panel.top, layout::commit_copy_sha_rect().left - 8, panel.top + 32),
     );
@@ -1265,6 +1344,18 @@ fn draw_commit_detail_panel(
         surf.fill_rounded_rect(br, 3, bbg);
         draw_centered_text(surf, font, Weight::Bold, 12, br, cf.badge.letter(), bfg);
         let cf_stats = cf.stats();
+        let add_s = format!("+{}", cf_stats.added);
+        let rem_s = format!("-{}", cf_stats.removed);
+        let add_w = fonts::text_width(Weight::Regular, 12, &add_s);
+        let rem_w = fonts::text_width(Weight::Regular, 12, &rem_s);
+        let stats_left = rr.right - 6 - (add_w + 5 + rem_w);
+        let name_max_w = (stats_left - (rr.left + 24) - 6).max(36);
+        let cf_name = fit_text_ellipsis(
+            if sel { Weight::Bold } else { Weight::Regular },
+            12,
+            &compact_path(&cf.path, 22),
+            name_max_w,
+        );
         draw_text_clipped(
             surf,
             font,
@@ -1272,19 +1363,30 @@ fn draw_commit_detail_panel(
             12,
             rr.left + 24,
             rr.top + 3,
-            &compact_path(&cf.path, 19),
+            &cf_name,
             if sel { INK_PRIMARY } else { INK_SECONDARY },
-            Rect::new(rr.left + 24, rr.top, rr.right - 46, rr.bottom),
+            Rect::new(rr.left + 24, rr.top, stats_left - 4, rr.bottom),
         );
         draw_text_clipped(
             surf,
             font,
             Weight::Regular,
             12,
-            rr.right - 44,
+            stats_left,
             rr.top + 3,
-            &format!("+{} -{}", cf_stats.added, cf_stats.removed),
+            &add_s,
             EMERALD,
+            rr,
+        );
+        draw_text_clipped(
+            surf,
+            font,
+            Weight::Regular,
+            12,
+            stats_left + add_w + 5,
+            rr.top + 3,
+            &rem_s,
+            ROSE,
             rr,
         );
     }
@@ -1325,11 +1427,12 @@ fn draw_commit_detail_panel(
                     rr.top + 1,
                     &line.text,
                     fg,
-                    rr,
+                    Rect::new(rr.left + 22, rr.top, rr.right - 10, rr.bottom),
                 );
             }
         }
     }
+    draw_scrollbar(surf, dpane, wb.commit_diff_scroll, layout::COMMIT_DIFF_VISIBLE, rows.len());
 }
 
 // ============================================================================
@@ -1380,8 +1483,27 @@ fn draw_branches_tab(
     for (vis, b) in repo.branches.iter().take(layout::BRANCH_VISIBLE_ROWS).enumerate() {
         let rr = layout::branch_row_rect(vis);
         let is_cur = b.name == repo.current_branch && repo.detached_head.is_none();
-        surf.fill_rounded_rect(rr, 5, if is_cur { ROW_SELECTED } else { BG_CODE });
-        surf.draw_rounded_outline(rr, 5, if is_cur { SKY } else { BORDER_SUBTLE });
+        let is_sel = wb.selected_branch_idx == vis;
+        let is_hov = hover == Some(HitTarget::BranchRow(vis));
+        let row_bg = if is_cur || is_sel {
+            ROW_SELECTED
+        } else if is_hov {
+            ROW_HOVER
+        } else {
+            BG_CODE
+        };
+        let row_bd = if is_cur {
+            SKY
+        } else if is_sel {
+            BORDER_ACCENT
+        } else {
+            BORDER_SUBTLE
+        };
+        surf.fill_rounded_rect(rr, 5, row_bg);
+        surf.draw_rounded_outline(rr, 5, row_bd);
+        if is_sel {
+            surf.fill_rect(Rect::from_xywh(rr.left, rr.top + 4, 3, rr.height() - 8), SKY);
+        }
 
         let dot_c = LANE_COLORS[b.color_lane % LANE_COLORS.len()];
         surf.fill_circle(rr.left + 12, rr.top + 15, 4, dot_c, rr);
@@ -1390,6 +1512,7 @@ fn draw_branches_tab(
         } else {
             b.name.clone()
         };
+        let b_fit = fit_text_ellipsis(Weight::Bold, 12, &b_lbl, 158);
         draw_text_clipped(
             surf,
             font,
@@ -1397,8 +1520,8 @@ fn draw_branches_tab(
             12,
             rr.left + 22,
             rr.top + 7,
-            &b_lbl,
-            if is_cur { INK_PRIMARY } else { INK_SECONDARY },
+            &b_fit,
+            if is_cur || is_sel { INK_PRIMARY } else { INK_SECONDARY },
             Rect::new(rr.left + 22, rr.top, rr.left + 184, rr.bottom),
         );
         draw_text_clipped(
@@ -1498,6 +1621,9 @@ fn draw_branches_tab(
             let rr = layout::stash_row_rect(vis);
             surf.fill_rounded_rect(rr, 5, BG_CODE);
             surf.draw_rounded_outline(rr, 5, BORDER_SUBTLE);
+            let raw_lbl = format!("stash@{{{}}} {}", vis, st.label);
+            let max_st_w = (layout::stash_pop_rect(vis).left - 10 - (rr.left + 10)).max(40);
+            let fitted_st = fit_text_ellipsis(Weight::Bold, 12, &raw_lbl, max_st_w);
             draw_text_clipped(
                 surf,
                 font,
@@ -1505,7 +1631,7 @@ fn draw_branches_tab(
                 12,
                 rr.left + 10,
                 rr.top + 7,
-                &format!("stash@{{{}}} {}", vis, st.label),
+                &fitted_st,
                 INK_SECONDARY,
                 Rect::new(rr.left + 8, rr.top, layout::stash_pop_rect(vis).left - 6, rr.bottom),
             );
@@ -1674,7 +1800,23 @@ fn draw_statusbar(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, wb: &Workbench
     surf.fill_rect(sb, BG_STATUSBAR);
     surf.fill_rect(Rect::new(sb.left, sb.top, sb.right, sb.top + 1), BORDER_DIM);
 
-    surf.fill_circle(sb.left + 12, sb.top + 14, 3, EMERALD, sb);
+    let dot_color = if wb.focus != FocusField::None { SKY } else { EMERALD };
+    surf.fill_circle(sb.left + 12, sb.top + 14, 3, dot_color, sb);
+
+    let hints = if wb.focus != FocusField::None {
+        "Enter Submit | Tab Unfocus | Esc Cancel | Ctrl+S Save"
+    } else {
+        match wb.tab {
+            Tab::Changes => "1-3 Tabs | Tab Input | Space Stage | v Diff | Ctrl+F Search",
+            Tab::Graph => "1-3 Tabs | Ctrl+F Filter | j/k Nav | Esc Clear | Ctrl+S Save",
+            Tab::Branches => "1-3 Tabs | n New | j/k Select | Enter Checkout | Ctrl+S Save",
+        }
+    };
+    let hints_w = fonts::text_width(Weight::Regular, 12, hints);
+    let hints_x = (sb.right - hints_w - 10).max(sb.left + 260);
+    let msg_max_w = (hints_x - (sb.left + 22) - 12).max(80);
+    let fitted_msg = fit_text_ellipsis(Weight::Regular, 12, &wb.status_msg, msg_max_w);
+
     draw_text_clipped(
         surf,
         font,
@@ -1682,18 +1824,17 @@ fn draw_statusbar(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, wb: &Workbench
         12,
         sb.left + 22,
         sb.top + 6,
-        &wb.status_msg,
+        &fitted_msg,
         INK_SECONDARY,
-        Rect::new(sb.left + 20, sb.top, sb.right - 332, sb.bottom),
+        Rect::new(sb.left + 20, sb.top, hints_x - 8, sb.bottom),
     );
 
-    let hints = "1-3 Tabs | Space Stage | v Split/Uni | c Commit | j/k Nav";
     draw_text_clipped(
         surf,
         font,
         Weight::Regular,
         12,
-        sb.right - 326,
+        hints_x,
         sb.top + 6,
         hints,
         INK_DIM,
@@ -1741,20 +1882,87 @@ fn draw_dark_input(
     placeholder: &str,
     focused: bool,
 ) {
-    surf.fill_rounded_rect(rect, 5, BG_INPUT);
-    surf.draw_rounded_outline(rect, 5, if focused { SKY } else { BORDER_DIM });
-    let inner = Rect::new(rect.left + 8, rect.top + 2, rect.right - 8, rect.bottom - 2);
+    let bg = if focused { Color::rgb(13, 23, 40) } else { BG_INPUT };
+    surf.fill_rounded_rect(rect, 4, bg);
+    surf.draw_rounded_outline(rect, 4, if focused { SKY } else { BORDER_DIM });
+    if focused && rect.width() > 6 && rect.height() > 6 {
+        let inner_ring = Rect::new(rect.left + 1, rect.top + 1, rect.right - 1, rect.bottom - 1);
+        surf.draw_rounded_outline(inner_ring, 3, Color::rgb(42, 128, 178));
+    }
+    let inner = Rect::new(rect.left + 7, rect.top + 1, rect.right - 7, rect.bottom - 1);
     let ty = rect.top + (rect.height() - FONT_H) / 2;
-    if text.is_empty() && !focused {
-        fonts::draw_text(surf, font, Weight::Regular, 12, inner.left, ty, placeholder, INK_DIM, inner);
-    } else {
-        fonts::draw_text(surf, font, Weight::Regular, 12, inner.left, ty, text, INK_PRIMARY, inner);
+    let caret_pad = if rect.height() <= 22 { 3 } else { 6 };
+    if text.is_empty() {
         if focused {
-            let tw = fonts::text_width(Weight::Regular, 12, text);
+            surf.fill_rect(
+                Rect::from_xywh(inner.left, rect.top + caret_pad, 2, (rect.height() - caret_pad * 2).max(8)),
+                SKY,
+            );
+            fonts::draw_text(
+                surf,
+                font,
+                Weight::Regular,
+                12,
+                inner.left + 5,
+                ty,
+                placeholder,
+                INK_DIM,
+                inner,
+            );
+        } else {
+            fonts::draw_text(surf, font, Weight::Regular, 12, inner.left, ty, placeholder, INK_DIM, inner);
+        }
+    } else {
+        // Horizontally scroll tail into view when text exceeds input box width
+        let avail_w = (inner.width() - 4).max(16);
+        let visible = tail_text_fitting(Weight::Regular, 12, text, avail_w);
+        fonts::draw_text(surf, font, Weight::Regular, 12, inner.left, ty, visible, INK_PRIMARY, inner);
+        if focused {
+            let tw = fonts::text_width(Weight::Regular, 12, visible);
             let cx = (inner.left + tw + 1).min(inner.right - 2);
-            surf.fill_rect(Rect::from_xywh(cx, rect.top + 6, 2, rect.height() - 12), SKY);
+            surf.fill_rect(
+                Rect::from_xywh(cx, rect.top + caret_pad, 2, (rect.height() - caret_pad * 2).max(8)),
+                SKY,
+            );
         }
     }
+}
+
+fn tail_text_fitting(weight: Weight, px: u16, text: &str, max_w: i32) -> &str {
+    if fonts::text_width(weight, px, text) <= max_w {
+        return text;
+    }
+    for (idx, _) in text.char_indices() {
+        let slice = &text[idx..];
+        if fonts::text_width(weight, px, slice) <= max_w {
+            return slice;
+        }
+    }
+    ""
+}
+
+fn fit_text_ellipsis(weight: Weight, px: u16, text: &str, max_w: i32) -> String {
+    if max_w <= 0 || text.is_empty() {
+        return String::new();
+    }
+    if fonts::text_width(weight, px, text) <= max_w {
+        return String::from(text);
+    }
+    let ell_w = fonts::text_width(weight, px, "...");
+    if ell_w >= max_w {
+        return String::from("...");
+    }
+    let budget = max_w - ell_w;
+    let mut best_end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let end = idx + ch.len_utf8();
+        if fonts::text_width(weight, px, &text[..end]) <= budget {
+            best_end = end;
+        } else {
+            break;
+        }
+    }
+    format!("{}...", &text[..best_end])
 }
 
 fn draw_scrollbar(

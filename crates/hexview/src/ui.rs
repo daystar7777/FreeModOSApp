@@ -5,9 +5,9 @@ use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H, FONT_W};
 use uitk::{fonts, fonts::Weight, widgets};
 
 use crate::engine::{
-    format_size, EditPane, Endian, HexViewState, HitTarget, Layout, SearchMode, SidebarTab,
-    StatusTone, BOOKMARK_VISIBLE_ROWS, COLS, FILE_VISIBLE_ROWS, ROW_H, STRUCT_VISIBLE_ROWS,
-    VISIBLE_ROWS,
+    format_size, truncate_prefix_chars, truncate_suffix_chars, EditPane, Endian, HexViewState,
+    HitTarget, Layout, SearchMode, SidebarTab, StatusTone, BOOKMARK_VISIBLE_ROWS, COLS,
+    FILE_VISIBLE_ROWS, ROW_H, STRUCT_VISIBLE_ROWS, VISIBLE_ROWS,
 };
 use crate::formats::{PresetKind, RegionTone};
 
@@ -222,30 +222,49 @@ fn draw_toolbar(
             surf.fill_rect(Rect::from_xywh(inner.left, ir.top + 5, 2, 14), ACCENT);
         }
     } else {
-        // Reserve space on the right if there is a match counter pill
+        // Reserve space on the right if there is a match counter pill (dynamic width, no clipping)
         let badge = if !state.search_matches.is_empty() {
             let cur = state.active_match.map(|i| i + 1).unwrap_or(1);
             Some(format!("{cur}/{}", state.search_matches.len()))
         } else {
             None
         };
-        let text_right = if badge.is_some() { ir.right - 38 } else { inner.right };
-        let text_clip = Rect::new(inner.left, inner.top, text_right, inner.bottom);
-        // Show trailing characters if query is longer than box width
-        let max_chars = ((text_clip.width() / FONT_W).max(1)) as usize;
-        let q = &state.search_query;
-        let visible_q = if q.len() > max_chars {
-            &q[q.len() - max_chars..]
+        let badge_w = badge
+            .as_deref()
+            .map(|b| (fonts::text_width(Weight::Bold, 12, b) + 8).clamp(28, 56))
+            .unwrap_or(0);
+        let text_right = if badge_w > 0 {
+            ir.right - badge_w - 6
         } else {
-            q.as_str()
+            inner.right
         };
-        surf.draw_text_8x16(font, inner.left, ty, visible_q, TEXT_PRI, None, text_clip);
+        let text_clip = Rect::new(inner.left, inner.top, text_right, inner.bottom);
+        // Show trailing characters safely on UTF-8 boundaries if query is longer than box width
+        let max_chars = ((text_clip.width() / FONT_W).max(1)) as usize;
+        let visible_q = truncate_suffix_chars(&state.search_query, max_chars);
+        let caret_x = if visible_q.is_ascii() {
+            surf.draw_text_8x16(font, inner.left, ty, visible_q, TEXT_PRI, None, text_clip);
+            inner.left + (visible_q.len() as i32) * FONT_W
+        } else {
+            draw_clipped_text(
+                surf,
+                font,
+                Weight::Regular,
+                12,
+                inner.left,
+                ty,
+                visible_q,
+                TEXT_PRI,
+                text_clip,
+            );
+            inner.left + fonts::text_width(Weight::Regular, 12, visible_q)
+        };
         if state.search_focused {
-            let cx = (inner.left + (visible_q.len() as i32) * FONT_W).min(text_right - 2);
+            let cx = caret_x.min(text_right - 2);
             surf.fill_rect(Rect::from_xywh(cx, ir.top + 5, 2, 14), ACCENT);
         }
         if let Some(b) = badge {
-            let br = Rect::new(ir.right - 36, ir.top + 4, ir.right - 4, ir.bottom - 4);
+            let br = Rect::new(ir.right - badge_w - 4, ir.top + 4, ir.right - 4, ir.bottom - 4);
             surf.fill_rounded_rect(br, 3, Color::rgb(78, 56, 18));
             let bw = fonts::text_width(Weight::Bold, 12, &b);
             let bx = br.left + ((br.width() - bw) / 2).max(1);
@@ -343,7 +362,12 @@ fn draw_toolbar(
 fn draw_hex_panel(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &HexViewState) {
     let panel = Layout::HEX_PANEL;
     surf.fill_rounded_rect(panel, 6, BG_INSET);
-    surf.draw_rounded_outline(panel, 6, BORDER_LINE);
+    let panel_border = if !state.search_focused {
+        Color::rgb(46, 118, 176)
+    } else {
+        BORDER_LINE
+    };
+    surf.draw_rounded_outline(panel, 6, panel_border);
 
     // Column header bar
     let hdr = Layout::HEX_HEADER;
@@ -353,6 +377,24 @@ fn draw_hex_panel(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &HexVie
     );
     surf.fill_rect(Rect::new(hdr.left + 1, hdr.bottom - 1, hdr.right - 1, hdr.bottom), BORDER_LINE);
 
+    // Active pane indicator underline in column header when hex/ASCII grid is focused
+    if !state.search_focused {
+        match state.edit_pane {
+            EditPane::Hex => {
+                surf.fill_rect(
+                    Rect::new(Layout::SEP1_X + 2, hdr.bottom - 2, Layout::SEP2_X - 2, hdr.bottom),
+                    ACCENT,
+                );
+            }
+            EditPane::Ascii => {
+                surf.fill_rect(
+                    Rect::new(Layout::SEP2_X + 2, hdr.bottom - 2, hdr.right - 2, hdr.bottom),
+                    ACCENT,
+                );
+            }
+        }
+    }
+
     let active_col = state.cursor % COLS;
     let hdr_y = hdr.top + 3;
     surf.draw_text_8x16(font, Layout::OFFSET_X, hdr_y, "OFFSET", TEXT_MUTED, None, hdr);
@@ -360,10 +402,27 @@ fn draw_hex_panel(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &HexVie
     for c in 0..COLS {
         let lbl = [b'0', HEX_DIGITS[c]];
         let col_str = core::str::from_utf8(&lbl).unwrap_or("00");
-        let fg = if c == active_col { ACCENT } else { TEXT_MUTED };
-        surf.draw_text_8x16(font, Layout::hex_col_x(c), hdr_y, col_str, fg, None, hdr);
+        let hex_fg = if c == active_col {
+            if state.edit_pane == EditPane::Hex && !state.search_focused {
+                ACCENT_BRIGHT
+            } else {
+                ACCENT
+            }
+        } else {
+            TEXT_MUTED
+        };
+        let asc_fg = if c == active_col {
+            if state.edit_pane == EditPane::Ascii && !state.search_focused {
+                ACCENT_BRIGHT
+            } else {
+                ACCENT
+            }
+        } else {
+            TEXT_MUTED
+        };
+        surf.draw_text_8x16(font, Layout::hex_col_x(c), hdr_y, col_str, hex_fg, None, hdr);
         let ac = core::str::from_utf8(&lbl[1..2]).unwrap_or("0");
-        surf.draw_text_8x16(font, Layout::ascii_col_x(c), hdr_y, ac, fg, None, hdr);
+        surf.draw_text_8x16(font, Layout::ascii_col_x(c), hdr_y, ac, asc_fg, None, hdr);
     }
 
     // Vertical column separators inside grid
@@ -762,10 +821,7 @@ fn draw_tab_inspect(
         let btn = Layout::quick_jump_btn(idx);
         let target_region = state.quick_jump_region(idx);
         let lbl = target_region
-            .map(|r| {
-                let s = r.name.as_str();
-                if s.len() > 13 { &s[..13] } else { s }
-            })
+            .map(|r| truncate_prefix_chars(r.name.as_str(), 13))
             .unwrap_or("Start 0x0");
         draw_pill_btn(
             surf,
@@ -808,7 +864,14 @@ fn draw_tab_struct(
     pointer: PointerUi,
 ) {
     let hdr_clip = Rect::from_xywh(594, 102, 228, 18);
-    let hdr_txt = format!("PARSED FIELDS ({})", state.analysis.regions.len());
+    let total_fields = state.analysis.regions.len();
+    let hdr_txt = if total_fields > STRUCT_VISIBLE_ROWS {
+        let first = state.struct_scroll + 1;
+        let last = (state.struct_scroll + STRUCT_VISIBLE_ROWS).min(total_fields);
+        format!("PARSED FIELDS ({total_fields}) [{first}-{last}]")
+    } else {
+        format!("PARSED FIELDS ({total_fields})")
+    };
     draw_clipped_text(surf, font, Weight::Bold, 12, 596, 102, &hdr_txt, ACCENT_BRIGHT, hdr_clip);
 
     let list = Layout::STRUCT_LIST;
@@ -928,7 +991,8 @@ fn draw_tab_struct(
                 surf.fill_rect(rr, BG_ROW_ALT);
             }
             let off_s = format!("0x{:04X}", bm.offset);
-            draw_clipped_text(surf, font, Weight::Bold, 12, rr.left + 6, rr.top + 3, &off_s, COL_WARN, rr);
+            let off_clip = Rect::new(rr.left + 4, rr.top, rr.left + 58, rr.bottom);
+            draw_clipped_text(surf, font, Weight::Bold, 12, rr.left + 6, rr.top + 3, &off_s, COL_WARN, off_clip);
             let lbl_clip = Rect::new(rr.left + 58, rr.top, rr.right - 4, rr.bottom);
             draw_clipped_text(surf, font, Weight::Regular, 12, rr.left + 60, rr.top + 3, &bm.label, TEXT_PRI, lbl_clip);
         }
@@ -941,12 +1005,12 @@ fn draw_tab_files(
     state: &HexViewState,
     pointer: PointerUi,
 ) {
-    // Current path pill
+    // Current path pill (char-boundary safe for UTF-8 directory names)
     let pb = Layout::FILES_PATH_BOX;
     surf.fill_rounded_rect(pb, 4, BG_INSET);
     surf.draw_rounded_outline(pb, 4, BORDER_SUBTLE);
-    let path_str = if state.browse_dir.len() > 28 {
-        format!("...{}", &state.browse_dir[state.browse_dir.len() - 25..])
+    let path_str = if state.browse_dir.chars().count() > 28 {
+        format!("...{}", truncate_suffix_chars(&state.browse_dir, 25))
     } else {
         state.browse_dir.clone()
     };

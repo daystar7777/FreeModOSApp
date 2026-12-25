@@ -1,10 +1,11 @@
 [package]
 name = "dayplan"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
 gui-core = { path = "../../../appstore-sdk/user/gui-core" }
+app-semantic = { path = "../../shared/app-semantic" }
 
 [target.'cfg(target_os = "none")'.dependencies]
 abi = { path = "../../../appstore-sdk/shared/abi" }

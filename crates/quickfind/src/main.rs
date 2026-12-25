@@ -8,6 +8,8 @@ extern crate alloc;
 mod engine;
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod layout;
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod semantic;
 #[cfg(target_os = "none")]
 mod fs_os;
 
@@ -15,13 +17,13 @@ mod fs_os;
 mod app {
     use crate::{
         engine::{
-            compute_stats, default_preset_queries, deserialize_state, format_size,
-            push_recent_query, run_search, serialize_state, toggle_pin, EntryKind, IndexStats,
-            IndexedEntry, MatchMode, PersistedState, PreviewContent, Scope, SearchHit, SizeFilter,
-            SortMode,
+            compute_stats, deserialize_state, format_app_version, format_size, push_recent_query,
+            serialize_state, EntryKind, IndexedEntry, MatchMode, PersistedState, PreviewContent,
+            Scope, SizeFilter, SortMode,
         },
         fs_os,
         layout::{Hit, InspectorTab, Layout, VISIBLE_PRESETS, VISIBLE_ROWS, WIN_H, WIN_W, WIN_X, WIN_Y},
+        semantic::{FocusTarget, QuickFindState, SemanticSideEffects, StatusTone},
     };
     use alloc::{format, string::String, vec::Vec};
     use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
@@ -37,10 +39,15 @@ mod app {
         VK_UP, WS_VISIBLE,
     };
 
+    const VK_1: u16 = 0x31;
+    const VK_6: u16 = 0x36;
     const VK_C: u16 = 0x43;
+    const VK_F: u16 = 0x46;
     const VK_K: u16 = 0x4B;
     const VK_L: u16 = 0x4C;
     const VK_P: u16 = 0x50;
+    const VK_Q: u16 = 0x51;
+    const VK_R: u16 = 0x52;
     const VK_U: u16 = 0x55;
     const VK_F5: u16 = 0x74;
 
@@ -57,8 +64,11 @@ mod app {
     const BG_TEAL_HOV: Color = Color::rgb(19, 146, 136);
     const BG_TEAL_DIM: Color = Color::rgb(17, 74, 78);
     const BG_AMBER_DIM: Color = Color::rgb(82, 54, 16);
+    const BG_SKY_DIM: Color = Color::rgb(18, 52, 84);
+    const BG_VIOLET_DIM: Color = Color::rgb(46, 32, 82);
     const BORDER_DIM: Color = Color::rgb(46, 62, 90);
     const BORDER_BTN: Color = Color::rgb(66, 86, 120);
+    const TEAL_FOCUS_SUBTLE: Color = Color::rgb(34, 154, 148);
     const TEAL_BRIGHT: Color = Color::rgb(45, 212, 191);
     const TEAL_TEXT: Color = Color::rgb(236, 254, 250);
     const SKY_BRIGHT: Color = Color::rgb(56, 189, 248);
@@ -70,50 +80,19 @@ mod app {
     const TEXT_SECONDARY: Color = Color::rgb(186, 202, 224);
     const TEXT_MUTED: Color = Color::rgb(134, 154, 184);
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum StatusTone {
-        Ok,
-        Info,
-        Warn,
-    }
-
-    struct PresetItem {
-        query: String,
-        desc: String,
-        is_recent: bool,
-    }
-
     struct App {
         layout: Layout,
-        entries: Vec<IndexedEntry>,
-        stats: IndexStats,
-        hits: Vec<SearchHit>,
-        query: String,
-        caret: usize, // character index in `query`
-        search_focused: bool,
-        scope: Scope,
-        size_filter: SizeFilter,
-        sort: SortMode,
-        mode: MatchMode,
-        pinned_paths: Vec<String>,
-        recent_queries: Vec<String>,
-        selected: usize,
-        scroll: usize,
-        inspector_tab: InspectorTab,
-        preview_for_path: String,
-        preview: PreviewContent,
+        state: QuickFindState,
         hover: Option<Hit>,
         pressed: Option<Hit>,
         drag: Option<(i32, i32)>,
         last_row_click: Option<(usize, u64)>,
-        status_msg: String,
-        status_tone: StatusTone,
     }
 
     impl App {
         fn new() -> Self {
             let _ = fs_os::seed_starter_workspace();
-            let state = fs_os::load_state_text()
+            let persisted = fs_os::load_state_text()
                 .map(|t| deserialize_state(&t))
                 .unwrap_or_else(PersistedState::default);
 
@@ -122,256 +101,65 @@ mod app {
 
             let mut app = Self {
                 layout: Layout::compute(),
-                entries,
-                stats,
-                hits: Vec::new(),
-                query: String::new(),
-                caret: 0,
-                search_focused: true,
-                scope: state.scope,
-                size_filter: SizeFilter::Any,
-                sort: state.sort,
-                mode: state.mode,
-                pinned_paths: state.pinned_paths,
-                recent_queries: state.recent_queries,
-                selected: 0,
-                scroll: 0,
-                inspector_tab: InspectorTab::Preview,
-                preview_for_path: String::new(),
-                preview: PreviewContent::Empty,
+                state: QuickFindState::new(entries, stats, persisted),
                 hover: None,
                 pressed: None,
                 drag: None,
                 last_row_click: None,
-                status_msg: String::new(),
-                status_tone: StatusTone::Ok,
             };
-            app.refresh_search(true);
-            app.set_status(
-                StatusTone::Ok,
-                format!(
-                    "Indexed {} items ({} apps, {} files, {} dirs) in {} ms",
-                    app.stats.total_entries,
-                    app.stats.app_count,
-                    app.stats.file_count,
-                    app.stats.dir_count,
-                    app.stats.scan_ms
-                ),
-            );
+            app.sync_preview();
             app
         }
 
         fn save_state(&self) {
-            let st = PersistedState {
-                scope: self.scope,
-                sort: self.sort,
-                mode: self.mode,
-                pinned_paths: self.pinned_paths.clone(),
-                recent_queries: self.recent_queries.clone(),
-            };
+            let st = self.state.persisted_state();
             fs_os::save_state_text(&serialize_state(&st));
-        }
-
-        fn set_status(&mut self, tone: StatusTone, msg: impl Into<String>) {
-            self.status_tone = tone;
-            self.status_msg = msg.into();
         }
 
         fn reindex(&mut self) {
             let _ = fs_os::seed_starter_workspace();
             let (entries, scan_ms) = fs_os::index_home_and_apps();
-            self.stats = compute_stats(&entries, scan_ms);
-            self.entries = entries;
-            self.preview_for_path.clear();
-            self.refresh_search(true);
-            self.set_status(
+            self.state.stats = compute_stats(&entries, scan_ms);
+            self.state.entries = entries;
+            self.state.preview_for_path.clear();
+            self.state.refresh_search(true);
+            self.sync_preview();
+            self.state.set_status(
                 StatusTone::Ok,
                 format!(
                     "Reindexed /home: {} items ({} apps, {} files) in {} ms",
-                    self.stats.total_entries,
-                    self.stats.app_count,
-                    self.stats.file_count,
-                    self.stats.scan_ms
+                    self.state.stats.total_entries,
+                    self.state.stats.app_count,
+                    self.state.stats.file_count,
+                    self.state.stats.scan_ms
                 ),
             );
-        }
-
-        fn refresh_search(&mut self, reset_selection: bool) {
-            self.hits = run_search(
-                &self.entries,
-                &self.query,
-                self.scope,
-                self.size_filter,
-                self.sort,
-                self.mode,
-                &self.pinned_paths,
-            );
-            if self.hits.is_empty() {
-                self.selected = 0;
-                self.scroll = 0;
-            } else if reset_selection {
-                self.selected = 0;
-                self.scroll = 0;
-            } else {
-                if self.selected >= self.hits.len() {
-                    self.selected = self.hits.len() - 1;
-                }
-                self.ensure_selected_visible();
-            }
-            self.sync_preview();
-        }
-
-        fn ensure_selected_visible(&mut self) {
-            if self.hits.is_empty() {
-                self.scroll = 0;
-                return;
-            }
-            if self.selected < self.scroll {
-                self.scroll = self.selected;
-            } else if self.selected >= self.scroll + VISIBLE_ROWS {
-                self.scroll = self.selected + 1 - VISIBLE_ROWS;
-            }
-            let max_scroll = self.hits.len().saturating_sub(VISIBLE_ROWS);
-            if self.scroll > max_scroll {
-                self.scroll = max_scroll;
-            }
-        }
-
-        fn selected_entry(&self) -> Option<&IndexedEntry> {
-            let hit = self.hits.get(self.selected)?;
-            self.entries.get(hit.index)
         }
 
         fn sync_preview(&mut self) {
-            let Some(entry) = self.selected_entry().cloned() else {
-                self.preview_for_path.clear();
-                self.preview = PreviewContent::Empty;
+            let Some(entry) = self.state.selected_entry().cloned() else {
+                self.state.preview_for_path.clear();
+                self.state.preview = PreviewContent::Empty;
                 return;
             };
-            if self.preview_for_path == entry.path {
+            if self.state.preview_for_path == entry.path {
                 return;
             }
-            self.preview_for_path = entry.path.clone();
-            self.preview = fs_os::load_preview(&entry, &self.entries);
-        }
-
-        fn build_preset_items(&self) -> Vec<PresetItem> {
-            let mut list = Vec::new();
-            for q in self.recent_queries.iter().take(2) {
-                list.push(PresetItem {
-                    query: q.clone(),
-                    desc: String::from("Recent search"),
-                    is_recent: true,
-                });
-            }
-            for &(q, desc) in default_preset_queries() {
-                if list.len() >= VISIBLE_PRESETS {
-                    break;
-                }
-                if !list.iter().any(|p| p.query.eq_ignore_ascii_case(q)) {
-                    list.push(PresetItem {
-                        query: String::from(q),
-                        desc: String::from(desc),
-                        is_recent: false,
-                    });
-                }
-            }
-            list
-        }
-
-        fn query_char_len(&self) -> usize {
-            self.query.chars().count()
-        }
-
-        fn caret_byte_index(&self) -> usize {
-            self.query
-                .char_indices()
-                .nth(self.caret)
-                .map(|(i, _)| i)
-                .unwrap_or(self.query.len())
-        }
-
-        fn set_query(&mut self, new_query: &str) {
-            self.query.clear();
-            self.query.push_str(new_query);
-            self.caret = self.query_char_len();
-            self.search_focused = true;
-            self.refresh_search(true);
-        }
-
-        fn insert_char(&mut self, ch: char) {
-            if self.query_char_len() >= 96 {
-                return;
-            }
-            let idx = self.caret_byte_index();
-            self.query.insert(idx, ch);
-            self.caret += 1;
-            self.refresh_search(true);
-        }
-
-        fn backspace_char(&mut self) {
-            if self.caret == 0 {
-                return;
-            }
-            let prev_char = self.caret - 1;
-            let start = self
-                .query
-                .char_indices()
-                .nth(prev_char)
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            let end = self.caret_byte_index();
-            if start < end && end <= self.query.len() {
-                self.query.replace_range(start..end, "");
-                self.caret = prev_char;
-                self.refresh_search(true);
-            }
-        }
-
-        fn delete_char(&mut self) {
-            let len = self.query_char_len();
-            if self.caret >= len {
-                return;
-            }
-            let start = self.caret_byte_index();
-            let end = self
-                .query
-                .char_indices()
-                .nth(self.caret + 1)
-                .map(|(i, _)| i)
-                .unwrap_or(self.query.len());
-            if start < end && end <= self.query.len() {
-                self.query.replace_range(start..end, "");
-                self.refresh_search(true);
-            }
-        }
-
-        fn toggle_pin_selected(&mut self) {
-            let Some(entry) = self.selected_entry().cloned() else {
-                self.set_status(StatusTone::Warn, "Select an item to pin.");
-                return;
-            };
-            let now_pinned = toggle_pin(&mut self.pinned_paths, &entry.path);
-            self.save_state();
-            self.refresh_search(false);
-            if now_pinned {
-                self.set_status(StatusTone::Ok, format!("Pinned {}", entry.name));
-            } else {
-                self.set_status(StatusTone::Info, format!("Unpinned {}", entry.name));
-            }
+            self.state.preview_for_path = entry.path.clone();
+            self.state.preview = fs_os::load_preview(&entry, &self.state.entries);
         }
 
         fn copy_selected_path(&mut self) {
-            let Some(entry) = self.selected_entry().cloned() else {
-                self.set_status(StatusTone::Warn, "No item selected to copy.");
+            let Some(entry) = self.state.selected_entry().cloned() else {
+                self.state
+                    .set_status(StatusTone::Warn, "No item selected to copy.");
                 return;
             };
             match clipboard::fs_set(clipboard::CF_UTF8, entry.path.as_bytes()) {
-                Ok(()) => self.set_status(
-                    StatusTone::Ok,
-                    format!("Copied path: {}", entry.path),
-                ),
-                Err(e) => self.set_status(
+                Ok(()) => self
+                    .state
+                    .set_status(StatusTone::Ok, format!("Copied path: {}", entry.path)),
+                Err(e) => self.state.set_status(
                     StatusTone::Warn,
                     format!("Clipboard error ({}): {}", io::errno_name(e), entry.path),
                 ),
@@ -379,20 +167,22 @@ mod app {
         }
 
         fn open_selected(&mut self, client: &mut GuiClient) {
-            if !self.query.trim().is_empty() {
-                push_recent_query(&mut self.recent_queries, &self.query);
+            if !self.state.query.trim().is_empty() {
+                push_recent_query(&mut self.state.recent_queries, &self.state.query);
                 self.save_state();
             }
-            let Some(entry) = self.selected_entry().cloned() else {
-                self.set_status(StatusTone::Warn, "No matching item to open.");
+            let Some(entry) = self.state.selected_entry().cloned() else {
+                self.state
+                    .set_status(StatusTone::Warn, "No matching item to open.");
                 return;
             };
 
             if entry.is_dir {
                 let filter = format!("in:{} ", entry.name);
-                self.scope = Scope::All;
-                self.set_query(&filter);
-                self.set_status(
+                self.state.scope = Scope::All;
+                self.state.set_query(&filter);
+                self.sync_preview();
+                self.state.set_status(
                     StatusTone::Info,
                     format!("Scoped into folder {}", entry.path),
                 );
@@ -411,14 +201,14 @@ mod app {
                         if pid > 0 && pid <= u32::MAX as u64 {
                             let _ = client.allow_set_foreground(pid as u32);
                         }
-                        self.set_status(
+                        self.state.set_status(
                             StatusTone::Ok,
                             format!("Launched {} (pid {})", entry.name, pid),
                         );
                     }
                     Err(e) => {
                         let _ = clipboard::fs_set(clipboard::CF_UTF8, target.as_bytes());
-                        self.set_status(
+                        self.state.set_status(
                             StatusTone::Info,
                             format!(
                                 "Launch unavailable ({}); copied {}",
@@ -436,58 +226,119 @@ mod app {
                 .into_iter()
                 .find(|h| h.is_default)
             {
-                match uitk::associations::launch(
+                if let Ok(pid) = uitk::associations::launch(
                     &handler,
                     &entry.path,
                     winproto::LAUNCH_CONNECTOR_FD,
                 ) {
-                    Ok(pid) => {
-                        if pid > 0 && (pid as u64) <= u32::MAX as u64 {
-                            let _ = client.allow_set_foreground(pid as u32);
-                        }
-                        self.set_status(
-                            StatusTone::Ok,
-                            format!("Opened {} with {} (pid {})", entry.name, handler.label, pid),
-                        );
-                        return;
+                    if pid > 0 && (pid as u64) <= u32::MAX as u64 {
+                        let _ = client.allow_set_foreground(pid as u32);
                     }
-                    Err(_) => {}
+                    self.state.set_status(
+                        StatusTone::Ok,
+                        format!("Opened {} with {} (pid {})", entry.name, handler.label, pid),
+                    );
+                    return;
                 }
             }
 
-            self.inspector_tab = InspectorTab::Preview;
-            self.preview_for_path.clear();
+            self.state.inspector_tab = InspectorTab::Preview;
+            self.state.preview_for_path.clear();
             self.sync_preview();
-            self.set_status(
+            self.state.set_status(
                 StatusTone::Info,
                 format!("Previewing {} ({})", entry.name, format_size(entry.size)),
             );
         }
 
+        fn apply_side_effects(&mut self, fx: SemanticSideEffects, client: &mut GuiClient) {
+            if fx.reindex {
+                self.reindex();
+            }
+            if fx.persist {
+                self.save_state();
+            }
+            if fx.sync_preview {
+                self.sync_preview();
+            }
+            if fx.copy_selected_path {
+                self.copy_selected_path();
+            }
+            if fx.open_selected {
+                self.open_selected(client);
+            }
+        }
+
+        fn publish_semantic(
+            &self,
+            client: &mut GuiClient,
+            win: &ShmWindow,
+            semantic_hash: &mut u64,
+        ) {
+            let tree = self.state.build_semantic_tree(&self.layout);
+            tree.commit_if_changed(client, win, semantic_hash);
+        }
+
         fn handle_key(&mut self, vk: u16, mods: u32, input: u32, client: &mut GuiClient) -> bool {
             let ctrl = mods & MOD_CTRL != 0;
             let shift = mods & MOD_SHIFT != 0;
+            let alt = mods & app_semantic::MOD_ALT_BIT != 0;
+
+            if alt {
+                return false;
+            }
 
             if ctrl {
                 match vk {
-                    VK_K => {
-                        self.search_focused = true;
-                        self.caret = self.query_char_len();
-                        self.set_status(StatusTone::Info, "Search box focused.");
+                    VK_F | VK_K => {
+                        self.state.focus = FocusTarget::SearchInput;
+                        self.state.caret = self.state.query_char_len();
+                        self.state
+                            .set_status(StatusTone::Info, "Search box focused.");
                         return true;
                     }
                     VK_P => {
-                        self.toggle_pin_selected();
+                        if self.state.toggle_pin_selected() {
+                            self.save_state();
+                            self.sync_preview();
+                        }
                         return true;
                     }
                     VK_C => {
                         self.copy_selected_path();
                         return true;
                     }
-                    VK_L | VK_U => {
-                        self.set_query("");
-                        self.set_status(StatusTone::Info, "Cleared search query.");
+                    VK_R => {
+                        self.reindex();
                         return true;
+                    }
+                    VK_Q => {
+                        let next = match self.state.inspector_tab {
+                            InspectorTab::Preview => InspectorTab::Queries,
+                            InspectorTab::Queries => InspectorTab::Preview,
+                        };
+                        self.state.set_inspector_tab(next);
+                        if next == InspectorTab::Preview {
+                            self.sync_preview();
+                        }
+                        return true;
+                    }
+                    VK_L | VK_U => {
+                        self.state.set_query("");
+                        self.sync_preview();
+                        self.state
+                            .set_status(StatusTone::Info, "Cleared search query.");
+                        return true;
+                    }
+                    v if (VK_1..=VK_6).contains(&v) => {
+                        let idx = (v - VK_1) as usize;
+                        if let Some(&scope) = Scope::ALL_TABS.get(idx) {
+                            self.state.set_scope(scope);
+                            self.save_state();
+                            self.sync_preview();
+                            return true;
+                        }
+                        return false;
                     }
                     _ => return false,
                 }
@@ -499,60 +350,66 @@ mod app {
                     return true;
                 }
                 VK_ESCAPE => {
-                    if !self.query.is_empty() {
-                        self.set_query("");
-                        self.set_status(StatusTone::Info, "Cleared search query.");
-                    } else if self.scope != Scope::All || self.size_filter != SizeFilter::Any {
-                        self.scope = Scope::All;
-                        self.size_filter = SizeFilter::Any;
+                    if !self.state.query.is_empty() {
+                        self.state.set_query("");
+                        self.sync_preview();
+                        self.state
+                            .set_status(StatusTone::Info, "Cleared search query.");
+                    } else if self.state.scope != Scope::All
+                        || self.state.size_filter != SizeFilter::Any
+                    {
+                        self.state.scope = Scope::All;
+                        self.state.size_filter = SizeFilter::Any;
+                        self.state.refresh_search(true);
                         self.save_state();
-                        self.refresh_search(true);
-                        self.set_status(StatusTone::Info, "Reset scope and size filters.");
+                        self.sync_preview();
+                        self.state
+                            .set_status(StatusTone::Info, "Reset scope and size filters.");
+                    } else if self.state.inspector_tab != InspectorTab::Preview {
+                        self.state.set_inspector_tab(InspectorTab::Preview);
+                        self.sync_preview();
+                    } else {
+                        self.state.focus = FocusTarget::SearchInput;
                     }
                     return true;
                 }
                 VK_TAB => {
-                    self.scope = if shift {
-                        self.scope.prev()
-                    } else {
-                        self.scope.next()
-                    };
+                    self.state.cycle_scope(!shift);
                     self.save_state();
-                    self.refresh_search(true);
-                    self.set_status(
-                        StatusTone::Info,
-                        format!("Scope: {} ({} matches)", self.scope.label(), self.hits.len()),
-                    );
+                    self.sync_preview();
                     return true;
                 }
                 VK_UP => {
-                    if !self.hits.is_empty() && self.selected > 0 {
-                        self.selected -= 1;
-                        self.ensure_selected_visible();
+                    if !self.state.hits.is_empty() && self.state.selected > 0 {
+                        let target = self.state.selected - 1;
+                        self.state.select_abs(target);
                         self.sync_preview();
                     }
                     return true;
                 }
                 VK_DOWN => {
-                    if !self.hits.is_empty() && self.selected + 1 < self.hits.len() {
-                        self.selected += 1;
-                        self.ensure_selected_visible();
+                    if !self.state.hits.is_empty()
+                        && self.state.selected + 1 < self.state.hits.len()
+                    {
+                        let target = self.state.selected + 1;
+                        self.state.select_abs(target);
                         self.sync_preview();
                     }
                     return true;
                 }
                 VK_PRIOR => {
-                    if !self.hits.is_empty() {
-                        self.selected = self.selected.saturating_sub(VISIBLE_ROWS);
-                        self.ensure_selected_visible();
+                    if !self.state.hits.is_empty() {
+                        let target = self.state.selected.saturating_sub(VISIBLE_ROWS);
+                        self.state.select_abs(target);
                         self.sync_preview();
                     }
                     return true;
                 }
                 VK_NEXT => {
-                    if !self.hits.is_empty() {
-                        self.selected = (self.selected + VISIBLE_ROWS).min(self.hits.len() - 1);
-                        self.ensure_selected_visible();
+                    if !self.state.hits.is_empty() {
+                        let target = (self.state.selected + VISIBLE_ROWS)
+                            .min(self.state.hits.len() - 1);
+                        self.state.select_abs(target);
                         self.sync_preview();
                     }
                     return true;
@@ -562,38 +419,42 @@ mod app {
                     return true;
                 }
                 VK_BACK => {
-                    self.search_focused = true;
-                    self.backspace_char();
+                    self.state.focus = FocusTarget::SearchInput;
+                    if self.state.backspace_char() {
+                        self.sync_preview();
+                    }
                     return true;
                 }
                 VK_DELETE => {
-                    self.search_focused = true;
-                    self.delete_char();
+                    self.state.focus = FocusTarget::SearchInput;
+                    if self.state.delete_char() {
+                        self.sync_preview();
+                    }
                     return true;
                 }
                 VK_LEFT => {
-                    self.search_focused = true;
-                    if self.caret > 0 {
-                        self.caret -= 1;
+                    self.state.focus = FocusTarget::SearchInput;
+                    if self.state.caret > 0 {
+                        self.state.caret -= 1;
                     }
                     return true;
                 }
                 VK_RIGHT => {
-                    self.search_focused = true;
-                    let len = self.query_char_len();
-                    if self.caret < len {
-                        self.caret += 1;
+                    self.state.focus = FocusTarget::SearchInput;
+                    let len = self.state.query_char_len();
+                    if self.state.caret < len {
+                        self.state.caret += 1;
                     }
                     return true;
                 }
                 VK_HOME => {
-                    self.search_focused = true;
-                    self.caret = 0;
+                    self.state.focus = FocusTarget::SearchInput;
+                    self.state.caret = 0;
                     return true;
                 }
                 VK_END => {
-                    self.search_focused = true;
-                    self.caret = self.query_char_len();
+                    self.state.focus = FocusTarget::SearchInput;
+                    self.state.caret = self.state.query_char_len();
                     return true;
                 }
                 _ => {}
@@ -601,14 +462,14 @@ mod app {
 
             // Instant Raycast/Everything typing: printable characters always edit the search query.
             if let Some(ch) = key_char(vk, mods, input) {
-                self.search_focused = true;
-                self.insert_char(ch);
+                self.state.insert_char(ch);
+                self.sync_preview();
                 return true;
             }
             if let Some(b) = vk_to_ascii(vk, mods) {
                 if (0x20..=0x7E).contains(&b) {
-                    self.search_focused = true;
-                    self.insert_char(b as char);
+                    self.state.insert_char(b as char);
+                    self.sync_preview();
                     return true;
                 }
             }
@@ -618,66 +479,43 @@ mod app {
         fn handle_click(&mut self, hit: Hit, time_ns: u64, client: &mut GuiClient) {
             match hit {
                 Hit::SearchInput => {
-                    self.search_focused = true;
-                    self.caret = self.query_char_len();
+                    self.state.focus = FocusTarget::SearchInput;
+                    self.state.caret = self.state.query_char_len();
                 }
                 Hit::ClearBtn => {
-                    self.scope = Scope::All;
-                    self.size_filter = SizeFilter::Any;
-                    self.set_query("");
+                    self.state.clear_all();
                     self.save_state();
-                    self.set_status(StatusTone::Info, "Cleared query and reset filters.");
+                    self.sync_preview();
                 }
                 Hit::ReindexBtn => {
                     self.reindex();
                 }
                 Hit::ScopeTab(scope) => {
-                    self.scope = scope;
+                    self.state.set_scope(scope);
                     self.save_state();
-                    self.refresh_search(true);
-                    self.set_status(
-                        StatusTone::Info,
-                        format!("Scope: {} ({} matches)", scope.label(), self.hits.len()),
-                    );
+                    self.sync_preview();
                 }
                 Hit::SizeFilterBtn => {
-                    self.size_filter = self.size_filter.next();
-                    self.refresh_search(true);
-                    self.set_status(
-                        StatusTone::Info,
-                        format!(
-                            "Size filter: {} ({} matches)",
-                            self.size_filter.label(),
-                            self.hits.len()
-                        ),
-                    );
+                    self.state.cycle_size_filter();
+                    self.sync_preview();
                 }
                 Hit::SortBtn => {
-                    self.sort = self.sort.next();
+                    self.state.cycle_sort();
                     self.save_state();
-                    self.refresh_search(false);
-                    self.set_status(
-                        StatusTone::Info,
-                        format!("Sorted by {}", self.sort.label()),
-                    );
+                    self.sync_preview();
                 }
                 Hit::ModeBtn => {
-                    self.mode = self.mode.next();
+                    self.state.cycle_mode();
                     self.save_state();
-                    self.refresh_search(true);
-                    self.set_status(
-                        StatusTone::Info,
-                        format!("Matcher switched to {}", self.mode.label()),
-                    );
+                    self.sync_preview();
                 }
                 Hit::ResultRow(vis_idx) => {
-                    let abs_idx = self.scroll + vis_idx;
-                    if abs_idx < self.hits.len() {
-                        let is_double = self
-                            .last_row_click
-                            .is_some_and(|(prev, ts)| prev == abs_idx && time_ns.saturating_sub(ts) < 450_000_000);
-                        self.selected = abs_idx;
-                        self.ensure_selected_visible();
+                    let abs_idx = self.state.scroll + vis_idx;
+                    if abs_idx < self.state.hits.len() {
+                        let is_double = self.last_row_click.is_some_and(|(prev, ts)| {
+                            prev == abs_idx && time_ns.saturating_sub(ts) < 450_000_000
+                        });
+                        self.state.select_abs(abs_idx);
                         self.sync_preview();
                         self.last_row_click = Some((abs_idx, time_ns));
                         if is_double {
@@ -692,31 +530,23 @@ mod app {
                     self.copy_selected_path();
                 }
                 Hit::ActionPin => {
-                    self.toggle_pin_selected();
+                    if self.state.toggle_pin_selected() {
+                        self.save_state();
+                        self.sync_preview();
+                    }
                 }
                 Hit::InspectorTabBtn(tab) => {
-                    self.inspector_tab = tab;
+                    self.state.set_inspector_tab(tab);
                     if tab == InspectorTab::Preview {
                         self.sync_preview();
                     }
                 }
                 Hit::PresetQueryRow(idx) => {
-                    let presets = self.build_preset_items();
-                    if let Some(item) = presets.get(idx) {
-                        self.scope = Scope::All;
-                        self.set_query(&item.query);
-                        self.inspector_tab = InspectorTab::Preview;
-                        self.set_status(
-                            StatusTone::Info,
-                            format!("Applied query '{}' ({} matches)", item.query, self.hits.len()),
-                        );
+                    if self.state.apply_preset(idx) {
+                        self.sync_preview();
                     }
                 }
             }
-        }
-
-        fn visible_results(&self) -> usize {
-            self.hits.len().saturating_sub(self.scroll).min(VISIBLE_ROWS)
         }
 
         fn draw(&self, client: &mut GuiClient, win: &mut ShmWindow, font: &Font8x16<'_>) {
@@ -747,7 +577,8 @@ mod app {
 
         fn draw_search_bar(&self, surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>) {
             let r = self.layout.search_input;
-            let border = if self.search_focused {
+            let search_focused = self.state.focus == FocusTarget::SearchInput;
+            let border = if search_focused {
                 TEAL_BRIGHT
             } else {
                 BORDER_BTN
@@ -761,12 +592,13 @@ mod app {
             draw_search_icon(surf, cx, cy, TEAL_BRIGHT, r);
 
             // Live match counter pill on right inside search bar
-            let badge_txt = format!("{} hits", self.hits.len());
+            let badge_txt = format!("{} hits", self.state.hits.len());
             let badge_w = (fonts::text_width(Weight::Bold, 12, &badge_txt) + 16).max(52);
             let badge_rect = Rect::from_xywh(r.right - badge_w - 8, r.top + 8, badge_w, 22);
             surf.fill_rounded_rect(badge_rect, 6, BG_TEAL_DIM);
             surf.draw_rounded_outline(badge_rect, 6, TEAL_BRIGHT);
-            let bx = badge_rect.left + (badge_rect.width() - fonts::text_width(Weight::Bold, 12, &badge_txt)) / 2;
+            let bx = badge_rect.left
+                + (badge_rect.width() - fonts::text_width(Weight::Bold, 12, &badge_txt)) / 2;
             fonts::draw_text(
                 surf,
                 font,
@@ -779,10 +611,10 @@ mod app {
                 badge_rect,
             );
 
-            // Query text or placeholder
+            // Query text or placeholder with horizontal scroll tracking so caret never clips
             let text_clip = Rect::new(r.left + 38, r.top + 4, badge_rect.left - 8, r.bottom - 4);
             let ty = r.top + (r.height() - FONT_H) / 2;
-            if self.query.is_empty() {
+            if self.state.query.is_empty() {
                 fonts::draw_text(
                     surf,
                     font,
@@ -794,31 +626,33 @@ mod app {
                     TEXT_MUTED,
                     text_clip,
                 );
-                if self.search_focused {
+                if search_focused {
                     surf.fill_rect(
                         Rect::from_xywh(text_clip.left, r.top + 9, 2, 20),
                         TEAL_BRIGHT,
                     );
                 }
             } else {
+                let prefix_end = self.state.caret_byte_index();
+                let caret_rel =
+                    fonts::text_width(Weight::Regular, 14, &self.state.query[..prefix_end]);
+                let clip_w = (text_clip.width() - 6).max(16);
+                let scroll_x = (caret_rel - clip_w).max(0);
                 fonts::draw_text(
                     surf,
                     font,
                     Weight::Regular,
                     14,
-                    text_clip.left,
+                    text_clip.left - scroll_x,
                     ty,
-                    &self.query,
+                    &self.state.query,
                     TEXT_PRIMARY,
                     text_clip,
                 );
-                if self.search_focused {
-                    let prefix_end = self.caret_byte_index();
-                    let caret_x = text_clip.left
-                        + fonts::text_width(Weight::Regular, 14, &self.query[..prefix_end]);
-                    if caret_x < text_clip.right {
-                        surf.fill_rect(Rect::from_xywh(caret_x, r.top + 9, 2, 20), TEAL_BRIGHT);
-                    }
+                if search_focused {
+                    let caret_x =
+                        (text_clip.left + caret_rel - scroll_x).clamp(text_clip.left, text_clip.right - 2);
+                    surf.fill_rect(Rect::from_xywh(caret_x, r.top + 9, 2, 20), TEAL_BRIGHT);
                 }
             }
 
@@ -849,11 +683,11 @@ mod app {
 
         fn draw_filter_toolbar(&self, surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>) {
             for &(scope, rect) in &self.layout.scope_tabs {
-                let active = self.scope == scope;
+                let active = self.state.scope == scope;
                 let hovered = self.hover == Some(Hit::ScopeTab(scope));
                 let pressed = self.pressed == Some(Hit::ScopeTab(scope));
-                let label = if scope == Scope::Pinned && !self.pinned_paths.is_empty() {
-                    format!("Pin({})", self.pinned_paths.len())
+                let label = if scope == Scope::Pinned && !self.state.pinned_paths.is_empty() {
+                    format!("Pin({})", self.state.pinned_paths.len())
                 } else {
                     String::from(scope.label())
                 };
@@ -868,7 +702,11 @@ mod app {
                 };
                 surf.fill_rounded_rect(rect, 6, bg);
                 surf.draw_rounded_outline(rect, 6, border);
-                let weight = if active { Weight::Bold } else { Weight::Regular };
+                let weight = if active {
+                    Weight::Bold
+                } else {
+                    Weight::Regular
+                };
                 let tw = fonts::text_width(weight, 12, &label);
                 let tx = rect.left + ((rect.width() - tw) / 2).max(4);
                 let ty = rect.top + (rect.height() - FONT_H) / 2;
@@ -876,12 +714,12 @@ mod app {
             }
 
             // Size filter toggle pill
-            let size_active = self.size_filter != SizeFilter::Any;
+            let size_active = self.state.size_filter != SizeFilter::Any;
             draw_pill_btn(
                 surf,
                 font,
                 self.layout.size_btn,
-                self.size_filter.label(),
+                self.state.size_filter.label(),
                 false,
                 self.hover == Some(Hit::SizeFilterBtn),
                 self.pressed == Some(Hit::SizeFilterBtn),
@@ -893,11 +731,11 @@ mod app {
                 surf,
                 font,
                 self.layout.sort_btn,
-                self.sort.label(),
+                self.state.sort.label(),
                 false,
                 self.hover == Some(Hit::SortBtn),
                 self.pressed == Some(Hit::SortBtn),
-                (self.sort != SortMode::Relevance).then_some(SKY_BRIGHT),
+                (self.state.sort != SortMode::Relevance).then_some(SKY_BRIGHT),
             );
 
             // Match mode cycler
@@ -905,30 +743,80 @@ mod app {
                 surf,
                 font,
                 self.layout.mode_btn,
-                self.mode.label(),
+                self.state.mode.label(),
                 false,
                 self.hover == Some(Hit::ModeBtn),
                 self.pressed == Some(Hit::ModeBtn),
-                (self.mode != MatchMode::Fuzzy).then_some(VIOLET_BRIGHT),
+                (self.state.mode != MatchMode::Fuzzy).then_some(VIOLET_BRIGHT),
             );
         }
 
         fn draw_results_panel(&self, surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>) {
             let panel = self.layout.results_panel;
+            let list_focused = self.state.focus == FocusTarget::ResultsList;
             surf.fill_rounded_rect(panel, 8, BG_PANEL);
-            surf.draw_rounded_outline(panel, 8, BORDER_DIM);
+            surf.draw_rounded_outline(
+                panel,
+                8,
+                if list_focused {
+                    TEAL_FOCUS_SUBTLE
+                } else {
+                    BORDER_DIM
+                },
+            );
 
             // Table header bar
             let hdr = self.layout.results_header;
-            surf.fill_rect(Rect::new(hdr.left + 1, hdr.top + 1, hdr.right - 1, hdr.bottom), BG_HEADER);
-            surf.fill_rect(Rect::new(panel.left + 1, hdr.bottom, panel.right - 1, hdr.bottom + 1), BORDER_DIM);
+            surf.fill_rect(
+                Rect::new(hdr.left + 1, hdr.top + 1, hdr.right - 1, hdr.bottom),
+                BG_HEADER,
+            );
+            surf.fill_rect(
+                Rect::new(panel.left + 1, hdr.bottom, panel.right - 1, hdr.bottom + 1),
+                BORDER_DIM,
+            );
             let hty = hdr.top + 6;
-            fonts::draw_text(surf, font, Weight::Bold, 12, 24, hty, "NAME & PATH", TEXT_MUTED, hdr);
-            fonts::draw_text(surf, font, Weight::Bold, 12, 368, hty, "TYPE", TEXT_MUTED, hdr);
-            fonts::draw_text(surf, font, Weight::Bold, 12, 434, hty, "SIZE", TEXT_MUTED, hdr);
+            fonts::draw_text(
+                surf,
+                font,
+                Weight::Bold,
+                12,
+                24,
+                hty,
+                "NAME & PATH",
+                TEXT_MUTED,
+                hdr,
+            );
+            fonts::draw_text(
+                surf,
+                font,
+                Weight::Bold,
+                12,
+                368,
+                hty,
+                "TYPE",
+                TEXT_MUTED,
+                hdr,
+            );
+            fonts::draw_text(
+                surf,
+                font,
+                Weight::Bold,
+                12,
+                434,
+                hty,
+                "SIZE",
+                TEXT_MUTED,
+                hdr,
+            );
 
-            if self.hits.is_empty() {
-                let empty_rect = Rect::new(panel.left + 24, panel.top + 130, panel.right - 24, panel.top + 230);
+            if self.state.hits.is_empty() {
+                let empty_rect = Rect::new(
+                    panel.left + 24,
+                    panel.top + 130,
+                    panel.right - 24,
+                    panel.top + 230,
+                );
                 fonts::draw_text(
                     surf,
                     font,
@@ -954,13 +842,17 @@ mod app {
                 return;
             }
 
-            let vis_count = self.visible_results();
+            let vis_count = self.state.visible_results();
             for vis_i in 0..vis_count {
-                let abs_i = self.scroll + vis_i;
-                let hit = &self.hits[abs_i];
-                let entry = &self.entries[hit.index];
+                let abs_i = self.state.scroll + vis_i;
+                let Some(hit) = self.state.hits.get(abs_i) else {
+                    break;
+                };
+                let Some(entry) = self.state.entries.get(hit.index) else {
+                    break;
+                };
                 let row_rect = self.layout.result_rows[vis_i];
-                let selected = abs_i == self.selected;
+                let selected = abs_i == self.state.selected;
                 let hovered = self.hover == Some(Hit::ResultRow(vis_i));
 
                 let row_bg = if selected {
@@ -982,7 +874,7 @@ mod app {
                     );
                 }
 
-                // Category icon badge (26x22)
+                // Category icon badge (30x22)
                 let badge_rect = Rect::from_xywh(row_rect.left + 8, row_rect.top + 6, 30, 22);
                 draw_kind_badge(surf, font, badge_rect, entry.kind, 12);
 
@@ -1007,7 +899,8 @@ mod app {
 
                 // Pinned star indicator if pinned
                 if hit.pinned {
-                    let star_x = (name_x + fonts::text_width(Weight::Bold, 14, &name_display) + 6).min(350);
+                    let star_x =
+                        (name_x + fonts::text_width(Weight::Bold, 14, &name_display) + 6).min(350);
                     fonts::draw_text(
                         surf,
                         font,
@@ -1041,7 +934,7 @@ mod app {
                     sub_clip,
                 );
 
-                // Type pill column (`x = 368..424`)
+                // Type pill column (`x = 366..420`)
                 let type_txt = if entry.kind == EntryKind::App {
                     String::from("APP")
                 } else if entry.is_dir {
@@ -1069,7 +962,7 @@ mod app {
                     type_pill,
                 );
 
-                // Size column (`x = 428..500`, right-aligned)
+                // Size column (`x = 426..500`, right-aligned)
                 let size_str = if entry.is_dir {
                     String::from("--")
                 } else {
@@ -1085,7 +978,11 @@ mod app {
                     sx,
                     row_rect.top + 9,
                     &size_str,
-                    if selected { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                    if selected {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_SECONDARY
+                    },
                     Rect::new(426, row_rect.top, row_rect.right - 4, row_rect.bottom),
                 );
             }
@@ -1093,13 +990,13 @@ mod app {
             // Scrollbar track & proportional thumb
             let track = self.layout.scrollbar_track;
             surf.fill_rounded_rect(track, 2, BG_INSET);
-            if self.hits.len() > VISIBLE_ROWS {
-                let total = self.hits.len() as i32;
+            if self.state.hits.len() > VISIBLE_ROWS {
+                let total = self.state.hits.len() as i32;
                 let vis = VISIBLE_ROWS as i32;
                 let th = ((track.height() * vis) / total).clamp(24, track.height());
-                let max_scroll = (self.hits.len() - VISIBLE_ROWS) as i32;
+                let max_scroll = (self.state.hits.len() - VISIBLE_ROWS) as i32;
                 let travel = (track.height() - th).max(0);
-                let ty = track.top + (travel * (self.scroll as i32)) / max_scroll.max(1);
+                let ty = track.top + (travel * (self.state.scroll as i32)) / max_scroll.max(1);
                 surf.fill_rounded_rect(
                     Rect::from_xywh(track.left, ty, track.width(), th),
                     2,
@@ -1113,7 +1010,8 @@ mod app {
             surf.fill_rounded_rect(panel, 8, BG_PANEL);
             surf.draw_rounded_outline(panel, 8, BORDER_DIM);
 
-            let Some(entry) = self.selected_entry() else {
+            let (Some(hit), Some(entry)) = (self.state.selected_hit(), self.state.selected_entry())
+            else {
                 fonts::draw_text(
                     surf,
                     font,
@@ -1139,8 +1037,6 @@ mod app {
                 self.draw_preview_section(surf, font, None);
                 return;
             };
-
-            let hit = &self.hits[self.selected];
 
             // Header card with large category badge + name + path
             let hdr = self.layout.inspector_header;
@@ -1226,20 +1122,44 @@ mod app {
             } else {
                 format!("{} ({} B)", format_size(entry.size), entry.size)
             };
-            let ext_label = if entry.kind == EntryKind::App {
-                format!("v{}", entry.version)
+            let (meta_key2, meta_val2) = if entry.kind == EntryKind::App {
+                ("Ver:", format_app_version(&entry.version))
             } else if entry.is_dir {
-                String::from("directory")
+                ("Type:", String::from("directory"))
             } else if entry.ext.is_empty() {
-                String::from("(none)")
+                ("Ext:", String::from("(none)"))
             } else {
-                format!(".{}", entry.ext)
+                ("Ext:", format!(".{}", entry.ext))
             };
             let score_label = format!("{} pts", hit.score);
 
-            draw_meta_kv(surf, font, meta.left + 8, meta.top + 7, 134, "Kind:", entry.kind.label());
-            draw_meta_kv(surf, font, meta.left + 148, meta.top + 7, 130, "Score:", &score_label);
-            draw_meta_kv(surf, font, meta.left + 8, meta.top + 28, 134, "Ext:", &ext_label);
+            draw_meta_kv(
+                surf,
+                font,
+                meta.left + 8,
+                meta.top + 7,
+                134,
+                "Kind:",
+                entry.kind.label(),
+            );
+            draw_meta_kv(
+                surf,
+                font,
+                meta.left + 148,
+                meta.top + 7,
+                130,
+                "Score:",
+                &score_label,
+            );
+            draw_meta_kv(
+                surf,
+                font,
+                meta.left + 8,
+                meta.top + 28,
+                134,
+                meta_key2,
+                &meta_val2,
+            );
             draw_meta_kv(
                 surf,
                 font,
@@ -1249,7 +1169,15 @@ mod app {
                 "State:",
                 if hit.pinned { "Pinned" } else { "Indexed" },
             );
-            draw_meta_kv(surf, font, meta.left + 8, meta.top + 49, 268, "Size:", &size_label);
+            draw_meta_kv(
+                surf,
+                font,
+                meta.left + 8,
+                meta.top + 49,
+                268,
+                "Size:",
+                &size_label,
+            );
 
             self.draw_preview_section(surf, font, Some(entry));
         }
@@ -1269,7 +1197,7 @@ mod app {
                 (InspectorTab::Preview, self.layout.tab_preview, "Preview"),
                 (InspectorTab::Queries, self.layout.tab_queries, "Queries"),
             ] {
-                let active = self.inspector_tab == tab;
+                let active = self.state.inspector_tab == tab;
                 let hovered = self.hover == Some(Hit::InspectorTabBtn(tab));
                 let (bg, border, ink) = if active {
                     (BG_TEAL_DIM, TEAL_BRIGHT, TEAL_TEXT)
@@ -1295,13 +1223,18 @@ mod app {
             }
 
             surf.fill_rect(
-                Rect::new(card.left + 1, self.layout.tab_preview.bottom + 4, card.right - 1, self.layout.tab_preview.bottom + 5),
+                Rect::new(
+                    card.left + 1,
+                    self.layout.tab_preview.bottom + 4,
+                    card.right - 1,
+                    self.layout.tab_preview.bottom + 5,
+                ),
                 BORDER_DIM,
             );
 
             let body = self.layout.preview_body;
-            if self.inspector_tab == InspectorTab::Queries {
-                let presets = self.build_preset_items();
+            if self.state.inspector_tab == InspectorTab::Queries {
+                let presets = self.state.build_preset_items();
                 for (i, item) in presets.iter().enumerate().take(VISIBLE_PRESETS) {
                     let rr = self.layout.preset_rows[i];
                     let hov = self.hover == Some(Hit::PresetQueryRow(i));
@@ -1310,20 +1243,59 @@ mod app {
                         surf.draw_rounded_outline(rr, 4, TEAL_BRIGHT);
                     }
                     let tag = if item.is_recent { "REC" } else { "DSL" };
-                    let tag_col = if item.is_recent { AMBER_BRIGHT } else { TEAL_BRIGHT };
-                    fonts::draw_text(surf, font, Weight::Bold, 12, rr.left + 6, rr.top + 3, tag, tag_col, rr);
+                    let tag_col = if item.is_recent {
+                        AMBER_BRIGHT
+                    } else {
+                        TEAL_BRIGHT
+                    };
+                    fonts::draw_text(
+                        surf,
+                        font,
+                        Weight::Bold,
+                        12,
+                        rr.left + 6,
+                        rr.top + 3,
+                        tag,
+                        tag_col,
+                        rr,
+                    );
                     let q_clip = Rect::new(rr.left + 36, rr.top, rr.left + 132, rr.bottom);
                     let q_disp = truncate_to_width(Weight::Bold, 12, &item.query, 94);
-                    fonts::draw_text(surf, font, Weight::Bold, 12, rr.left + 36, rr.top + 3, &q_disp, TEXT_PRIMARY, q_clip);
+                    fonts::draw_text(
+                        surf,
+                        font,
+                        Weight::Bold,
+                        12,
+                        rr.left + 36,
+                        rr.top + 3,
+                        &q_disp,
+                        TEXT_PRIMARY,
+                        q_clip,
+                    );
                     let d_clip = Rect::new(rr.left + 134, rr.top, rr.right - 4, rr.bottom);
-                    let d_disp = truncate_to_width(Weight::Regular, 12, &item.desc, rr.right - rr.left - 138);
-                    fonts::draw_text(surf, font, Weight::Regular, 12, rr.left + 134, rr.top + 3, &d_disp, TEXT_MUTED, d_clip);
+                    let d_disp = truncate_to_width(
+                        Weight::Regular,
+                        12,
+                        &item.desc,
+                        rr.right - rr.left - 138,
+                    );
+                    fonts::draw_text(
+                        surf,
+                        font,
+                        Weight::Regular,
+                        12,
+                        rr.left + 134,
+                        rr.top + 3,
+                        &d_disp,
+                        TEXT_MUTED,
+                        d_clip,
+                    );
                 }
                 return;
             }
 
             // Live Preview content
-            match &self.preview {
+            match &self.state.preview {
                 PreviewContent::Empty => {
                     fonts::draw_text(
                         surf,
@@ -1357,9 +1329,13 @@ mod app {
                         body.top + 1,
                         &hdr_txt,
                         TEAL_BRIGHT,
-                        Rect::new(body.left, body.top, body.right, body.top + 18),
+                        self.layout.preview_info_rect(),
                     );
                     for (i, line) in lines.iter().enumerate().take(9) {
+                        if i + 1 == lines.len() && line.is_empty() && lines.len() > 1 && !*truncated
+                        {
+                            break;
+                        }
                         let y = body.top + 19 + (i as i32) * 16;
                         if y + FONT_H > body.bottom + 2 {
                             break;
@@ -1393,7 +1369,7 @@ mod app {
                         body.top + 1,
                         &hdr_disp,
                         ROSE_BRIGHT,
-                        Rect::new(body.left, body.top, body.right, body.top + 18),
+                        self.layout.preview_info_rect(),
                     );
                     for (i, row) in rows.iter().enumerate().take(9) {
                         let y = body.top + 19 + (i as i32) * 16;
@@ -1425,7 +1401,7 @@ mod app {
                         body.top + 1,
                         &hdr_txt,
                         SKY_BRIGHT,
-                        Rect::new(body.left, body.top, body.right, body.top + 18),
+                        self.layout.preview_info_rect(),
                     );
                     if children.is_empty() {
                         fonts::draw_text(
@@ -1445,13 +1421,24 @@ mod app {
                             if y + 14 > body.bottom {
                                 break;
                             }
-                            let disp = truncate_to_width(Weight::Regular, 12, child, body.width() - 8);
+                            let disp =
+                                truncate_to_width(Weight::Regular, 12, child, body.width() - 8);
                             let col = if child.starts_with("[DIR]") {
                                 SKY_BRIGHT
                             } else {
                                 TEXT_PRIMARY
                             };
-                            fonts::draw_text(surf, font, Weight::Regular, 12, body.left + 4, y, &disp, col, body);
+                            fonts::draw_text(
+                                surf,
+                                font,
+                                Weight::Regular,
+                                12,
+                                body.left + 4,
+                                y,
+                                &disp,
+                                col,
+                                body,
+                            );
                         }
                     }
                 }
@@ -1471,13 +1458,38 @@ mod app {
                         body.top + 2,
                         "App Launcher Manifest",
                         TEAL_BRIGHT,
-                        body,
+                        self.layout.preview_info_rect(),
                     );
-                    let id_ver = format!("{app_id}  (v{version})");
-                    draw_meta_kv(surf, font, body.left + 2, body.top + 24, body.width() - 4, "Pkg:", &id_ver);
-                    draw_meta_kv(surf, font, body.left + 2, body.top + 44, body.width() - 4, "Caps:", caps_hint);
-                    let exec_disp = truncate_path_middle(Weight::Regular, 12, exec_path, body.width() - 46);
-                    draw_meta_kv(surf, font, body.left + 2, body.top + 64, body.width() - 4, "Exec:", &exec_disp);
+                    let id_ver = format!("{app_id}  ({})", format_app_version(version));
+                    draw_meta_kv(
+                        surf,
+                        font,
+                        body.left + 2,
+                        body.top + 24,
+                        body.width() - 4,
+                        "Pkg:",
+                        &id_ver,
+                    );
+                    draw_meta_kv(
+                        surf,
+                        font,
+                        body.left + 2,
+                        body.top + 44,
+                        body.width() - 4,
+                        "Caps:",
+                        caps_hint,
+                    );
+                    let exec_disp =
+                        truncate_path_middle(Weight::Regular, 12, exec_path, body.width() - 46);
+                    draw_meta_kv(
+                        surf,
+                        font,
+                        body.left + 2,
+                        body.top + 64,
+                        body.width() - 4,
+                        "Exec:",
+                        &exec_disp,
+                    );
 
                     // Wrap summary cleanly across up to 4 lines
                     let mut y = body.top + 90;
@@ -1503,21 +1515,24 @@ mod app {
         fn draw_status_bar(&self, surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>) {
             let bar = self.layout.status_bar;
             surf.fill_rect(bar, BG_INSET);
-            surf.fill_rect(Rect::new(bar.left, bar.top, bar.right, bar.top + 1), BORDER_DIM);
+            surf.fill_rect(
+                Rect::new(bar.left, bar.top, bar.right, bar.top + 1),
+                BORDER_DIM,
+            );
 
-            let dot_color = match self.status_tone {
+            let dot_color = match self.state.status_tone {
                 StatusTone::Ok => EMERALD_BRIGHT,
                 StatusTone::Info => TEAL_BRIGHT,
                 StatusTone::Warn => AMBER_BRIGHT,
             };
             surf.fill_circle(bar.left + 12, bar.top + 15, 4, dot_color, bar);
 
-            let right_hints = "Up/Dn Nav · Enter Open · Tab Scope · Ctrl+P Pin · F5 Reindex";
+            let right_hints = "Up/Dn Nav · Enter Open · Tab Scope · Ctrl+F Find · Ctrl+P Pin · F5";
             let hints_w = fonts::text_width(Weight::Regular, 12, right_hints);
-            let hints_x = (bar.right - hints_w - 10).max(bar.left + 430);
+            let hints_x = (bar.right - hints_w - 10).max(bar.left + 400);
 
             let msg_max_w = (hints_x - (bar.left + 24) - 12).max(120);
-            let msg_disp = truncate_to_width(Weight::Regular, 12, &self.status_msg, msg_max_w);
+            let msg_disp = truncate_to_width(Weight::Regular, 12, &self.state.status_msg, msg_max_w);
             let ty = bar.top + (bar.height() - FONT_H) / 2;
             fonts::draw_text(
                 surf,
@@ -1551,7 +1566,11 @@ mod app {
             EntryKind::Doc => (Color::rgb(92, 58, 16), AMBER_BRIGHT, Color::rgb(254, 240, 138)),
             EntryKind::Code => (Color::rgb(62, 38, 108), VIOLET_BRIGHT, Color::rgb(233, 213, 255)),
             EntryKind::Media => (Color::rgb(16, 82, 58), EMERALD_BRIGHT, Color::rgb(167, 243, 208)),
-            EntryKind::Archive => (Color::rgb(96, 40, 72), Color::rgb(244, 114, 182), Color::rgb(251, 207, 232)),
+            EntryKind::Archive => (
+                Color::rgb(96, 40, 72),
+                Color::rgb(244, 114, 182),
+                Color::rgb(251, 207, 232),
+            ),
             EntryKind::Binary => (Color::rgb(96, 32, 46), ROSE_BRIGHT, Color::rgb(254, 205, 211)),
             EntryKind::Other => (Color::rgb(42, 54, 76), TEXT_MUTED, TEXT_PRIMARY),
         }
@@ -1574,6 +1593,18 @@ mod app {
         fonts::draw_text(surf, font, Weight::Bold, px, tx, ty, label, ink, rect);
     }
 
+    fn accent_bg_for(accent: Color) -> Color {
+        if accent == AMBER_BRIGHT {
+            BG_AMBER_DIM
+        } else if accent == SKY_BRIGHT {
+            BG_SKY_DIM
+        } else if accent == VIOLET_BRIGHT {
+            BG_VIOLET_DIM
+        } else {
+            BG_TEAL_DIM
+        }
+    }
+
     fn draw_pill_btn(
         surf: &mut SurfaceMut<'_>,
         font: &Font8x16<'_>,
@@ -1594,7 +1625,11 @@ mod app {
             };
             (b, TEAL_BRIGHT, TEAL_TEXT)
         } else if let Some(accent) = accent_tint {
-            let b = if hovered { BG_BTN_HOV } else { BG_AMBER_DIM };
+            let b = if hovered {
+                BG_BTN_HOV
+            } else {
+                accent_bg_for(accent)
+            };
             (b, accent, TEXT_PRIMARY)
         } else if pressed {
             (BG_INSET, TEAL_BRIGHT, TEXT_PRIMARY)
@@ -1794,7 +1829,11 @@ mod app {
         };
         let font = Font8x16::embedded();
         let mut app = App::new();
+        let mut semantic_hash: u64 = 0;
+        let mut last_win_pos = (win.x, win.y);
+
         app.draw(&mut client, &mut win, &font);
+        app.publish_semantic(&mut client, &win, &mut semantic_hash);
 
         loop {
             let mut redraw = false;
@@ -1817,7 +1856,24 @@ mod app {
                         }
                         redraw = true;
                     }
+                    UiEvent::SemanticAct(act) => {
+                        let mut fx = SemanticSideEffects::default();
+                        let handled = app_semantic::dispatch_semantic_act(
+                            act,
+                            &win,
+                            &mut client,
+                            |nid, action| app.state.handle_semantic_act(nid, action, &mut fx),
+                        );
+                        if handled {
+                            app.apply_side_effects(fx, &mut client);
+                            redraw = true;
+                        }
+                    }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
+                        if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            let _ = client.destroy_window(win.wid);
+                            return 0;
+                        }
                         redraw |= app.handle_key(k.vk, k.modifiers, k.input, &mut client);
                     }
                     UiEvent::Pointer(p) => match p.kind {
@@ -1826,9 +1882,15 @@ mod app {
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
-                            let vis_res = app.visible_results();
-                            let vis_pre = app.build_preset_items().len();
-                            let hit = app.layout.hit_test(p.x, p.y, vis_res, app.inspector_tab, vis_pre);
+                            let vis_res = app.state.visible_results();
+                            let vis_pre = app.state.build_preset_items().len();
+                            let hit = app.layout.hit_test(
+                                p.x,
+                                p.y,
+                                vis_res,
+                                app.state.inspector_tab,
+                                vis_pre,
+                            );
                             app.hover = hit;
                             app.pressed = hit;
                             if hit.is_none() && win.is_in_titlebar(p.x, p.y) {
@@ -1843,9 +1905,15 @@ mod app {
                                     let _ = client.move_window(&mut win, x, y);
                                 }
                             } else {
-                                let vis_res = app.visible_results();
-                                let vis_pre = app.build_preset_items().len();
-                                let hover = app.layout.hit_test(p.x, p.y, vis_res, app.inspector_tab, vis_pre);
+                                let vis_res = app.state.visible_results();
+                                let vis_pre = app.state.build_preset_items().len();
+                                let hover = app.layout.hit_test(
+                                    p.x,
+                                    p.y,
+                                    vis_res,
+                                    app.state.inspector_tab,
+                                    vis_pre,
+                                );
                                 if app.hover != hover {
                                     app.hover = hover;
                                     redraw = true;
@@ -1854,9 +1922,15 @@ mod app {
                         }
                         POINTER_KIND_UP => {
                             if let Some(target) = app.pressed.take() {
-                                let vis_res = app.visible_results();
-                                let vis_pre = app.build_preset_items().len();
-                                let now = app.layout.hit_test(p.x, p.y, vis_res, app.inspector_tab, vis_pre);
+                                let vis_res = app.state.visible_results();
+                                let vis_pre = app.state.build_preset_items().len();
+                                let now = app.layout.hit_test(
+                                    p.x,
+                                    p.y,
+                                    vis_res,
+                                    app.state.inspector_tab,
+                                    vis_pre,
+                                );
                                 app.hover = now;
                                 if now == Some(target) {
                                     let ts = if p.time_ns != 0 {
@@ -1871,15 +1945,17 @@ mod app {
                             app.drag = None;
                         }
                         POINTER_KIND_WHEEL => {
-                            if app.hits.len() > VISIBLE_ROWS && app.layout.results_panel.contains_point(p.x, p.y) {
-                                let max_scroll = app.hits.len() - VISIBLE_ROWS;
-                                let old = app.scroll;
+                            if app.state.hits.len() > VISIBLE_ROWS
+                                && app.layout.results_panel.contains_point(p.x, p.y)
+                            {
+                                let max_scroll = app.state.hits.len() - VISIBLE_ROWS;
+                                let old = app.state.scroll;
                                 if p.wheel > 0 {
-                                    app.scroll = app.scroll.saturating_sub(2);
+                                    app.state.scroll = app.state.scroll.saturating_sub(2);
                                 } else if p.wheel < 0 {
-                                    app.scroll = (app.scroll + 2).min(max_scroll);
+                                    app.state.scroll = (app.state.scroll + 2).min(max_scroll);
                                 }
-                                redraw |= app.scroll != old;
+                                redraw |= app.state.scroll != old;
                             }
                         }
                         _ => {}
@@ -1889,6 +1965,11 @@ mod app {
             }
             if redraw {
                 app.draw(&mut client, &mut win, &font);
+                app.publish_semantic(&mut client, &win, &mut semantic_hash);
+                last_win_pos = (win.x, win.y);
+            } else if (win.x, win.y) != last_win_pos {
+                app.publish_semantic(&mut client, &win, &mut semantic_hash);
+                last_win_pos = (win.x, win.y);
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {

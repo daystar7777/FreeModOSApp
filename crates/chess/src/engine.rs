@@ -94,6 +94,18 @@ impl PieceKind {
     }
 
     #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Pawn => "Pawn",
+            Self::Knight => "Knight",
+            Self::Bishop => "Bishop",
+            Self::Rook => "Rook",
+            Self::Queen => "Queen",
+            Self::King => "King",
+        }
+    }
+
+    #[inline]
     pub const fn uci_promo_char(self) -> char {
         match self {
             Self::Queen => 'q',
@@ -1059,16 +1071,68 @@ impl Position {
         if b.len() < 4 || b.len() > 5 {
             return None;
         }
-        let from = Square::from_algebraic(core::str::from_utf8(&b[0..2]).ok()?)?;
-        let to = Square::from_algebraic(core::str::from_utf8(&b[2..4]).ok()?)?;
+        let mut norm = [0u8; 5];
+        for (i, &ch) in b.iter().enumerate() {
+            norm[i] = ch.to_ascii_lowercase();
+        }
+        let from = Square::from_algebraic(core::str::from_utf8(&norm[0..2]).ok()?)?;
+        let to = Square::from_algebraic(core::str::from_utf8(&norm[2..4]).ok()?)?;
         let promo = if b.len() == 5 {
-            Some(PieceKind::from_uci_promo(b[4])?)
+            Some(PieceKind::from_uci_promo(norm[4])?)
         } else {
             None
         };
         self.legal_moves()
             .into_iter()
             .find(|m| m.from == from && m.to == to && m.promotion == promo)
+    }
+
+    /// Resolves either UCI (`e2e4`, `e7e8q`) or SAN (`d4`, `Nf3`, `exd4`, `O-O`, `0-0`, `b8=Q`)
+    /// into a strictly legal `ChessMove` for the current side to move.
+    pub fn find_move_from_input(&self, raw: &str) -> Option<ChessMove> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        // 1. Try UCI first (case-insensitive)
+        if let Some(mv) = self.find_move_from_uci(trimmed) {
+            return Some(mv);
+        }
+        // 2. Normalize SAN annotations (+, #, !, ?) and castling aliases (0-0, o-o)
+        let cleaned = trimmed.trim_end_matches(|c| matches!(c, '+' | '#' | '!' | '?'));
+        if cleaned.is_empty() {
+            return None;
+        }
+        let castle_norm = match cleaned {
+            "0-0" | "o-o" | "O-O" => Some("O-O"),
+            "0-0-0" | "o-o-o" | "O-O-O" => Some("O-O-O"),
+            _ => None,
+        };
+        let target = castle_norm.unwrap_or(cleaned);
+        let legal = self.legal_moves();
+
+        // Exact SAN match (ignoring check/mate suffix)
+        for &mv in &legal {
+            let san = self.move_to_san(mv, &legal);
+            let san_clean = san.trim_end_matches(|c| matches!(c, '+' | '#'));
+            if san_clean == target {
+                return Some(mv);
+            }
+        }
+
+        // Case-insensitive fallback if strictly unambiguous (e.g. "nf3" or "e8=q")
+        let mut ci_match: Option<ChessMove> = None;
+        for &mv in &legal {
+            let san = self.move_to_san(mv, &legal);
+            let san_clean = san.trim_end_matches(|c| matches!(c, '+' | '#'));
+            if san_clean.eq_ignore_ascii_case(target) {
+                if ci_match.is_some() {
+                    return None; // Ambiguous (e.g., "b4" vs "B4")
+                }
+                ci_match = Some(mv);
+            }
+        }
+        ci_match
     }
 
     /// Material count `(white_points, black_points)`.
@@ -1571,6 +1635,22 @@ pub struct HistoryEntry {
 }
 
 #[derive(Debug, Clone)]
+pub struct MoveRow<'a> {
+    pub num: usize,
+    pub white: Option<(usize, &'a str)>,
+    pub black: Option<(usize, &'a str)>,
+    pub eval_cp: i32,
+}
+
+pub const fn board_theme_name(idx: u8) -> &'static str {
+    match idx % 3 {
+        0 => "Walnut",
+        1 => "Emerald",
+        _ => "Slate",
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ChessGame {
     pub initial_fen: String,
     pub position: Position,
@@ -1637,6 +1717,85 @@ impl ChessGame {
             }
         }
         self.last_eval_cp = evaluate_white_cp(&self.position);
+    }
+
+    /// Loads an arbitrary valid FEN position (must contain exactly one king per side).
+    pub fn load_custom_fen(&mut self, fen: &str) -> bool {
+        let Some(pos) = Position::from_fen(fen.trim()) else {
+            return false;
+        };
+        let mut wk = 0u8;
+        let mut bk = 0u8;
+        for p in pos.squares.iter().flatten() {
+            if p.kind == PieceKind::King {
+                match p.side {
+                    Side::White => wk += 1,
+                    Side::Black => bk += 1,
+                }
+            }
+        }
+        if wk != 1 || bk != 1 {
+            return false;
+        }
+        self.initial_fen = pos.to_fen();
+        self.position = pos;
+        self.history.clear();
+        self.position_keys.clear();
+        self.position_keys.push(self.position.position_key());
+        self.last_search_nodes = 0;
+        self.last_search_depth = 0;
+        self.last_eval_cp = evaluate_white_cp(&self.position);
+        true
+    }
+
+    /// Groups plies into numbered `(White, Black)` move rows shared by rendering and Semantic UI.
+    pub fn move_rows(&self) -> Vec<MoveRow<'_>> {
+        if self.history.is_empty() {
+            return Vec::new();
+        }
+        let init_pos = Position::from_fen(&self.initial_fen).unwrap_or_default();
+        let mut num = init_pos.fullmove_number as usize;
+        let black_starts = init_pos.side_to_move == Side::Black;
+
+        let mut rows = Vec::with_capacity((self.history.len() + 2) / 2);
+        let mut i = 0usize;
+        if black_starts {
+            rows.push(MoveRow {
+                num,
+                white: None,
+                black: Some((0, self.history[0].san.as_str())),
+                eval_cp: self.history[0].eval_after_cp,
+            });
+            i = 1;
+            num += 1;
+        }
+        while i < self.history.len() {
+            let w = Some((i, self.history[i].san.as_str()));
+            let (b, eval_cp) = if i + 1 < self.history.len() {
+                (
+                    Some((i + 1, self.history[i + 1].san.as_str())),
+                    self.history[i + 1].eval_after_cp,
+                )
+            } else {
+                (None, self.history[i].eval_after_cp)
+            };
+            rows.push(MoveRow { num, white: w, black: b, eval_cp });
+            i += 2;
+            num += 1;
+        }
+        rows
+    }
+
+    pub fn move_row_count(&self) -> usize {
+        if self.history.is_empty() {
+            return 0;
+        }
+        let init_pos = Position::from_fen(&self.initial_fen).unwrap_or_default();
+        if init_pos.side_to_move == Side::Black {
+            1 + self.history.len() / 2
+        } else {
+            (self.history.len() + 1) / 2
+        }
     }
 
     pub fn legal_moves(&self) -> Vec<ChessMove> {
@@ -1779,11 +1938,13 @@ impl ChessGame {
 
     pub fn opening_name(&self) -> &'static str {
         if self.initial_fen != STANDARD_FEN {
-            return match self.preset {
-                PresetKind::MorphyMate2 => "Morphy's Opera Game (Paris, 1858)",
-                PresetKind::Endgame => "Lucena Rook Endgame Practice",
-                _ => "Custom Position",
-            };
+            if self.initial_fen == MORPHY_MATE2_FEN {
+                return "Morphy's Opera Game (Paris, 1858)";
+            }
+            if self.initial_fen == ENDGAME_FEN {
+                return "Lucena Rook Endgame Practice";
+            }
+            return "Custom Position";
         }
         let sans: Vec<&str> = self.history.iter().map(|h| h.san.as_str()).collect();
         detect_opening(&sans)
@@ -2247,5 +2408,36 @@ mod tests {
         italian.play_move(mv2).unwrap();
         assert_eq!(italian.history.len(), 8);
         assert!(italian.pgn_movetext().starts_with("1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. "));
+    }
+
+    #[test]
+    fn san_and_uci_input_parser_and_custom_fen_loader() {
+        let mut game = ChessGame::from_preset(PresetKind::Italian);
+        // Castling via O-O, 0-0, o-o, and UCI e1g1 all resolve cleanly
+        let oo = game.position.find_move_from_input("O-O").expect("O-O");
+        assert!(oo.is_castle);
+        assert_eq!(game.position.find_move_from_input("0-0"), Some(oo));
+        assert_eq!(game.position.find_move_from_input("o-o"), Some(oo));
+        assert_eq!(game.position.find_move_from_input("e1g1"), Some(oo));
+
+        // Pawn & piece SAN + UCI
+        let d4 = game.position.find_move_from_input("d4").expect("d4");
+        assert_eq!(d4.to_uci(), "d2d4");
+        assert_eq!(game.position.find_move_from_input("D2D4"), Some(d4));
+        assert_eq!(game.position.find_move_from_input("Nc3").map(|m| m.to_uci()), Some("b1c3".into()));
+        assert_eq!(game.position.find_move_from_input("xyz"), None);
+
+        // Promotion SAN with check suffix stripped
+        let promo_pos = Position::from_fen("4k3/1P6/8/8/8/8/8/4K3 w - - 0 1").unwrap();
+        let b8q = promo_pos.find_move_from_input("b8=Q").expect("b8=Q");
+        assert_eq!(b8q.promotion, Some(PieceKind::Queen));
+        assert_eq!(promo_pos.find_move_from_input("b8=Q+"), Some(b8q));
+
+        // Custom FEN validation (reject kingless, accept valid)
+        assert!(!game.load_custom_fen("8/8/8/8/8/8/8/8 w - - 0 1"));
+        assert!(game.load_custom_fen("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1"));
+        assert_eq!(game.opening_name(), "Custom Position");
+        assert_eq!(game.history.len(), 0);
+        assert_eq!(game.move_row_count(), 0);
     }
 }

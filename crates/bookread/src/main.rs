@@ -9,6 +9,7 @@ extern crate alloc;
 mod engine;
 mod epub;
 mod library;
+mod semantic;
 
 #[cfg(target_os = "none")]
 mod app {
@@ -23,18 +24,19 @@ mod app {
     };
     use userlib::syscall;
     use winproto::{
-        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_CTRL, POINTER_KIND_DOWN,
-        POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DOWN, VK_END,
-        VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB,
-        VK_UP, WS_VISIBLE,
+        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_CTRL, MOD_SHIFT, POINTER_KIND_DOWN,
+        POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN,
+        VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE,
+        VK_TAB, VK_UP, WS_VISIBLE,
     };
 
     use crate::engine::{
-        HitTarget, Layout, LineStyle, LocalFileEntry, ReaderState, ReadingTheme, SidebarTab,
-        ThemePalette, BOOKMARK_ROW_H, CHAPTER_ROW_H, LIBRARY_BOOK_ROW_H, LIBRARY_FILE_ROW_H,
+        FocusZone, HitTarget, Layout, LineStyle, LocalFileEntry, PendingOsAction, ReaderState,
+        ReadingTheme, SidebarTab, ThemePalette, FONT_SIZES, LIBRARY_BOOK_ROW_H,
         LIBRARY_SECTION_H, WIN_H, WIN_W, WIN_X, WIN_Y,
     };
     use crate::epub::{self, BookFormat};
+    use crate::semantic;
 
     const APPDATA_ROOT: &str = "/home/.appdata";
     const APPDATA_DIR: &str = "/home/.appdata/bookread";
@@ -178,6 +180,44 @@ mod app {
         }
     }
 
+    fn process_pending_os_action(state: &mut ReaderState) {
+        let Some(action) = state.pending_os_action.take() else {
+            return;
+        };
+        match action {
+            PendingOsAction::ScanLocalFiles => {
+                state.local_files = scan_local_files();
+                state.clamp_sidebar_cursor();
+                if state.sidebar_tab == SidebarTab::Library {
+                    state.status_msg = format!(
+                        "Library: {} books, {} local files",
+                        state.books.len(),
+                        state.local_files.len()
+                    );
+                }
+            }
+            PendingOsAction::PickFile => {
+                let req = PickerRequest {
+                    mode: PickerMode::Open,
+                    start_dir: "/home",
+                    filter_exts: "epub,md,txt",
+                    default_name: "",
+                };
+                match file_picker::pick_file(&req) {
+                    Ok(Some(chosen)) => open_local_file(state, &chosen),
+                    Ok(None) => state.status_msg = String::from("File open cancelled"),
+                    Err(_) => {
+                        state.local_files = scan_local_files();
+                        state.status_msg = String::from("Scanned /home for local books");
+                    }
+                }
+            }
+            PendingOsAction::OpenLocalFile(path) => {
+                open_local_file(state, &path);
+            }
+        }
+    }
+
     fn rebuild_layout_with_fonts(state: &mut ReaderState) {
         state.rebuild_layout(|bold, px, s| {
             let weight = if bold { Weight::Bold } else { Weight::Regular };
@@ -188,6 +228,31 @@ mod app {
     // ========================================================================
     // Drawing Helpers
     // ========================================================================
+
+    fn fit_text_ellipsis(weight: Weight, px: u16, text: &str, max_w: i32) -> String {
+        if max_w <= 8 || fonts::text_width(weight, px, text) <= max_w {
+            return String::from(text);
+        }
+        let ell = "...";
+        let ell_w = fonts::text_width(weight, px, ell);
+        if ell_w >= max_w {
+            return String::new();
+        }
+        let mut out = String::new();
+        for ch in text.chars() {
+            let mut next = out.clone();
+            next.push(ch);
+            if fonts::text_width(weight, px, &next) + ell_w > max_w {
+                break;
+            }
+            out = next;
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push_str(ell);
+        out
+    }
 
     #[inline]
     fn draw_text_in_row(
@@ -206,6 +271,7 @@ mod app {
         fonts::draw_text(surf, font, weight, px, x, cell_top, text, color, clip)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_pill_btn(
         surf: &mut SurfaceMut<'_>,
         font: &Font8x16<'_>,
@@ -213,32 +279,47 @@ mod app {
         label: &str,
         active: bool,
         hovered: bool,
+        enabled: bool,
         p: &ThemePalette,
         swatch: Option<Color>,
     ) {
-        let bg = if active {
+        let bg = if !enabled {
+            p.chrome_bg
+        } else if active {
             p.btn_active
         } else if hovered {
             p.btn_hover
         } else {
             p.btn_bg
         };
-        let border = if active { p.accent } else { p.line };
-        let fg = if active { p.btn_active_text } else { p.ink };
+        let border = if active && enabled { p.accent } else { p.line };
+        let fg = if !enabled {
+            p.muted
+        } else if active {
+            p.btn_active_text
+        } else {
+            p.ink
+        };
         surf.fill_rounded_rect(rect, 6, bg);
         surf.draw_rounded_outline(rect, 6, border);
 
-        let tw = fonts::text_width(if active { Weight::Bold } else { Weight::Regular }, 12, label);
+        let weight = if active && enabled {
+            Weight::Bold
+        } else {
+            Weight::Regular
+        };
+        let tw = fonts::text_width(weight, 12, label);
         if let Some(sw) = swatch {
             let total_w = 10 + 5 + tw;
             let start_x = rect.left + ((rect.width() - total_w) / 2).max(4);
             let cy = (rect.top + rect.bottom) / 2;
-            surf.fill_circle(start_x + 4, cy, 5, p.line, rect);
+            let ring = if active { p.btn_active_text } else { p.line };
+            surf.fill_circle(start_x + 4, cy, 5, ring, rect);
             surf.fill_circle(start_x + 4, cy, 4, sw, rect);
             draw_text_in_row(
                 surf,
                 font,
-                if active { Weight::Bold } else { Weight::Regular },
+                weight,
                 12,
                 start_x + 13,
                 rect.top,
@@ -252,7 +333,7 @@ mod app {
             draw_text_in_row(
                 surf,
                 font,
-                if active { Weight::Bold } else { Weight::Regular },
+                weight,
                 12,
                 tx,
                 rect.top,
@@ -320,7 +401,7 @@ mod app {
             Weight::Bold,
             12,
             bx,
-            rect.bottom - 20,
+            rect.bottom - 22,
             18,
             short,
             Color::rgb(255, 248, 225),
@@ -384,6 +465,7 @@ mod app {
             "TOC",
             state.sidebar_open,
             hover == Some(HitTarget::ToggleSidebar),
+            true,
             p,
             None,
         );
@@ -395,6 +477,7 @@ mod app {
             "Chapters",
             state.sidebar_open && state.sidebar_tab == SidebarTab::Chapters,
             hover == Some(HitTarget::Tab(SidebarTab::Chapters)),
+            true,
             p,
             None,
         );
@@ -405,6 +488,7 @@ mod app {
             "Bookmarks",
             state.sidebar_open && state.sidebar_tab == SidebarTab::Bookmarks,
             hover == Some(HitTarget::Tab(SidebarTab::Bookmarks)),
+            true,
             p,
             None,
         );
@@ -415,6 +499,7 @@ mod app {
             "Library",
             state.sidebar_open && state.sidebar_tab == SidebarTab::Library,
             hover == Some(HitTarget::Tab(SidebarTab::Library)),
+            true,
             p,
             None,
         );
@@ -427,6 +512,7 @@ mod app {
             "Light",
             state.theme == ReadingTheme::Light,
             hover == Some(HitTarget::Theme(ReadingTheme::Light)),
+            true,
             p,
             Some(Color::rgb(255, 255, 255)),
         );
@@ -437,6 +523,7 @@ mod app {
             "Sepia",
             state.theme == ReadingTheme::Sepia,
             hover == Some(HitTarget::Theme(ReadingTheme::Sepia)),
+            true,
             p,
             Some(Color::rgb(245, 222, 179)),
         );
@@ -447,6 +534,7 @@ mod app {
             "Dark",
             state.theme == ReadingTheme::Dark,
             hover == Some(HitTarget::Theme(ReadingTheme::Dark)),
+            true,
             p,
             Some(Color::rgb(30, 41, 66)),
         );
@@ -459,6 +547,7 @@ mod app {
             "A-",
             false,
             hover == Some(HitTarget::FontDown),
+            state.font_idx > 0,
             p,
             None,
         );
@@ -485,6 +574,7 @@ mod app {
             "A+",
             false,
             hover == Some(HitTarget::FontUp),
+            state.font_idx + 1 < FONT_SIZES.len(),
             p,
             None,
         );
@@ -534,6 +624,7 @@ mod app {
             "Open",
             false,
             hover == Some(HitTarget::OpenLibrary),
+            true,
             p,
             None,
         );
@@ -640,14 +731,29 @@ mod app {
         }
 
         // In-book Search Box + < > buttons
+        let is_search_focused = state.search_focused();
         surf.fill_rounded_rect(l.search_box, 6, p.input_bg);
         surf.draw_rounded_outline(
             l.search_box,
             6,
-            if state.search_focused { p.accent } else { p.line },
+            if is_search_focused { p.accent } else { p.line },
         );
-        let s_inner = Rect::new(l.search_box.left + 8, l.search_box.top + 2, l.search_box.right - 6, l.search_box.bottom - 2);
-        if state.search_query.is_empty() && !state.search_focused {
+        if is_search_focused {
+            let inner_ring = Rect::new(
+                l.search_box.left + 1,
+                l.search_box.top + 1,
+                l.search_box.right - 1,
+                l.search_box.bottom - 1,
+            );
+            surf.draw_rounded_outline(inner_ring, 5, p.accent);
+        }
+        let s_inner = Rect::new(
+            l.search_box.left + 8,
+            l.search_box.top + 2,
+            l.search_box.right - 6,
+            l.search_box.bottom - 2,
+        );
+        if state.search_query.is_empty() && !is_search_focused {
             draw_text_in_row(
                 surf,
                 font,
@@ -661,17 +767,23 @@ mod app {
                 s_inner,
             );
         } else {
-            let shown = if state.search_focused {
+            let shown = if is_search_focused {
                 format!("{}|", state.search_query)
             } else {
                 state.search_query.clone()
+            };
+            let tw = fonts::text_width(Weight::Regular, 12, &shown);
+            let tx = if tw > s_inner.width() {
+                s_inner.right - tw
+            } else {
+                s_inner.left
             };
             draw_text_in_row(
                 surf,
                 font,
                 Weight::Regular,
                 12,
-                s_inner.left,
+                tx,
                 s_inner.top,
                 s_inner.height(),
                 &shown,
@@ -679,6 +791,7 @@ mod app {
                 s_inner,
             );
         }
+        let has_hits = !state.search_hits.is_empty();
         draw_pill_btn(
             surf,
             font,
@@ -686,6 +799,7 @@ mod app {
             "<",
             false,
             hover == Some(HitTarget::SearchPrev),
+            has_hits,
             p,
             None,
         );
@@ -696,21 +810,26 @@ mod app {
             ">",
             false,
             hover == Some(HitTarget::SearchNext),
+            has_hits,
             p,
             None,
         );
 
         // Chapter List
         let clip = l.chapter_list;
+        let list_focused = state.focus == FocusZone::SidebarList;
+        if list_focused {
+            surf.draw_rounded_outline(clip, 6, p.accent);
+        }
         for (idx, ch) in book.chapters.iter().enumerate() {
-            let row_y = clip.top + (idx as i32) * CHAPTER_ROW_H - state.sidebar_scroll;
-            let row = Rect::new(clip.left + 2, row_y + 2, clip.right - 2, row_y + CHAPTER_ROW_H - 2);
+            let row = l.chapter_row_rect(idx, state.sidebar_scroll);
             if row.bottom <= clip.top || row.top >= clip.bottom {
                 continue;
             }
             let vis = row.intersect(clip);
             let is_cur = idx == state.chapter_idx;
             let is_hov = hover == Some(HitTarget::ChapterRow(idx));
+            let is_kbd = list_focused && state.sidebar_cursor == idx;
             if is_cur {
                 surf.fill_rounded_rect(vis, 6, p.accent_soft);
                 surf.fill_rounded_rect(
@@ -718,8 +837,11 @@ mod app {
                     1,
                     p.accent,
                 );
-            } else if is_hov {
+            } else if is_hov || is_kbd {
                 surf.fill_rounded_rect(vis, 6, p.btn_bg);
+            }
+            if is_kbd {
+                surf.draw_rounded_outline(vis, 6, p.accent);
             }
 
             let num = format!("{:02}", idx + 1);
@@ -728,7 +850,7 @@ mod app {
                 font,
                 Weight::Bold,
                 12,
-                row.left + 10,
+                row.left + 8,
                 row.top,
                 row.height(),
                 &num,
@@ -738,21 +860,23 @@ mod app {
 
             let has_bm = state.chapter_has_bookmark(idx);
             let title_clip = Rect::new(
-                row.left + 32,
+                row.left + 27,
                 row.top,
-                row.right - if has_bm { 18 } else { 6 },
+                row.right - if has_bm { 16 } else { 4 },
                 row.bottom,
             )
             .intersect(clip);
+            let title_w = if is_cur { Weight::Bold } else { Weight::Regular };
+            let shown_title = fit_text_ellipsis(title_w, 12, &ch.title, title_clip.width());
             draw_text_in_row(
                 surf,
                 font,
-                if is_cur { Weight::Bold } else { Weight::Regular },
+                title_w,
                 12,
-                row.left + 32,
+                row.left + 27,
                 row.top,
                 row.height(),
-                &ch.title,
+                &shown_title,
                 if is_cur { p.heading } else { p.ink },
                 title_clip,
             );
@@ -779,11 +903,15 @@ mod app {
             "+ Bookmark Current Page",
             true,
             hover == Some(HitTarget::AddBookmarkBtn),
+            true,
             p,
             None,
         );
 
         let clip = l.bm_list;
+        if state.focus == FocusZone::SidebarList {
+            surf.draw_rounded_outline(clip, 6, p.accent);
+        }
         if state.bookmarks.is_empty() {
             draw_text_in_row(
                 surf,
@@ -812,9 +940,9 @@ mod app {
             return;
         }
 
+        let list_focused = state.focus == FocusZone::SidebarList;
         for (idx, bm) in state.bookmarks.iter().enumerate() {
-            let row_y = clip.top + (idx as i32) * BOOKMARK_ROW_H - state.sidebar_scroll;
-            let row = Rect::new(clip.left + 2, row_y + 2, clip.right - 2, row_y + BOOKMARK_ROW_H - 3);
+            let row = l.bookmark_row_rect(idx, state.sidebar_scroll);
             if row.bottom <= clip.top || row.top >= clip.bottom {
                 continue;
             }
@@ -823,11 +951,13 @@ mod app {
                 hover,
                 Some(HitTarget::BookmarkJump(i)) | Some(HitTarget::BookmarkDelete(i)) if i == idx
             );
-            surf.fill_rounded_rect(vis, 6, if is_hov { p.btn_hover } else { p.sidebar_card });
-            surf.draw_rounded_outline(vis, 6, p.line);
+            let is_kbd = list_focused && state.sidebar_cursor == idx;
+            surf.fill_rounded_rect(vis, 6, if is_hov || is_kbd { p.btn_hover } else { p.sidebar_card });
+            surf.draw_rounded_outline(vis, 6, if is_kbd { p.accent } else { p.line });
 
             draw_bookmark_icon(surf, row.left + 8, row.top + 8, true, p.ribbon);
             let txt_clip = Rect::new(row.left + 22, row.top + 2, row.right - 26, row.bottom - 2).intersect(clip);
+            let bm_ch = fit_text_ellipsis(Weight::Bold, 12, &bm.chapter_title, txt_clip.width());
             draw_text_in_row(
                 surf,
                 font,
@@ -836,10 +966,11 @@ mod app {
                 row.left + 22,
                 row.top + 4,
                 16,
-                &bm.chapter_title,
+                &bm_ch,
                 p.heading,
                 txt_clip,
             );
+            let bm_bk = fit_text_ellipsis(Weight::Regular, 12, &bm.book_title, txt_clip.width());
             draw_text_in_row(
                 surf,
                 font,
@@ -848,10 +979,12 @@ mod app {
                 row.left + 22,
                 row.top + 20,
                 14,
-                &bm.book_title,
+                &bm_bk,
                 p.accent_text,
                 txt_clip,
             );
+            let ex_clip = Rect::new(row.left + 8, row.top + 34, row.right - 8, row.bottom - 2).intersect(clip);
+            let bm_ex = fit_text_ellipsis(Weight::Regular, 12, &bm.excerpt, ex_clip.width());
             draw_text_in_row(
                 surf,
                 font,
@@ -860,13 +993,13 @@ mod app {
                 row.left + 8,
                 row.top + 35,
                 16,
-                &bm.excerpt,
+                &bm_ex,
                 p.muted,
-                Rect::new(row.left + 8, row.top + 34, row.right - 8, row.bottom - 2).intersect(clip),
+                ex_clip,
             );
 
             // Delete [x] target
-            let del = Rect::new(row.right - 24, row.top + 5, row.right - 4, row.top + 25);
+            let del = l.bookmark_delete_rect(idx, state.sidebar_scroll);
             let del_hov = hover == Some(HitTarget::BookmarkDelete(idx));
             if del_hov {
                 surf.fill_rounded_rect(del.intersect(clip), 4, p.danger);
@@ -901,6 +1034,7 @@ mod app {
             "Open File...",
             true,
             hover == Some(HitTarget::PickFileBtn),
+            true,
             p,
             None,
         );
@@ -911,11 +1045,16 @@ mod app {
             "Scan /home",
             false,
             hover == Some(HitTarget::RescanBtn),
+            true,
             p,
             None,
         );
 
         let clip = l.lib_list;
+        let list_focused = state.focus == FocusZone::SidebarList;
+        if list_focused {
+            surf.draw_rounded_outline(clip, 6, p.accent);
+        }
         let mut y = clip.top - state.sidebar_scroll;
 
         // Section 1: Loaded / Built-in Books
@@ -934,7 +1073,7 @@ mod app {
         y += LIBRARY_SECTION_H;
 
         for (i, book) in state.books.iter().enumerate() {
-            let row = Rect::new(clip.left + 2, y + 2, clip.right - 2, y + LIBRARY_BOOK_ROW_H - 2);
+            let row = l.library_book_row_rect(i, state.sidebar_scroll);
             y += LIBRARY_BOOK_ROW_H;
             if row.bottom <= clip.top || row.top >= clip.bottom {
                 continue;
@@ -942,18 +1081,19 @@ mod app {
             let vis = row.intersect(clip);
             let is_cur = i == state.active_book;
             let is_hov = hover == Some(HitTarget::LibraryBook(i));
+            let is_kbd = list_focused && state.sidebar_cursor == i;
             surf.fill_rounded_rect(
                 vis,
                 6,
                 if is_cur {
                     p.accent_soft
-                } else if is_hov {
+                } else if is_hov || is_kbd {
                     p.btn_hover
                 } else {
                     p.sidebar_card
                 },
             );
-            surf.draw_rounded_outline(vis, 6, if is_cur { p.accent } else { p.line });
+            surf.draw_rounded_outline(vis, 6, if is_cur || is_kbd { p.accent } else { p.line });
 
             // Mini vertical book spine bar
             let spine = Rect::new(row.left + 6, row.top + 6, row.left + 12, row.bottom - 6).intersect(clip);
@@ -964,6 +1104,7 @@ mod app {
             );
 
             let tclip = Rect::new(row.left + 18, row.top + 2, row.right - 6, row.bottom - 2).intersect(clip);
+            let bk_title = fit_text_ellipsis(Weight::Bold, 12, &book.title, tclip.width());
             draw_text_in_row(
                 surf,
                 font,
@@ -972,7 +1113,7 @@ mod app {
                 row.left + 18,
                 row.top + 4,
                 16,
-                &book.title,
+                &bk_title,
                 p.heading,
                 tclip,
             );
@@ -982,6 +1123,7 @@ mod app {
                 book.chapters.len(),
                 state.progress_pct_for_book(i)
             );
+            let bk_sub = fit_text_ellipsis(Weight::Regular, 12, &sub, tclip.width());
             draw_text_in_row(
                 surf,
                 font,
@@ -990,7 +1132,7 @@ mod app {
                 row.left + 18,
                 row.top + 23,
                 16,
-                &sub,
+                &bk_sub,
                 p.muted,
                 tclip,
             );
@@ -1039,15 +1181,19 @@ mod app {
             );
         } else {
             for (i, f) in state.local_files.iter().enumerate() {
-                let row = Rect::new(clip.left + 2, y + 2, clip.right - 2, y + LIBRARY_FILE_ROW_H - 2);
-                y += LIBRARY_FILE_ROW_H;
+                let row = l.library_file_row_rect(state.books.len(), i, state.sidebar_scroll);
                 if row.bottom <= clip.top || row.top >= clip.bottom {
                     continue;
                 }
                 let vis = row.intersect(clip);
                 let is_hov = hover == Some(HitTarget::LibraryLocalFile(i));
-                surf.fill_rounded_rect(vis, 6, if is_hov { p.btn_hover } else { p.sidebar_card });
-                surf.draw_rounded_outline(vis, 6, p.line);
+                let is_kbd = list_focused && state.sidebar_cursor == state.books.len() + i;
+                surf.fill_rounded_rect(
+                    vis,
+                    6,
+                    if is_hov || is_kbd { p.btn_hover } else { p.sidebar_card },
+                );
+                surf.draw_rounded_outline(vis, 6, if is_kbd { p.accent } else { p.line });
 
                 let badge_rect = Rect::new(row.left + 6, row.top + 9, row.left + 44, row.top + 27);
                 surf.fill_rounded_rect(badge_rect.intersect(clip), 4, p.accent_soft);
@@ -1323,6 +1469,7 @@ mod app {
         surf.fill_rounded_rect(thumb, 3, p.accent);
 
         // Bottom Chapter & Page Navigation Strip
+        let ch_count = state.current_book().chapters.len();
         draw_pill_btn(
             surf,
             font,
@@ -1330,6 +1477,7 @@ mod app {
             "< Prev Chapter",
             false,
             hover == Some(HitTarget::PrevChapter),
+            state.chapter_idx > 0,
             p,
             None,
         );
@@ -1340,6 +1488,7 @@ mod app {
             "Pg-",
             false,
             hover == Some(HitTarget::PrevPage),
+            state.can_page_up(),
             p,
             None,
         );
@@ -1350,6 +1499,7 @@ mod app {
             "Pg+",
             false,
             hover == Some(HitTarget::NextPage),
+            state.can_page_down(),
             p,
             None,
         );
@@ -1360,17 +1510,17 @@ mod app {
             "Next Chapter >",
             false,
             hover == Some(HitTarget::NextChapter),
+            state.chapter_idx + 1 < ch_count,
             p,
             None,
         );
 
         let (cur_pg, tot_pg) = state.page_numbers();
-        let ch_count = state.current_book().chapters.len();
         let mid_label = format!(
             "Page {cur_pg} of {tot_pg}  •  Ch {} / {ch_count}",
             state.chapter_idx + 1
         );
-        let mid_rect = Rect::new(l.btn_prev_pg.right + 6, l.btn_prev_ch.top, l.btn_next_pg.left - 6, l.btn_prev_ch.bottom);
+        let mid_rect = l.page_nav_mid();
         let mw = fonts::text_width(Weight::Regular, 12, &mid_label);
         let mx = mid_rect.left + ((mid_rect.width() - mw) / 2).max(2);
         draw_text_in_row(
@@ -1418,7 +1568,7 @@ mod app {
             state.est_minutes_left(),
             state.bookmarks.len()
         );
-        let left_clip = Rect::new(l.status_bar.left + 12, l.status_bar.top, 280, l.status_bar.bottom);
+        let left_clip = l.status_left();
         draw_text_in_row(
             surf,
             font,
@@ -1432,7 +1582,7 @@ mod app {
             left_clip,
         );
 
-        let mid_clip = Rect::new(286, l.status_bar.top, 560, l.status_bar.bottom);
+        let mid_clip = l.status_mid();
         draw_text_in_row(
             surf,
             font,
@@ -1448,8 +1598,8 @@ mod app {
 
         let hint = "Space:Page  N/P:Ch  B:Mark  T:Theme";
         let hw = fonts::text_width(Weight::Regular, 12, hint);
-        let right_x = (l.status_bar.right - hw - 12).max(564);
-        let right_clip = Rect::new(564, l.status_bar.top, l.status_bar.right - 8, l.status_bar.bottom);
+        let right_clip = l.status_right();
+        let right_x = (l.status_bar.right - hw - 12).max(right_clip.left);
         draw_text_in_row(
             surf,
             font,
@@ -1469,12 +1619,22 @@ mod app {
     // ========================================================================
 
     fn handle_click(state: &mut ReaderState, target: HitTarget) -> bool {
-        if target != HitTarget::SearchBox {
-            state.search_focused = false;
+        if target != HitTarget::SearchBox && state.focus == FocusZone::SearchBox {
+            state.focus = FocusZone::ReadingPane;
         }
         match target {
             HitTarget::ToggleSidebar => state.toggle_sidebar(),
-            HitTarget::Tab(tab) => state.set_tab(tab),
+            HitTarget::Tab(tab) => {
+                state.set_tab(tab);
+                if tab == SidebarTab::Library {
+                    state.local_files = scan_local_files();
+                    state.status_msg = format!(
+                        "Library: {} books, {} local files",
+                        state.books.len(),
+                        state.local_files.len()
+                    );
+                }
+            }
             HitTarget::Theme(theme) => state.set_theme(theme),
             HitTarget::FontDown => state.decrease_font(),
             HitTarget::FontUp => state.increase_font(),
@@ -1491,44 +1651,38 @@ mod app {
                 );
             }
             HitTarget::SearchBox => {
-                state.search_focused = true;
+                state.focus = FocusZone::SearchBox;
             }
             HitTarget::SearchPrev => state.search_prev(),
             HitTarget::SearchNext => state.search_next(),
-            HitTarget::ChapterRow(idx) => state.select_chapter(idx),
+            HitTarget::ChapterRow(idx) => {
+                state.select_chapter(idx);
+                state.focus = FocusZone::ReadingPane;
+            }
             HitTarget::AddBookmarkBtn => state.add_bookmark_here(),
             HitTarget::BookmarkJump(idx) => {
                 state.jump_to_bookmark(idx);
+                state.focus = FocusZone::ReadingPane;
             }
             HitTarget::BookmarkDelete(idx) => state.delete_bookmark(idx),
             HitTarget::PickFileBtn => {
-                let req = PickerRequest {
-                    mode: PickerMode::Open,
-                    start_dir: "/home",
-                    filter_exts: "epub,md,txt",
-                    default_name: "",
-                };
-                match file_picker::pick_file(&req) {
-                    Ok(Some(chosen)) => open_local_file(state, &chosen),
-                    Ok(None) => state.status_msg = String::from("File open cancelled"),
-                    Err(_) => {
-                        state.local_files = scan_local_files();
-                        state.status_msg = String::from("Scanned /home for local books");
-                    }
-                }
+                state.pending_os_action = Some(PendingOsAction::PickFile);
+                process_pending_os_action(state);
             }
             HitTarget::RescanBtn => {
                 state.local_files = scan_local_files();
+                state.clamp_sidebar_cursor();
                 state.status_msg = format!("Found {} local file(s) in /home", state.local_files.len());
             }
             HitTarget::LibraryBook(idx) => {
                 state.open_book_index(idx);
-                state.sidebar_tab = SidebarTab::Chapters;
-                state.sidebar_scroll = 0;
+                state.set_tab(SidebarTab::Chapters);
+                state.focus = FocusZone::ReadingPane;
             }
             HitTarget::LibraryLocalFile(idx) => {
                 if let Some(path) = state.local_files.get(idx).map(|f| f.path.clone()) {
                     open_local_file(state, &path);
+                    state.focus = FocusZone::ReadingPane;
                 }
             }
             HitTarget::PrevChapter => {
@@ -1540,7 +1694,9 @@ mod app {
             HitTarget::PrevPage => state.page_up(),
             HitTarget::NextPage => state.page_down(),
             HitTarget::Scrollbar(rel_y) => state.scroll_to_track_y(rel_y),
-            HitTarget::ReadingCanvas => {}
+            HitTarget::ReadingCanvas => {
+                state.focus = FocusZone::ReadingPane;
+            }
         }
         if state.layout_dirty {
             rebuild_layout_with_fonts(state);
@@ -1550,14 +1706,84 @@ mod app {
     }
 
     fn handle_key(state: &mut ReaderState, vk: u16, mods: u32) -> bool {
-        if state.search_focused {
+        // Global Ctrl shortcuts work regardless of active focus zone.
+        if mods & MOD_CTRL != 0 {
+            if let Some(ch) = vk_to_ascii(vk, 0) {
+                match ch {
+                    b'f' | b'F' => {
+                        state.set_tab(SidebarTab::Chapters);
+                        state.focus = FocusZone::SearchBox;
+                        state.status_msg =
+                            String::from("Search focused — type query, Enter for next match");
+                        return true;
+                    }
+                    b's' | b'S' => {
+                        state.save_current_position();
+                        state.dirty_persist = true;
+                        save_persisted_state(state);
+                        state.status_msg = String::from("Reading progress & bookmarks saved");
+                        return true;
+                    }
+                    b'b' | b'B' => {
+                        state.toggle_bookmark();
+                        save_persisted_state(state);
+                        return true;
+                    }
+                    b'1' => {
+                        state.set_tab(SidebarTab::Chapters);
+                        return true;
+                    }
+                    b'2' => {
+                        state.set_tab(SidebarTab::Bookmarks);
+                        return true;
+                    }
+                    b'3' => {
+                        state.local_files = scan_local_files();
+                        state.set_tab(SidebarTab::Library);
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            return false;
+        }
+
+        // FocusZone::SearchBox text editing & navigation
+        if state.search_focused() {
             match vk {
                 VK_ESCAPE => {
-                    state.search_focused = false;
+                    state.focus = FocusZone::ReadingPane;
+                    state.status_msg = if state.search_query.is_empty() {
+                        String::from("Focus: Reading pane")
+                    } else {
+                        String::from("Search unfocused (press Esc again to clear)")
+                    };
+                    return true;
+                }
+                VK_TAB => {
+                    state.cycle_focus(mods & MOD_SHIFT != 0);
                     return true;
                 }
                 VK_RETURN => {
+                    if mods & MOD_SHIFT != 0 {
+                        state.search_prev();
+                    } else {
+                        state.search_next();
+                    }
+                    if state.layout_dirty {
+                        rebuild_layout_with_fonts(state);
+                    }
+                    return true;
+                }
+                VK_DOWN => {
                     state.search_next();
+                    if state.layout_dirty {
+                        rebuild_layout_with_fonts(state);
+                    }
+                    return true;
+                }
+                VK_UP => {
+                    state.search_prev();
                     if state.layout_dirty {
                         rebuild_layout_with_fonts(state);
                     }
@@ -1591,39 +1817,79 @@ mod app {
             }
         }
 
-        // Ctrl shortcuts
-        if mods & MOD_CTRL != 0 {
-            if let Some(ch) = vk_to_ascii(vk, 0) {
-                match ch {
-                    b'f' | b'F' => {
-                        state.set_tab(SidebarTab::Chapters);
-                        state.search_focused = true;
-                        return true;
-                    }
-                    b'b' | b'B' => {
-                        state.toggle_bookmark();
-                        save_persisted_state(state);
-                        return true;
-                    }
-                    _ => {}
+        // FocusZone::SidebarList keyboard list navigation
+        if state.sidebar_open && state.focus == FocusZone::SidebarList {
+            match vk {
+                VK_TAB => {
+                    state.cycle_focus(mods & MOD_SHIFT != 0);
+                    return true;
                 }
+                VK_ESCAPE => {
+                    state.focus = FocusZone::ReadingPane;
+                    state.status_msg = String::from("Focus: Reading pane");
+                    return true;
+                }
+                VK_DOWN => {
+                    state.move_sidebar_cursor(1);
+                    return true;
+                }
+                VK_UP => {
+                    state.move_sidebar_cursor(-1);
+                    return true;
+                }
+                VK_RETURN | VK_SPACE => {
+                    state.activate_sidebar_cursor();
+                    return true;
+                }
+                VK_DELETE | VK_BACK if state.sidebar_tab == SidebarTab::Bookmarks => {
+                    if !state.bookmarks.is_empty() {
+                        state.delete_bookmark(state.sidebar_cursor);
+                    }
+                    return true;
+                }
+                VK_RIGHT => {
+                    let next = match state.sidebar_tab {
+                        SidebarTab::Chapters => SidebarTab::Bookmarks,
+                        SidebarTab::Bookmarks => SidebarTab::Library,
+                        SidebarTab::Library => SidebarTab::Chapters,
+                    };
+                    if next == SidebarTab::Library {
+                        state.local_files = scan_local_files();
+                    }
+                    state.set_tab(next);
+                    return true;
+                }
+                VK_LEFT => {
+                    let prev = match state.sidebar_tab {
+                        SidebarTab::Chapters => SidebarTab::Library,
+                        SidebarTab::Bookmarks => SidebarTab::Chapters,
+                        SidebarTab::Library => SidebarTab::Bookmarks,
+                    };
+                    if prev == SidebarTab::Library {
+                        state.local_files = scan_local_files();
+                    }
+                    state.set_tab(prev);
+                    return true;
+                }
+                _ => {}
             }
-            return false;
         }
 
         let mut handled = true;
         match vk {
             VK_DOWN => state.scroll_by(36),
             VK_UP => state.scroll_by(-36),
-            VK_NEXT | VK_SPACE => state.page_down(),
+            VK_NEXT | VK_SPACE | VK_RETURN => state.page_down(),
             VK_PRIOR => state.page_up(),
             VK_HOME => {
                 state.scroll_y = 0;
                 state.save_current_position();
+                state.status_msg = String::from("Top of chapter");
             }
             VK_END => {
                 state.scroll_y = state.max_scroll();
                 state.save_current_position();
+                state.status_msg = String::from("End of chapter");
             }
             VK_RIGHT => {
                 state.next_chapter();
@@ -1632,12 +1898,7 @@ mod app {
                 state.prev_chapter();
             }
             VK_TAB => {
-                let next_tab = match state.sidebar_tab {
-                    SidebarTab::Chapters => SidebarTab::Bookmarks,
-                    SidebarTab::Bookmarks => SidebarTab::Library,
-                    SidebarTab::Library => SidebarTab::Chapters,
-                };
-                state.set_tab(next_tab);
+                state.cycle_focus(mods & MOD_SHIFT != 0);
             }
             VK_ESCAPE => {
                 if !state.search_query.is_empty() {
@@ -1666,7 +1927,9 @@ mod app {
                         b'-' | b'_' | b'[' => state.decrease_font(),
                         b'/' => {
                             state.set_tab(SidebarTab::Chapters);
-                            state.search_focused = true;
+                            state.focus = FocusZone::SearchBox;
+                            state.status_msg =
+                                String::from("Search focused — type query, Enter for next match");
                         }
                         b'1' => state.set_tab(SidebarTab::Chapters),
                         b'2' => state.set_tab(SidebarTab::Bookmarks),
@@ -1721,6 +1984,7 @@ mod app {
         let mut hover: Option<HitTarget> = None;
         let mut drag: Option<(i32, i32)> = None;
         let mut dragging_scrollbar = false;
+        let mut semantic_hash: u64 = 0;
 
         let draw = |client: &mut GuiClient,
                     win: &mut ShmWindow,
@@ -1733,6 +1997,12 @@ mod app {
         };
 
         draw(&mut client, &mut win, &state, hover);
+        semantic::build_semantic_tree(&state).commit_if_changed(
+            &mut client,
+            &win,
+            &mut semantic_hash,
+        );
+        let mut last_win_pos = (win.x, win.y);
 
         loop {
             let mut redraw = false;
@@ -1753,6 +2023,22 @@ mod app {
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
+                    UiEvent::SemanticAct(act) => {
+                        let mutated = app_semantic::dispatch_semantic_act(
+                            act,
+                            &win,
+                            &mut client,
+                            |nid, action| semantic::handle_semantic_act(&mut state, nid, action),
+                        );
+                        if mutated {
+                            process_pending_os_action(&mut state);
+                            if state.layout_dirty {
+                                rebuild_layout_with_fonts(&mut state);
+                            }
+                            save_persisted_state(&mut state);
+                            redraw = true;
+                        }
+                    }
                     UiEvent::ThemeChanged(_) | UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
                         if !win.focused {
                             drag = None;
@@ -1761,7 +2047,20 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
-                        redraw |= handle_key(&mut state, k.vk, k.modifiers);
+                        if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            state.save_current_position();
+                            save_persisted_state(&mut state);
+                            let _ = client.destroy_window(win.wid);
+                            return 0;
+                        }
+                        if handle_key(&mut state, k.vk, k.modifiers) {
+                            process_pending_os_action(&mut state);
+                            if state.layout_dirty {
+                                rebuild_layout_with_fonts(&mut state);
+                            }
+                            save_persisted_state(&mut state);
+                            redraw = true;
+                        }
                     }
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
@@ -1779,7 +2078,7 @@ mod app {
                                 }
                                 redraw |= handle_click(&mut state, target);
                             } else {
-                                state.search_focused = false;
+                                state.focus = FocusZone::ReadingPane;
                                 redraw = true;
                             }
                         }
@@ -1831,6 +2130,19 @@ mod app {
                     rebuild_layout_with_fonts(&mut state);
                 }
                 draw(&mut client, &mut win, &state, hover);
+                semantic::build_semantic_tree(&state).commit_if_changed(
+                    &mut client,
+                    &win,
+                    &mut semantic_hash,
+                );
+                last_win_pos = (win.x, win.y);
+            } else if (win.x, win.y) != last_win_pos {
+                semantic::build_semantic_tree(&state).commit_if_changed(
+                    &mut client,
+                    &win,
+                    &mut semantic_hash,
+                );
+                last_win_pos = (win.x, win.y);
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {

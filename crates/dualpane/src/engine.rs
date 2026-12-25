@@ -483,6 +483,30 @@ pub fn truncate_left(s: &str, max_chars: usize) -> String {
     out
 }
 
+pub fn plural(n: usize, singular: &'static str, plural: &'static str) -> &'static str {
+    if n == 1 { singular } else { plural }
+}
+
+pub fn pane_summary_text(pane: &PaneState) -> String {
+    let (dirs, files, total_sz, marked_n, marked_sz) = pane.summary_counts();
+    if marked_n > 0 {
+        let total = dirs + files;
+        format!(
+            "{marked_n} marked ({}) / {} {}",
+            format_size(marked_sz),
+            total,
+            plural(total, "item", "items")
+        )
+    } else {
+        format!(
+            "{dirs} {}, {files} {} • {}",
+            plural(dirs, "dir", "dirs"),
+            plural(files, "file", "files"),
+            format_size(total_sz)
+        )
+    }
+}
+
 pub fn truncate_right(s: &str, max_chars: usize) -> String {
     let count = s.chars().count();
     if count <= max_chars || max_chars < 4 {
@@ -546,14 +570,15 @@ pub const STARTER_FILES: &[(&str, &str)] = &[
         "{\n\
            \"app\": \"DualPane Commander\",\n\
            \"id\": \"dualpane\",\n\
-           \"version\": \"0.1.0\",\n\
+           \"version\": \"0.2.0\",\n\
            \"platform\": \"FreeModOS x86_64\",\n\
            \"capabilities\": [\"home-files\"],\n\
            \"features\": [\n\
              \"dual-pane\",\n\
              \"f3-f8-workflow\",\n\
              \"quick-preview\",\n\
-             \"hex-inspector\"\n\
+             \"hex-inspector\",\n\
+             \"semantic-ui\"\n\
            ]\n\
          }\n",
     ),
@@ -601,7 +626,10 @@ pub const STARTER_FILES: &[(&str, &str)] = &[
     ),
     (
         "/home/.appdata/dualpane/workspace/docs/release_notes.md",
-        "# Release 0.1.0\n\n\
+        "# Release 0.2.0\n\n\
+         - Full OS-native Semantic UI tree and direct OP_SEMANTIC_ACT support.\n\
+         - Left/Right pane focus keys, enhanced F4 Editor keys, and Alt+F4 close.\n\n\
+         # Release 0.1.0\n\n\
          - Initial native FreeModOS uitk Rust implementation.\n\
          - Side-by-side directory browsing with Name/Ext/Size sorting.\n\
          - Real VFS operations via userlib::syscall.\n\
@@ -1448,6 +1476,11 @@ impl CommanderEngine {
             self.active = side;
             self.filter_focused = false;
             self.refresh_preview(fs);
+            let label = if side == PaneSide::Left { "Left" } else { "Right" };
+            let cwd = self.pane(side).cwd.clone();
+            self.set_status(format!("Active pane: {label} ({cwd})"), StatusKind::Info);
+        } else {
+            self.filter_focused = false;
         }
     }
 
@@ -1523,7 +1556,18 @@ impl CommanderEngine {
         }
         pane.rebuild_visible(show, cur_name.as_deref());
         pane.ensure_cursor_visible(visible_rows);
+        let dir_label = if pane.sort_dir == SortDir::Asc { "asc" } else { "desc" };
+        let col_label = match col {
+            SortColumn::Name => "Name",
+            SortColumn::Ext => "Ext",
+            SortColumn::Size => "Size",
+        };
+        let side_label = if side == PaneSide::Left { "Left" } else { "Right" };
         self.refresh_preview(fs);
+        self.set_status(
+            format!("Sorted {side_label} pane by {col_label} ({dir_label})"),
+            StatusKind::Info,
+        );
     }
 
     pub fn move_cursor<F: FsBackend>(&mut self, fs: &F, delta: isize, visible_rows: usize) {
@@ -1577,13 +1621,23 @@ impl CommanderEngine {
     }
 
     pub fn toggle_mark_current<F: FsBackend>(&mut self, fs: &F, visible_rows: usize) {
+        let mut msg: Option<String> = None;
         let pane = self.active_pane_mut();
         if let Some(entry) = pane.entries.get(pane.cursor) {
             if !entry.is_parent {
                 let name = entry.name.clone();
-                if !pane.marked.remove(&name) {
-                    pane.marked.insert(name);
-                }
+                let now_marked = if pane.marked.remove(&name) {
+                    false
+                } else {
+                    pane.marked.insert(name.clone());
+                    true
+                };
+                let count = pane.marked.len();
+                msg = Some(if now_marked {
+                    format!("Marked '{name}' ({count} marked)")
+                } else {
+                    format!("Unmarked '{name}' ({count} marked)")
+                });
             }
             if pane.cursor + 1 < pane.entries.len() {
                 pane.cursor += 1;
@@ -1591,6 +1645,9 @@ impl CommanderEngine {
             }
         }
         self.refresh_preview(fs);
+        if let Some(m) = msg {
+            self.set_status(m, StatusKind::Info);
+        }
     }
 
     pub fn toggle_mark_at<F: FsBackend>(
@@ -1601,14 +1658,27 @@ impl CommanderEngine {
         visible_rows: usize,
     ) {
         if let Some(idx) = self.select_row(fs, side, visible_row, visible_rows) {
+            let mut msg: Option<String> = None;
             let pane = self.pane_mut(side);
             if let Some(entry) = pane.entries.get(idx) {
                 if !entry.is_parent {
                     let name = entry.name.clone();
-                    if !pane.marked.remove(&name) {
-                        pane.marked.insert(name);
-                    }
+                    let now_marked = if pane.marked.remove(&name) {
+                        false
+                    } else {
+                        pane.marked.insert(name.clone());
+                        true
+                    };
+                    let count = pane.marked.len();
+                    msg = Some(if now_marked {
+                        format!("Marked '{name}' ({count} marked)")
+                    } else {
+                        format!("Unmarked '{name}' ({count} marked)")
+                    });
                 }
+            }
+            if let Some(m) = msg {
+                self.set_status(m, StatusKind::Info);
             }
         }
     }
@@ -1633,7 +1703,10 @@ impl CommanderEngine {
                 pane.marked.insert(n);
             }
             let c = pane.marked.len();
-            self.set_status(format!("Marked {c} item(s) in active pane"), StatusKind::Info);
+            self.set_status(
+                format!("Marked {c} {} in active pane", plural(c, "item", "items")),
+                StatusKind::Info,
+            );
         }
     }
 
@@ -1675,7 +1748,13 @@ impl CommanderEngine {
         if ftext.is_empty() {
             self.set_status("Filter cleared", StatusKind::Info);
         } else {
-            self.set_status(format!("Filter: \"{ftext}\" ({matches} match(es))"), StatusKind::Info);
+            self.set_status(
+                format!(
+                    "Filter: \"{ftext}\" ({matches} {})",
+                    plural(matches, "match", "matches")
+                ),
+                StatusKind::Info,
+            );
         }
     }
 
@@ -1696,9 +1775,12 @@ impl CommanderEngine {
     }
 
     pub fn clear_filter<F: FsBackend>(&mut self, fs: &F, visible_rows: usize) {
+        let was_focused = self.filter_focused;
         self.filter_focused = false;
         if !self.active_pane().filter.is_empty() {
             self.apply_filter(fs, String::new(), visible_rows);
+        } else if was_focused {
+            self.set_status("Filter closed", StatusKind::Info);
         }
     }
 
@@ -1738,7 +1820,8 @@ impl CommanderEngine {
                             }
                         }
                         if sub.len() > 12 {
-                            lines.push(format!("... and {} more item(s)", sub.len() - 12));
+                            let rem = sub.len() - 12;
+                            lines.push(format!("... and {rem} more {}", plural(rem, "item", "items")));
                         }
                     }
                 }
@@ -1960,7 +2043,11 @@ impl CommanderEngine {
             )
         } else {
             (
-                format!("Copy {} marked item(s) to directory:", targets.len()),
+                format!(
+                    "Copy {} marked {} to directory:",
+                    targets.len(),
+                    plural(targets.len(), "item", "items")
+                ),
                 dst_dir,
             )
         };
@@ -1995,7 +2082,11 @@ impl CommanderEngine {
             )
         } else {
             (
-                format!("Move {} marked item(s) to directory:", targets.len()),
+                format!(
+                    "Move {} marked {} to directory:",
+                    targets.len(),
+                    plural(targets.len(), "item", "items")
+                ),
                 dst_dir,
             )
         };
@@ -2135,7 +2226,11 @@ impl CommanderEngine {
                 self.active_pane_mut().marked.clear();
                 self.reload_both(fs, visible_rows);
                 self.set_status(
-                    format!("Deleted {} entry(ies) safely", deleted),
+                    format!(
+                        "Deleted {} {} safely",
+                        deleted,
+                        plural(deleted, "entry", "entries")
+                    ),
                     StatusKind::Success,
                 );
                 true
@@ -2248,9 +2343,11 @@ impl CommanderEngine {
                 self.active_pane_mut().marked.clear();
                 self.reload_both(fs, visible_rows);
                 Ok(format!(
-                    "Copied {} file(s), {} dir(s) ({})",
+                    "Copied {} {}, {} {} ({})",
                     total.files,
+                    plural(total.files, "file", "files"),
                     total.dirs,
+                    plural(total.dirs, "dir", "dirs"),
                     format_size(total.bytes)
                 ))
             }
@@ -2286,7 +2383,7 @@ impl CommanderEngine {
                 }
                 self.active_pane_mut().marked.clear();
                 self.reload_both(fs, visible_rows);
-                Ok(format!("Moved {moved} item(s)"))
+                Ok(format!("Moved {moved} {}", plural(moved, "item", "items")))
             }
         }
     }
@@ -2408,6 +2505,107 @@ impl CommanderEngine {
                     *cursor_col = 0;
                 }
             }
+            ensure_editor_visible(*cursor_row, scroll, visible_lines);
+        }
+    }
+
+    pub fn editor_delete_forward(&mut self, visible_lines: usize) {
+        if let ModalState::Editor {
+            lines,
+            cursor_row,
+            cursor_col,
+            scroll,
+            dirty,
+            ..
+        } = &mut self.modal
+        {
+            if lines.is_empty() {
+                return;
+            }
+            let row = (*cursor_row).min(lines.len() - 1);
+            let line_chars = lines[row].chars().count();
+            if *cursor_col < line_chars {
+                let start = char_to_byte_idx(&lines[row], *cursor_col);
+                let end = char_to_byte_idx(&lines[row], *cursor_col + 1);
+                lines[row].replace_range(start..end, "");
+                *dirty = true;
+            } else if row + 1 < lines.len() {
+                let next_line = lines.remove(row + 1);
+                lines[row].push_str(&next_line);
+                *dirty = true;
+            }
+            ensure_editor_visible(*cursor_row, scroll, visible_lines);
+        }
+    }
+
+    pub fn editor_home(&mut self) {
+        if let ModalState::Editor { cursor_col, .. } = &mut self.modal {
+            *cursor_col = 0;
+        }
+    }
+
+    pub fn editor_end(&mut self) {
+        if let ModalState::Editor {
+            lines,
+            cursor_row,
+            cursor_col,
+            ..
+        } = &mut self.modal
+        {
+            if let Some(line) = lines.get(*cursor_row) {
+                *cursor_col = line.chars().count();
+            }
+        }
+    }
+
+    pub fn editor_set_cursor(&mut self, row: usize, col: usize, visible_lines: usize) {
+        if let ModalState::Editor {
+            lines,
+            cursor_row,
+            cursor_col,
+            scroll,
+            ..
+        } = &mut self.modal
+        {
+            if lines.is_empty() {
+                return;
+            }
+            *cursor_row = row.min(lines.len() - 1);
+            let max_c = lines[*cursor_row].chars().count();
+            *cursor_col = col.min(max_c);
+            ensure_editor_visible(*cursor_row, scroll, visible_lines);
+        }
+    }
+
+    pub fn editor_set_content(&mut self, text: &str, visible_lines: usize) {
+        if let ModalState::Editor {
+            lines,
+            cursor_row,
+            cursor_col,
+            scroll,
+            dirty,
+            ..
+        } = &mut self.modal
+        {
+            let mut next_lines: Vec<String> = text
+                .split('\n')
+                .take(400)
+                .map(|l| {
+                    l.trim_end_matches('\r')
+                        .chars()
+                        .filter(|c| !c.is_control() || *c == '\t')
+                        .map(|c| if c == '\t' { ' ' } else { c })
+                        .collect()
+                })
+                .collect();
+            if next_lines.is_empty() {
+                next_lines.push(String::new());
+            }
+            *cursor_row = next_lines.len() - 1;
+            *cursor_col = next_lines[*cursor_row].chars().count();
+            *lines = next_lines;
+            *dirty = true;
+            *scroll = 0;
             ensure_editor_visible(*cursor_row, scroll, visible_lines);
         }
     }
@@ -2813,5 +3011,34 @@ mod tests {
         assert!(engine.left.marked.len() >= 5);
         engine.toggle_select_all();
         assert!(engine.left.marked.is_empty());
+    }
+
+    #[test]
+    fn editor_home_end_delete_and_natural_plurals() {
+        let mut fs = MemoryFs::with_starter_tree();
+        let mut engine = CommanderEngine::new();
+        engine.init_and_seed(&mut fs, 11);
+
+        let idx = engine.left.entries.iter().position(|e| e.name == "todo.txt").unwrap();
+        engine.left.cursor = idx;
+        engine.open_editor(&fs);
+        engine.editor_set_content("alpha\nbeta", 18);
+        engine.editor_set_cursor(0, 2, 18);
+        engine.editor_home();
+        engine.editor_delete_forward(18); // removes 'a' -> "lpha"
+        engine.editor_end();
+        engine.editor_delete_forward(18); // joins next line -> "lphabeta"
+        assert!(engine.save_editor(&mut fs, 11));
+        let saved = fs
+            .read_file("/home/.appdata/dualpane/workspace/todo.txt", 1024)
+            .unwrap();
+        assert_eq!(saved, b"lphabeta");
+
+        // Natural pluralization
+        assert_eq!(plural(1, "match", "matches"), "match");
+        assert_eq!(plural(0, "match", "matches"), "matches");
+        assert_eq!(plural(3, "dir", "dirs"), "dirs");
+        let summary = pane_summary_text(&engine.left);
+        assert!(summary.contains("dirs") && summary.contains("files"));
     }
 }

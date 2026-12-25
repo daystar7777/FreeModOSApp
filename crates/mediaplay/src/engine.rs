@@ -480,6 +480,7 @@ impl PlayerState {
         };
         let pos = ((cur.duration_ms as u128 * milli.min(1000) as u128) / 1000) as u64;
         self.seek_to(pos);
+        self.status_msg = format!("Seek -> {}", format_clock_ms(self.position_ms));
     }
 
     pub fn frame_step(&mut self, forward: bool) {
@@ -609,6 +610,9 @@ impl PlayerState {
     pub fn apply_chapter_rename(&mut self) {
         let trimmed = self.edit_buf.trim().to_string();
         if trimmed.is_empty() {
+            self.edit_focus = EditFocus::None;
+            self.sync_editor_buffers();
+            self.status_msg = String::from("Chapter title cannot be empty");
             return;
         }
         let idx = self.selected_chapter;
@@ -731,6 +735,19 @@ impl PlayerState {
         self.tab = tab;
         self.edit_focus = EditFocus::None;
         self.sync_editor_buffers();
+        self.status_msg = match tab {
+            InspectorTab::Playlist => {
+                format!("Inspector: Playlist ({} tracks)", self.items.len())
+            }
+            InspectorTab::Subtitles => {
+                let n = self.current().map(|c| c.subtitles.len()).unwrap_or(0);
+                format!("Inspector: Subtitles ({n} SRT cues)")
+            }
+            InspectorTab::Chapters => {
+                let n = self.current().map(|c| c.chapters.len()).unwrap_or(0);
+                format!("Inspector: Chapters ({n} markers)")
+            }
+        };
     }
 
     pub fn select_cue(&mut self, idx: usize) {
@@ -823,22 +840,32 @@ impl PlayerState {
             return;
         };
         let dur = cur.duration_ms.max(1_000);
-        if let Some(cue) = cur.subtitles.get_mut(idx) {
+        let Some((ns, ne, txt)) = cur.subtitles.get_mut(idx).map(|cue| {
             let ns = (cue.start_ms as i64 + start_delta).clamp(0, dur as i64) as u64;
             let ne = (cue.end_ms as i64 + end_delta).clamp((ns + 250) as i64, (dur + 5_000) as i64)
                 as u64;
             cue.start_ms = ns;
             cue.end_ms = ne;
-            let info = format!(
-                "Cue #{}: {} -> {}",
-                idx + 1,
-                format_short_clock_ms(ns),
-                format_short_clock_ms(ne)
-            );
-            cur.sort_subtitles();
-            self.dirty = true;
-            self.status_msg = info;
-        }
+            (ns, ne, cue.text.clone())
+        }) else {
+            return;
+        };
+        cur.sort_subtitles();
+        let new_idx = cur
+            .subtitles
+            .iter()
+            .position(|c| c.start_ms == ns && c.end_ms == ne && c.text == txt)
+            .unwrap_or(idx.min(cur.subtitles.len().saturating_sub(1)));
+        self.selected_cue = new_idx;
+        self.dirty = true;
+        self.ensure_subtitle_visible();
+        self.sync_editor_buffers();
+        self.status_msg = format!(
+            "Cue #{}: {} -> {}",
+            new_idx + 1,
+            format_short_clock_ms(ns),
+            format_short_clock_ms(ne)
+        );
     }
 
     pub fn sync_selected_cue_to_playhead(&mut self) {
@@ -848,18 +875,29 @@ impl PlayerState {
             return;
         };
         let dur = cur.duration_ms.max(1_000);
-        if let Some(cue) = cur.subtitles.get_mut(idx) {
+        let Some((ns, ne, txt)) = cur.subtitles.get_mut(idx).map(|cue| {
             let span = cue.end_ms.saturating_sub(cue.start_ms).max(1_500);
             cue.start_ms = pos;
             cue.end_ms = (pos + span).min(dur.max(pos + 500));
-            cur.sort_subtitles();
-            self.dirty = true;
-            self.status_msg = format!(
-                "Snapped cue #{} start to {}",
-                idx + 1,
-                format_clock_ms(pos)
-            );
-        }
+            (cue.start_ms, cue.end_ms, cue.text.clone())
+        }) else {
+            return;
+        };
+        cur.sort_subtitles();
+        let new_idx = cur
+            .subtitles
+            .iter()
+            .position(|c| c.start_ms == ns && c.end_ms == ne && c.text == txt)
+            .unwrap_or(idx.min(cur.subtitles.len().saturating_sub(1)));
+        self.selected_cue = new_idx;
+        self.dirty = true;
+        self.ensure_subtitle_visible();
+        self.sync_editor_buffers();
+        self.status_msg = format!(
+            "Snapped cue #{} start to {}",
+            new_idx + 1,
+            format_clock_ms(pos)
+        );
     }
 
     pub fn sync_editor_buffers(&mut self) {
@@ -885,8 +923,211 @@ impl PlayerState {
     }
 
     pub fn focus_edit(&mut self, focus: EditFocus) {
-        self.edit_focus = focus;
+        match focus {
+            EditFocus::SubtitleText => {
+                let has_cue = self
+                    .current()
+                    .and_then(|c| c.subtitles.get(self.selected_cue))
+                    .is_some();
+                if !has_cue {
+                    self.edit_focus = EditFocus::None;
+                    self.status_msg = String::from("No SRT cue selected — click + Cue first");
+                    return;
+                }
+                self.tab = InspectorTab::Subtitles;
+                self.edit_focus = EditFocus::SubtitleText;
+                self.sync_editor_buffers();
+                self.status_msg = format!(
+                    "Editing SRT cue #{} • Enter to finish, Esc to exit",
+                    self.selected_cue + 1
+                );
+            }
+            EditFocus::ChapterTitle => {
+                let has_ch = self
+                    .current()
+                    .and_then(|c| c.chapters.get(self.selected_chapter))
+                    .is_some();
+                if !has_ch {
+                    self.edit_focus = EditFocus::None;
+                    self.status_msg = String::from("No chapter marker selected");
+                    return;
+                }
+                self.tab = InspectorTab::Chapters;
+                self.edit_focus = EditFocus::ChapterTitle;
+                self.sync_editor_buffers();
+                self.status_msg = format!(
+                    "Renaming Chapter #{} • Enter to apply, Esc to cancel",
+                    self.selected_chapter + 1
+                );
+            }
+            EditFocus::None => {
+                self.edit_focus = EditFocus::None;
+                self.sync_editor_buffers();
+            }
+        }
+    }
+
+    pub fn cancel_edit(&mut self) {
+        let was = self.edit_focus;
+        self.edit_focus = EditFocus::None;
         self.sync_editor_buffers();
+        self.status_msg = match was {
+            EditFocus::ChapterTitle => String::from("Chapter rename cancelled"),
+            EditFocus::SubtitleText => String::from("Exited subtitle cue editor"),
+            EditFocus::None => self.status_msg.clone(),
+        };
+    }
+
+    pub fn edit_clear(&mut self) {
+        if self.edit_buf.is_empty() {
+            return;
+        }
+        self.edit_buf.clear();
+        if self.edit_focus == EditFocus::SubtitleText {
+            self.commit_live_subtitle_edit();
+        }
+    }
+
+    pub fn set_subtitle_text_direct(&mut self, raw: &str) -> bool {
+        let has_cue = self
+            .current()
+            .and_then(|c| c.subtitles.get(self.selected_cue))
+            .is_some();
+        if !has_cue {
+            return false;
+        }
+        let clean = app_semantic::sanitize_utf8(raw, 96);
+        self.tab = InspectorTab::Subtitles;
+        self.edit_focus = EditFocus::SubtitleText;
+        self.edit_buf = clean;
+        self.commit_live_subtitle_edit();
+        self.status_msg = format!("Updated SRT cue #{} text", self.selected_cue + 1);
+        true
+    }
+
+    pub fn set_chapter_title_direct(&mut self, raw: &str) -> bool {
+        let clean = app_semantic::sanitize_utf8(raw, 96);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let idx = self.selected_chapter;
+        let Some(cur) = self.current_mut() else {
+            return false;
+        };
+        let Some(ch) = cur.chapters.get_mut(idx) else {
+            return false;
+        };
+        ch.title = String::from(trimmed);
+        self.tab = InspectorTab::Chapters;
+        self.edit_focus = EditFocus::None;
+        self.edit_buf = String::from(trimmed);
+        self.dirty = true;
+        self.status_msg = format!("Renamed chapter #{} -> {}", idx + 1, trimmed);
+        true
+    }
+
+    /// Move selection up (`delta < 0`) or down (`delta > 0`) in the active inspector list.
+    pub fn step_active_list(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        match self.tab {
+            InspectorTab::Playlist => {
+                if self.items.is_empty() {
+                    return;
+                }
+                let next = (self.active_idx as i32 + delta)
+                    .clamp(0, (self.items.len() - 1) as i32) as usize;
+                if next != self.active_idx {
+                    self.select_track(next);
+                }
+            }
+            InspectorTab::Subtitles => {
+                let len = self.current().map(|c| c.subtitles.len()).unwrap_or(0);
+                if len == 0 {
+                    return;
+                }
+                let next = (self.selected_cue as i32 + delta).clamp(0, (len - 1) as i32) as usize;
+                if next != self.selected_cue {
+                    self.select_cue(next);
+                }
+            }
+            InspectorTab::Chapters => {
+                let len = self.current().map(|c| c.chapters.len()).unwrap_or(0);
+                if len == 0 {
+                    return;
+                }
+                let next =
+                    (self.selected_chapter as i32 + delta).clamp(0, (len - 1) as i32) as usize;
+                if next != self.selected_chapter {
+                    self.jump_to_chapter(next);
+                }
+            }
+        }
+    }
+
+    /// Keyboard Tab / Shift+Tab focus cycle across inspector tabs and inline editors.
+    pub fn cycle_tab_focus(&mut self, reverse: bool) {
+        let has_cue = self
+            .current()
+            .and_then(|c| c.subtitles.get(self.selected_cue))
+            .is_some();
+        let has_ch = self
+            .current()
+            .and_then(|c| c.chapters.get(self.selected_chapter))
+            .is_some();
+
+        if !reverse {
+            match (self.tab, self.edit_focus) {
+                (InspectorTab::Playlist, _) => self.switch_tab(InspectorTab::Subtitles),
+                (InspectorTab::Subtitles, EditFocus::None) if has_cue => {
+                    self.focus_edit(EditFocus::SubtitleText);
+                }
+                (InspectorTab::Subtitles, _) => self.switch_tab(InspectorTab::Chapters),
+                (InspectorTab::Chapters, EditFocus::None) if has_ch => {
+                    self.focus_edit(EditFocus::ChapterTitle);
+                }
+                (InspectorTab::Chapters, _) => self.switch_tab(InspectorTab::Playlist),
+            }
+        } else {
+            match (self.tab, self.edit_focus) {
+                (InspectorTab::Playlist, _) => {
+                    self.switch_tab(InspectorTab::Chapters);
+                    if has_ch {
+                        self.focus_edit(EditFocus::ChapterTitle);
+                    }
+                }
+                (InspectorTab::Chapters, EditFocus::ChapterTitle) => {
+                    self.switch_tab(InspectorTab::Chapters);
+                }
+                (InspectorTab::Chapters, _) => {
+                    self.switch_tab(InspectorTab::Subtitles);
+                    if has_cue {
+                        self.focus_edit(EditFocus::SubtitleText);
+                    }
+                }
+                (InspectorTab::Subtitles, EditFocus::SubtitleText) => {
+                    self.switch_tab(InspectorTab::Subtitles);
+                }
+                (InspectorTab::Subtitles, _) => self.switch_tab(InspectorTab::Playlist),
+            }
+        }
+    }
+
+    /// Handle Escape outside edit mode: clear active A-B loop or step down OSD stats overlay.
+    pub fn clear_or_escape(&mut self) -> bool {
+        if !matches!(self.ab_loop, AbLoop::Off) {
+            self.ab_loop = AbLoop::Off;
+            self.status_msg = String::from("A-B loop cleared");
+            return true;
+        }
+        if self.osd_level == 2 {
+            self.osd_level = 1;
+            self.status_msg = String::from("OSD overlay: Compact");
+            return true;
+        }
+        false
     }
 
     pub fn edit_push_char(&mut self, ch: char) {

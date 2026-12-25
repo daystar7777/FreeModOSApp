@@ -157,13 +157,26 @@ fn draw_input_box(
     value: &str,
     placeholder: &str,
     focused: bool,
+    secret: bool,
 ) {
-    surf.fill_rounded_rect(rect, 5, c.inset);
+    let bg = if focused {
+        Color::rgb(12, 34, 40)
+    } else {
+        c.inset
+    };
+    surf.fill_rounded_rect(rect, 5, bg);
     surf.draw_rounded_outline(rect, 5, if focused { EMERALD_BRIGHT } else { c.line });
     let clip = Rect::new(rect.left + 7, rect.top + 1, rect.right - 7, rect.bottom - 1);
     let ty = rect.top + (rect.height() - FONT_H) / 2;
+    let masked: String = if secret && !value.is_empty() {
+        value.chars().map(|_| '*').collect()
+    } else {
+        String::new()
+    };
     let showing = if value.is_empty() && !focused {
         placeholder
+    } else if secret {
+        &masked
     } else {
         value
     };
@@ -177,6 +190,38 @@ fn draw_input_box(
         let cx = end_x.min(clip.right - 2).max(clip.left);
         surf.fill_rect(Rect::from_xywh(cx + 1, rect.top + 5, 2, rect.height() - 10), EMERALD_BRIGHT);
     }
+}
+
+fn draw_proto_toggle_btn(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    c: &Colors,
+    rect: Rect,
+    proto: Protocol,
+    hovered: bool,
+) {
+    let is_https = proto == Protocol::Https;
+    let (bg, border, ink) = if is_https {
+        (
+            if hovered { Color::rgb(22, 78, 66) } else { EMERALD_TINT },
+            EMERALD_BRIGHT,
+            EMERALD_BRIGHT,
+        )
+    } else {
+        (
+            if hovered { Color::rgb(26, 68, 96) } else { CYAN_TINT },
+            if hovered { CYAN } else { c.line },
+            CYAN,
+        )
+    };
+    surf.fill_rounded_rect(rect, 6, bg);
+    surf.draw_rounded_outline(rect, 6, border);
+    let label = proto.label();
+    let tw = fonts::text_width(Weight::Bold, 14, label);
+    let tx = rect.left + ((rect.width() - tw) / 2).max(4);
+    let ty = rect.top + (rect.height() - FONT_H) / 2;
+    let clip = Rect::new(rect.left + 2, rect.top + 1, rect.right - 2, rect.bottom - 1);
+    fonts::draw_text(surf, font, Weight::Bold, 14, tx, ty, label, ink, clip);
 }
 
 fn draw_radar_emblem(surf: &mut SurfaceMut<'_>, cx: i32, cy: i32) {
@@ -460,7 +505,7 @@ fn draw_statusbar(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors, st
     let left_clip = Rect::new(sb.left + 22, sb.top + 2, sb.right - 264, sb.bottom - 2);
     fonts::draw_text(surf, font, Weight::Regular, 12, left_clip.left, ty, &state.status_text, c.text, left_clip);
 
-    let hint = "1-5 Tabs  H Hash  S Send  P Ping  R Ref";
+    let hint = "1-5 Tabs  Tab Focus  H Hash  S Send";
     let right_clip = Rect::new(sb.right - 258, sb.top + 2, sb.right - 8, sb.bottom - 2);
     fonts::draw_text(surf, font, Weight::Regular, 12, right_clip.left, ty, hint, c.muted, right_clip);
 }
@@ -531,6 +576,7 @@ fn draw_send_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors, st
         };
         let r = Layout::browser_row_rect(i);
         let queued = !entry.is_dir && state.is_path_queued(&entry.full_path);
+        let selected = idx == state.selected_browser && state.focused_input.is_none();
         let hovered = state.hover == Some(Hit::BrowserRow(idx));
         let bg = if queued {
             EMERALD_CARD
@@ -544,6 +590,8 @@ fn draw_send_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors, st
         surf.fill_rounded_rect(r, 5, bg);
         if queued {
             surf.draw_rounded_outline(r, 5, EMERALD);
+        } else if selected {
+            surf.draw_rounded_outline(r, 5, CYAN);
         }
         let tag_r = Rect::from_xywh(r.left + 5, r.top + 5, 36, 18);
         if entry.is_dir {
@@ -713,7 +761,7 @@ fn draw_send_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors, st
     let preview = build_manifest_preview_lines(&state.identity, &state.queue);
     for (idx, line) in preview.iter().enumerate() {
         let ly = mb.top + 6 + (idx as i32) * 18;
-        let max_r = if idx == 0 { mb.right - 76 } else { mb.right - 6 };
+        let max_r = if idx == 0 { mb.right - 82 } else { mb.right - 6 };
         let lclip = Rect::new(mb.left + 8, ly, max_r, ly + 17);
         let col = if idx == 0 { CYAN } else if idx == 2 { EMERALD_BRIGHT } else { c.muted };
         fonts::draw_text(surf, font, Weight::Regular, 12, lclip.left, ly, line, col, lclip);
@@ -767,6 +815,7 @@ fn draw_send_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors, st
         &state.send_host,
         "192.168.1.42",
         state.focused_input == Some(InputField::SendHost),
+        false,
     );
     draw_input_box(
         surf,
@@ -776,15 +825,14 @@ fn draw_send_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors, st
         &state.send_port,
         "53317",
         state.focused_input == Some(InputField::SendPort),
+        false,
     );
-    draw_btn(
+    draw_proto_toggle_btn(
         surf,
         font,
         c,
         Layout::send_proto_btn(),
-        state.send_proto.label(),
-        false,
-        false,
+        state.send_proto,
         state.hover == Some(Hit::SendProtoToggle),
     );
     draw_input_box(
@@ -795,6 +843,7 @@ fn draw_send_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors, st
         &state.send_pin,
         "None",
         state.focused_input == Some(InputField::SendPin),
+        true,
     );
     draw_btn(
         surf,
@@ -855,6 +904,8 @@ fn draw_peers_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors, s
     fonts::draw_text(surf, font, Weight::Bold, 12, 540, 90, "TYPE", c.muted, lc);
     fonts::draw_text(surf, font, Weight::Bold, 12, 608, 90, "PROTO", c.muted, lc);
     fonts::draw_text(surf, font, Weight::Bold, 12, 686, 90, "STATUS", c.muted, lc);
+    draw_btn(surf, font, c, Layout::peers_prev_btn(), "<", false, false, state.hover == Some(Hit::PeersPrev));
+    draw_btn(surf, font, c, Layout::peers_next_btn(), ">", false, false, state.hover == Some(Hit::PeersNext));
 
     for i in 0..PEER_ROWS {
         let idx = state.peer_scroll + i;
@@ -963,6 +1014,7 @@ fn draw_peers_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors, s
         &state.edit_peer_alias,
         "Peer Alias",
         state.focused_input == Some(InputField::PeerAlias),
+        false,
     );
     draw_input_box(
         surf,
@@ -972,6 +1024,7 @@ fn draw_peers_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors, s
         &state.edit_peer_host,
         "192.168.1.42",
         state.focused_input == Some(InputField::PeerHost),
+        false,
     );
     draw_input_box(
         surf,
@@ -981,20 +1034,39 @@ fn draw_peers_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors, s
         &state.edit_peer_port,
         "53317",
         state.focused_input == Some(InputField::PeerPort),
+        false,
     );
-    draw_btn(
+    draw_proto_toggle_btn(
         surf,
         font,
         c,
         Layout::peer_proto_btn(),
-        state.edit_peer_proto.label(),
-        false,
-        false,
+        state.edit_peer_proto,
         state.hover == Some(Hit::PeerProtoToggle),
     );
 
-    fonts::draw_text(surf, font, Weight::Regular, 12, 212, 403, "Device Type (click to cycle)", c.muted, ec);
-    fonts::draw_text(surf, font, Weight::Regular, 12, 364, 403, "Model / Description", c.muted, ec);
+    fonts::draw_text(
+        surf,
+        font,
+        Weight::Regular,
+        12,
+        212,
+        403,
+        "Device Type",
+        c.muted,
+        Rect::new(212, 400, 354, 419),
+    );
+    fonts::draw_text(
+        surf,
+        font,
+        Weight::Regular,
+        12,
+        364,
+        403,
+        "Model / Description",
+        c.muted,
+        Rect::new(364, 400, 798, 419),
+    );
     draw_btn(
         surf,
         font,
@@ -1013,6 +1085,7 @@ fn draw_peers_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors, s
         &state.edit_peer_model,
         "OS / LocalSend version",
         state.focused_input == Some(InputField::PeerModel),
+        false,
     );
 
     draw_btn(surf, font, c, Layout::peer_save_btn(), "Save Peer", true, false, state.hover == Some(Hit::PeerSave));
@@ -1036,7 +1109,7 @@ fn draw_receive_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors,
         12,
         202,
         60,
-        "Pull LocalSend v2 download shares and verify SHA-256 checksums in inbox",
+        "Pull LocalSend v2 shares and verify SHA-256 checksums in inbox",
         c.muted,
         hdr_clip,
     );
@@ -1074,6 +1147,7 @@ fn draw_receive_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors,
         &state.pull_endpoint,
         "http://10.0.2.2:53317",
         state.focused_input == Some(InputField::PullEndpoint),
+        false,
     );
     draw_input_box(
         surf,
@@ -1083,6 +1157,7 @@ fn draw_receive_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors,
         &state.pull_pin,
         "None",
         state.focused_input == Some(InputField::PullPin),
+        true,
     );
     draw_btn(
         surf,
@@ -1112,15 +1187,26 @@ fn draw_receive_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors,
     if state.remote_offers.is_empty() {
         let empty = Rect::from_xywh(212, 206, 586, 94);
         draw_card(surf, empty, c.inset, c.line);
-        fonts::draw_text(surf, font, Weight::Bold, 14, empty.left + 16, empty.top + 24, "No active remote offer loaded", c.text, empty);
+        fonts::draw_text(surf, font, Weight::Bold, 14, empty.left + 16, empty.top + 16, "No active remote offer loaded", c.text, empty);
         fonts::draw_text(
             surf,
             font,
             Weight::Regular,
             12,
             empty.left + 16,
-            empty.top + 48,
-            "Click 'Fetch Offer' to query a LAN peer, or 'Stage Demo Offer' to test SHA-256 verification offline.",
+            empty.top + 40,
+            "Click 'Fetch Offer' to query a LAN peer endpoint above,",
+            c.muted,
+            empty,
+        );
+        fonts::draw_text(
+            surf,
+            font,
+            Weight::Regular,
+            12,
+            empty.left + 16,
+            empty.top + 60,
+            "or 'Stage Demo Offer' to test SHA-256 verification offline.",
             c.muted,
             empty,
         );
@@ -1292,7 +1378,7 @@ fn draw_history_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors,
         12,
         202,
         60,
-        "Persistent SHA-256 verification ledger for LAN pushes, pulls, and probes",
+        "Persistent SHA-256 audit ledger for LAN pushes, pulls, and probes",
         c.muted,
         hdr_clip,
     );
@@ -1336,11 +1422,12 @@ fn draw_history_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors,
 
     let tc = Layout::history_table_card();
     draw_card(surf, tc, c.raised, c.line);
-    fonts::draw_text(surf, font, Weight::Bold, 12, 214, 191, "DIR", c.muted, tc);
-    fonts::draw_text(surf, font, Weight::Bold, 12, 272, 191, "FILE / ACTION", c.muted, tc);
-    fonts::draw_text(surf, font, Weight::Bold, 12, 456, 191, "PEER", c.muted, tc);
-    fonts::draw_text(surf, font, Weight::Bold, 12, 608, 191, "SIZE", c.muted, tc);
-    fonts::draw_text(surf, font, Weight::Bold, 12, 704, 191, "STATUS", c.muted, tc);
+    surf.fill_rect(Rect::new(tc.left + 1, tc.top + 21, tc.right - 1, tc.top + 22), c.line);
+    fonts::draw_text(surf, font, Weight::Bold, 12, 214, 189, "DIR", c.muted, tc);
+    fonts::draw_text(surf, font, Weight::Bold, 12, 272, 189, "FILE / ACTION", c.muted, tc);
+    fonts::draw_text(surf, font, Weight::Bold, 12, 456, 189, "PEER", c.muted, tc);
+    fonts::draw_text(surf, font, Weight::Bold, 12, 608, 189, "SIZE", c.muted, tc);
+    fonts::draw_text(surf, font, Weight::Bold, 12, 704, 189, "STATUS", c.muted, tc);
 
     let filtered = state.filtered_history_indices();
     for i in 0..HISTORY_ROWS {
@@ -1504,7 +1591,7 @@ fn draw_settings_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors
         12,
         202,
         60,
-        "LocalSend v2 device profile persisted under /home/.appdata/localdrop/",
+        "LocalSend v2 profile saved in /home/.appdata/localdrop/",
         c.muted,
         hdr_clip,
     );
@@ -1525,6 +1612,7 @@ fn draw_settings_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors
         &state.cfg_alias,
         "FreeModOS-Desk",
         state.focused_input == Some(InputField::CfgAlias),
+        false,
     );
     draw_input_box(
         surf,
@@ -1534,6 +1622,7 @@ fn draw_settings_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors
         &state.cfg_model,
         "FreeModOS x86_64",
         state.focused_input == Some(InputField::CfgModel),
+        false,
     );
 
     fonts::draw_text(surf, font, Weight::Regular, 12, 216, 176, "Default Port", c.muted, ic);
@@ -1548,15 +1637,14 @@ fn draw_settings_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors
         &state.cfg_port,
         "53317",
         state.focused_input == Some(InputField::CfgPort),
+        false,
     );
-    draw_btn(
+    draw_proto_toggle_btn(
         surf,
         font,
         c,
         Layout::cfg_proto_btn(),
-        state.cfg_proto.label(),
-        false,
-        false,
+        state.cfg_proto,
         state.hover == Some(Hit::CfgProtoToggle),
     );
     draw_input_box(
@@ -1567,6 +1655,7 @@ fn draw_settings_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors
         &state.cfg_pin,
         "(Optional)",
         state.focused_input == Some(InputField::CfgPin),
+        true,
     );
     draw_btn(
         surf,
@@ -1624,7 +1713,17 @@ fn draw_settings_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors
     for (i, (k, v, col)) in lan_rows.iter().enumerate() {
         let ry = left_box.top + 38 + (i as i32) * 22;
         fonts::draw_text(surf, font, Weight::Regular, 12, left_box.left + 12, ry, k, c.muted, left_box);
-        fonts::draw_text(surf, font, Weight::Bold, 12, left_box.left + 102, ry, v, *col, left_box);
+        fonts::draw_text(
+            surf,
+            font,
+            Weight::Bold,
+            12,
+            left_box.left + 102,
+            ry,
+            v,
+            *col,
+            Rect::new(left_box.left + 100, ry - 2, left_box.right - 8, ry + 18),
+        );
     }
     fonts::draw_text(
         surf,
@@ -1642,15 +1741,16 @@ fn draw_settings_view(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, c: &Colors
     draw_card(surf, right_box, c.inset, c.line);
     fonts::draw_text(surf, font, Weight::Bold, 14, right_box.left + 12, right_box.top + 10, "LocalSend v2 Protocol", c.text, right_box);
     let ep_lines = [
-        "GET  /api/localsend/v2/info",
+        "GET /api/localsend/v2/info",
         "POST /api/localsend/v2/register",
         "POST /api/localsend/v2/prepare-upload",
         "POST /api/localsend/v2/upload",
-        "GET  /api/localsend/v2/prepare-download",
-        "GET  /api/localsend/v2/download",
+        "GET /api/localsend/v2/prepare-download",
+        "GET /api/localsend/v2/download",
     ];
+    let ep_clip = Rect::new(right_box.left + 8, right_box.top + 34, right_box.right - 8, right_box.bottom - 8);
     for (i, line) in ep_lines.iter().enumerate() {
         let ry = right_box.top + 38 + (i as i32) * 20;
-        fonts::draw_text(surf, font, Weight::Regular, 12, right_box.left + 12, ry, line, EMERALD_BRIGHT, right_box);
+        fonts::draw_text(surf, font, Weight::Regular, 12, right_box.left + 10, ry, line, EMERALD_BRIGHT, ep_clip);
     }
 }

@@ -423,10 +423,10 @@ pub fn load_preview(entry: &IndexedEntry, all_entries: &[IndexedEntry]) -> Previ
 
     // Regular file preview (bounded 4 KiB read, fallback to embedded starter bytes if virtual)
     if let Some(bytes) = read_file_bytes(&entry.path, PREVIEW_READ_LIMIT) {
-        return format_bytes_preview(&bytes, entry.size, 9, 32);
+        return format_bytes_preview(&bytes, entry.size, 9, 30);
     }
     if let Some(bytes) = starter_file_bytes(&entry.path) {
-        return format_bytes_preview(bytes, bytes.len() as u64, 9, 32);
+        return format_bytes_preview(bytes, bytes.len() as u64, 9, 30);
     }
     PreviewContent::Text {
         encoding: "N/A",

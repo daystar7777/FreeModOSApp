@@ -8,6 +8,8 @@ extern crate alloc;
 mod engine;
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod layout;
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod state;
 #[cfg(target_os = "none")]
 mod fs_os;
 
@@ -15,20 +17,14 @@ mod fs_os;
 mod app {
     use crate::{
         engine::{
-            compute_preview, default_sample_items, deserialize_state, execute_two_phase_rename,
-            format_size, invert_batch, join_path, parent_home_dir, sanitize_home_dir,
-            serialize_state, sort_items, ApplyScope, CaseMode, FileItem, FileSystemOps, NumberPos,
-            PersistedState, PresetKind, PreviewRow, PreviewStatus, PreviewSummary, RenameBatch,
-            RenameRule, MAX_UNDO_BATCHES, SAMPLES_DIR,
+            deserialize_state, serialize_state, ApplyScope, CaseMode, NumberPos, PresetKind,
+            PreviewStatus, SAMPLES_DIR,
         },
         fs_os,
-        layout::{Hit, InputField, Layout, ROW_H, VISIBLE_ROWS, WIN_H, WIN_W, WIN_X, WIN_Y},
+        layout::{Hit, InputField, ROW_H, VISIBLE_ROWS, WIN_H, WIN_W, WIN_X, WIN_Y},
+        state::{AppState, StatusTone},
     };
-    use alloc::{
-        format,
-        string::String,
-        vec::Vec,
-    };
+    use alloc::{format, string::String};
     use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
     use uitk::{
         desktop_theme, fonts, fonts::Weight, key_char, theme, vk_to_ascii, widgets, GuiClient,
@@ -36,7 +32,7 @@ mod app {
     };
     use userlib::syscall;
     use winproto::{
-        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_CTRL, POINTER_KIND_DOWN,
+        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_CTRL, MOD_SHIFT, POINTER_KIND_DOWN,
         POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN,
         VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE,
         VK_TAB, VK_UP, WS_VISIBLE,
@@ -44,684 +40,179 @@ mod app {
 
     const VK_F5: u16 = 0x74;
     const VK_A: u16 = 0x41;
+    const VK_F: u16 = 0x46;
+    const VK_L: u16 = 0x4C;
+    const VK_U: u16 = 0x55;
     const VK_Z: u16 = 0x5A;
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum StatusTone {
-        Ok,
-        Info,
-        Warn,
-        Error,
-    }
-
     struct App {
-        layout: Layout,
-        dir: String,
-        path_edit: String,
-        items: Vec<FileItem>,
-        rule: RenameRule,
-        active_preset: Option<PresetKind>,
-        preview: Vec<PreviewRow>,
-        summary: PreviewSummary,
-        filter_changed_only: bool,
-        sort_asc: bool,
-        scroll: usize,
-        focused_row: Option<usize>,
-        focused_input: Option<InputField>,
-        caret: usize,
+        state: AppState,
+        backend: fs_os::OsBackend,
         hover: Option<Hit>,
         pressed: Option<Hit>,
         drag: Option<(i32, i32)>,
-        undo_stack: Vec<RenameBatch>,
-        status_msg: String,
-        status_tone: StatusTone,
-        virtual_mode: bool,
-        batch_counter: u64,
-    }
-
-    struct VirtualFs<'a> {
-        items: &'a mut Vec<FileItem>,
-    }
-
-    impl<'a> FileSystemOps for VirtualFs<'a> {
-        fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), String> {
-            let old_name = old_path.rsplit('/').next().unwrap_or(old_path);
-            let new_name = new_path.rsplit('/').next().unwrap_or(new_path);
-            let new_low = new_name.to_ascii_lowercase();
-            if self
-                .items
-                .iter()
-                .any(|it| it.name.to_ascii_lowercase() == new_low)
-            {
-                return Err(String::from("EEXIST"));
-            }
-            if let Some(it) = self
-                .items
-                .iter_mut()
-                .find(|it| it.name.eq_ignore_ascii_case(old_name))
-            {
-                it.name = String::from(new_name);
-                Ok(())
-            } else {
-                Err(String::from("ENOENT"))
-            }
-        }
+        semantic_hash: u64,
     }
 
     impl App {
         fn new() -> Self {
-            let seeded = fs_os::seed_samples(false);
+            let mut backend = fs_os::OsBackend;
             let saved = fs_os::load_state_text().and_then(|txt| deserialize_state(&txt));
-
-            let (dir, rule, active_preset, undo_stack) = if let Some(st) = saved {
-                let preset = PresetKind::ALL.into_iter().find(|p| p.rule() == st.rule);
-                (st.dir, st.rule, preset, st.undo_stack)
-            } else {
-                (
-                    String::from(SAMPLES_DIR),
-                    PresetKind::PhotoWeb.rule(),
-                    Some(PresetKind::PhotoWeb),
-                    Vec::new(),
-                )
-            };
-
-            let mut app = Self {
-                layout: Layout::compute(),
-                dir: dir.clone(),
-                path_edit: dir,
-                items: Vec::new(),
-                rule,
-                active_preset,
-                preview: Vec::new(),
-                summary: PreviewSummary::default(),
-                filter_changed_only: false,
-                sort_asc: true,
-                scroll: 0,
-                focused_row: Some(0),
-                focused_input: None,
-                caret: 0,
+            let state = AppState::new(&mut backend, saved, syscall::ticks().max(1));
+            Self {
+                state,
+                backend,
                 hover: None,
                 pressed: None,
                 drag: None,
-                undo_stack,
-                status_msg: String::new(),
-                status_tone: StatusTone::Ok,
-                virtual_mode: !seeded,
-                batch_counter: syscall::ticks().max(1),
-            };
-            app.load_current_dir(false);
-            app
-        }
-
-        fn load_current_dir(&mut self, notify: bool) {
-            if self.virtual_mode && self.dir.eq_ignore_ascii_case(SAMPLES_DIR) {
-                if self.items.is_empty() {
-                    self.items = default_sample_items();
-                    sort_items(&mut self.items, self.sort_asc);
-                }
-                self.recompute();
-                if notify {
-                    self.set_status(StatusTone::Info, "Refreshed in-memory sample workspace.");
-                } else {
-                    self.refresh_default_status();
-                }
-                return;
-            }
-
-            match fs_os::list_directory(&self.dir, self.sort_asc) {
-                Ok(entries) => {
-                    self.virtual_mode = false;
-                    self.items = entries;
-                    self.path_edit = self.dir.clone();
-                    self.scroll = 0;
-                    self.focused_row = if self.items.is_empty() { None } else { Some(0) };
-                    self.recompute();
-                    if notify {
-                        self.set_status(
-                            StatusTone::Info,
-                            format!("Loaded {} items from {}", self.items.len(), self.dir),
-                        );
-                    } else {
-                        self.refresh_default_status();
-                    }
-                }
-                Err(err) => {
-                    if self.dir.eq_ignore_ascii_case(SAMPLES_DIR) {
-                        self.virtual_mode = true;
-                        self.items = default_sample_items();
-                        sort_items(&mut self.items, self.sort_asc);
-                        self.scroll = 0;
-                        self.focused_row = Some(0);
-                        self.recompute();
-                        self.set_status(
-                            StatusTone::Info,
-                            "Sample Lab ready (in-memory sandbox).",
-                        );
-                    } else {
-                        self.set_status(StatusTone::Error, err);
-                    }
-                }
+                semantic_hash: 0,
             }
         }
 
-        fn navigate_to(&mut self, target: &str) {
-            let Some(clean) = sanitize_home_dir(target) else {
-                self.set_status(
-                    StatusTone::Warn,
-                    "Only directories inside /home can be browsed.",
-                );
-                return;
-            };
-            self.dir = clean.clone();
-            self.path_edit = clean;
-            self.load_current_dir(true);
-            self.persist_state();
-        }
-
-        fn recompute(&mut self) {
-            let (rows, summary) = compute_preview(&self.items, &self.rule);
-            self.preview = rows;
-            self.summary = summary;
-            let vis_len = self.visible_indices().len();
-            let max_scroll = vis_len.saturating_sub(VISIBLE_ROWS);
-            if self.scroll > max_scroll {
-                self.scroll = max_scroll;
-            }
-            if let Some(r) = self.focused_row {
-                if r >= vis_len {
-                    self.focused_row = vis_len.checked_sub(1);
-                }
+        fn flush_persist(&mut self) {
+            if self.state.persist_dirty {
+                self.state.persist_dirty = false;
+                let snap = self.state.persisted_snapshot();
+                fs_os::save_state_text(&serialize_state(&snap));
             }
         }
 
-        fn visible_indices(&self) -> Vec<usize> {
-            let mut out = Vec::with_capacity(self.preview.len());
-            for (i, row) in self.preview.iter().enumerate() {
-                if !self.filter_changed_only
-                    || matches!(
-                        row.status,
-                        PreviewStatus::Ready
-                            | PreviewStatus::Collision
-                            | PreviewStatus::InvalidName
-                    )
-                {
-                    out.push(i);
-                }
-            }
-            out
-        }
-
-        fn set_status(&mut self, tone: StatusTone, msg: impl Into<String>) {
-            self.status_tone = tone;
-            self.status_msg = msg.into();
-        }
-
-        fn refresh_default_status(&mut self) {
-            if self.summary.collisions > 0 {
-                self.set_status(
-                    StatusTone::Error,
-                    format!(
-                        "{} name conflict(s) detected — adjust rules before applying.",
-                        self.summary.collisions
-                    ),
-                );
-            } else if self.summary.invalid > 0 {
-                self.set_status(
-                    StatusTone::Error,
-                    format!(
-                        "{} invalid filename(s) — remove forbidden characters.",
-                        self.summary.invalid
-                    ),
-                );
-            } else if self.summary.ready > 0 {
-                self.set_status(
-                    StatusTone::Ok,
-                    format!(
-                        "Ready: {} of {} items will be renamed.",
-                        self.summary.ready, self.summary.total
-                    ),
-                );
-            } else {
-                self.set_status(
-                    StatusTone::Info,
-                    format!(
-                        "Viewing {} ({} items). Edit rules or choose a preset.",
-                        self.dir, self.summary.total
-                    ),
-                );
-            }
-        }
-
-        fn persist_state(&self) {
-            let state = PersistedState {
-                dir: self.dir.clone(),
-                rule: self.rule.clone(),
-                undo_stack: self.undo_stack.clone(),
-            };
-            fs_os::save_state_text(&serialize_state(&state));
-        }
-
-        fn active_text_ref(&self, field: InputField) -> &str {
-            match field {
-                InputField::Path => &self.path_edit,
-                InputField::Find => &self.rule.find,
-                InputField::Replace => &self.rule.replace,
-                InputField::Prefix => &self.rule.prefix,
-                InputField::Suffix => &self.rule.suffix,
-            }
-        }
-
-        fn active_text_mut(&mut self, field: InputField) -> &mut String {
-            match field {
-                InputField::Path => &mut self.path_edit,
-                InputField::Find => &mut self.rule.find,
-                InputField::Replace => &mut self.rule.replace,
-                InputField::Prefix => &mut self.rule.prefix,
-                InputField::Suffix => &mut self.rule.suffix,
-            }
-        }
-
-        fn focus_input(&mut self, field: InputField) {
-            self.focused_input = Some(field);
-            self.caret = self.active_text_ref(field).len();
-        }
-
-        fn apply_preset(&mut self, preset: PresetKind) {
-            self.rule = preset.rule();
-            self.active_preset = Some(preset);
-            self.focused_input = None;
-            self.recompute();
-            match preset {
-                PresetKind::Clear => {
-                    self.set_status(StatusTone::Info, "Cleared all rename rules.");
-                }
-                _ => {
-                    self.set_status(
-                        StatusTone::Ok,
-                        format!(
-                            "Preset '{}' active: {} of {} items ready.",
-                            preset.label(),
-                            self.summary.ready,
-                            self.summary.total
-                        ),
-                    );
-                }
-            }
-            self.persist_state();
-        }
-
-        fn apply_rename(&mut self) {
-            if !self.summary.can_apply() {
-                self.refresh_default_status();
-                return;
-            }
-            let ops: Vec<(String, String)> = self
-                .preview
-                .iter()
-                .filter(|r| r.status == PreviewStatus::Ready)
-                .map(|r| (r.old_name.clone(), r.new_name.clone()))
-                .collect();
-            if ops.is_empty() {
-                return;
-            }
-
-            self.batch_counter = self.batch_counter.wrapping_add(1);
-            let nonce = self.batch_counter;
-            let dir = self.dir.clone();
-            let res = if self.virtual_mode {
-                let mut vfs = VirtualFs {
-                    items: &mut self.items,
-                };
-                execute_two_phase_rename(&mut vfs, &dir, &ops, nonce)
-            } else {
-                let mut osfs = fs_os::OsFs;
-                execute_two_phase_rename(&mut osfs, &dir, &ops, nonce)
-            };
-
-            match res {
-                Ok(n) => {
-                    self.undo_stack.push(RenameBatch { dir, ops });
-                    if self.undo_stack.len() > MAX_UNDO_BATCHES {
-                        self.undo_stack.remove(0);
-                    }
-                    if self.virtual_mode {
-                        sort_items(&mut self.items, self.sort_asc);
-                        self.recompute();
-                    } else {
-                        self.load_current_dir(false);
-                    }
-                    self.set_status(
-                        StatusTone::Ok,
-                        format!("Renamed {n} item(s). Press Ctrl+Z or Undo to revert."),
-                    );
-                    self.persist_state();
-                }
-                Err(err) => {
-                    self.set_status(StatusTone::Error, format!("Rename rolled back: {err}"));
-                }
-            }
-        }
-
-        fn undo_last(&mut self) {
-            let Some(batch) = self.undo_stack.pop() else {
-                self.set_status(StatusTone::Info, "Nothing to undo.");
-                return;
-            };
-            let rev_ops = invert_batch(&batch);
-            self.batch_counter = self.batch_counter.wrapping_add(1);
-            let nonce = self.batch_counter;
-            let res = if self.virtual_mode && batch.dir.eq_ignore_ascii_case(&self.dir) {
-                let mut vfs = VirtualFs {
-                    items: &mut self.items,
-                };
-                execute_two_phase_rename(&mut vfs, &batch.dir, &rev_ops, nonce)
-            } else {
-                let mut osfs = fs_os::OsFs;
-                execute_two_phase_rename(&mut osfs, &batch.dir, &rev_ops, nonce)
-            };
-
-            match res {
-                Ok(n) => {
-                    if self.dir != batch.dir {
-                        self.dir = batch.dir.clone();
-                        self.path_edit = batch.dir;
-                    }
-                    if self.virtual_mode {
-                        sort_items(&mut self.items, self.sort_asc);
-                        self.recompute();
-                    } else {
-                        self.load_current_dir(false);
-                    }
-                    self.set_status(
-                        StatusTone::Ok,
-                        format!("Undid last batch ({n} item(s) restored)."),
-                    );
-                    self.persist_state();
-                }
-                Err(err) => {
-                    self.undo_stack.push(batch);
-                    self.set_status(StatusTone::Error, format!("Undo failed: {err}"));
-                }
-            }
-        }
-
-        fn toggle_select_all(&mut self) {
-            let any_unselected = self
-                .items
-                .iter()
-                .any(|it| !it.protected && (!it.is_dir || self.rule.include_dirs) && !it.selected);
-            for it in &mut self.items {
-                if !it.protected && (!it.is_dir || self.rule.include_dirs) {
-                    it.selected = any_unselected;
-                }
-            }
-            self.recompute();
-            self.refresh_default_status();
-        }
-
-        fn handle_click(&mut self, hit: Hit) {
-            match hit {
-                Hit::NavSamples => {
-                    let _ = fs_os::seed_samples(false);
-                    self.navigate_to(SAMPLES_DIR);
-                }
-                Hit::NavHome => self.navigate_to("/home"),
-                Hit::NavUp => {
-                    let parent = parent_home_dir(&self.dir);
-                    self.navigate_to(&parent);
-                }
-                Hit::Input(field) => self.focus_input(field),
-                Hit::BtnRefresh => self.load_current_dir(true),
-                Hit::BtnResetLab => {
-                    let ok = fs_os::seed_samples(true);
-                    self.dir = String::from(SAMPLES_DIR);
-                    self.path_edit = String::from(SAMPLES_DIR);
-                    if !ok {
-                        self.virtual_mode = true;
-                        self.items = default_sample_items();
-                        sort_items(&mut self.items, self.sort_asc);
-                        self.recompute();
-                    } else {
-                        self.virtual_mode = false;
-                        self.load_current_dir(false);
-                    }
-                    self.undo_stack.clear();
-                    self.apply_preset(PresetKind::PhotoWeb);
-                    self.set_status(
-                        StatusTone::Ok,
-                        "Sample Lab restored with 10 fresh demo files.",
-                    );
-                }
-                Hit::Preset(p) => self.apply_preset(p),
-                Hit::ToggleMatchCase => {
-                    self.rule.case_sensitive = !self.rule.case_sensitive;
-                    self.active_preset = None;
-                    self.recompute();
-                    self.refresh_default_status();
-                    self.persist_state();
-                }
-                Hit::ToggleWildcards => {
-                    self.rule.use_wildcards = !self.rule.use_wildcards;
-                    self.active_preset = None;
-                    self.recompute();
-                    self.refresh_default_status();
-                    self.persist_state();
-                }
-                Hit::Case(mode) => {
-                    self.rule.case_mode = mode;
-                    self.active_preset = None;
-                    self.recompute();
-                    self.refresh_default_status();
-                    self.persist_state();
-                }
-                Hit::Scope(scope) => {
-                    self.rule.scope = scope;
-                    self.active_preset = None;
-                    self.recompute();
-                    self.refresh_default_status();
-                    self.persist_state();
-                }
-                Hit::NumPos(pos) => {
-                    self.rule.num_pos = pos;
-                    self.active_preset = None;
-                    self.recompute();
-                    self.refresh_default_status();
-                    self.persist_state();
-                }
-                Hit::NumStartDec => {
-                    self.rule.num_start = self.rule.num_start.saturating_sub(1);
-                    self.active_preset = None;
-                    self.recompute();
-                    self.refresh_default_status();
-                }
-                Hit::NumStartInc => {
-                    self.rule.num_start = (self.rule.num_start + 1).min(9999);
-                    self.active_preset = None;
-                    self.recompute();
-                    self.refresh_default_status();
-                }
-                Hit::NumPadDec => {
-                    self.rule.num_pad = self.rule.num_pad.saturating_sub(1).max(1);
-                    self.active_preset = None;
-                    self.recompute();
-                    self.refresh_default_status();
-                }
-                Hit::NumPadInc => {
-                    self.rule.num_pad = (self.rule.num_pad + 1).min(6);
-                    self.active_preset = None;
-                    self.recompute();
-                    self.refresh_default_status();
-                }
-                Hit::ToggleIncludeDirs => {
-                    self.rule.include_dirs = !self.rule.include_dirs;
-                    self.active_preset = None;
-                    for it in &mut self.items {
-                        if it.is_dir && !it.protected {
-                            it.selected = self.rule.include_dirs;
-                        }
-                    }
-                    self.recompute();
-                    self.refresh_default_status();
-                    self.persist_state();
-                }
-                Hit::ToggleSelectAll => self.toggle_select_all(),
-                Hit::FilterAll => {
-                    self.filter_changed_only = false;
-                    self.scroll = 0;
-                    self.recompute();
-                }
-                Hit::FilterChanged => {
-                    self.filter_changed_only = true;
-                    self.scroll = 0;
-                    self.recompute();
-                }
-                Hit::ToggleSort => {
-                    self.sort_asc = !self.sort_asc;
-                    sort_items(&mut self.items, self.sort_asc);
-                    self.recompute();
-                }
-                Hit::RowCheck(vis_idx) => {
-                    self.focused_input = None;
-                    let vis = self.visible_indices();
-                    if let Some(&preview_idx) = vis.get(self.scroll + vis_idx) {
-                        let item_idx = self.preview[preview_idx].item_index;
-                        let it = &mut self.items[item_idx];
-                        if !it.protected && (!it.is_dir || self.rule.include_dirs) {
-                            it.selected = !it.selected;
-                            self.focused_row = Some(self.scroll + vis_idx);
-                            self.recompute();
-                            self.refresh_default_status();
-                        }
-                    }
-                }
-                Hit::RowBody(vis_idx) => {
-                    self.focused_input = None;
-                    let vis = self.visible_indices();
-                    if let Some(&preview_idx) = vis.get(self.scroll + vis_idx) {
-                        let row = self.preview[preview_idx].clone();
-                        self.focused_row = Some(self.scroll + vis_idx);
-                        if row.is_dir {
-                            if row.protected {
-                                self.set_status(
-                                    StatusTone::Warn,
-                                    format!("'{}' is a protected system folder.", row.old_name),
-                                );
-                            } else {
-                                let next = join_path(&self.dir, &row.old_name);
-                                self.navigate_to(&next);
-                            }
-                        } else if !row.protected {
-                            let item_idx = row.item_index;
-                            self.items[item_idx].selected = !self.items[item_idx].selected;
-                            self.recompute();
-                            self.refresh_default_status();
-                        }
-                    }
-                }
-                Hit::BtnUndo => self.undo_last(),
-                Hit::BtnApply => self.apply_rename(),
-            }
+        fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
+            self.state
+                .build_semantic_tree()
+                .commit_if_changed(client, win, &mut self.semantic_hash);
         }
 
         fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
             let ctrl = (mods & MOD_CTRL) != 0;
+            let shift = (mods & MOD_SHIFT) != 0;
 
             if ctrl && vk == VK_Z {
-                self.undo_last();
+                self.state.undo_last(&mut self.backend);
                 return true;
             }
             if ctrl && vk == VK_RETURN {
-                self.apply_rename();
+                self.state.apply_rename(&mut self.backend);
+                return true;
+            }
+            if ctrl && vk == VK_F {
+                self.state.focus_input(InputField::Find);
+                return true;
+            }
+            if ctrl && vk == VK_L {
+                self.state.focus_input(InputField::Path);
                 return true;
             }
             if vk == VK_F5 {
-                self.load_current_dir(true);
+                self.state.load_current_dir(&mut self.backend, true);
                 return true;
             }
             if vk == VK_TAB {
-                let next = match self.focused_input {
-                    Some(f) => f.next(),
-                    None => InputField::Find,
+                let next = match (self.state.focused_input, shift) {
+                    (Some(f), false) => f.next(),
+                    (Some(f), true) => f.prev(),
+                    (None, false) => InputField::Find,
+                    (None, true) => InputField::Suffix,
                 };
-                self.focus_input(next);
+                self.state.focus_input(next);
                 return true;
             }
             if vk == VK_ESCAPE {
-                if self.focused_input.is_some() {
-                    self.focused_input = None;
+                if let Some(field) = self.state.focused_input {
+                    if field == InputField::Path && self.state.path_edit != self.state.dir {
+                        self.state.path_edit = self.state.dir.clone();
+                        self.state.set_status(StatusTone::Info, "Path edit cancelled.");
+                    }
+                    self.state.focused_input = None;
+                    return true;
+                }
+                if self.state.filter_changed_only {
+                    self.state.filter_changed_only = false;
+                    self.state.scroll = 0;
+                    self.state.recompute();
+                    self.state.set_status(
+                        StatusTone::Info,
+                        format!("Filter cleared: showing all {} items.", self.state.summary.total),
+                    );
                     return true;
                 }
                 return false;
             }
 
-            if let Some(field) = self.focused_input {
+            if let Some(field) = self.state.focused_input {
                 return self.handle_input_key(field, vk, mods, input);
             }
 
             if ctrl && vk == VK_A {
-                self.toggle_select_all();
+                self.state.toggle_select_all();
                 return true;
             }
 
-            let vis_len = self.visible_indices().len();
+            let vis_len = self.state.visible_indices().len();
             match vk {
                 VK_UP => {
                     if vis_len > 0 {
-                        let cur = self.focused_row.unwrap_or(0);
+                        let cur = self.state.focused_row.unwrap_or(0);
                         let next = cur.saturating_sub(1);
-                        self.focused_row = Some(next);
-                        if next < self.scroll {
-                            self.scroll = next;
+                        self.state.focused_row = Some(next);
+                        if next < self.state.scroll {
+                            self.state.scroll = next;
                         }
                         return true;
                     }
                 }
                 VK_DOWN => {
                     if vis_len > 0 {
-                        let cur = self.focused_row.unwrap_or(0);
+                        let cur = self.state.focused_row.unwrap_or(0);
                         let next = (cur + 1).min(vis_len - 1);
-                        self.focused_row = Some(next);
-                        if next >= self.scroll + VISIBLE_ROWS {
-                            self.scroll = next + 1 - VISIBLE_ROWS;
+                        self.state.focused_row = Some(next);
+                        if next >= self.state.scroll + VISIBLE_ROWS {
+                            self.state.scroll = next + 1 - VISIBLE_ROWS;
                         }
                         return true;
                     }
                 }
+                VK_HOME => {
+                    if vis_len > 0 {
+                        self.state.focused_row = Some(0);
+                        self.state.scroll = 0;
+                        return true;
+                    }
+                }
+                VK_END => {
+                    if vis_len > 0 {
+                        let last = vis_len - 1;
+                        self.state.focused_row = Some(last);
+                        self.state.scroll = vis_len.saturating_sub(VISIBLE_ROWS);
+                        return true;
+                    }
+                }
                 VK_PRIOR => {
-                    self.scroll = self.scroll.saturating_sub(VISIBLE_ROWS);
-                    return true;
+                    if vis_len > 0 {
+                        self.state.scroll = self.state.scroll.saturating_sub(VISIBLE_ROWS);
+                        self.state.focused_row = Some(self.state.scroll);
+                        return true;
+                    }
                 }
                 VK_NEXT => {
-                    let max_s = vis_len.saturating_sub(VISIBLE_ROWS);
-                    self.scroll = (self.scroll + VISIBLE_ROWS).min(max_s);
-                    return true;
+                    if vis_len > 0 {
+                        let max_s = vis_len.saturating_sub(VISIBLE_ROWS);
+                        self.state.scroll = (self.state.scroll + VISIBLE_ROWS).min(max_s);
+                        self.state.focused_row = Some(self.state.scroll.min(vis_len - 1));
+                        return true;
+                    }
                 }
                 VK_SPACE => {
-                    if let Some(row_pos) = self.focused_row {
-                        let vis = self.visible_indices();
-                        if let Some(&pidx) = vis.get(row_pos) {
-                            let idx = self.preview[pidx].item_index;
-                            let it = &mut self.items[idx];
-                            if !it.protected && (!it.is_dir || self.rule.include_dirs) {
-                                it.selected = !it.selected;
-                                self.recompute();
-                                self.refresh_default_status();
-                                return true;
-                            }
-                        }
+                    if let Some(row_pos) = self.state.focused_row {
+                        let _ = self.state.toggle_row_at_visible_pos(row_pos);
+                        return true;
                     }
                 }
                 VK_RETURN => {
-                    if let Some(row_pos) = self.focused_row {
-                        let vis = self.visible_indices();
-                        if let Some(&pidx) = vis.get(row_pos) {
-                            let row = self.preview[pidx].clone();
-                            if row.is_dir && !row.protected {
-                                let next = join_path(&self.dir, &row.old_name);
-                                self.navigate_to(&next);
-                                return true;
-                            }
-                        }
+                    if let Some(row_pos) = self.state.focused_row {
+                        return self
+                            .state
+                            .activate_row_at_visible_pos(&mut self.backend, row_pos);
                     }
                 }
                 _ => {}
@@ -730,53 +221,70 @@ mod app {
         }
 
         fn handle_input_key(&mut self, field: InputField, vk: u16, mods: u32, input: u32) -> bool {
+            let ctrl = (mods & MOD_CTRL) != 0;
             let max_len = if field == InputField::Path { 180 } else { 80 };
             let mut changed = false;
+
+            if ctrl && vk == VK_U {
+                let s = self.state.active_text_mut(field);
+                if !s.is_empty() {
+                    s.clear();
+                    self.state.caret = 0;
+                    changed = true;
+                }
+                if changed && field != InputField::Path {
+                    self.state.active_preset = None;
+                    self.state.recompute();
+                    self.state.refresh_default_status();
+                    self.state.persist_dirty = true;
+                }
+                return changed;
+            }
 
             match vk {
                 VK_RETURN => {
                     if field == InputField::Path {
-                        let target = self.path_edit.clone();
-                        self.focused_input = None;
-                        self.navigate_to(&target);
+                        let target = self.state.path_edit.clone();
+                        self.state.focused_input = None;
+                        self.state.navigate_to(&mut self.backend, &target);
                     } else {
-                        self.focused_input = None;
+                        self.state.focused_input = None;
                     }
                     return true;
                 }
                 VK_LEFT => {
-                    let s = self.active_text_ref(field);
-                    if self.caret > 0 {
-                        let mut c = self.caret.min(s.len()) - 1;
+                    let s = self.state.active_text_ref(field);
+                    if self.state.caret > 0 {
+                        let mut c = self.state.caret.min(s.len()) - 1;
                         while c > 0 && !s.is_char_boundary(c) {
                             c -= 1;
                         }
-                        self.caret = c;
+                        self.state.caret = c;
                     }
                     return true;
                 }
                 VK_RIGHT => {
-                    let s = self.active_text_ref(field);
-                    if self.caret < s.len() {
-                        let mut c = self.caret + 1;
+                    let s = self.state.active_text_ref(field);
+                    if self.state.caret < s.len() {
+                        let mut c = self.state.caret + 1;
                         while c < s.len() && !s.is_char_boundary(c) {
                             c += 1;
                         }
-                        self.caret = c;
+                        self.state.caret = c;
                     }
                     return true;
                 }
                 VK_HOME => {
-                    self.caret = 0;
+                    self.state.caret = 0;
                     return true;
                 }
                 VK_END => {
-                    self.caret = self.active_text_ref(field).len();
+                    self.state.caret = self.state.active_text_ref(field).len();
                     return true;
                 }
                 VK_BACK => {
-                    let caret = self.caret;
-                    let s = self.active_text_mut(field);
+                    let caret = self.state.caret;
+                    let s = self.state.active_text_mut(field);
                     let pos = caret.min(s.len());
                     if pos > 0 {
                         let mut start = pos - 1;
@@ -784,13 +292,13 @@ mod app {
                             start -= 1;
                         }
                         s.drain(start..pos);
-                        self.caret = start;
+                        self.state.caret = start;
                         changed = true;
                     }
                 }
                 VK_DELETE => {
-                    let caret = self.caret;
-                    let s = self.active_text_mut(field);
+                    let caret = self.state.caret;
+                    let s = self.state.active_text_mut(field);
                     let pos = caret.min(s.len());
                     if pos < s.len() {
                         let mut end = pos + 1;
@@ -808,12 +316,12 @@ mod app {
                             .map(|b| b as char)
                     });
                     if let Some(c) = ch {
-                        let caret = self.caret;
-                        let s = self.active_text_mut(field);
+                        let caret = self.state.caret;
+                        let s = self.state.active_text_mut(field);
                         if s.len() + c.len_utf8() <= max_len {
                             let pos = caret.min(s.len());
                             s.insert(pos, c);
-                            self.caret = pos + c.len_utf8();
+                            self.state.caret = pos + c.len_utf8();
                             changed = true;
                         }
                     }
@@ -821,24 +329,12 @@ mod app {
             }
 
             if changed && field != InputField::Path {
-                self.active_preset = None;
-                self.recompute();
-                self.refresh_default_status();
-                self.persist_state();
+                self.state.active_preset = None;
+                self.state.recompute();
+                self.state.refresh_default_status();
+                self.state.persist_dirty = true;
             }
             changed
-        }
-
-        fn handle_wheel(&mut self, delta: i32) -> bool {
-            let vis_len = self.visible_indices().len();
-            let max_s = vis_len.saturating_sub(VISIBLE_ROWS);
-            let old = self.scroll;
-            if delta > 0 {
-                self.scroll = self.scroll.saturating_sub(2);
-            } else if delta < 0 {
-                self.scroll = (self.scroll + 2).min(max_s);
-            }
-            self.scroll != old
         }
 
         fn draw(&self, client: &mut GuiClient, win: &mut ShmWindow, font: &Font8x16<'_>) {
@@ -861,6 +357,8 @@ mod app {
             let emerald = theme::SUCCESS;
             let amber = theme::AMBER;
             let sky = theme::ACCENT;
+            let st = &self.state;
+            let l = &st.layout;
 
             widgets::draw_window_frame_themed(
                 &mut surf,
@@ -872,23 +370,18 @@ mod app {
             );
 
             // 1. Top Navigation & Path Bar
-            surf.fill_rect(self.layout.topbar, bg_bar);
+            surf.fill_rect(l.topbar, bg_bar);
             surf.fill_rect(
-                Rect::new(
-                    self.layout.topbar.left,
-                    self.layout.topbar.bottom - 1,
-                    self.layout.topbar.right,
-                    self.layout.topbar.bottom,
-                ),
+                Rect::new(l.topbar.left, l.topbar.bottom - 1, l.topbar.right, l.topbar.bottom),
                 line,
             );
 
-            let in_samples = self.dir.eq_ignore_ascii_case(SAMPLES_DIR);
-            let in_home = self.dir.eq_ignore_ascii_case("/home");
+            let in_samples = st.dir.eq_ignore_ascii_case(SAMPLES_DIR);
+            let in_home = st.dir.eq_ignore_ascii_case("/home");
             self.draw_pill(
                 &mut surf,
                 font,
-                self.layout.nav_samples,
+                l.nav_samples,
                 "Samples",
                 in_samples,
                 self.hover == Some(Hit::NavSamples),
@@ -897,33 +390,39 @@ mod app {
             self.draw_pill(
                 &mut surf,
                 font,
-                self.layout.nav_home,
+                l.nav_home,
                 "/home",
                 in_home,
                 self.hover == Some(Hit::NavHome),
                 14,
             );
-            self.draw_pill(
-                &mut surf,
-                font,
-                self.layout.nav_up,
-                "Up",
-                false,
-                self.hover == Some(Hit::NavUp),
-                14,
-            );
+            if in_home {
+                surf.fill_rounded_rect(l.nav_up, 5, bg_inset);
+                surf.draw_rounded_outline(l.nav_up, 5, line);
+                draw_centered_text(&mut surf, font, Weight::Regular, 14, l.nav_up, "Up", muted);
+            } else {
+                self.draw_pill(
+                    &mut surf,
+                    font,
+                    l.nav_up,
+                    "Up",
+                    false,
+                    self.hover == Some(Hit::NavUp),
+                    14,
+                );
+            }
             self.draw_input_box(
                 &mut surf,
                 font,
-                self.layout.input_path,
-                &self.path_edit,
+                l.input_path,
+                &st.path_edit,
                 "/home/...",
-                self.focused_input == Some(InputField::Path),
+                st.focused_input == Some(InputField::Path),
             );
             self.draw_pill(
                 &mut surf,
                 font,
-                self.layout.btn_refresh,
+                l.btn_refresh,
                 "Refresh",
                 false,
                 self.hover == Some(Hit::BtnRefresh),
@@ -932,7 +431,7 @@ mod app {
             self.draw_pill(
                 &mut surf,
                 font,
-                self.layout.btn_reset_lab,
+                l.btn_reset_lab,
                 "Reset Lab",
                 false,
                 self.hover == Some(Hit::BtnResetLab),
@@ -940,25 +439,15 @@ mod app {
             );
 
             // 2. Left Panel — Rules & Presets Card
-            surf.fill_rounded_rect(self.layout.left_panel, 8, bg_raised);
-            surf.draw_rounded_outline(self.layout.left_panel, 8, line);
+            surf.fill_rounded_rect(l.left_panel, 8, bg_raised);
+            surf.draw_rounded_outline(l.left_panel, 8, line);
 
-            let lclip = self.layout.left_panel;
-            fonts::draw_text(
-                &mut surf,
-                font,
-                Weight::Bold,
-                12,
-                22,
-                84,
-                "PRESETS",
-                muted,
-                lclip,
-            );
+            let lclip = l.left_panel;
+            fonts::draw_text(&mut surf, font, Weight::Bold, 12, 22, 84, "PRESETS", muted, lclip);
             for (i, preset) in PresetKind::ALL.iter().enumerate() {
-                let active = self.active_preset == Some(*preset);
+                let active = st.active_preset == Some(*preset);
                 let hov = self.hover == Some(Hit::Preset(*preset));
-                self.draw_pill(&mut surf, font, self.layout.presets[i], preset.label(), active, hov, 12);
+                self.draw_pill(&mut surf, font, l.presets[i], preset.label(), active, hov, 12);
             }
 
             // Divider 1
@@ -969,14 +458,14 @@ mod app {
             self.draw_input_box(
                 &mut surf,
                 font,
-                self.layout.input_find,
-                &self.rule.find,
-                if self.rule.use_wildcards {
+                l.input_find,
+                &st.rule.find,
+                if st.rule.use_wildcards {
                     "e.g. IMG_*_*"
                 } else {
                     "Text to find..."
                 },
-                self.focused_input == Some(InputField::Find),
+                st.focused_input == Some(InputField::Find),
             );
             fonts::draw_text(
                 &mut surf,
@@ -992,30 +481,30 @@ mod app {
             self.draw_input_box(
                 &mut surf,
                 font,
-                self.layout.input_replace,
-                &self.rule.replace,
-                if self.rule.use_wildcards {
+                l.input_replace,
+                &st.rule.replace,
+                if st.rule.use_wildcards {
                     "e.g. trip_$2_$1"
                 } else {
                     "Replacement text..."
                 },
-                self.focused_input == Some(InputField::Replace),
+                st.focused_input == Some(InputField::Replace),
             );
 
             self.draw_checkbox(
                 &mut surf,
                 font,
-                self.layout.toggle_match_case,
+                l.toggle_match_case,
                 "Match case",
-                self.rule.case_sensitive,
+                st.rule.case_sensitive,
                 self.hover == Some(Hit::ToggleMatchCase),
             );
             self.draw_checkbox(
                 &mut surf,
                 font,
-                self.layout.toggle_wildcards,
+                l.toggle_wildcards,
                 "Wildcard * ?",
-                self.rule.use_wildcards,
+                st.rule.use_wildcards,
                 self.hover == Some(Hit::ToggleWildcards),
             );
 
@@ -1024,32 +513,22 @@ mod app {
 
             // Prefix & Suffix
             fonts::draw_text(&mut surf, font, Weight::Bold, 12, 22, 275, "PREFIX", muted, lclip);
-            fonts::draw_text(
-                &mut surf,
-                font,
-                Weight::Bold,
-                12,
-                152,
-                275,
-                "SUFFIX",
-                muted,
-                lclip,
-            );
+            fonts::draw_text(&mut surf, font, Weight::Bold, 12, 152, 275, "SUFFIX", muted, lclip);
             self.draw_input_box(
                 &mut surf,
                 font,
-                self.layout.input_prefix,
-                &self.rule.prefix,
+                l.input_prefix,
+                &st.rule.prefix,
                 "Before stem",
-                self.focused_input == Some(InputField::Prefix),
+                st.focused_input == Some(InputField::Prefix),
             );
             self.draw_input_box(
                 &mut surf,
                 font,
-                self.layout.input_suffix,
-                &self.rule.suffix,
+                l.input_suffix,
+                &st.rule.suffix,
                 "After stem",
-                self.focused_input == Some(InputField::Suffix),
+                st.focused_input == Some(InputField::Suffix),
             );
 
             // Divider 3
@@ -1071,31 +550,21 @@ mod app {
                 self.draw_pill(
                     &mut surf,
                     font,
-                    self.layout.case_btns[i],
+                    l.case_btns[i],
                     mode.label(),
-                    self.rule.case_mode == *mode,
+                    st.rule.case_mode == *mode,
                     self.hover == Some(Hit::Case(*mode)),
                     12,
                 );
             }
-            fonts::draw_text(
-                &mut surf,
-                font,
-                Weight::Bold,
-                12,
-                22,
-                395,
-                "SCOPE",
-                muted,
-                lclip,
-            );
+            fonts::draw_text(&mut surf, font, Weight::Bold, 12, 22, 395, "SCOPE", muted, lclip);
             for (i, scope) in ApplyScope::ALL.iter().enumerate() {
                 self.draw_pill(
                     &mut surf,
                     font,
-                    self.layout.scope_btns[i],
+                    l.scope_btns[i],
                     scope.label(),
-                    self.rule.scope == *scope,
+                    st.rule.scope == *scope,
                     self.hover == Some(Hit::Scope(*scope)),
                     12,
                 );
@@ -1105,56 +574,48 @@ mod app {
             surf.fill_rect(Rect::new(20, 419, 276, 420), line);
 
             // Numbering
-            fonts::draw_text(
-                &mut surf,
-                font,
-                Weight::Bold,
-                12,
-                22,
-                428,
-                "INDEX",
-                muted,
-                lclip,
-            );
+            fonts::draw_text(&mut surf, font, Weight::Bold, 12, 22, 428, "INDEX", muted, lclip);
             for (i, pos) in NumberPos::ALL.iter().enumerate() {
                 self.draw_pill(
                     &mut surf,
                     font,
-                    self.layout.num_pos_btns[i],
+                    l.num_pos_btns[i],
                     pos.label(),
-                    self.rule.num_pos == *pos,
+                    st.rule.num_pos == *pos,
                     self.hover == Some(Hit::NumPos(*pos)),
                     12,
                 );
             }
 
-            // Start & Pad steppers
+            // Start & Pad steppers (subtle dimming when Index is Off)
+            let num_active = st.rule.num_pos != NumberPos::Off;
+            let val_ink = if num_active { text } else { muted };
             fonts::draw_text(&mut surf, font, Weight::Regular, 12, 22, 455, "Start", muted, lclip);
             self.draw_pill(
                 &mut surf,
                 font,
-                self.layout.num_start_dec,
+                l.num_start_dec,
                 "-",
                 false,
                 self.hover == Some(Hit::NumStartDec),
                 14,
             );
-            surf.fill_rounded_rect(self.layout.num_start_val, 4, bg_inset);
-            surf.draw_rounded_outline(self.layout.num_start_val, 4, line);
-            let start_str = format!("{}", self.rule.num_start);
+            surf.fill_rounded_rect(l.num_start_val, 4, bg_inset);
+            surf.draw_rounded_outline(l.num_start_val, 4, if num_active { accent } else { line });
+            let start_str = format!("{}", st.rule.num_start);
             draw_centered_text(
                 &mut surf,
                 font,
-                Weight::Bold,
+                if num_active { Weight::Bold } else { Weight::Regular },
                 12,
-                self.layout.num_start_val,
+                l.num_start_val,
                 &start_str,
-                text,
+                val_ink,
             );
             self.draw_pill(
                 &mut surf,
                 font,
-                self.layout.num_start_inc,
+                l.num_start_inc,
                 "+",
                 false,
                 self.hover == Some(Hit::NumStartInc),
@@ -1165,28 +626,28 @@ mod app {
             self.draw_pill(
                 &mut surf,
                 font,
-                self.layout.num_pad_dec,
+                l.num_pad_dec,
                 "-",
                 false,
                 self.hover == Some(Hit::NumPadDec),
                 14,
             );
-            surf.fill_rounded_rect(self.layout.num_pad_val, 4, bg_inset);
-            surf.draw_rounded_outline(self.layout.num_pad_val, 4, line);
-            let pad_str = format!("{}", self.rule.num_pad);
+            surf.fill_rounded_rect(l.num_pad_val, 4, bg_inset);
+            surf.draw_rounded_outline(l.num_pad_val, 4, if num_active { accent } else { line });
+            let pad_str = format!("{}", st.rule.num_pad);
             draw_centered_text(
                 &mut surf,
                 font,
-                Weight::Bold,
+                if num_active { Weight::Bold } else { Weight::Regular },
                 12,
-                self.layout.num_pad_val,
+                l.num_pad_val,
                 &pad_str,
-                text,
+                val_ink,
             );
             self.draw_pill(
                 &mut surf,
                 font,
-                self.layout.num_pad_inc,
+                l.num_pad_inc,
                 "+",
                 false,
                 self.hover == Some(Hit::NumPadInc),
@@ -1196,37 +657,35 @@ mod app {
             self.draw_checkbox(
                 &mut surf,
                 font,
-                self.layout.toggle_include_dirs,
+                l.toggle_include_dirs,
                 "Include folders in rename",
-                self.rule.include_dirs,
+                st.rule.include_dirs,
                 self.hover == Some(Hit::ToggleIncludeDirs),
             );
 
             // 3. Right Panel — Live Preview Table
-            surf.fill_rounded_rect(self.layout.right_panel, 8, bg_inset);
-            surf.draw_rounded_outline(self.layout.right_panel, 8, line);
+            surf.fill_rounded_rect(l.right_panel, 8, bg_inset);
+            surf.draw_rounded_outline(l.right_panel, 8, line);
 
             // Preview header strip
-            surf.fill_rect(self.layout.preview_header, bg_raised);
+            surf.fill_rect(l.preview_header, bg_raised);
             surf.fill_rect(
                 Rect::new(
-                    self.layout.preview_header.left,
-                    self.layout.preview_header.bottom - 1,
-                    self.layout.preview_header.right,
-                    self.layout.preview_header.bottom,
+                    l.preview_header.left,
+                    l.preview_header.bottom - 1,
+                    l.preview_header.right,
+                    l.preview_header.bottom,
                 ),
                 line,
             );
 
-            // Select-all checkbox
-            let all_sel = self.summary.selected > 0
-                && self
-                    .items
-                    .iter()
-                    .all(|it| it.protected || (it.is_dir && !self.rule.include_dirs) || it.selected);
+            // Select-all checkbox (16x16 visual centered inside 24x24 hit target)
+            let all_sel = st.all_selectable_selected();
+            let sel_visual =
+                Rect::from_xywh(l.select_all_box.left + 4, l.select_all_box.top + 4, 16, 16);
             draw_box_check(
                 &mut surf,
-                self.layout.select_all_box,
+                sel_visual,
                 all_sel,
                 self.hover == Some(Hit::ToggleSelectAll),
                 bg_inset,
@@ -1237,9 +696,9 @@ mod app {
             );
 
             // Summary badges
-            let hdr_clip = Rect::new(332, 81, 644, 113);
+            let hdr_clip = l.summary_badge_area;
             let mut bx = 334;
-            let items_lbl = format!("{} items", self.summary.total);
+            let items_lbl = format!("{} items", st.summary.total);
             bx = fonts::draw_text(
                 &mut surf,
                 font,
@@ -1252,10 +711,10 @@ mod app {
                 hdr_clip,
             ) + 10;
 
-            let ready_lbl = format!("{} ready", self.summary.ready);
+            let ready_lbl = format!("{} ready", st.summary.ready);
             let ready_w = fonts::text_width(Weight::Bold, 12, &ready_lbl) + 14;
             let ready_rect = Rect::from_xywh(bx, 87, ready_w, 20);
-            if self.summary.ready > 0 {
+            if st.summary.ready > 0 {
                 surf.fill_rounded_rect_alpha(ready_rect, 10, emerald, 40);
                 surf.draw_rounded_outline(ready_rect, 10, emerald);
                 draw_centered_text(&mut surf, font, Weight::Bold, 12, ready_rect, &ready_lbl, emerald);
@@ -1266,15 +725,15 @@ mod app {
             }
             bx += ready_w + 8;
 
-            if self.summary.collisions > 0 {
-                let err_lbl = format!("{} conflict", self.summary.collisions);
+            if st.summary.collisions > 0 {
+                let err_lbl = format!("{} conflict", st.summary.collisions);
                 let ew = fonts::text_width(Weight::Bold, 12, &err_lbl) + 14;
                 let er = Rect::from_xywh(bx, 87, ew, 20);
                 surf.fill_rounded_rect_alpha(er, 10, danger, 45);
                 surf.draw_rounded_outline(er, 10, danger);
                 draw_centered_text(&mut surf, font, Weight::Bold, 12, er, &err_lbl, danger);
-            } else if self.summary.invalid > 0 {
-                let err_lbl = format!("{} invalid", self.summary.invalid);
+            } else if st.summary.invalid > 0 {
+                let err_lbl = format!("{} invalid", st.summary.invalid);
                 let ew = fonts::text_width(Weight::Bold, 12, &err_lbl) + 14;
                 let er = Rect::from_xywh(bx, 87, ew, 20);
                 surf.fill_rounded_rect_alpha(er, 10, amber, 45);
@@ -1286,43 +745,43 @@ mod app {
             self.draw_pill(
                 &mut surf,
                 font,
-                self.layout.filter_all,
+                l.filter_all,
                 "All",
-                !self.filter_changed_only,
+                !st.filter_changed_only,
                 self.hover == Some(Hit::FilterAll),
                 12,
             );
             self.draw_pill(
                 &mut surf,
                 font,
-                self.layout.filter_changed,
+                l.filter_changed,
                 "Changed",
-                self.filter_changed_only,
+                st.filter_changed_only,
                 self.hover == Some(Hit::FilterChanged),
                 12,
             );
             self.draw_pill(
                 &mut surf,
                 font,
-                self.layout.sort_btn,
-                if self.sort_asc { "A-Z" } else { "Z-A" },
+                l.sort_btn,
+                if st.sort_asc { "A-Z" } else { "Z-A" },
                 false,
                 self.hover == Some(Hit::ToggleSort),
                 12,
             );
 
             // Table column headers
-            surf.fill_rect(self.layout.table_cols, bg_surface);
+            surf.fill_rect(l.table_cols, bg_surface);
             surf.fill_rect(
                 Rect::new(
-                    self.layout.table_cols.left,
-                    self.layout.table_cols.bottom - 1,
-                    self.layout.table_cols.right,
-                    self.layout.table_cols.bottom,
+                    l.table_cols.left,
+                    l.table_cols.bottom - 1,
+                    l.table_cols.right,
+                    l.table_cols.bottom,
                 ),
                 line,
             );
-            let col_y = self.layout.table_cols.top + (self.layout.table_cols.height() - FONT_H) / 2;
+            let col_y = l.table_cols.top + (l.table_cols.height() - FONT_H) / 2;
             fonts::draw_text(
                 &mut surf,
                 font,
@@ -1332,18 +791,18 @@ mod app {
                 col_y,
                 "CURRENT NAME",
                 muted,
-                self.layout.table_cols,
+                l.table_cols,
             );
             fonts::draw_text(
                 &mut surf,
                 font,
                 Weight::Bold,
                 12,
-                536,
+                526,
                 col_y,
                 "NEW NAME (LIVE PREVIEW)",
                 accent,
-                self.layout.table_cols,
+                l.table_cols,
             );
             fonts::draw_text(
                 &mut surf,
@@ -1354,45 +813,44 @@ mod app {
                 col_y,
                 "STATUS",
                 muted,
-                self.layout.table_cols,
+                l.table_cols,
             );
 
             // Table rows
-            let vis = self.visible_indices();
+            let vis = st.visible_indices();
             if vis.is_empty() {
-                let msg = if self.filter_changed_only {
+                let msg = if st.filter_changed_only {
                     "No items match the current rename rule."
                 } else {
                     "This folder is empty."
                 };
-                draw_centered_text(
-                    &mut surf,
-                    font,
-                    Weight::Regular,
-                    14,
-                    self.layout.table_body,
-                    msg,
-                    muted,
-                );
+                draw_centered_text(&mut surf, font, Weight::Regular, 14, l.table_body, msg, muted);
             } else {
+                let list_has_focus = st.focused_input.is_none();
                 for slot in 0..VISIBLE_ROWS {
-                    let Some(&pidx) = vis.get(self.scroll + slot) else {
+                    let Some(&pidx) = vis.get(st.scroll + slot) else {
                         break;
                     };
-                    let row = &self.preview[pidx];
-                    let rrect = self.layout.row_rect(slot);
+                    let Some(row) = st.preview.get(pidx) else {
+                        break;
+                    };
+                    let rrect = l.row_rect(slot);
                     let is_hovered = matches!(
                         self.hover,
                         Some(Hit::RowCheck(i) | Hit::RowBody(i)) if i == slot
                     );
-                    let is_focused = self.focused_row == Some(self.scroll + slot);
+                    let is_focused = st.focused_row == Some(st.scroll + slot);
 
                     let row_bg = if is_focused {
-                        Color::rgb(
-                            ((bg_raised.r as u16 * 3 + selection.r as u16) / 4) as u8,
-                            ((bg_raised.g as u16 * 3 + selection.g as u16) / 4) as u8,
-                            ((bg_raised.b as u16 * 3 + selection.b as u16) / 4) as u8,
-                        )
+                        if list_has_focus {
+                            Color::rgb(
+                                ((bg_raised.r as u16 * 3 + selection.r as u16) / 4) as u8,
+                                ((bg_raised.g as u16 * 3 + selection.g as u16) / 4) as u8,
+                                ((bg_raised.b as u16 * 3 + selection.b as u16) / 4) as u8,
+                            )
+                        } else {
+                            bg_raised
+                        }
                     } else if is_hovered {
                         bg_raised
                     } else if slot % 2 == 1 {
@@ -1417,11 +875,11 @@ mod app {
                     }
 
                     // Row checkbox
-                    let can_check = !row.protected && (!row.is_dir || self.rule.include_dirs);
+                    let can_check = !row.protected && (!row.is_dir || st.rule.include_dirs);
                     if can_check {
                         draw_box_check(
                             &mut surf,
-                            self.layout.row_check_rect(slot),
+                            l.row_check_rect(slot),
                             row.selected,
                             self.hover == Some(Hit::RowCheck(slot)),
                             bg_inset,
@@ -1431,14 +889,9 @@ mod app {
                             accent,
                         );
                     } else if row.is_dir {
-                        // Mini folder icon
                         let fc = if row.protected { muted } else { amber };
-                        let cr = self.layout.row_check_rect(slot);
-                        surf.fill_rounded_rect(
-                            Rect::from_xywh(cr.left + 1, cr.top + 2, 7, 4),
-                            1,
-                            fc,
-                        );
+                        let cr = l.row_check_rect(slot);
+                        surf.fill_rounded_rect(Rect::from_xywh(cr.left + 1, cr.top + 2, 7, 4), 1, fc);
                         surf.fill_rounded_rect(
                             Rect::from_xywh(cr.left + 1, cr.top + 4, 14, 10),
                             2,
@@ -1447,13 +900,13 @@ mod app {
                     }
 
                     let ty = rrect.top + (ROW_H - FONT_H) / 2;
-                    let old_clip = Rect::new(334, rrect.top, 514, rrect.bottom);
-                    let old_ink = if row.protected || !row.selected && !row.is_dir {
+                    let old_clip = Rect::new(334, rrect.top, 506, rrect.bottom);
+                    let old_ink = if row.protected || (!row.selected && !row.is_dir) {
                         muted
                     } else {
                         text
                     };
-                    let old_disp = truncate_text(&row.old_name, Weight::Regular, 14, 176);
+                    let old_disp = truncate_text(&row.old_name, Weight::Regular, 14, 168);
                     fonts::draw_text(
                         &mut surf,
                         font,
@@ -1478,28 +931,28 @@ mod app {
                         font,
                         Weight::Bold,
                         12,
-                        516,
+                        508,
                         ty,
                         "->",
                         arrow_col,
-                        Rect::new(514, rrect.top, 534, rrect.bottom),
+                        Rect::new(506, rrect.top, 524, rrect.bottom),
                     );
 
-                    // New preview name
-                    let new_clip = Rect::new(536, rrect.top, 726, rrect.bottom);
+                    // New preview name (widened by +9px for longer numbered names)
+                    let new_clip = Rect::new(526, rrect.top, 725, rrect.bottom);
                     let (new_ink, new_weight) = match row.status {
                         PreviewStatus::Ready => (emerald, Weight::Bold),
                         PreviewStatus::Collision => (danger, Weight::Bold),
                         PreviewStatus::InvalidName => (amber, Weight::Bold),
                         _ => (muted, Weight::Regular),
                     };
-                    let new_disp = truncate_text(&row.new_name, new_weight, 14, 186);
+                    let new_disp = truncate_text(&row.new_name, new_weight, 14, 195);
                     fonts::draw_text(
                         &mut surf,
                         font,
                         new_weight,
                         14,
-                        536,
+                        526,
                         ty,
                         &new_disp,
                         new_ink,
@@ -1539,13 +992,12 @@ mod app {
 
             // Scrollbar (if needed)
             if vis.len() > VISIBLE_ROWS {
-                let tr = self.layout.scrollbar_track;
+                let tr = l.scrollbar_track;
                 surf.fill_rounded_rect(tr, 3, bg_bar);
                 let th = tr.height();
                 let thumb_h = ((th as usize * VISIBLE_ROWS) / vis.len()).max(24) as i32;
                 let max_s = (vis.len() - VISIBLE_ROWS).max(1);
-                let thumb_y =
-                    tr.top + (((th - thumb_h) as usize * self.scroll) / max_s) as i32;
+                let thumb_y = tr.top + (((th - thumb_h) as usize * st.scroll) / max_s) as i32;
                 surf.fill_rounded_rect(
                     Rect::from_xywh(tr.left, thumb_y, tr.width(), thumb_h),
                     3,
@@ -1553,79 +1005,59 @@ mod app {
                 );
             }
 
-            // Preview footer detail strip
-            surf.fill_rect(self.layout.preview_footer, bg_surface);
+            // Preview footer detail strip (identical text mirrored into semantic NID_LBL_INSPECTOR)
+            surf.fill_rect(l.preview_footer, bg_surface);
             surf.fill_rect(
                 Rect::new(
-                    self.layout.preview_footer.left,
-                    self.layout.preview_footer.top,
-                    self.layout.preview_footer.right,
-                    self.layout.preview_footer.top + 1,
+                    l.preview_footer.left,
+                    l.preview_footer.top,
+                    l.preview_footer.right,
+                    l.preview_footer.top + 1,
                 ),
                 line,
             );
-            let footer_text = if let Some(fpos) = self.focused_row {
-                if let Some(&pidx) = vis.get(fpos) {
-                    let r = &self.preview[pidx];
-                    if r.is_dir {
-                        format!(
-                            "Folder '{}' — click row to open folder.",
-                            r.old_name
-                        )
-                    } else if r.status == PreviewStatus::Ready {
-                        format!(
-                            "{}  ->  {}   ({})",
-                            r.old_name,
-                            r.new_name,
-                            format_size(r.size)
-                        )
-                    } else if r.status == PreviewStatus::Collision {
-                        format!(
-                            "Conflict: '{}' already exists or collides with another item.",
-                            r.new_name
-                        )
-                    } else if r.status == PreviewStatus::InvalidName {
-                        format!("Invalid FAT filename: '{}'", r.new_name)
-                    } else {
-                        format!("{}   ({}) — unchanged", r.old_name, format_size(r.size))
-                    }
-                } else {
-                    String::from("Tab: switch input  |  Space: toggle item  |  Ctrl+Z: Undo  |  Ctrl+Enter: Apply")
-                }
-            } else {
-                String::from("Tab: switch input  |  Space: toggle item  |  Ctrl+Z: Undo  |  Ctrl+Enter: Apply")
-            };
             let ft_clip = Rect::new(
-                self.layout.preview_footer.left + 10,
-                self.layout.preview_footer.top + 2,
-                self.layout.preview_footer.right - 10,
-                self.layout.preview_footer.bottom - 2,
+                l.preview_footer.left + 10,
+                l.preview_footer.top + 2,
+                l.preview_footer.right - 10,
+                l.preview_footer.bottom - 2,
             );
-            let ft_y = self.layout.preview_footer.top
-                + (self.layout.preview_footer.height() - FONT_H) / 2;
-            fonts::draw_text(&mut surf, font, Weight::Regular, 12, ft_clip.left, ft_y, &footer_text, muted, ft_clip);
+            let footer_text = truncate_text(&st.footer_text(), Weight::Regular, 12, ft_clip.width());
+            let ft_y = l.preview_footer.top + (l.preview_footer.height() - FONT_H) / 2;
+            fonts::draw_text(
+                &mut surf,
+                font,
+                Weight::Regular,
+                12,
+                ft_clip.left,
+                ft_y,
+                &footer_text,
+                muted,
+                ft_clip,
+            );
 
             // 4. Bottom Action & Status Bar
-            surf.fill_rect(self.layout.bottom_bar, bg_bar);
+            surf.fill_rect(l.bottom_bar, bg_bar);
             surf.fill_rect(
                 Rect::new(
-                    self.layout.bottom_bar.left,
-                    self.layout.bottom_bar.top,
-                    self.layout.bottom_bar.right,
-                    self.layout.bottom_bar.top + 1,
+                    l.bottom_bar.left,
+                    l.bottom_bar.top,
+                    l.bottom_bar.right,
+                    l.bottom_bar.top + 1,
                 ),
                 line,
             );
 
-            let dot_color = match self.status_tone {
+            let dot_color = match st.status_tone {
                 StatusTone::Ok => emerald,
                 StatusTone::Info => sky,
                 StatusTone::Warn => amber,
                 StatusTone::Error => danger,
             };
-            surf.fill_circle(24, 535, 5, dot_color, self.layout.bottom_bar);
-            let st_clip = self.layout.status_area;
+            surf.fill_circle(24, 535, 5, dot_color, l.bottom_bar);
+            let st_clip = l.status_area;
             let st_y = 535 - FONT_H / 2;
+            let st_disp = truncate_text(&st.status_msg, Weight::Regular, 14, st_clip.width());
             fonts::draw_text(
                 &mut surf,
                 font,
@@ -1633,18 +1065,14 @@ mod app {
                 14,
                 st_clip.left,
                 st_y,
-                &self.status_msg,
+                &st_disp,
                 text,
                 st_clip,
             );
 
             // Undo button
-            let has_undo = !self.undo_stack.is_empty();
-            let undo_lbl = if has_undo {
-                format!("Undo ({})", self.undo_stack.len())
-            } else {
-                String::from("Undo")
-            };
+            let has_undo = !st.undo_stack.is_empty();
+            let undo_lbl = st.undo_button_label();
             let undo_bg = if has_undo {
                 if self.hover == Some(Hit::BtnUndo) {
                     Color::rgb(
@@ -1658,72 +1086,41 @@ mod app {
             } else {
                 bg_inset
             };
-            surf.fill_rounded_rect(self.layout.btn_undo, 6, undo_bg);
-            surf.draw_rounded_outline(
-                self.layout.btn_undo,
-                6,
-                if has_undo { accent } else { line },
-            );
+            surf.fill_rounded_rect(l.btn_undo, 6, undo_bg);
+            surf.draw_rounded_outline(l.btn_undo, 6, if has_undo { accent } else { line });
             draw_centered_text(
                 &mut surf,
                 font,
-                Weight::Bold,
+                if has_undo { Weight::Bold } else { Weight::Regular },
                 14,
-                self.layout.btn_undo,
+                l.btn_undo,
                 &undo_lbl,
                 if has_undo { text } else { muted },
             );
 
             // Primary Apply button
-            let can_apply = self.summary.can_apply();
-            let apply_lbl = if can_apply {
-                format!("Apply Rename ({})", self.summary.ready)
-            } else if self.summary.collisions > 0 {
-                String::from("Resolve Conflicts")
-            } else {
-                String::from("Apply Rename")
-            };
+            let can_apply = st.summary.can_apply();
+            let apply_lbl = st.apply_button_label();
             if can_apply {
                 let fill = if self.hover == Some(Hit::BtnApply) {
                     accent
                 } else {
                     selection
                 };
-                surf.fill_rounded_rect(self.layout.btn_apply, 6, fill);
-                surf.draw_rounded_outline(self.layout.btn_apply, 6, accent);
-                draw_centered_text(
-                    &mut surf,
-                    font,
-                    Weight::Bold,
-                    14,
-                    self.layout.btn_apply,
-                    &apply_lbl,
-                    on_sel,
-                );
+                surf.fill_rounded_rect(l.btn_apply, 6, fill);
+                surf.draw_rounded_outline(l.btn_apply, 6, accent);
+                draw_centered_text(&mut surf, font, Weight::Bold, 14, l.btn_apply, &apply_lbl, on_sel);
             } else {
-                surf.fill_rounded_rect(self.layout.btn_apply, 6, bg_inset);
-                surf.draw_rounded_outline(
-                    self.layout.btn_apply,
-                    6,
-                    if self.summary.collisions > 0 {
-                        danger
-                    } else {
-                        line
-                    },
-                );
-                draw_centered_text(
-                    &mut surf,
-                    font,
-                    Weight::Bold,
-                    14,
-                    self.layout.btn_apply,
-                    &apply_lbl,
-                    if self.summary.collisions > 0 {
-                        danger
-                    } else {
-                        muted
-                    },
-                );
+                let (border_c, text_c, weight) = if st.summary.collisions > 0 {
+                    (danger, danger, Weight::Bold)
+                } else if st.summary.invalid > 0 {
+                    (amber, amber, Weight::Bold)
+                } else {
+                    (line, muted, Weight::Regular)
+                };
+                surf.fill_rounded_rect(l.btn_apply, 6, bg_inset);
+                surf.draw_rounded_outline(l.btn_apply, 6, border_c);
+                draw_centered_text(&mut surf, font, weight, 14, l.btn_apply, &apply_lbl, text_c);
             }
 
             drop(surf);
@@ -1779,6 +1176,16 @@ mod app {
             let c = Color::from_xrgb_u32;
             surf.fill_rounded_rect(rect, 5, c(p.inset));
             surf.draw_rounded_outline(rect, 5, c(if focused { p.accent } else { p.line }));
+            if focused {
+                // Crisp 2px accent focus ring for clear visual keyboard focus indication
+                let inner_ring = Rect::new(
+                    rect.left + 1,
+                    rect.top + 1,
+                    rect.right - 1,
+                    rect.bottom - 1,
+                );
+                surf.draw_rounded_outline(inner_ring, 4, c(p.accent));
+            }
             let inner = Rect::new(rect.left + 7, rect.top + 2, rect.right - 7, rect.bottom - 2);
             let ty = rect.top + (rect.height() - FONT_H) / 2;
 
@@ -1797,7 +1204,7 @@ mod app {
                 return;
             }
 
-            let caret_byte = self.caret.min(value.len());
+            let caret_byte = self.state.caret.min(value.len());
             let caret_px = if focused {
                 fonts::text_width(Weight::Regular, 14, &value[..caret_byte])
             } else {
@@ -1864,7 +1271,11 @@ mod app {
                 box_r.right + 6,
                 ty,
                 label,
-                if checked || hovered { c(p.text) } else { c(p.muted) },
+                if checked || hovered {
+                    c(p.text)
+                } else {
+                    c(p.muted)
+                },
                 rect,
             );
         }
@@ -1885,7 +1296,6 @@ mod app {
         surf.fill_rounded_rect(r, 4, if checked { bg_checked } else { bg_unchecked });
         surf.draw_rounded_outline(r, 4, if checked || hovered { accent } else { border });
         if checked {
-            // Crisp 2px check mark centered inside box
             let x0 = r.left + (r.width() - 10) / 2;
             let y0 = r.top + r.height() / 2;
             for i in 0..3 {
@@ -1955,9 +1365,11 @@ mod app {
         };
         let font = Font8x16::embedded();
         app.draw(&mut client, &mut win, &font);
+        app.publish_semantic(&mut client, &win);
 
         loop {
             let mut redraw = false;
+            let prev_pos = (win.x, win.y);
             for ev in client.drain_events() {
                 client.apply_event_to_window(&mut win, &ev);
                 if client.handle_caption_minimize(&win, &ev, false) {
@@ -1969,6 +1381,19 @@ mod app {
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
+                    UiEvent::SemanticAct(act) => {
+                        let state = &mut app.state;
+                        let backend = &mut app.backend;
+                        if app_semantic::dispatch_semantic_act(
+                            act,
+                            &win,
+                            &mut client,
+                            |nid, action| state.handle_semantic_act(backend, nid, action),
+                        ) {
+                            app.flush_persist();
+                            redraw = true;
+                        }
+                    }
                     UiEvent::ThemeChanged(_) | UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
                         if !win.focused {
                             app.hover = None;
@@ -1978,22 +1403,33 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
-                        redraw |= app.handle_key(k.vk, k.modifiers, k.input);
+                        if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            let _ = client.destroy_window(win.wid);
+                            return 0;
+                        }
+                        if app.handle_key(k.vk, k.modifiers, k.input) {
+                            app.flush_persist();
+                            redraw = true;
+                        }
                     }
                     UiEvent::Pointer(p) => {
-                        let vis_count = app.visible_indices().len().saturating_sub(app.scroll);
+                        let vis_count = app
+                            .state
+                            .visible_indices()
+                            .len()
+                            .saturating_sub(app.state.scroll);
                         match p.kind {
                             POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                                 if win.close_btn_rect().contains_point(p.x, p.y) {
                                     let _ = client.destroy_window(win.wid);
                                     return 0;
                                 }
-                                let hit = app.layout.hit_test(p.x, p.y, vis_count);
+                                let hit = app.state.layout.hit_test(p.x, p.y, vis_count);
                                 app.hover = hit;
                                 app.pressed = hit;
                                 if hit.is_none() {
-                                    if app.focused_input.is_some() {
-                                        app.focused_input = None;
+                                    if app.state.focused_input.is_some() {
+                                        app.state.focused_input = None;
                                         redraw = true;
                                     }
                                     if win.is_in_titlebar(p.x, p.y) {
@@ -2010,7 +1446,7 @@ mod app {
                                         let _ = client.move_window(&mut win, nx, ny);
                                     }
                                 } else {
-                                    let h = app.layout.hit_test(p.x, p.y, vis_count);
+                                    let h = app.state.layout.hit_test(p.x, p.y, vis_count);
                                     if h != app.hover {
                                         app.hover = h;
                                         redraw = true;
@@ -2019,18 +1455,19 @@ mod app {
                             }
                             POINTER_KIND_UP => {
                                 if let Some(target) = app.pressed.take() {
-                                    let h = app.layout.hit_test(p.x, p.y, vis_count);
+                                    let h = app.state.layout.hit_test(p.x, p.y, vis_count);
                                     app.hover = h;
                                     if h == Some(target) {
-                                        app.handle_click(target);
+                                        app.state.handle_click(&mut app.backend, target);
+                                        app.flush_persist();
                                     }
                                     redraw = true;
                                 }
                                 app.drag = None;
                             }
                             POINTER_KIND_WHEEL => {
-                                if app.layout.right_panel.contains_point(p.x, p.y) {
-                                    redraw |= app.handle_wheel(p.wheel);
+                                if app.state.layout.right_panel.contains_point(p.x, p.y) {
+                                    redraw |= app.state.handle_wheel(p.wheel);
                                 }
                             }
                             _ => {}
@@ -2041,6 +1478,9 @@ mod app {
             }
             if redraw {
                 app.draw(&mut client, &mut win, &font);
+            }
+            if redraw || (win.x, win.y) != prev_pos {
+                app.publish_semantic(&mut client, &win);
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {

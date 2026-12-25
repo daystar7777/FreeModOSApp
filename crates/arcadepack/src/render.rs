@@ -6,8 +6,16 @@ use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use uitk::{fonts, fonts::Weight, widgets};
 
 use crate::engine::{
-    AiDifficulty, ArcadeState, Dir2048, GameTab, GomokuOutcome, HitTarget, Layout, PieceKind,
-    Stone, GOMOKU_N, TETRIS_H, TETRIS_W,
+    AiDifficulty, ArcadeState, Dir2048, GameTab, GomokuGame, GomokuOutcome, HitTarget, Layout,
+    PieceKind, Stone, GOMOKU_N, TETRIS_H, TETRIS_W,
+};
+use crate::semantic::{
+    NODE_2048_BOARD, NODE_BTN_2048_DOWN, NODE_BTN_2048_LEFT, NODE_BTN_2048_RIGHT,
+    NODE_BTN_2048_UP, NODE_BTN_G_2P, NODE_BTN_G_AI, NODE_BTN_G_EASY, NODE_BTN_G_HARD,
+    NODE_BTN_G_HINT, NODE_BTN_G_NORM, NODE_BTN_G_UNDO, NODE_BTN_HEADER_ACT1, NODE_BTN_NEW_GAME,
+    NODE_BTN_T_HARD, NODE_BTN_T_HOLD, NODE_BTN_T_LEFT, NODE_BTN_T_RIGHT, NODE_BTN_T_ROTATE,
+    NODE_BTN_T_SOFT, NODE_GOMOKU_BOARD, NODE_TAB_2048, NODE_TAB_GOMOKU, NODE_TAB_TETRIS,
+    NODE_TETRIS_BOARD,
 };
 
 // Cohesive high-contrast dark-arcade palette
@@ -62,16 +70,16 @@ pub fn paint(
     let client = Rect::new(1, uitk::TITLEBAR_H, bounds.right - 1, bounds.bottom - 1);
     surf.fill_rect(client, BG_WINDOW);
 
-    draw_header(surf, font, state, ptr);
+    draw_header(surf, font, active_win, state, ptr);
     draw_card(surf, Layout::STAGE_CARD);
 
     match state.tab {
-        GameTab::Tetris => draw_tetris_stage(surf, font, state),
-        GameTab::Game2048 => draw_2048_stage(surf, font, state),
-        GameTab::Gomoku => draw_gomoku_stage(surf, font, state, ptr),
+        GameTab::Tetris => draw_tetris_stage(surf, font, active_win, state, ptr),
+        GameTab::Game2048 => draw_2048_stage(surf, font, active_win, state),
+        GameTab::Gomoku => draw_gomoku_stage(surf, font, active_win, state, ptr),
     }
 
-    draw_sidebar(surf, font, state, ptr);
+    draw_sidebar(surf, font, active_win, state, ptr);
     draw_status_bar(surf, font, state);
 }
 
@@ -111,6 +119,15 @@ fn draw_inset(surf: &mut SurfaceMut<'_>, rect: Rect) {
     surf.draw_rounded_outline(rect, 6, INSET_BORDER);
 }
 
+fn draw_focus_ring(surf: &mut SurfaceMut<'_>, rect: Rect, radius: i32) {
+    surf.draw_rounded_outline(rect, radius, ACCENT_GOLD);
+    let inner = Rect::new(rect.left + 1, rect.top + 1, rect.right - 1, rect.bottom - 1);
+    if inner.width() > 4 && inner.height() > 4 {
+        surf.draw_rounded_outline(inner, (radius - 1).max(1), ACCENT_GOLD);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_btn(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
@@ -120,11 +137,20 @@ fn draw_btn(
     ptr: PointerState,
     accent: Option<(Color, Color)>,
     px: u16,
+    enabled: bool,
+    focused: bool,
 ) {
-    let is_hover = ptr.hover == Some(target);
-    let is_press = ptr.pressed == Some(target);
+    let is_hover = enabled && ptr.hover == Some(target);
+    let is_press = enabled && ptr.pressed == Some(target);
 
-    let (top, bot, border, ink) = if let Some((hi, lo)) = accent {
+    let (top, bot, border, ink) = if !enabled {
+        (
+            Color::rgb(20, 27, 42),
+            Color::rgb(15, 21, 34),
+            Color::rgb(34, 46, 68),
+            TEXT_DIM,
+        )
+    } else if let Some((hi, lo)) = accent {
         if is_press {
             (lo, lo, hi, TEXT_MAIN)
         } else if is_hover {
@@ -142,6 +168,9 @@ fn draw_btn(
 
     surf.fill_rounded_vgrad(rect, 6, top, bot);
     surf.draw_rounded_outline(rect, 6, border);
+    if focused && enabled {
+        draw_focus_ring(surf, rect, 6);
+    }
     draw_text_centered(surf, font, Weight::Bold, px, rect, label, ink);
 }
 
@@ -161,6 +190,7 @@ fn blend_rgb(a: Color, b: Color, t: u32) -> Color {
 fn draw_header(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
+    active_win: bool,
     state: &ArcadeState,
     ptr: PointerState,
 ) {
@@ -191,18 +221,20 @@ fn draw_header(
 
     // Game tabs
     let tabs = [
-        (GameTab::Tetris, Layout::TAB_TETRIS, HitTarget::TabTetris, "1  Tetris"),
-        (GameTab::Game2048, Layout::TAB_2048, HitTarget::Tab2048, "2  2048"),
+        (GameTab::Tetris, Layout::TAB_TETRIS, HitTarget::TabTetris, NODE_TAB_TETRIS, "1  Tetris"),
+        (GameTab::Game2048, Layout::TAB_2048, HitTarget::Tab2048, NODE_TAB_2048, "2  2048"),
         (
             GameTab::Gomoku,
             Layout::TAB_GOMOKU,
             HitTarget::TabGomoku,
+            NODE_TAB_GOMOKU,
             "3  Gomoku 오목",
         ),
     ];
-    for (tab, rect, hit, label) in tabs {
+    for (tab, rect, hit, node_id, label) in tabs {
         let selected = state.tab == tab;
         let hovered = ptr.hover == Some(hit);
+        let focused = active_win && state.focused_node == node_id;
         let (acc, acc_dark) = tab_accent(tab);
         if selected {
             surf.fill_rounded_vgrad(rect, 6, blend_rgb(acc, acc_dark, 80), acc_dark);
@@ -212,6 +244,9 @@ fn draw_header(
                 Rect::new(rect.left + 10, rect.bottom - 3, rect.right - 10, rect.bottom - 1),
                 acc,
             );
+            if focused {
+                draw_focus_ring(surf, rect, 6);
+            }
             draw_text_centered(surf, font, Weight::Bold, 14, rect, label, TEXT_MAIN);
         } else {
             let bg = if hovered {
@@ -225,6 +260,9 @@ fn draw_header(
                 6,
                 if hovered { acc } else { Color::rgb(42, 58, 86) },
             );
+            if focused {
+                draw_focus_ring(surf, rect, 6);
+            }
             draw_text_centered(
                 surf,
                 font,
@@ -238,18 +276,16 @@ fn draw_header(
     }
 
     // Header Action 1 (Pause/Resume or Undo)
-    let (act1_label, act1_dimmed) = match state.tab {
+    let (act1_label, act1_enabled) = match state.tab {
         GameTab::Tetris => (
             if state.tetris.paused { "Resume" } else { "Pause" },
-            state.tetris.game_over,
+            !state.tetris.game_over,
         ),
-        GameTab::Game2048 => ("Undo", !state.g2048.can_undo()),
-        GameTab::Gomoku => ("Undo", state.gomoku.history.is_empty()),
+        GameTab::Game2048 => ("Undo", state.g2048.can_undo()),
+        GameTab::Gomoku => ("Undo", !state.gomoku.history.is_empty()),
     };
     let act1_accent = if state.tab == GameTab::Tetris && state.tetris.paused {
         Some((ACCENT_GOLD, Color::rgb(113, 63, 18)))
-    } else if act1_dimmed {
-        Some((Color::rgb(52, 66, 92), Color::rgb(22, 30, 46)))
     } else {
         None
     };
@@ -262,6 +298,8 @@ fn draw_header(
         ptr,
         act1_accent,
         14,
+        act1_enabled,
+        active_win && state.focused_node == NODE_BTN_HEADER_ACT1,
     );
 
     // Header Action 2 (New Game)
@@ -275,6 +313,8 @@ fn draw_header(
         ptr,
         Some((acc, acc_dark)),
         14,
+        true,
+        active_win && state.focused_node == NODE_BTN_NEW_GAME,
     );
 }
 
@@ -386,11 +426,20 @@ fn draw_mini_piece(
     }
 }
 
-fn draw_tetris_stage(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &ArcadeState) {
+fn draw_tetris_stage(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    active_win: bool,
+    state: &ArcadeState,
+    ptr: PointerState,
+) {
     let g = &state.tetris;
 
-    // 1. HOLD Box (left)
+    // 1. HOLD Box (left — directly clickable!)
     draw_inset(surf, Layout::TETRIS_HOLD_BOX);
+    if !g.paused && !g.game_over && !g.hold_used && ptr.hover == Some(HitTarget::TetrisHold) {
+        surf.draw_rounded_outline(Layout::TETRIS_HOLD_BOX, 6, ACCENT_CYAN);
+    }
     fonts::draw_text(
         surf,
         font,
@@ -548,7 +597,13 @@ fn draw_tetris_stage(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &Arc
     // 4. Center 10x20 Well
     let outer = Layout::TETRIS_WELL_OUTER;
     surf.fill_rounded_rect(outer, 6, Color::rgb(8, 12, 22));
-    surf.draw_rounded_outline(outer, 6, ACCENT_CYAN);
+    if active_win && state.focused_node == NODE_TETRIS_BOARD {
+        surf.draw_rounded_outline(outer, 6, ACCENT_CYAN);
+        let inner_ring = Rect::new(outer.left + 1, outer.top + 1, outer.right - 1, outer.bottom - 1);
+        surf.draw_rounded_outline(inner_ring, 5, blend_rgb(ACCENT_CYAN, ACCENT_CYAN_DARK, 150));
+    } else {
+        surf.draw_rounded_outline(outer, 6, CARD_BORDER);
+    }
 
     // Subtle well grid lines
     let gx0 = Layout::TETRIS_GRID_X;
@@ -797,7 +852,12 @@ fn tile_2048_style(val: u32) -> (Color, Color, Color, u16) {
     }
 }
 
-fn draw_2048_stage(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &ArcadeState) {
+fn draw_2048_stage(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    active_win: bool,
+    state: &ArcadeState,
+) {
     let g = &state.g2048;
     let stage = Layout::STAGE_CARD;
 
@@ -819,7 +879,11 @@ fn draw_2048_stage(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &Arcad
     // Board frame
     let br = Layout::BOARD_2048;
     surf.fill_rounded_rect(br, 10, Color::rgb(13, 19, 32));
-    surf.draw_rounded_outline(br, 10, Color::rgb(74, 58, 46));
+    if active_win && state.focused_node == NODE_2048_BOARD {
+        surf.draw_rounded_outline(br, 10, ACCENT_ORANGE);
+    } else {
+        surf.draw_rounded_outline(br, 10, Color::rgb(74, 58, 46));
+    }
 
     for r in 0..4 {
         for c in 0..4 {
@@ -932,6 +996,7 @@ fn draw_gomoku_stone(
 fn draw_gomoku_stage(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
+    active_win: bool,
     state: &ArcadeState,
     ptr: PointerState,
 ) {
@@ -941,6 +1006,9 @@ fn draw_gomoku_stage(
     // Warm Kayawood board with subtle wood-grain stripes
     let frame = Rect::new(br.left - 3, br.top - 3, br.right + 3, br.bottom + 3);
     surf.fill_rounded_rect(frame, 8, Color::rgb(92, 58, 24));
+    if active_win && state.focused_node == NODE_GOMOKU_BOARD {
+        surf.draw_rounded_outline(frame, 8, ACCENT_GREEN);
+    }
     surf.fill_rounded_vgrad(
         br,
         6,
@@ -1056,41 +1124,43 @@ fn draw_gomoku_stage(
         }
     }
 
-    // Hover ghost / keyboard cursor reticle on empty intersection
+    // Hover ghost on empty hovered cell + always-visible keyboard cursor reticle
     if g.outcome == GomokuOutcome::Ongoing {
-        let target_cell = match ptr.hover {
-            Some(HitTarget::GomokuCell(r, c)) => Some((r, c)),
-            _ => Some(g.cursor),
-        };
-        if let Some((r, c)) = target_cell {
-            if g.board[r][c] == Stone::Empty {
-                let (cx, cy) = Layout::gomoku_point(r, c);
+        if let Some(HitTarget::GomokuCell(hr, hc)) = ptr.hover {
+            if g.board[hr][hc] == Stone::Empty {
+                let (cx, cy) = Layout::gomoku_point(hr, hc);
                 let ghost_col = if g.turn == Stone::Black {
                     Color::rgb(20, 26, 36)
                 } else {
                     Color::rgb(245, 245, 240)
                 };
-                let is_hover = matches!(ptr.hover, Some(HitTarget::GomokuCell(hr, hc)) if hr == r && hc == c);
-                if is_hover {
-                    surf.fill_rounded_rect_alpha(
-                        Rect::from_xywh(cx - 10, cy - 10, 21, 21),
-                        10,
-                        ghost_col,
-                        130,
-                    );
-                }
-                // Crisp corner bracket reticle
-                let col = ACCENT_CYAN;
-                surf.fill_rect(Rect::from_xywh(cx - 11, cy - 11, 6, 2), col);
-                surf.fill_rect(Rect::from_xywh(cx - 11, cy - 11, 2, 6), col);
-                surf.fill_rect(Rect::from_xywh(cx + 6, cy - 11, 6, 2), col);
-                surf.fill_rect(Rect::from_xywh(cx + 10, cy - 11, 2, 6), col);
-                surf.fill_rect(Rect::from_xywh(cx - 11, cy + 10, 6, 2), col);
-                surf.fill_rect(Rect::from_xywh(cx - 11, cy + 6, 2, 6), col);
-                surf.fill_rect(Rect::from_xywh(cx + 6, cy + 10, 6, 2), col);
-                surf.fill_rect(Rect::from_xywh(cx + 10, cy + 6, 2, 6), col);
+                surf.fill_rounded_rect_alpha(
+                    Rect::from_xywh(cx - 10, cy - 10, 21, 21),
+                    10,
+                    ghost_col,
+                    130,
+                );
             }
         }
+        let (r, c) = match ptr.hover {
+            Some(HitTarget::GomokuCell(hr, hc)) => (hr, hc),
+            _ => g.cursor,
+        };
+        let (cx, cy) = Layout::gomoku_point(r, c);
+        // Cyan reticle on empty intersection; warm gold reticle on occupied cell so cursor never vanishes
+        let col = if g.board[r][c] == Stone::Empty {
+            ACCENT_CYAN
+        } else {
+            ACCENT_GOLD
+        };
+        surf.fill_rect(Rect::from_xywh(cx - 11, cy - 11, 6, 2), col);
+        surf.fill_rect(Rect::from_xywh(cx - 11, cy - 11, 2, 6), col);
+        surf.fill_rect(Rect::from_xywh(cx + 6, cy - 11, 6, 2), col);
+        surf.fill_rect(Rect::from_xywh(cx + 10, cy - 11, 2, 6), col);
+        surf.fill_rect(Rect::from_xywh(cx - 11, cy + 10, 6, 2), col);
+        surf.fill_rect(Rect::from_xywh(cx - 11, cy + 6, 2, 6), col);
+        surf.fill_rect(Rect::from_xywh(cx + 6, cy + 10, 6, 2), col);
+        surf.fill_rect(Rect::from_xywh(cx + 10, cy + 6, 2, 6), col);
     }
 }
 
@@ -1135,16 +1205,17 @@ fn draw_metric_tile(
 fn draw_sidebar(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
+    active_win: bool,
     state: &ArcadeState,
     ptr: PointerState,
 ) {
     // ---------------- Card 1: Live Score & Metrics ----------------
     let c1 = Layout::CARD_SCORE;
     draw_card(surf, c1);
-    let m1 = Rect::from_xywh(c1.left + 10, c1.top + 10, 112, 48);
-    let m2 = Rect::from_xywh(c1.left + 128, c1.top + 10, 112, 48);
-    let m3 = Rect::from_xywh(c1.left + 10, c1.top + 66, 112, 48);
-    let m4 = Rect::from_xywh(c1.left + 128, c1.top + 66, 112, 48);
+    let m1 = Layout::METRIC_1;
+    let m2 = Layout::METRIC_2;
+    let m3 = Layout::METRIC_3;
+    let m4 = Layout::METRIC_4;
 
     match state.tab {
         GameTab::Tetris => {
@@ -1305,7 +1376,19 @@ fn draw_sidebar(
 
     match state.tab {
         GameTab::Tetris => {
-            draw_btn(surf, font, Layout::BTN_T_LEFT, "< Left", HitTarget::TetrisLeft, ptr, None, 12);
+            let live = !state.tetris.paused && !state.tetris.game_over;
+            draw_btn(
+                surf,
+                font,
+                Layout::BTN_T_LEFT,
+                "< Left",
+                HitTarget::TetrisLeft,
+                ptr,
+                None,
+                12,
+                live,
+                active_win && state.focused_node == NODE_BTN_T_LEFT,
+            );
             draw_btn(
                 surf,
                 font,
@@ -1315,9 +1398,33 @@ fn draw_sidebar(
                 ptr,
                 Some((ACCENT_CYAN, ACCENT_CYAN_DARK)),
                 12,
+                live,
+                active_win && state.focused_node == NODE_BTN_T_ROTATE,
             );
-            draw_btn(surf, font, Layout::BTN_T_RIGHT, "Right >", HitTarget::TetrisRight, ptr, None, 12);
-            draw_btn(surf, font, Layout::BTN_T_DOWN, "Soft v", HitTarget::TetrisSoftDrop, ptr, None, 12);
+            draw_btn(
+                surf,
+                font,
+                Layout::BTN_T_RIGHT,
+                "Right >",
+                HitTarget::TetrisRight,
+                ptr,
+                None,
+                12,
+                live,
+                active_win && state.focused_node == NODE_BTN_T_RIGHT,
+            );
+            draw_btn(
+                surf,
+                font,
+                Layout::BTN_T_DOWN,
+                "Soft v",
+                HitTarget::TetrisSoftDrop,
+                ptr,
+                None,
+                12,
+                live,
+                active_win && state.focused_node == NODE_BTN_T_SOFT,
+            );
             draw_btn(
                 surf,
                 font,
@@ -1327,11 +1434,24 @@ fn draw_sidebar(
                 ptr,
                 Some((ACCENT_ORANGE, ACCENT_ORANGE_DARK)),
                 12,
+                live,
+                active_win && state.focused_node == NODE_BTN_T_HARD,
             );
-            draw_btn(surf, font, Layout::BTN_T_HOLD, "Hold", HitTarget::TetrisHold, ptr, None, 12);
+            draw_btn(
+                surf,
+                font,
+                Layout::BTN_T_HOLD,
+                "Hold",
+                HitTarget::TetrisHold,
+                ptr,
+                None,
+                12,
+                live && !state.tetris.hold_used,
+                active_win && state.focused_node == NODE_BTN_T_HOLD,
+            );
 
             // Live event callout bar
-            let ev_bar = Rect::from_xywh(c2.left + 12, c2.top + 116, c2.width() - 24, 24);
+            let ev_bar = Layout::TETRIS_EVENT_BAR;
             draw_inset(surf, ev_bar);
             draw_text_centered(
                 surf,
@@ -1339,11 +1459,12 @@ fn draw_sidebar(
                 Weight::Bold,
                 12,
                 ev_bar,
-                state.tetris.last_event,
+                state.status_text(),
                 ACCENT_GOLD,
             );
         }
         GameTab::Game2048 => {
+            let live = !state.g2048.game_over;
             draw_btn(
                 surf,
                 font,
@@ -1353,6 +1474,8 @@ fn draw_sidebar(
                 ptr,
                 Some((ACCENT_ORANGE, ACCENT_ORANGE_DARK)),
                 12,
+                live,
+                active_win && state.focused_node == NODE_BTN_2048_UP,
             );
             draw_btn(
                 surf,
@@ -1363,6 +1486,8 @@ fn draw_sidebar(
                 ptr,
                 None,
                 12,
+                live,
+                active_win && state.focused_node == NODE_BTN_2048_LEFT,
             );
             draw_btn(
                 surf,
@@ -1373,6 +1498,8 @@ fn draw_sidebar(
                 ptr,
                 None,
                 12,
+                live,
+                active_win && state.focused_node == NODE_BTN_2048_DOWN,
             );
             draw_btn(
                 surf,
@@ -1383,6 +1510,8 @@ fn draw_sidebar(
                 ptr,
                 None,
                 12,
+                live,
+                active_win && state.focused_node == NODE_BTN_2048_RIGHT,
             );
 
             // Goal progress toward 2048 (log2 steps: 2=1 .. 2048=11)
@@ -1419,6 +1548,7 @@ fn draw_sidebar(
             }
         }
         GameTab::Gomoku => {
+            let ongoing = state.gomoku.outcome == GomokuOutcome::Ongoing;
             draw_btn(
                 surf,
                 font,
@@ -1428,6 +1558,8 @@ fn draw_sidebar(
                 ptr,
                 state.gomoku.vs_ai.then_some((acc, acc_dark)),
                 12,
+                true,
+                active_win && state.focused_node == NODE_BTN_G_AI,
             );
             draw_btn(
                 surf,
@@ -1438,13 +1570,15 @@ fn draw_sidebar(
                 ptr,
                 (!state.gomoku.vs_ai).then_some((acc, acc_dark)),
                 12,
+                true,
+                active_win && state.focused_node == NODE_BTN_G_2P,
             );
-            for (d, rect) in [
-                (AiDifficulty::Easy, Layout::BTN_G_EASY),
-                (AiDifficulty::Normal, Layout::BTN_G_NORM),
-                (AiDifficulty::Hard, Layout::BTN_G_HARD),
+            for (d, rect, nid) in [
+                (AiDifficulty::Easy, Layout::BTN_G_EASY, NODE_BTN_G_EASY),
+                (AiDifficulty::Normal, Layout::BTN_G_NORM, NODE_BTN_G_NORM),
+                (AiDifficulty::Hard, Layout::BTN_G_HARD, NODE_BTN_G_HARD),
             ] {
-                let sel = state.gomoku.difficulty == d;
+                let sel = state.gomoku.vs_ai && state.gomoku.difficulty == d;
                 draw_btn(
                     surf,
                     font,
@@ -1454,6 +1588,8 @@ fn draw_sidebar(
                     ptr,
                     sel.then_some((ACCENT_CYAN, ACCENT_CYAN_DARK)),
                     12,
+                    state.gomoku.vs_ai,
+                    active_win && state.focused_node == nid,
                 );
             }
             draw_btn(
@@ -1465,6 +1601,8 @@ fn draw_sidebar(
                 ptr,
                 Some((ACCENT_GOLD, Color::rgb(113, 63, 18))),
                 12,
+                ongoing,
+                active_win && state.focused_node == NODE_BTN_G_HINT,
             );
             draw_btn(
                 surf,
@@ -1475,6 +1613,37 @@ fn draw_sidebar(
                 ptr,
                 None,
                 12,
+                !state.gomoku.history.is_empty(),
+                active_win && state.focused_node == NODE_BTN_G_UNDO,
+            );
+
+            // Live cursor / last-move / hint coordinate strip
+            let gbar = Layout::GOMOKU_STATUS_BAR;
+            draw_inset(surf, gbar);
+            let cur_lbl = GomokuGame::coord_label(state.gomoku.cursor.0, state.gomoku.cursor.1);
+            let last_lbl = state
+                .gomoku
+                .last_move()
+                .map(|(r, c)| GomokuGame::coord_label(r, c))
+                .unwrap_or_else(|| String::from("--"));
+            let hint_lbl = state
+                .gomoku
+                .hint
+                .map(|(r, c)| GomokuGame::coord_label(r, c))
+                .unwrap_or_else(|| String::from("--"));
+            let info_txt = format!("Cur:{} | Last:{} | Hint:{}", cur_lbl, last_lbl, hint_lbl);
+            draw_text_centered(
+                surf,
+                font,
+                Weight::Bold,
+                12,
+                gbar,
+                &info_txt,
+                if state.gomoku.hint.is_some() {
+                    ACCENT_GOLD
+                } else {
+                    ACCENT_GREEN
+                },
             );
         }
     }
@@ -1609,17 +1778,13 @@ fn draw_status_bar(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, state: &Arcad
     surf.fill_rect(Rect::new(sb.left, sb.top, sb.right, sb.top + 1), CARD_BORDER);
 
     let left_hint = match state.tab {
-        GameTab::Tetris => "1-3 Switch Game  |  Arrows/WASD Move  |  Space Drop  |  C Hold  |  P Pause  |  N New",
-        GameTab::Game2048 => "1-3 Switch Game  |  Arrows/WASD Slide Tiles  |  U/Z Undo  |  N New Game",
-        GameTab::Gomoku => "1-3 Switch Game  |  Click Board or Arrows+Space  |  H Hint  |  U Undo  |  N New",
+        GameTab::Tetris => "1-3/Tab Game  |  Arrows/WASD Move  |  Space Drop  |  C Hold  |  P Pause  |  N New",
+        GameTab::Game2048 => "1-3/Tab Game  |  Arrows/WASD Slide  |  U/Ctrl+Z Undo  |  Ctrl+S Save  |  N New",
+        GameTab::Gomoku => "1-3/Tab Game  |  Click or Arrows+Space  |  H Hint  |  U Undo  |  N New",
     };
-    let right_msg = match state.tab {
-        GameTab::Tetris => state.tetris.last_event,
-        GameTab::Game2048 => state.g2048.last_event,
-        GameTab::Gomoku => state.gomoku.last_event,
-    };
+    let right_msg = state.status_text();
     let rw = fonts::text_width(Weight::Bold, 12, right_msg);
-    let rx = (sb.right - 12 - rw).max(sb.right - 250);
+    let rx = (sb.right - 12 - rw).max(sb.right - 295);
 
     fonts::draw_text(
         surf,

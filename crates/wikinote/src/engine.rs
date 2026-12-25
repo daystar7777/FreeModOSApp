@@ -874,6 +874,50 @@ impl VaultEngine {
         }
         let title = self.notes[idx].title.clone();
         self.set_status(format!("Opened {title}"), true);
+        self.ensure_active_in_sidebar_scroll(crate::layout::SIDEBAR_VISIBLE_NOTES);
+    }
+
+    pub fn ensure_active_in_sidebar_scroll(&mut self, visible_rows: usize) {
+        let filtered = self.filtered_note_indices();
+        let vis = visible_rows.max(1);
+        if let Some(pos) = filtered.iter().position(|&i| i == self.active_idx) {
+            if pos < self.note_list_scroll {
+                self.note_list_scroll = pos;
+            } else if pos >= self.note_list_scroll + vis {
+                self.note_list_scroll = pos + 1 - vis;
+            }
+        }
+        let max_scroll = filtered.len().saturating_sub(vis);
+        if self.note_list_scroll > max_scroll {
+            self.note_list_scroll = max_scroll;
+        }
+    }
+
+    /// Select previous (`delta < 0`) or next (`delta > 0`) note in the current filtered list.
+    pub fn select_filtered_delta(&mut self, delta: i32) -> bool {
+        let filtered = self.filtered_note_indices();
+        if filtered.is_empty() {
+            return false;
+        }
+        let cur_pos = filtered
+            .iter()
+            .position(|&i| i == self.active_idx)
+            .unwrap_or(0);
+        let next_pos = if delta < 0 {
+            if cur_pos == 0 {
+                filtered.len() - 1
+            } else {
+                cur_pos - 1
+            }
+        } else {
+            (cur_pos + 1) % filtered.len()
+        };
+        let target_idx = filtered[next_pos];
+        if target_idx == self.active_idx && filtered.len() == 1 {
+            return false;
+        }
+        self.select_note(target_idx, true);
+        true
     }
 
     pub fn nav_back(&mut self) -> bool {
@@ -1472,6 +1516,26 @@ impl VaultEngine {
         note.dirty = true;
         self.cursor = cur + text.len();
         self.delete_armed = false;
+        true
+    }
+
+    /// Replace the active note's Markdown body (with undo snapshot and size limit guard).
+    pub fn replace_active_body(&mut self, text: &str) -> bool {
+        if text.len() > MAX_NOTE_BYTES {
+            self.set_status("Note size limit (64 KiB) reached", false);
+            return false;
+        }
+        self.push_undo();
+        let note = self.active_note_mut();
+        note.body.clear();
+        note.body.push_str(text);
+        note.dirty = true;
+        self.cursor = note.body.len();
+        self.editor_scroll = 0;
+        self.preview_scroll = 0;
+        self.delete_armed = false;
+        let words = self.active_note().word_count();
+        self.set_status(format!("Updated note content ({words}w)"), true);
         true
     }
 

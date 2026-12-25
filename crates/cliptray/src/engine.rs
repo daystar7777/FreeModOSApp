@@ -80,6 +80,17 @@ impl FilterTab {
             Self::Text => Self::All,
         }
     }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::All => Self::Text,
+            Self::Pinned => Self::All,
+            Self::Code => Self::Pinned,
+            Self::Urls => Self::Code,
+            Self::Commands => Self::Urls,
+            Self::Text => Self::Commands,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,7 +324,7 @@ impl ClipTrayEngine {
                 3,
             ),
             (
-                "{\n  \"app\": \"cliptray\",\n  \"version\": \"0.1.0\",\n  \"storage\": \"/home/.appdata/cliptray\",\n  \"pinned\": true\n}",
+                "{\n  \"app\": \"cliptray\",\n  \"version\": \"0.2.0\",\n  \"storage\": \"/home/.appdata/cliptray\",\n  \"pinned\": true\n}",
                 false,
                 2,
             ),
@@ -425,6 +436,10 @@ impl ClipTrayEngine {
                 self.preview_scroll = 0;
                 self.compose = None;
                 self.dirty = true;
+                if !self.filtered_ids().contains(&eid) {
+                    self.filter = FilterTab::All;
+                    self.query.clear();
+                }
                 self.set_status(format!("Updated clip #{eid}"), StatusTone::Success);
                 return Some(eid);
             }
@@ -439,6 +454,10 @@ impl ClipTrayEngine {
             self.preview_scroll = 0;
             self.compose = None;
             self.dirty = true;
+            if !self.filtered_ids().contains(&id) {
+                self.filter = FilterTab::All;
+                self.query.clear();
+            }
             self.set_status(format!("Updated existing clip #{id}"), StatusTone::Success);
             return Some(id);
         }
@@ -452,6 +471,10 @@ impl ClipTrayEngine {
         self.preview_scroll = 0;
         self.compose = None;
         self.dirty = true;
+        if !self.filtered_ids().contains(&id) {
+            self.filter = FilterTab::All;
+            self.query.clear();
+        }
         self.set_status(
             format!(
                 "Saved {}clip #{id} ({} B)",
@@ -630,7 +653,7 @@ impl ClipTrayEngine {
         self.selected_id = ids.first().copied();
         self.ensure_valid_selection(visible_rows);
         self.set_status(
-            format!("Filter: {} ({} clips)", tab.label(), ids.len()),
+            format!("Filter: {} ({} clip{})", tab.label(), ids.len(), plural_s(ids.len())),
             StatusTone::Neutral,
         );
     }
@@ -717,7 +740,10 @@ impl ClipTrayEngine {
         if !self.confirm_clear {
             self.confirm_clear = true;
             self.set_status(
-                format!("Click Clear again to remove {removable} unpinned clips (pinned stay)"),
+                format!(
+                    "Click Clear again to remove {removable} unpinned clip{} (pinned stay)",
+                    plural_s(removable)
+                ),
                 StatusTone::Warning,
             );
             return 0;
@@ -730,7 +756,8 @@ impl ClipTrayEngine {
         self.ensure_valid_selection(visible_rows);
         self.set_status(
             format!(
-                "Cleared {removable} unpinned clips ({} pinned preserved)",
+                "Cleared {removable} unpinned clip{} ({} pinned preserved)",
+                plural_s(removable),
                 self.items.len()
             ),
             StatusTone::Success,
@@ -859,8 +886,9 @@ impl ClipTrayEngine {
         eng.seq_clock = eng.seq_clock.max(max_seq.saturating_add(1));
         eng.ensure_valid_selection(7);
         eng.status_msg = format!(
-            "Loaded {} saved clips from /home/.appdata/cliptray",
-            eng.items.len()
+            "Loaded {} saved clip{} from /home/.appdata/cliptray",
+            eng.items.len(),
+            plural_s(eng.items.len())
         );
         Some(eng)
     }
@@ -1040,6 +1068,113 @@ pub fn wrap_lines(text: &str, max_cols: usize) -> Vec<(Option<usize>, String)> {
     out
 }
 
+pub const fn plural_s(n: usize) -> &'static str {
+    if n == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
+/// Conservative detector for clipboard entries that appear to contain credentials,
+/// API keys, bearer tokens, or private keys so semantic UI never leaks sensitive values.
+pub fn looks_like_secret(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains("-----BEGIN ") && trimmed.contains("PRIVATE KEY-----") {
+        return true;
+    }
+
+    // Check high-signal provider token prefixes at token boundaries.
+    for token in trimmed.split(|c: char| {
+        c.is_whitespace() || matches!(c, '=' | ':' | '"' | '\'' | ',' | ';' | '(' | ')' | '{' | '}')
+    }) {
+        let tok_ok = |rest: &str, min_len: usize| -> bool {
+            rest.len() >= min_len
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        };
+        if let Some(rest) = token.strip_prefix("sk-") {
+            if tok_ok(rest, 12) {
+                return true;
+            }
+        }
+        for pfx in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-"] {
+            if let Some(rest) = token.strip_prefix(pfx) {
+                if tok_ok(rest, 8) {
+                    return true;
+                }
+            }
+        }
+        for pfx in ["xoxb-", "xoxp-", "xoxa-"] {
+            if let Some(rest) = token.strip_prefix(pfx) {
+                if tok_ok(rest, 10) {
+                    return true;
+                }
+            }
+        }
+        if let Some(rest) = token.strip_prefix("AIza") {
+            if tok_ok(rest, 16) {
+                return true;
+            }
+        }
+        if let Some(rest) = token.strip_prefix("AKIA") {
+            if rest.len() == 16 && rest.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+
+    // Check Authorization Bearer tokens and explicit secret key=value / key:value lines.
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(idx) = lower.find("bearer ") {
+        let after = trimmed[idx + 7..].trim_start();
+        let tok = after.split_whitespace().next().unwrap_or("");
+        if tok.len() >= 12 {
+            return true;
+        }
+    }
+
+    let secret_keys = [
+        "password",
+        "passwd",
+        "api_key",
+        "apikey",
+        "secret_key",
+        "access_token",
+        "auth_token",
+        "private_key",
+        "client_secret",
+    ];
+    for line in lower.lines() {
+        for key in secret_keys {
+            let mut search_from = 0usize;
+            while let Some(rel) = line[search_from..].find(key) {
+                let pos = search_from + rel;
+                let prev_ok = pos == 0
+                    || !line.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                        && line.as_bytes()[pos - 1] != b'_';
+                let after_key = &line[pos + key.len()..];
+                if prev_ok {
+                    let rest = after_key.trim_start_matches([' ', '\t', '"', '\'']);
+                    if let Some(val_raw) = rest.strip_prefix('=').or_else(|| rest.strip_prefix(':')) {
+                        let val = val_raw.trim().trim_matches(['"', '\'', ',', ';']);
+                        if !val.is_empty() && val != "null" && val != "none" && val != "false" {
+                            return true;
+                        }
+                    }
+                }
+                search_from = pos + key.len();
+            }
+        }
+    }
+
+    false
+}
+
 pub fn format_bytes(n: usize) -> String {
     if n < 1024 {
         format!("{n} B")
@@ -1207,5 +1342,41 @@ mod tests {
 
         eng.sort = SortMode::MostUsed;
         assert_eq!(eng.filtered_ids(), vec![b, a, c]);
+    }
+
+    #[test]
+    fn filter_tab_prev_roundtrips_and_secret_detector_has_no_false_positives() {
+        for tab in FilterTab::ALL {
+            assert_eq!(tab.next().prev(), tab);
+            assert_eq!(tab.prev().next(), tab);
+        }
+
+        let eng = ClipTrayEngine::new_with_samples();
+        for it in &eng.items {
+            assert!(
+                !looks_like_secret(&it.text),
+                "starter clip #{} falsely flagged as secret",
+                it.id
+            );
+        }
+
+        assert!(looks_like_secret("sk-proj-abc1234567890XYZ"));
+        assert!(looks_like_secret("ghp_1234567890abcdef"));
+        assert!(looks_like_secret("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"));
+        assert!(looks_like_secret("password=hunter2"));
+        assert!(looks_like_secret("{\"api_key\": \"secret-val-99\"}"));
+        assert!(looks_like_secret("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----"));
+        assert!(!looks_like_secret("https://freemodos.com/docs/password-guide"));
+    }
+
+    #[test]
+    fn save_composed_resets_incompatible_filter_so_new_clip_is_visible() {
+        let mut eng = ClipTrayEngine::new_with_samples();
+        eng.set_filter(FilterTab::Urls, 7);
+        let id = eng.save_composed("plain reminder note", false, None).unwrap();
+        assert_eq!(eng.filter, FilterTab::All);
+        assert!(eng.query.is_empty());
+        assert!(eng.filtered_ids().contains(&id));
+        assert_eq!(eng.selected_id, Some(id));
     }
 }

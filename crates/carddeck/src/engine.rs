@@ -704,6 +704,8 @@ impl AppState {
             self.showing_answer = !self.showing_answer;
             if self.showing_answer {
                 self.status_msg = "Answer revealed · Rate 1:Again  2:Hard  3:Good  4:Easy".to_string();
+            } else {
+                self.status_msg = "Returned to question view · Press Space to reveal answer".to_string();
             }
         }
     }
@@ -714,6 +716,11 @@ impl AppState {
                 self.status_msg = "No hint set for this card".to_string();
             } else {
                 self.showing_hint = !self.showing_hint;
+                self.status_msg = if self.showing_hint {
+                    "Showing card hint".to_string()
+                } else {
+                    "Hint hidden".to_string()
+                };
             }
         }
     }
@@ -803,26 +810,79 @@ impl AppState {
             self.status_msg = "Nothing to undo".to_string();
             return false;
         };
+        let target_id = entry.previous_card.id;
+        let mut restored = false;
         if let Some(deck) = self.decks.get_mut(entry.deck_idx) {
-            if let Some(card) = deck.cards.get_mut(entry.card_idx) {
+            if let Some(card) = deck.cards.iter_mut().find(|c| c.id == target_id) {
                 *card = entry.previous_card;
+                restored = true;
+            } else if let Some(card) = deck.cards.get_mut(entry.card_idx) {
+                if card.id == target_id {
+                    *card = entry.previous_card;
+                    restored = true;
+                }
             }
         }
+        if !restored {
+            self.status_msg = "Reviewed card was deleted; skipped undo entry".to_string();
+            return false;
+        }
         self.selected_deck = entry.deck_idx.min(self.decks.len().saturating_sub(1));
+        self.clamp_deck_scroll();
         self.reviewed_today = self.reviewed_today.saturating_sub(1);
         let r_idx = (entry.rating as usize).saturating_sub(1).min(3);
         self.ratings_count[r_idx] = self.ratings_count[r_idx].saturating_sub(1);
         self.showing_answer = false;
         self.showing_hint = false;
         self.tab = Tab::Study;
+        self.focus = FocusField::None;
         self.dirty = true;
         self.status_msg = format!("Undid {} rating · Card restored to queue", entry.rating.label());
         true
     }
 
+    pub fn set_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.focus = FocusField::None;
+        self.status_msg = format!("Switched to {} view", tab.label());
+    }
+
+    pub fn toggle_adding_deck(&mut self) {
+        self.adding_deck = !self.adding_deck;
+        if self.adding_deck {
+            self.new_deck_buf.clear();
+            self.focus = FocusField::NewDeckName;
+            self.status_msg = "Enter new deck name · Press Enter to create, Esc to cancel".to_string();
+        } else {
+            if self.focus == FocusField::NewDeckName {
+                self.focus = FocusField::None;
+            }
+            self.status_msg = "Closed new deck form".to_string();
+        }
+        self.clamp_deck_scroll();
+    }
+
+    pub fn clamp_deck_scroll(&mut self) {
+        let max_vis = if self.adding_deck { 4 } else { 5 };
+        if self.decks.len() <= max_vis {
+            self.deck_scroll = 0;
+            return;
+        }
+        let max_scroll = self.decks.len() - max_vis;
+        if self.selected_deck < self.deck_scroll {
+            self.deck_scroll = self.selected_deck;
+        } else if self.selected_deck >= self.deck_scroll + max_vis {
+            self.deck_scroll = self.selected_deck + 1 - max_vis;
+        }
+        if self.deck_scroll > max_scroll {
+            self.deck_scroll = max_scroll;
+        }
+    }
+
     pub fn select_deck(&mut self, idx: usize) {
         if idx < self.decks.len() {
             self.selected_deck = idx;
+            self.clamp_deck_scroll();
             self.showing_answer = false;
             self.showing_hint = false;
             self.browse_selected = 0;
@@ -830,7 +890,12 @@ impl AppState {
             self.editor.active = false;
             if let Some(deck) = self.decks.get(idx) {
                 let due = deck.counts(self.current_day).due_total;
-                self.status_msg = format!("Selected deck \"{}\" ({} due / {} total)", deck.name, due, deck.cards.len());
+                self.status_msg = format!(
+                    "Selected deck \"{}\" ({} due / {} total)",
+                    deck.name,
+                    due,
+                    deck.cards.len()
+                );
             }
         }
     }
@@ -844,8 +909,9 @@ impl AppState {
         self.dirty = true;
         let due_all = self.total_due_all_decks();
         self.status_msg = format!(
-            "Advanced to Study Day {} · {} cards due across all decks",
-            self.current_day, due_all
+            "Advanced to Study Day {} · {} due across all decks",
+            self.current_day,
+            format_count(due_all, "card", "cards")
         );
     }
 
@@ -863,7 +929,10 @@ impl AppState {
         self.showing_answer = false;
         self.showing_hint = false;
         self.dirty = true;
-        self.status_msg = format!("Pulled {} upcoming cards into today's cram queue", count);
+        self.status_msg = format!(
+            "Pulled {} into today's cram queue",
+            format_count(count, "upcoming card", "upcoming cards")
+        );
     }
 
     pub fn reset_active_deck(&mut self) {
@@ -878,7 +947,10 @@ impl AppState {
         self.showing_answer = false;
         self.showing_hint = false;
         self.dirty = true;
-        self.status_msg = format!("Reset FSRS progress for {} cards in deck", count);
+        self.status_msg = format!(
+            "Reset FSRS progress for {} in deck",
+            format_count(count, "card", "cards")
+        );
     }
 
     pub fn set_retention_pct(&mut self, pct: u8) {
@@ -908,6 +980,10 @@ impl AppState {
         self.adding_deck = false;
         self.new_deck_buf.clear();
         self.focus = FocusField::None;
+        self.clamp_deck_scroll();
+        self.browse_selected = 0;
+        self.browse_scroll = 0;
+        self.editor.active = false;
         self.showing_answer = false;
         self.showing_hint = false;
         self.dirty = true;
@@ -1017,7 +1093,9 @@ impl AppState {
             }
         }
         let new_len = self.filtered_card_indices().len();
-        if self.browse_selected >= new_len && new_len > 0 {
+        if new_len == 0 {
+            self.browse_selected = 0;
+        } else if self.browse_selected >= new_len {
             self.browse_selected = new_len - 1;
         }
         self.clamp_browse_scroll(new_len);
@@ -1031,6 +1109,7 @@ impl AppState {
     pub fn reset_selected_browse_card(&mut self) -> bool {
         let indices = self.filtered_card_indices();
         let Some(&card_idx) = indices.get(self.browse_selected) else {
+            self.status_msg = "No card selected to reset".to_string();
             return false;
         };
         let day = self.current_day;
@@ -1205,7 +1284,10 @@ impl AppState {
                 deck.cards.extend(new_cards);
             }
             self.dirty = true;
-            self.status_msg = format!("Imported {} cards via CSV into active deck", imported);
+            self.status_msg = format!(
+                "Imported {} via CSV into active deck",
+                format_count(imported, "card", "cards")
+            );
         } else {
             self.status_msg = "CSV import found 0 valid front,back rows".to_string();
         }
@@ -1372,11 +1454,12 @@ front,back,hint
             return None;
         }
         state.selected_deck = state.selected_deck.min(state.decks.len() - 1);
+        state.clamp_deck_scroll();
         state.next_queue_order = state.next_card_id + 100;
         state.status_msg = format!(
-            "Loaded {} cards across {} decks from saved state",
-            state.total_cards_all_decks(),
-            state.decks.len()
+            "Loaded {} across {} from saved state",
+            format_count(state.total_cards_all_decks(), "card", "cards"),
+            format_count(state.decks.len(), "deck", "decks")
         );
         Some(state)
     }
@@ -1413,15 +1496,103 @@ front,back,hint
         }
     }
 
-    pub fn type_char(&mut self, ch: char) -> bool {
-        let max_len = match self.focus {
+    pub fn field_max_len(field: FocusField) -> usize {
+        match field {
             FocusField::NewDeckName => 28,
             FocusField::BrowseSearch => 48,
             FocusField::CsvPath => 96,
             FocusField::EditorHint => 80,
             FocusField::EditorFront | FocusField::EditorBack => 220,
+            FocusField::None => 0,
+        }
+    }
+
+    pub fn set_field_value(&mut self, field: FocusField, value: &str) -> bool {
+        let max_len = Self::field_max_len(field);
+        if max_len == 0 {
+            return false;
+        }
+        let mut clean = String::new();
+        for ch in value.chars() {
+            if ch == '\r' || ch == '\n' {
+                if !clean.ends_with(' ') && !clean.is_empty() {
+                    clean.push(' ');
+                }
+                continue;
+            }
+            if ch.is_control() {
+                continue;
+            }
+            if clean.chars().count() >= max_len {
+                break;
+            }
+            clean.push(ch);
+        }
+        self.focus = field;
+        match field {
+            FocusField::NewDeckName => {
+                self.new_deck_buf = clean;
+                self.status_msg = format!("New deck name: \"{}\"", self.new_deck_buf);
+            }
+            FocusField::BrowseSearch => {
+                self.search_query = clean;
+                self.browse_selected = 0;
+                self.browse_scroll = 0;
+                let n = self.filtered_card_indices().len();
+                if self.search_query.trim().is_empty() {
+                    self.status_msg = format!(
+                        "Cleared search filter ({})",
+                        format_count(n, "card", "cards")
+                    );
+                } else {
+                    self.status_msg = format!(
+                        "Filter \"{}\": {} matching",
+                        self.search_query.trim(),
+                        format_count(n, "card", "cards")
+                    );
+                }
+            }
+            FocusField::EditorFront => {
+                self.editor.front = clean;
+                self.status_msg = "Updated card Front text".to_string();
+            }
+            FocusField::EditorBack => {
+                self.editor.back = clean;
+                self.status_msg = "Updated card Back text".to_string();
+            }
+            FocusField::EditorHint => {
+                self.editor.hint = clean;
+                self.status_msg = "Updated card Hint text".to_string();
+            }
+            FocusField::CsvPath => {
+                self.csv_path = clean;
+                self.status_msg = format!("CSV path set to {}", self.csv_path);
+            }
             FocusField::None => return false,
-        };
+        }
+        true
+    }
+
+    pub fn clear_search(&mut self) -> bool {
+        if self.search_query.is_empty() {
+            return false;
+        }
+        self.search_query.clear();
+        self.browse_selected = 0;
+        self.browse_scroll = 0;
+        let n = self.filtered_card_indices().len();
+        self.status_msg = format!(
+            "Cleared search filter ({})",
+            format_count(n, "card", "cards")
+        );
+        true
+    }
+
+    pub fn type_char(&mut self, ch: char) -> bool {
+        let max_len = Self::field_max_len(self.focus);
+        if max_len == 0 {
+            return false;
+        }
         let is_search = self.focus == FocusField::BrowseSearch;
         let Some(buf) = self.focused_buffer_mut() else {
             return false;
@@ -1565,6 +1736,15 @@ pub fn parse_decimal_f64(s: &str) -> Option<f64> {
         }
     }
     Some(val)
+}
+
+/// Format a count with proper singular/plural noun (e.g. `1 card`, `2 cards`).
+pub fn format_count(n: usize, singular: &str, plural: &str) -> String {
+    if n == 1 {
+        format!("1 {}", singular)
+    } else {
+        format!("{} {}", n, plural)
+    }
 }
 
 /// Format a non-negative `f64` to 1 decimal place (e.g. `3.17 -> "3.2"`).

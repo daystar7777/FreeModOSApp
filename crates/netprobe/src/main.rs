@@ -9,6 +9,8 @@ extern crate alloc;
 mod engine;
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod layout;
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod semantic;
 
 #[cfg(target_os = "none")]
 mod net_probe;
@@ -25,9 +27,10 @@ mod app {
     use gui_core::Font8x16;
     use uitk::{clipboard, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use winproto::{
-        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, POINTER_KIND_DOWN,
-        POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN,
-        VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP, WS_VISIBLE,
+        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, MOD_SHIFT,
+        POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK,
+        VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB,
+        VK_UP, WS_VISIBLE,
     };
 
     use crate::engine::{
@@ -35,6 +38,7 @@ mod app {
         CIDR_PRESETS, QUICK_PREFIXES,
     };
     use crate::layout::{self, HitTarget, HEIGHT, WIDTH, WIN_X, WIN_Y};
+    use crate::semantic::{self, PendingIo};
     use crate::{net_probe, storage, ui};
 
     const VK_F5: u16 = 0x74;
@@ -45,10 +49,12 @@ mod app {
         pressed: Option<HitTarget>,
         drag: Option<(i32, i32)>,
         font: Font8x16<'static>,
+        semantic_hash: u64,
+        last_win_pos: (i32, i32),
     }
 
     impl Runtime {
-        fn new() -> Self {
+        fn new(win: &ShmWindow) -> Self {
             let loaded = storage::load_config();
             let state = AppState::new(loaded.as_deref());
             Self {
@@ -57,14 +63,33 @@ mod app {
                 pressed: None,
                 drag: None,
                 font: Font8x16::embedded(),
+                semantic_hash: 0,
+                last_win_pos: (win.x, win.y),
             }
         }
 
-        fn draw(&self, client: &mut GuiClient, win: &mut ShmWindow) {
+        fn sync_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
+            let tree = semantic::build_semantic_tree(&self.state);
+            tree.commit_if_changed(client, win, &mut self.semantic_hash);
+            self.last_win_pos = (win.x, win.y);
+        }
+
+        fn draw(&mut self, client: &mut GuiClient, win: &mut ShmWindow) {
             let mut surf = client.surface_mut(win);
             ui::paint(&mut surf, &self.font, win.active, &self.state, self.hover);
             drop(surf);
             let _ = client.commit_full(win);
+            self.sync_semantic(client, win);
+        }
+
+        fn persist_if_dirty_silent(&mut self) {
+            if !self.state.dirty {
+                return;
+            }
+            let cfg = self.state.serialize_state();
+            if storage::save_config(&cfg).is_ok() {
+                self.state.dirty = false;
+            }
         }
 
         fn current_hit(&self, x: i32, y: i32) -> Option<HitTarget> {
@@ -209,14 +234,7 @@ mod app {
         ) {
             match target {
                 HitTarget::Tab(i) => {
-                    self.state.tab = AppTab::from_idx(i);
-                    self.state.focus = FocusField::None;
-                    self.state.status_msg = match self.state.tab {
-                        AppTab::Latency => String::from("Latency Probe — inspect sparkline or click Probe Live"),
-                        AppTab::Scanner => String::from("TCP Port Scanner — choose preset or click Scan Live"),
-                        AppTab::Cidr => String::from("IPv4 CIDR Calculator — offline subnet & VLSM splitter"),
-                        AppTab::Reference => String::from("IANA Port Reference — filter common services offline"),
-                    };
+                    self.state.switch_tab(AppTab::from_idx(i));
                 }
                 HitTarget::NicInfo => self.run_live_nic_info(client, win),
                 HitTarget::CopyReport => self.copy_report(),
@@ -393,12 +411,12 @@ mod app {
         ) -> bool {
             let ctrl = (mods & MOD_CTRL) != 0;
             let alt = (mods & MOD_ALT) != 0;
+            let shift = (mods & MOD_SHIFT) != 0;
 
             if alt {
                 match vk {
                     0x31..=0x34 => {
-                        self.state.tab = AppTab::from_idx((vk - 0x31) as usize);
-                        self.state.focus = FocusField::None;
+                        self.state.switch_tab(AppTab::from_idx((vk - 0x31) as usize));
                         return true;
                     }
                     _ => return false,
@@ -415,7 +433,18 @@ mod app {
                         self.copy_report();
                         return true;
                     }
+                    0x46 | 0x4C => {
+                        self.state.focus_primary_input();
+                        return true;
+                    }
+                    0x55 => return self.state.clear_focused_input(),
                     0x56 => return self.paste_into_focus(),
+                    VK_TAB => {
+                        let cur = self.state.tab.to_idx();
+                        let next = if shift { (cur + 3) % 4 } else { (cur + 1) % 4 };
+                        self.state.switch_tab(AppTab::from_idx(next));
+                        return true;
+                    }
                     _ => return false,
                 }
             }
@@ -423,6 +452,18 @@ mod app {
             if vk == VK_ESCAPE {
                 if self.state.focus != FocusField::None {
                     self.state.focus = FocusField::None;
+                    self.state.status_msg = String::from("Input unfocused");
+                    return true;
+                }
+                if self.state.tab == AppTab::Reference
+                    && (!self.state.ref_search.is_empty()
+                        || self.state.ref_category != PortCategory::All)
+                {
+                    self.state.ref_search.clear();
+                    self.state.ref_category = PortCategory::All;
+                    self.state.ref_selected = 0;
+                    self.state.ref_scroll = 0;
+                    self.state.status_msg = String::from("Cleared Port Reference search & filter");
                     return true;
                 }
                 return false;
@@ -447,12 +488,7 @@ mod app {
                     VK_HOME => return self.state.move_cursor_home(),
                     VK_END => return self.state.move_cursor_end(),
                     VK_TAB => {
-                        self.state.focus = match self.state.focus {
-                            FocusField::ScanHost => FocusField::ScanPorts,
-                            FocusField::ScanPorts => FocusField::ScanHost,
-                            _ => FocusField::None,
-                        };
-                        self.state.focus_field(self.state.focus);
+                        self.state.cycle_focus(shift);
                         return true;
                     }
                     VK_RETURN => {
@@ -488,12 +524,26 @@ mod app {
             // Navigation shortcuts when no text box is focused
             match vk {
                 0x31..=0x34 => {
-                    self.state.tab = AppTab::from_idx((vk - 0x31) as usize);
+                    self.state.switch_tab(AppTab::from_idx((vk - 0x31) as usize));
                     return true;
                 }
                 VK_TAB => {
-                    let next = (self.state.tab.to_idx() + 1) % 4;
-                    self.state.tab = AppTab::from_idx(next);
+                    self.state.cycle_focus(shift);
+                    return true;
+                }
+                VK_RETURN => {
+                    match self.state.tab {
+                        AppTab::Latency => self.state.focus_primary_input(),
+                        AppTab::Scanner => self.state.jump_probe_selected_scan_port(),
+                        AppTab::Cidr => {
+                            let children = self.state.cidr_child_subnets();
+                            if let Some(child) = children.get(self.state.cidr_split_scroll) {
+                                let s = format!("{}/{}", format_ipv4(child.network), child.prefix);
+                                self.state.load_cidr_string(&s);
+                            }
+                        }
+                        AppTab::Reference => self.state.add_selected_ref_to_scanner(),
+                    }
                     return true;
                 }
                 VK_UP => {
@@ -603,7 +653,7 @@ mod app {
             return 2;
         };
 
-        let mut rt = Runtime::new();
+        let mut rt = Runtime::new(&win);
         rt.draw(&mut client, &mut win);
 
         loop {
@@ -629,7 +679,44 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
+                        if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            let _ = client.destroy_window(win.wid);
+                            return 0;
+                        }
                         redraw |= rt.handle_key(k.vk, k.modifiers, &mut client, &mut win);
+                    }
+                    UiEvent::SemanticAct(act) => {
+                        let mut deferred_io = PendingIo::None;
+                        let mutated = app_semantic::dispatch_semantic_act(
+                            act,
+                            &win,
+                            &mut client,
+                            |nid, action| {
+                                let (outcome, io) =
+                                    semantic::handle_semantic_act_with_io(&mut rt.state, nid, action);
+                                match io {
+                                    PendingIo::CopyReport => rt.copy_report(),
+                                    PendingIo::SaveState => rt.save_now(),
+                                    PendingIo::NicInfo
+                                    | PendingIo::ProbeLive
+                                    | PendingIo::ScanLive => deferred_io = io,
+                                    PendingIo::None => {}
+                                }
+                                outcome
+                            },
+                        );
+                        if mutated {
+                            match deferred_io {
+                                PendingIo::NicInfo => rt.run_live_nic_info(&mut client, &mut win),
+                                PendingIo::ProbeLive => {
+                                    rt.run_live_latency_probe(&mut client, &mut win)
+                                }
+                                PendingIo::ScanLive => rt.run_live_port_scan(&mut client, &mut win),
+                                PendingIo::None | PendingIo::CopyReport | PendingIo::SaveState => {}
+                            }
+                            rt.persist_if_dirty_silent();
+                            redraw = true;
+                        }
                     }
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
@@ -653,6 +740,7 @@ mod app {
                                 let (nx, ny) = (p.screen_x - dx, (p.screen_y - dy).max(0));
                                 if (nx, ny) != (win.x, win.y) {
                                     let _ = client.move_window(&mut win, nx, ny);
+                                    rt.sync_semantic(&mut client, &win);
                                 }
                             } else {
                                 let h = rt.current_hit(p.x, p.y);
@@ -683,6 +771,8 @@ mod app {
             }
             if redraw {
                 rt.draw(&mut client, &mut win);
+            } else if (win.x, win.y) != rt.last_win_pos {
+                rt.sync_semantic(&mut client, &win);
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {

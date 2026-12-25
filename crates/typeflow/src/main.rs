@@ -8,6 +8,7 @@ extern crate alloc;
 mod drills;
 mod engine;
 mod layout;
+mod semantic;
 
 #[cfg(target_os = "none")]
 mod storage;
@@ -22,13 +23,13 @@ mod app {
     use userlib::syscall;
     use winproto::{
         CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, POINTER_KIND_DOWN,
-        POINTER_KIND_MOVE, POINTER_KIND_UP, VK_BACK, VK_ESCAPE, VK_F1, VK_RETURN, VK_TAB,
-        WS_VISIBLE,
+        POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DOWN, VK_ESCAPE,
+        VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP, WS_VISIBLE,
     };
 
     use crate::engine::{EditorFocus, SessionPhase, TypeFlowEngine};
-    use crate::layout::{self, ActiveTab, Hit, WIN_H, WIN_W, WIN_X, WIN_Y};
-    use crate::{storage, ui};
+    use crate::layout::{self, ActiveTab, Hit, DRILL_VISIBLE_ROWS, WIN_H, WIN_W, WIN_X, WIN_Y};
+    use crate::{semantic, storage, ui};
 
     const RUNNING_TICK_TIMEOUT_NS: u64 = 200_000_000; // 200 ms for live countdown & WPM updates
 
@@ -38,6 +39,8 @@ mod app {
         pressed: Option<Hit>,
         drag: Option<(i32, i32)>,
         font: Font8x16<'static>,
+        semantic_hash: u64,
+        last_win_pos: (i32, i32),
     }
 
     impl App {
@@ -59,6 +62,8 @@ mod app {
                 pressed: None,
                 drag: None,
                 font: Font8x16::embedded(),
+                semantic_hash: 0,
+                last_win_pos: (WIN_X, WIN_Y),
             }
         }
 
@@ -84,7 +89,11 @@ mod app {
 
         fn hit_at(&self, x: i32, y: i32) -> Option<Hit> {
             let drill_count = if self.engine.tab == ActiveTab::Drills {
-                self.engine.filtered_drills().len()
+                self.engine
+                    .filtered_drills()
+                    .len()
+                    .saturating_sub(self.engine.drill_scroll)
+                    .min(DRILL_VISIBLE_ROWS)
             } else {
                 0
             };
@@ -118,7 +127,10 @@ mod app {
                         return true;
                     }
                     0x4E => {
-                        // Ctrl+N: next snippet
+                        // Ctrl+N: new custom drill in Drills tab, next passage elsewhere
+                        if self.engine.tab == ActiveTab::Drills {
+                            return self.engine.handle_hit(Hit::NewCustomBtn);
+                        }
                         self.engine.next_snippet();
                         return true;
                     }
@@ -127,9 +139,19 @@ mod app {
                         self.engine.prev_snippet();
                         return true;
                     }
+                    0x46 if self.engine.tab == ActiveTab::Drills => {
+                        // Ctrl+F: cycle drill category filter
+                        let next_f = (self.engine.drill_filter + 1) % 5;
+                        return self.engine.handle_hit(Hit::DrillFilter(next_f));
+                    }
                     0x53 if self.engine.tab == ActiveTab::Drills => {
                         // Ctrl+S: save custom drill
-                        return self.engine.save_custom_drill();
+                        let _ = self.engine.save_custom_drill();
+                        return true;
+                    }
+                    VK_RETURN if self.engine.tab == ActiveTab::Drills => {
+                        // Ctrl+Enter: save & launch selected/edited drill into Practice
+                        return self.engine.handle_hit(Hit::PracticeDrillBtn);
                     }
                     VK_BACK if self.engine.tab == ActiveTab::Practice => {
                         return self.engine.backspace(true);
@@ -150,6 +172,14 @@ mod app {
                     }
                     VK_ESCAPE => {
                         self.engine.reset_session();
+                        true
+                    }
+                    VK_LEFT if self.engine.phase != SessionPhase::Running => {
+                        self.engine.prev_snippet();
+                        true
+                    }
+                    VK_RIGHT if self.engine.phase != SessionPhase::Running => {
+                        self.engine.next_snippet();
                         true
                     }
                     VK_BACK => self.engine.backspace(false),
@@ -176,23 +206,51 @@ mod app {
                 },
                 ActiveTab::Analytics => match vk {
                     VK_ESCAPE => {
-                        self.engine.confirm_clear = false;
-                        true
+                        if self.engine.confirm_clear {
+                            self.engine.confirm_clear = false;
+                            self.engine.status_msg = String::from("Clear cancelled");
+                            true
+                        } else {
+                            false
+                        }
                     }
+                    VK_UP => self.engine.move_history_selection(-1),
+                    VK_DOWN => self.engine.move_history_selection(1),
                     VK_TAB => self.engine.handle_hit(Hit::Tab(ActiveTab::Practice)),
                     _ => false,
                 },
                 ActiveTab::Drills => match vk {
                     VK_ESCAPE => {
                         self.engine.editor_focus = EditorFocus::None;
+                        self.engine.status_msg = String::from(
+                            "Browse drills with Up/Down, Enter to practice, Tab to edit",
+                        );
                         true
                     }
                     VK_TAB => {
                         self.engine.editor_focus = match self.engine.editor_focus {
+                            EditorFocus::None => EditorFocus::Title,
                             EditorFocus::Title => EditorFocus::Body,
-                            _ => EditorFocus::Title,
+                            EditorFocus::Body => EditorFocus::None,
+                        };
+                        self.engine.status_msg = match self.engine.editor_focus {
+                            EditorFocus::Title => {
+                                String::from("Editing drill title (Tab for body, Ctrl+S to save)")
+                            }
+                            EditorFocus::Body => {
+                                String::from("Editing drill text (Ctrl+S to save, Esc to browse)")
+                            }
+                            EditorFocus::None => String::from(
+                                "Browse drills with Up/Down, Enter to practice, Tab to edit",
+                            ),
                         };
                         true
+                    }
+                    VK_UP if self.engine.editor_focus == EditorFocus::None => {
+                        self.engine.move_drill_selection(-1)
+                    }
+                    VK_DOWN if self.engine.editor_focus == EditorFocus::None => {
+                        self.engine.move_drill_selection(1)
                     }
                     VK_BACK => self.engine.editor_backspace(),
                     VK_RETURN => {
@@ -200,9 +258,11 @@ mod app {
                             self.engine.editor_type_char('\n')
                         } else if self.engine.editor_focus == EditorFocus::Title {
                             self.engine.editor_focus = EditorFocus::Body;
+                            self.engine.status_msg =
+                                String::from("Editing drill text (Ctrl+S to save, Esc to browse)");
                             true
                         } else {
-                            false
+                            self.engine.handle_hit(Hit::PracticeDrillBtn)
                         }
                     }
                     _ => {
@@ -226,6 +286,12 @@ mod app {
             }
             let _ = client.commit_full(win);
         }
+
+        fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow, now_ns: u64) {
+            let tree = semantic::build_semantic_tree(&self.engine, now_ns);
+            tree.commit_if_changed(client, win, &mut self.semantic_hash);
+            self.last_win_pos = (win.x, win.y);
+        }
     }
 
     pub fn main(_args: &[u8]) -> i32 {
@@ -247,7 +313,9 @@ mod app {
         };
 
         let mut app = App::new();
-        app.draw(&mut client, &mut win, syscall::clock_ns());
+        let init_ns = syscall::clock_ns();
+        app.draw(&mut client, &mut win, init_ns);
+        app.publish_semantic(&mut client, &win, init_ns);
 
         loop {
             let mut redraw = false;
@@ -274,7 +342,20 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
+                        if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            app.flush_storage();
+                            let _ = client.destroy_window(win.wid);
+                            return 0;
+                        }
                         redraw |= app.handle_key(k.vk, k.modifiers, syscall::clock_ns());
+                    }
+                    UiEvent::SemanticAct(act) => {
+                        let act_ns = syscall::clock_ns();
+                        if app_semantic::dispatch_semantic_act(act, &win, &mut client, |nid, action| {
+                            semantic::handle_semantic_act(&mut app.engine, nid, action, act_ns)
+                        }) {
+                            redraw = true;
+                        }
                     }
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
@@ -314,6 +395,14 @@ mod app {
                             }
                             app.drag = None;
                         }
+                        POINTER_KIND_WHEEL => {
+                            if app.engine.tab == ActiveTab::Drills
+                                && layout::drills_list_panel_rect().contains_point(p.x, p.y)
+                            {
+                                let step = if p.wheel > 0 { -2 } else { 2 };
+                                redraw |= app.engine.scroll_drills(step);
+                            }
+                        }
                         _ => {}
                     },
                     _ => {}
@@ -324,7 +413,11 @@ mod app {
             app.flush_storage();
 
             if redraw {
-                app.draw(&mut client, &mut win, syscall::clock_ns());
+                let frame_ns = syscall::clock_ns();
+                app.draw(&mut client, &mut win, frame_ns);
+                app.publish_semantic(&mut client, &win, frame_ns);
+            } else if (win.x, win.y) != app.last_win_pos {
+                app.publish_semantic(&mut client, &win, syscall::clock_ns());
             }
 
             client.maybe_send_idle_ack(win.pending_commit);

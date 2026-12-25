@@ -7,11 +7,12 @@ use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use uitk::{desktop_theme, fonts, fonts::Weight, widgets};
 
 use crate::engine::{
-    format_eval_cp, ChessGame, ChessMove, GameOutcome, OpponentMode, Piece, PieceKind, PresetKind,
-    Side, Square, MATE_SCORE,
+    board_theme_name, format_eval_cp, ChessGame, ChessMove, GameOutcome, OpponentMode, Piece,
+    PieceKind, PresetKind, Side, Square, MATE_SCORE,
 };
 use crate::layout::{self, Hit, InspectorTab};
 use crate::sprites;
+use crate::ui_state::FocusArea;
 
 pub struct ViewState<'a> {
     pub game: &'a ChessGame,
@@ -22,6 +23,9 @@ pub struct ViewState<'a> {
     pub pending_promo: Option<(Square, Square)>,
     pub tab: InspectorTab,
     pub move_scroll: usize,
+    pub preset_cursor: usize,
+    pub focus: FocusArea,
+    pub move_input: &'a str,
     pub hover: Option<Hit>,
     pub status_msg: &'a str,
     pub window_active: bool,
@@ -29,35 +33,27 @@ pub struct ViewState<'a> {
 
 #[derive(Clone, Copy)]
 struct BoardColors {
-    name: &'static str,
     light: Color,
     dark: Color,
     frame: Color,
     frame_hi: Color,
 }
 
-pub fn board_theme_name(idx: u8) -> &'static str {
-    board_colors(idx).name
-}
-
 fn board_colors(idx: u8) -> BoardColors {
     match idx % 3 {
         0 => BoardColors {
-            name: "Walnut",
             light: Color::rgb(236, 217, 185),
             dark: Color::rgb(174, 130, 92),
             frame: Color::rgb(68, 46, 32),
             frame_hi: Color::rgb(112, 80, 56),
         },
         1 => BoardColors {
-            name: "Emerald",
             light: Color::rgb(234, 237, 209),
             dark: Color::rgb(116, 150, 86),
             frame: Color::rgb(42, 62, 44),
             frame_hi: Color::rgb(78, 108, 76),
         },
         _ => BoardColors {
-            name: "Slate",
             light: Color::rgb(218, 226, 236),
             dark: Color::rgb(104, 128, 156),
             frame: Color::rgb(42, 54, 72),
@@ -83,6 +79,7 @@ pub fn paint(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, vs: &ViewState<'_>)
     draw_status_card(surf, font, vs, p);
     draw_settings_card(surf, font, vs, p);
     draw_inspector_card(surf, font, vs, p);
+    draw_move_input_bar(surf, font, vs, p);
     draw_actions_card(surf, font, vs, p);
     draw_footer(surf, font, vs, p);
 
@@ -97,7 +94,8 @@ fn draw_card(surf: &mut SurfaceMut<'_>, rect: Rect, p: &gui_core::appearance::Pa
     surf.draw_rounded_outline(rect, 7, c(p.line));
 }
 
-fn draw_pill_btn(
+#[allow(clippy::too_many_arguments)]
+fn draw_pill_btn_ex(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
     rect: Rect,
@@ -105,10 +103,13 @@ fn draw_pill_btn(
     active: bool,
     hovered: bool,
     primary: bool,
+    enabled: bool,
     p: &gui_core::appearance::Palette,
 ) {
     let c = Color::from_xrgb_u32;
-    let (bg, border, fg) = if primary {
+    let (bg, border, fg) = if !enabled {
+        (c(p.inset), c(p.line), c(p.muted))
+    } else if primary {
         (
             if hovered { Color::rgb(56, 172, 232) } else { Color::rgb(37, 130, 205) },
             Color::rgb(125, 211, 252),
@@ -123,11 +124,29 @@ fn draw_pill_btn(
     };
     surf.fill_rounded_rect(rect, 5, bg);
     surf.draw_rounded_outline(rect, 5, border);
-    let weight = if active || primary { Weight::Bold } else { Weight::Regular };
+    let weight = if enabled && (active || primary) {
+        Weight::Bold
+    } else {
+        Weight::Regular
+    };
     let w = fonts::text_width(weight, 12, label);
     let tx = rect.left + ((rect.width() - w) / 2).max(2);
     let ty = rect.top + (rect.height() - FONT_H) / 2;
     fonts::draw_text(surf, font, weight, 12, tx, ty, label, fg, rect);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pill_btn(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    rect: Rect,
+    label: &str,
+    active: bool,
+    hovered: bool,
+    primary: bool,
+    p: &gui_core::appearance::Palette,
+) {
+    draw_pill_btn_ex(surf, font, rect, label, active, hovered, primary, true, p);
 }
 
 fn draw_eval_bar(
@@ -601,8 +620,12 @@ fn draw_inspector_card(
     vs: &ViewState<'_>,
     p: &gui_core::appearance::Palette,
 ) {
+    let c = Color::from_xrgb_u32;
     let card = layout::INSPECTOR_CARD;
     draw_card(surf, card, p);
+    if vs.focus == FocusArea::Inspector {
+        surf.draw_rounded_outline(card, 7, c(p.accent));
+    }
 
     draw_pill_btn(
         surf,
@@ -659,7 +682,11 @@ fn draw_moves_tab(
     fonts::draw_text(surf, font, Weight::Bold, 12, body.left + 136, body.top + 2, "Black", c(p.muted), hdr);
     fonts::draw_text(surf, font, Weight::Bold, 12, body.left + 224, body.top + 2, "Eval", c(p.muted), hdr);
 
-    draw_pill_btn(
+    let rows = vs.game.move_rows();
+    let max_scroll = rows.len().saturating_sub(layout::MOVE_ROWS_VISIBLE);
+    let scroll = vs.move_scroll.min(max_scroll);
+
+    draw_pill_btn_ex(
         surf,
         font,
         layout::BTN_SCROLL_UP,
@@ -667,9 +694,10 @@ fn draw_moves_tab(
         false,
         vs.hover == Some(Hit::ScrollUp),
         false,
+        scroll > 0,
         p,
     );
-    draw_pill_btn(
+    draw_pill_btn_ex(
         surf,
         font,
         layout::BTN_SCROLL_DOWN,
@@ -677,10 +705,11 @@ fn draw_moves_tab(
         false,
         vs.hover == Some(Hit::ScrollDown),
         false,
+        scroll < max_scroll,
         p,
     );
 
-    if vs.game.history.is_empty() {
+    if rows.is_empty() {
         fonts::draw_text(
             surf,
             font,
@@ -699,55 +728,13 @@ fn draw_moves_tab(
             12,
             body.left + 12,
             body.top + 58,
-            "Click a piece or press AI Move.",
+            "Click a piece, type a move, or press AI.",
             c(p.muted),
             body,
         );
         return;
     }
 
-    // Group plies into numbered (White, Option<Black>) rows
-    let init_pos = crate::engine::Position::from_fen(&vs.game.initial_fen).unwrap_or_default();
-    let start_num = init_pos.fullmove_number as usize;
-    let black_starts = init_pos.side_to_move == Side::Black;
-
-    struct RowPair<'a> {
-        num: usize,
-        white: Option<(usize, &'a str)>,
-        black: Option<(usize, &'a str)>,
-        eval_cp: i32,
-    }
-
-    let mut rows: Vec<RowPair<'_>> = Vec::new();
-    let mut i = 0usize;
-    let mut num = start_num;
-    if black_starts && !vs.game.history.is_empty() {
-        rows.push(RowPair {
-            num,
-            white: None,
-            black: Some((0, vs.game.history[0].san.as_str())),
-            eval_cp: vs.game.history[0].eval_after_cp,
-        });
-        i = 1;
-        num += 1;
-    }
-    while i < vs.game.history.len() {
-        let w = Some((i, vs.game.history[i].san.as_str()));
-        let (b, eval_cp) = if i + 1 < vs.game.history.len() {
-            (
-                Some((i + 1, vs.game.history[i + 1].san.as_str())),
-                vs.game.history[i + 1].eval_after_cp,
-            )
-        } else {
-            (None, vs.game.history[i].eval_after_cp)
-        };
-        rows.push(RowPair { num, white: w, black: b, eval_cp });
-        i += 2;
-        num += 1;
-    }
-
-    let max_scroll = rows.len().saturating_sub(layout::MOVE_ROWS_VISIBLE);
-    let scroll = vs.move_scroll.min(max_scroll);
     let last_ply = vs.game.history.len().saturating_sub(1);
 
     for (vis_idx, pair) in rows.iter().skip(scroll).take(layout::MOVE_ROWS_VISIBLE).enumerate() {
@@ -822,21 +809,28 @@ fn draw_openings_tab(
         let r = layout::preset_row_rect(i);
         let active = vs.game.preset == preset;
         let hovered = vs.hover == Some(Hit::Preset(preset));
+        let kb_focused = vs.focus == FocusArea::Inspector && vs.preset_cursor == i;
         let bg = if active {
             c(p.selection)
-        } else if hovered {
+        } else if hovered || kb_focused {
             c(p.raised)
         } else {
             c(p.surface)
         };
-        let border = if active || hovered { c(p.accent) } else { c(p.line) };
+        let border = if kb_focused {
+            Color::rgb(251, 191, 36)
+        } else if active || hovered {
+            c(p.accent)
+        } else {
+            c(p.line)
+        };
         let title_ink = if active { c(p.on_selection) } else { c(p.text) };
         let sub_ink = if active { c(p.on_selection) } else { c(p.muted) };
 
         surf.fill_rounded_rect(r, 5, bg);
         surf.draw_rounded_outline(r, 5, border);
-        fonts::draw_text(surf, font, Weight::Bold, 12, r.left + 8, r.top + 1, preset.title(), title_ink, r);
-        fonts::draw_text(surf, font, Weight::Regular, 12, r.left + 8, r.top + 16, preset.subtitle(), sub_ink, r);
+        fonts::draw_text(surf, font, Weight::Bold, 12, r.left + 8, r.top, preset.title(), title_ink, r);
+        fonts::draw_text(surf, font, Weight::Regular, 12, r.left + 8, r.top + 15, preset.subtitle(), sub_ink, r);
     }
 }
 
@@ -849,7 +843,7 @@ fn draw_pgn_tab(
     let c = Color::from_xrgb_u32;
     let body = layout::INSPECTOR_BODY;
 
-    let pgn_box = Rect::new(body.left + 2, body.top + 2, body.right - 2, body.top + 118);
+    let pgn_box = layout::PGN_BOX_RECT;
     surf.fill_rounded_rect(pgn_box, 4, c(p.surface));
     surf.draw_rounded_outline(pgn_box, 4, c(p.line));
 
@@ -859,29 +853,30 @@ fn draw_pgn_tab(
     );
     surf.draw_text_8x16(font, pgn_box.left + 6, pgn_box.top + 4, &hdr_line, c(p.accent), None, pgn_box);
     let movetext = vs.game.pgn_movetext();
-    let lines = wrap_ascii_words(&movetext, 35, 5);
+    let lines = wrap_ascii_words(&movetext, 35, 4);
     for (i, line) in lines.iter().enumerate() {
-        let y = pgn_box.top + 24 + (i as i32) * 18;
+        let y = pgn_box.top + 22 + (i as i32) * 16;
         surf.draw_text_8x16(font, pgn_box.left + 6, y, line, c(p.text), None, pgn_box);
     }
 
     // FEN readout
+    let fen_box = layout::FEN_BOX_RECT;
     fonts::draw_text(
         surf,
         font,
         Weight::Bold,
         12,
-        body.left + 4,
-        body.top + 124,
+        fen_box.left + 2,
+        fen_box.top,
         "FEN:",
         c(p.muted),
-        body,
+        fen_box,
     );
     let fen = vs.game.position.to_fen();
     let fen_lines = wrap_ascii_chars(&fen, 36, 2);
     for (i, fl) in fen_lines.iter().enumerate() {
-        let y = body.top + 140 + (i as i32) * 16;
-        surf.draw_text_8x16(font, body.left + 4, y, fl, c(p.accent), None, body);
+        let y = fen_box.top + 16 + (i as i32) * 16;
+        surf.draw_text_8x16(font, fen_box.left + 2, y, fl, c(p.accent), None, fen_box);
     }
 
     // Search telemetry
@@ -898,16 +893,108 @@ fn draw_pgn_tab(
             format_eval_cp(vs.game.last_eval_cp)
         )
     };
+    let stats_r = layout::SEARCH_STATS_RECT;
     fonts::draw_text(
         surf,
         font,
         Weight::Regular,
         12,
-        body.left + 4,
-        body.top + 176,
+        stats_r.left + 2,
+        stats_r.top + 1,
         &stats,
         c(p.muted),
         body,
+    );
+}
+
+fn draw_move_input_bar(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    vs: &ViewState<'_>,
+    p: &gui_core::appearance::Palette,
+) {
+    let c = Color::from_xrgb_u32;
+    let r = layout::INPUT_MOVE_RECT;
+    let focused = vs.focus == FocusArea::MoveInput;
+    let hovered = vs.hover == Some(Hit::MoveInput);
+
+    let bg = if focused { c(p.raised) } else { c(p.inset) };
+    let border = if focused || hovered {
+        c(p.accent)
+    } else {
+        c(p.line)
+    };
+    surf.fill_rounded_rect(r, 5, bg);
+    surf.draw_rounded_outline(r, 5, border);
+    if focused {
+        let inner_ring = Rect::new(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1);
+        surf.draw_rounded_outline(inner_ring, 4, c(p.accent));
+    }
+
+    let text_clip = Rect::new(r.left + 8, r.top + 2, r.right - 8, r.bottom - 2);
+    let ty = r.top + (r.height() - FONT_H) / 2;
+
+    if vs.move_input.is_empty() {
+        let placeholder = if focused {
+            "Type move (d4, Nf3, e2e4, O-O)..."
+        } else {
+            "Move (d4, Nf3, e2e4, O-O) or FEN"
+        };
+        let px = if focused { text_clip.left + 4 } else { text_clip.left };
+        fonts::draw_text(
+            surf,
+            font,
+            Weight::Regular,
+            12,
+            px,
+            ty,
+            placeholder,
+            c(p.muted),
+            text_clip,
+        );
+        if focused {
+            surf.fill_rect(Rect::from_xywh(text_clip.left, r.top + 6, 2, r.height() - 12), c(p.accent));
+        }
+    } else {
+        // Show trailing slice if longer than input box width
+        let max_w = (text_clip.width() - 6).max(16);
+        let mut shown = vs.move_input;
+        while fonts::text_width(Weight::Regular, 12, shown) > max_w && shown.len() > 1 {
+            if let Some((idx, _)) = shown.char_indices().nth(1) {
+                shown = &shown[idx..];
+            } else {
+                break;
+            }
+        }
+        fonts::draw_text(
+            surf,
+            font,
+            Weight::Regular,
+            12,
+            text_clip.left,
+            ty,
+            shown,
+            c(p.text),
+            text_clip,
+        );
+        if focused {
+            let tw = fonts::text_width(Weight::Regular, 12, shown);
+            let cx = (text_clip.left + tw + 2).min(text_clip.right - 2);
+            surf.fill_rect(Rect::from_xywh(cx, r.top + 6, 2, r.height() - 12), c(p.accent));
+        }
+    }
+
+    let can_play = !vs.game.outcome().is_over() || vs.move_input.contains('/');
+    draw_pill_btn_ex(
+        surf,
+        font,
+        layout::BTN_PLAY_MOVE,
+        "Play",
+        false,
+        vs.hover == Some(Hit::BtnPlayMove),
+        !vs.move_input.is_empty() && can_play,
+        can_play,
+        p,
     );
 }
 
@@ -967,10 +1054,21 @@ fn draw_actions_card(
     p: &gui_core::appearance::Palette,
 ) {
     draw_card(surf, layout::ACTIONS_CARD, p);
+    let game_over = vs.game.outcome().is_over();
 
     draw_pill_btn(surf, font, layout::BTN_NEW, "New", false, vs.hover == Some(Hit::BtnNew), false, p);
-    draw_pill_btn(surf, font, layout::BTN_UNDO, "Undo", false, vs.hover == Some(Hit::BtnUndo), false, p);
-    draw_pill_btn(
+    draw_pill_btn_ex(
+        surf,
+        font,
+        layout::BTN_UNDO,
+        "Undo",
+        false,
+        vs.hover == Some(Hit::BtnUndo),
+        false,
+        !vs.game.history.is_empty(),
+        p,
+    );
+    draw_pill_btn_ex(
         surf,
         font,
         layout::BTN_HINT,
@@ -978,6 +1076,7 @@ fn draw_actions_card(
         vs.hint.is_some(),
         vs.hover == Some(Hit::BtnHint),
         false,
+        !game_over,
         p,
     );
     draw_pill_btn(
@@ -991,7 +1090,7 @@ fn draw_actions_card(
         p,
     );
 
-    draw_pill_btn(
+    draw_pill_btn_ex(
         surf,
         font,
         layout::BTN_AI_MOVE,
@@ -999,6 +1098,7 @@ fn draw_actions_card(
         false,
         vs.hover == Some(Hit::BtnAiMove),
         true,
+        !game_over,
         p,
     );
     draw_pill_btn(surf, font, layout::BTN_PGN, "PGN", false, vs.hover == Some(Hit::BtnPgn), false, p);
@@ -1027,11 +1127,12 @@ fn draw_footer(
     surf.fill_rect(Rect::new(bar.left, bar.top, bar.right, bar.top + 1), c(p.line));
 
     let ty = bar.top + (bar.height() - FONT_H) / 2;
-    let left_clip = Rect::new(bar.left + 8, bar.top, bar.right - 255, bar.bottom);
+    let keys = "Tab:Focus  /:Move  N:New  U:Undo  H:Hint  A:AI  F:Flip";
+    let kw = fonts::text_width(Weight::Regular, 12, keys);
+    let left_clip_r = (bar.right - kw - 18).max(bar.left + 8);
+    let left_clip = Rect::new(bar.left + 8, bar.top, left_clip_r, bar.bottom);
     fonts::draw_text(surf, font, Weight::Regular, 12, bar.left + 10, ty, vs.status_msg, c(p.text), left_clip);
 
-    let keys = "N:New  U:Undo  H:Hint  A:AI  F:Flip  P:PGN";
-    let kw = fonts::text_width(Weight::Regular, 12, keys);
     fonts::draw_text(
         surf,
         font,

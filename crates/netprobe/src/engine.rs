@@ -1096,11 +1096,27 @@ impl AppState {
         &mut self.targets[idx]
     }
 
+    pub fn switch_tab(&mut self, tab: AppTab) {
+        self.tab = tab;
+        self.focus = FocusField::None;
+        self.status_msg = match tab {
+            AppTab::Latency => String::from("Latency Probe — inspect sparkline or click Probe Live"),
+            AppTab::Scanner => String::from("TCP Port Scanner — choose preset or click Scan Live"),
+            AppTab::Cidr => String::from("IPv4 CIDR Calculator — offline subnet & VLSM splitter"),
+            AppTab::Reference => String::from("IANA Port Reference — filter common services offline"),
+        };
+    }
+
     pub fn select_target(&mut self, idx: usize) {
         if idx >= self.targets.len() {
             return;
         }
         self.selected_target = idx;
+        if idx < self.sidebar_scroll {
+            self.sidebar_scroll = idx;
+        } else if idx >= self.sidebar_scroll + layout::SIDEBAR_VISIBLE_ROWS {
+            self.sidebar_scroll = idx + 1 - layout::SIDEBAR_VISIBLE_ROWS;
+        }
         let t = &self.targets[idx];
         self.probe_proto = t.proto;
         self.probe_input = t.probe_url.clone();
@@ -1122,27 +1138,38 @@ impl AppState {
             self.status_msg = "Watchlist limit reached (16 targets)".to_string();
             return;
         }
-        let host = if !self.scan_host.trim().is_empty() && self.tab == AppTab::Scanner {
+        let raw_host = if !self.scan_host.trim().is_empty() && self.tab == AppTab::Scanner {
             self.scan_host.trim().to_string()
         } else {
             extract_host_from_input(&self.probe_input)
         };
-        let host = if host.is_empty() {
-            format!("10.0.2.{}", 20 + self.targets.len())
+        let already_exists = !raw_host.is_empty()
+            && self
+                .targets
+                .iter()
+                .any(|t| t.host.eq_ignore_ascii_case(&raw_host));
+        let (host, created_placeholder) = if raw_host.is_empty() || already_exists {
+            let mut oct = 20usize + self.targets.len();
+            let mut candidate = format!("10.0.2.{oct}");
+            while self.targets.iter().any(|t| t.host == candidate) && oct < 250 {
+                oct += 1;
+                candidate = format!("10.0.2.{oct}");
+            }
+            (candidate, true)
         } else {
-            host
+            (raw_host, false)
         };
         let proto = self.probe_proto;
         let probe_url = match proto {
             ProbeProto::Http => {
-                if self.probe_input.starts_with("http://") {
+                if !created_placeholder && self.probe_input.starts_with("http://") {
                     self.probe_input.clone()
                 } else {
                     format!("http://{host}/")
                 }
             }
             ProbeProto::Https => {
-                if self.probe_input.starts_with("https://") {
+                if !created_placeholder && self.probe_input.starts_with("https://") {
                     self.probe_input.clone()
                 } else {
                     format!("https://{host}/")
@@ -1174,10 +1201,14 @@ impl AppState {
         };
         self.targets.push(new_t);
         let new_idx = self.targets.len() - 1;
-        if new_idx >= self.sidebar_scroll + layout::SIDEBAR_VISIBLE_ROWS {
-            self.sidebar_scroll = new_idx + 1 - layout::SIDEBAR_VISIBLE_ROWS;
-        }
         self.select_target(new_idx);
+        if created_placeholder {
+            match self.tab {
+                AppTab::Latency => self.focus_field(FocusField::ProbeTarget),
+                AppTab::Scanner => self.focus_field(FocusField::ScanHost),
+                _ => {}
+            }
+        }
         self.dirty = true;
         self.status_msg = format!("Added target '{}' to watchlist", host);
     }
@@ -1469,6 +1500,166 @@ impl AppState {
         };
     }
 
+    pub fn cycle_focus(&mut self, reverse: bool) {
+        let next = match (self.tab, self.focus, reverse) {
+            (AppTab::Latency, FocusField::None, _) => FocusField::ProbeTarget,
+            (AppTab::Latency, _, _) => FocusField::None,
+            (AppTab::Scanner, FocusField::None, false) => FocusField::ScanHost,
+            (AppTab::Scanner, FocusField::ScanHost, false) => FocusField::ScanPorts,
+            (AppTab::Scanner, FocusField::ScanPorts, false) => FocusField::None,
+            (AppTab::Scanner, FocusField::None, true) => FocusField::ScanPorts,
+            (AppTab::Scanner, FocusField::ScanPorts, true) => FocusField::ScanHost,
+            (AppTab::Scanner, _, true) => FocusField::None,
+            (AppTab::Scanner, _, false) => FocusField::ScanHost,
+            (AppTab::Cidr, FocusField::None, _) => FocusField::CidrInput,
+            (AppTab::Cidr, _, _) => FocusField::None,
+            (AppTab::Reference, FocusField::None, _) => FocusField::RefSearch,
+            (AppTab::Reference, _, _) => FocusField::None,
+        };
+        self.focus_field(next);
+        self.status_msg = match next {
+            FocusField::ProbeTarget => {
+                String::from("Focused Probe Target — type URL/host:port, Enter to probe, Esc to unfocus")
+            }
+            FocusField::ScanHost => {
+                String::from("Focused Scan Host — type host/IPv4, Tab for Ports, Enter to scan")
+            }
+            FocusField::ScanPorts => {
+                String::from("Focused Scan Ports — type ports/ranges (e.g. 22,80,443), Enter to scan")
+            }
+            FocusField::CidrInput => {
+                String::from("Focused CIDR Input — type IPv4/prefix (e.g. 10.0.2.15/24), Esc to unfocus")
+            }
+            FocusField::RefSearch => {
+                String::from("Focused Port Reference Search — filter by port, service, or protocol")
+            }
+            FocusField::None => {
+                String::from("Navigation mode — 1-4 Tabs, Arrows, Enter to activate, Ctrl+F to edit")
+            }
+        };
+    }
+
+    pub fn focus_primary_input(&mut self) {
+        let field = match self.tab {
+            AppTab::Latency => FocusField::ProbeTarget,
+            AppTab::Scanner => FocusField::ScanHost,
+            AppTab::Cidr => FocusField::CidrInput,
+            AppTab::Reference => FocusField::RefSearch,
+        };
+        self.focus_field(field);
+        self.status_msg = match field {
+            FocusField::ProbeTarget => {
+                String::from("Focused Probe Target input (Ctrl+U clear, Enter probe)")
+            }
+            FocusField::ScanHost => {
+                String::from("Focused Scan Host input (Tab for Ports, Enter scan)")
+            }
+            FocusField::CidrInput => String::from("Focused CIDR input (e.g. 192.168.10.42/24)"),
+            FocusField::RefSearch => {
+                String::from("Focused Port Reference search (Esc unfocus/clear)")
+            }
+            FocusField::ScanPorts => {
+                String::from("Focused Scan Ports input (Enter to scan)")
+            }
+            FocusField::None => String::new(),
+        };
+    }
+
+    pub fn set_input_value(&mut self, field: FocusField, raw: &str) -> bool {
+        let max_len = match field {
+            FocusField::ProbeTarget => 120,
+            FocusField::ScanHost => 64,
+            FocusField::ScanPorts => 96,
+            FocusField::CidrInput => 24,
+            FocusField::RefSearch => 40,
+            FocusField::None => return false,
+        };
+        let clean = sanitize_ascii_input(raw, max_len);
+        self.focus = field;
+        self.cursor = clean.len();
+        match field {
+            FocusField::ProbeTarget => {
+                if clean.starts_with("https://") {
+                    self.probe_proto = ProbeProto::Https;
+                } else if clean.starts_with("http://") {
+                    self.probe_proto = ProbeProto::Http;
+                }
+                self.probe_input = clean.clone();
+                let p = self.probe_proto;
+                let t = self.current_target_mut();
+                t.probe_url = clean.clone();
+                t.proto = p;
+                self.dirty = true;
+                self.status_msg = if clean.is_empty() {
+                    String::from("Cleared probe target input")
+                } else {
+                    format!("Probe target set to {}", clean)
+                };
+            }
+            FocusField::ScanHost => {
+                self.scan_host = clean.clone();
+                self.dirty = true;
+                self.status_msg = if clean.is_empty() {
+                    String::from("Cleared scan host input")
+                } else {
+                    format!("Scan host set to {}", clean)
+                };
+            }
+            FocusField::ScanPorts => {
+                self.scan_ports = clean.clone();
+                self.dirty = true;
+                if clean.is_empty() {
+                    self.status_msg = String::from("Cleared scan port list");
+                } else {
+                    match parse_port_spec(&clean, 64) {
+                        Ok(ports) => {
+                            self.status_msg = format!("Scan port list set ({} ports)", ports.len());
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("Invalid port spec: {e}");
+                        }
+                    }
+                }
+            }
+            FocusField::CidrInput => {
+                self.cidr_input = clean.clone();
+                self.recalc_cidr();
+                self.dirty = true;
+                if let Some(info) = &self.cidr_info {
+                    self.status_msg = format!(
+                        "Calculated {}/{} ({} usable hosts)",
+                        format_ipv4(info.network),
+                        info.prefix,
+                        format_count(info.usable_hosts)
+                    );
+                } else {
+                    self.status_msg = format!("Invalid CIDR input '{}'", clean);
+                }
+            }
+            FocusField::RefSearch => {
+                self.ref_search = clean.clone();
+                self.ref_selected = 0;
+                self.ref_scroll = 0;
+                let n = self.filtered_ref_indices().len();
+                if clean.is_empty() {
+                    self.status_msg = format!("Cleared port search ({n} services)");
+                } else {
+                    self.status_msg = format!("Port search '{}': {n} matches", clean);
+                }
+            }
+            FocusField::None => return false,
+        }
+        true
+    }
+
+    pub fn clear_focused_input(&mut self) -> bool {
+        if self.focus == FocusField::None {
+            return false;
+        }
+        let field = self.focus;
+        self.set_input_value(field, "")
+    }
+
     pub fn insert_ascii(&mut self, ch: u8) -> bool {
         if !(0x20..=0x7E).contains(&ch) {
             return false;
@@ -1752,9 +1943,25 @@ impl AppState {
     }
 }
 
+fn sanitize_ascii_input(raw: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    for b in raw.bytes() {
+        if b == b'\r' || b == b'\n' {
+            break;
+        }
+        if (0x20..=0x7E).contains(&b) {
+            if out.len() >= max_len {
+                break;
+            }
+            out.push(b as char);
+        }
+    }
+    out
+}
+
 fn sanitize_cfg_val(s: &str) -> String {
     s.chars()
-        .filter(|&c| c != '\n' && c != '\r' && c != '|')
+        .filter(|&c| (0x20..=0x7E).contains(&(c as u32)) && c != '|')
         .collect()
 }
 
@@ -1987,5 +2194,36 @@ mod tests {
         // Verify all window rects fit inside WIDTH x HEIGHT
         assert!(layout::WORKSPACE_RECT.right <= layout::WIDTH as i32);
         assert!(layout::STATUSBAR_RECT.bottom <= layout::HEIGHT as i32);
+    }
+
+    #[test]
+    fn focus_cycling_target_scroll_and_input_sanitization() {
+        let mut st = AppState::new(None);
+        st.switch_tab(AppTab::Scanner);
+        assert_eq!(st.focus, FocusField::None);
+        st.cycle_focus(false);
+        assert_eq!(st.focus, FocusField::ScanHost);
+        st.cycle_focus(false);
+        assert_eq!(st.focus, FocusField::ScanPorts);
+        st.cycle_focus(false);
+        assert_eq!(st.focus, FocusField::None);
+        st.cycle_focus(true);
+        assert_eq!(st.focus, FocusField::ScanPorts);
+
+        // Non-ASCII and control bytes are stripped safely
+        assert!(st.set_input_value(FocusField::ScanHost, "10.0.2.2\nignored"));
+        assert_eq!(st.scan_host, "10.0.2.2");
+        assert!(st.clear_focused_input());
+        assert_eq!(st.scan_host, "");
+
+        // Adding targets beyond visible rows keeps selection scrolled into view
+        let initial_len = st.targets.len();
+        st.add_custom_target();
+        st.add_custom_target();
+        assert_eq!(st.targets.len(), initial_len + 2);
+        assert_eq!(st.selected_target, st.targets.len() - 1);
+        assert!(st.selected_target < st.sidebar_scroll + layout::SIDEBAR_VISIBLE_ROWS);
+        st.select_target(0);
+        assert_eq!(st.sidebar_scroll, 0);
     }
 }

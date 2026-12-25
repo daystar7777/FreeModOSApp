@@ -61,6 +61,8 @@ pub enum HitTarget {
     // Graph tab
     GraphFilterAll,
     GraphFilterBranch,
+    GraphSearch,
+    GraphSearchClear,
     GraphScrollUp,
     GraphScrollDown,
     GraphRow(usize),
@@ -73,6 +75,7 @@ pub enum HitTarget {
     // Branches tab
     BranchInput,
     BranchCreate,
+    BranchRow(usize),
     BranchCheckout(usize),
     BranchMerge(usize),
     StashCreate,
@@ -228,6 +231,14 @@ pub const fn graph_filter_all_rect() -> Rect {
 
 pub const fn graph_filter_branch_rect() -> Rect {
     Rect::from_xywh(186, 78, 110, 18)
+}
+
+pub const fn graph_search_rect() -> Rect {
+    Rect::from_xywh(306, 77, 240, 20)
+}
+
+pub const fn graph_search_clear_rect() -> Rect {
+    Rect::from_xywh(550, 78, 46, 18)
 }
 
 pub const fn graph_scroll_up_rect() -> Rect {

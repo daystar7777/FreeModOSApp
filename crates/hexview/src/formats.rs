@@ -275,7 +275,7 @@ pub fn build_sample_png() -> Vec<u8> {
     push_chunk(&mut out, b"IHDR", &ihdr);
 
     // tEXt metadata chunk
-    push_chunk(&mut out, b"tEXt", b"Software\0FreeModOS HexView 0.1.0");
+    push_chunk(&mut out, b"tEXt", b"Software\0FreeModOS HexView 0.2.0");
     push_chunk(&mut out, b"tEXt", b"Comment\0Inspect big-endian chunks & CRC32!");
 
     // Simulated compressed IDAT payload

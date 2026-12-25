@@ -170,10 +170,13 @@ pub enum HitTarget {
     // Synth tab controls
     SynthWave(WaveShape),
     FreqDown,
+    FreqInput,
     FreqUp,
     DurDown,
+    DurInput,
     DurUp,
     AmpDown,
+    AmpInput,
     AmpUp,
     RateOption(usize), // 0 = 22050, 1 = 44100, 2 = 48000
     SynthGenerate,
@@ -279,7 +282,7 @@ pub const EDIT_BUTTONS: [(EditAction, &str, i32, i32); 11] = [
     (EditAction::GainUp, "+3 dB", 514, 56),
     (EditAction::Reverse, "Reverse", 578, 66),
     (EditAction::SelectAll, "Sel All", 652, 60),
-    (EditAction::ClearSel, "Clear", 717, 52),
+    (EditAction::ClearSel, "Clear Sel", 717, 72),
 ];
 
 pub fn edit_btn_rect(x: i32, w: i32) -> Rect {
@@ -421,6 +424,10 @@ pub fn track_header_rect() -> Rect {
     Rect::from_xywh(238, 122, 573, 28)
 }
 
+pub fn track_info_rect() -> Rect {
+    Rect::new(238, 122, 722, 150)
+}
+
 pub fn channel_view_btn_rect() -> Rect {
     Rect::from_xywh(725, 124, 84, 24)
 }
@@ -447,6 +454,14 @@ pub fn spectrum_card_rect() -> Rect {
 
 pub fn stats_card_rect() -> Rect {
     Rect::from_xywh(594, 430, 217, 93)
+}
+
+pub fn stats_top_rect() -> Rect {
+    Rect::from_xywh(594, 430, 217, 46)
+}
+
+pub fn stats_bottom_rect() -> Rect {
+    Rect::from_xywh(594, 476, 217, 47)
 }
 
 /// Deterministic hit-tester for all interactive widgets in SoundLab.
@@ -502,17 +517,26 @@ pub fn hit_test(x: i32, y: i32, tab: SidebarTab, visible_files: usize) -> Option
             if freq_minus_rect().contains_point(x, y) {
                 return Some(HitTarget::FreqDown);
             }
+            if freq_value_rect().contains_point(x, y) {
+                return Some(HitTarget::FreqInput);
+            }
             if freq_plus_rect().contains_point(x, y) {
                 return Some(HitTarget::FreqUp);
             }
             if dur_minus_rect().contains_point(x, y) {
                 return Some(HitTarget::DurDown);
             }
+            if dur_value_rect().contains_point(x, y) {
+                return Some(HitTarget::DurInput);
+            }
             if dur_plus_rect().contains_point(x, y) {
                 return Some(HitTarget::DurUp);
             }
             if amp_minus_rect().contains_point(x, y) {
                 return Some(HitTarget::AmpDown);
+            }
+            if amp_value_rect().contains_point(x, y) {
+                return Some(HitTarget::AmpInput);
             }
             if amp_plus_rect().contains_point(x, y) {
                 return Some(HitTarget::AmpUp);

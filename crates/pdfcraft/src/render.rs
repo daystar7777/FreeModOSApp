@@ -2,7 +2,7 @@
 
 #![cfg(target_os = "none")]
 
-use alloc::format;
+use alloc::{format, string::String};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use uitk::{
     fonts::{self, Weight},
@@ -147,6 +147,51 @@ fn draw_section_label(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, x: i32, y:
     fonts::draw_text(surf, font, Weight::Bold, 12, x, y, text, TEXT_MUTED, clip);
 }
 
+fn fit_text(weight: Weight, px: u16, text: &str, max_w: i32) -> String {
+    if max_w <= 0 || text.is_empty() {
+        return String::new();
+    }
+    if fonts::text_width(weight, px, text) <= max_w {
+        return String::from(text);
+    }
+    let ell = "...";
+    let ell_w = fonts::text_width(weight, px, ell);
+    if ell_w >= max_w {
+        return String::new();
+    }
+    let budget = max_w - ell_w;
+    let mut best_end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let next_end = idx + ch.len_utf8();
+        if fonts::text_width(weight, px, &text[..next_end]) <= budget {
+            best_end = next_end;
+        } else {
+            break;
+        }
+    }
+    let trimmed = text[..best_end].trim_end();
+    let mut out = String::with_capacity(trimmed.len() + 3);
+    out.push_str(trimmed);
+    out.push_str(ell);
+    out
+}
+
+fn fit_tail_text(weight: Weight, px: u16, text: &str, max_w: i32) -> &str {
+    if max_w <= 0 || text.is_empty() {
+        return "";
+    }
+    if fonts::text_width(weight, px, text) <= max_w {
+        return text;
+    }
+    for (idx, _) in text.char_indices() {
+        let tail = &text[idx..];
+        if fonts::text_width(weight, px, tail) <= max_w {
+            return tail;
+        }
+    }
+    ""
+}
+
 fn draw_input_box(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
@@ -155,8 +200,17 @@ fn draw_input_box(
     suffix: &str,
     focused: bool,
 ) {
-    surf.fill_rounded_rect(rect, 5, BG_INSET);
+    let fill = if focused {
+        Color::rgb(14, 24, 42)
+    } else {
+        BG_INSET
+    };
+    surf.fill_rounded_rect(rect, 5, fill);
     surf.draw_rounded_outline(rect, 5, if focused { ACCENT_SKY } else { BORDER_SUBTLE });
+    if focused {
+        let inner = Rect::new(rect.left + 1, rect.top + 1, rect.right - 1, rect.bottom - 1);
+        surf.draw_rounded_outline(inner, 4, ACCENT_SKY);
+    }
     let ty = rect.top + (rect.height() - FONT_H) / 2;
     let suffix_w = if suffix.is_empty() {
         0
@@ -164,7 +218,14 @@ fn draw_input_box(
         fonts::text_width(Weight::Regular, 12, suffix) + 6
     };
     let text_clip = Rect::new(rect.left + 8, rect.top + 2, rect.right - 6 - suffix_w, rect.bottom - 2);
-    let end_x = fonts::draw_text(surf, font, Weight::Regular, 12, rect.left + 8, ty, text, TEXT_PRIMARY, text_clip);
+    let max_w = (text_clip.width() - if focused { 4 } else { 0 }).max(8);
+    let end_x = if focused {
+        let shown = fit_tail_text(Weight::Regular, 12, text, max_w);
+        fonts::draw_text(surf, font, Weight::Regular, 12, rect.left + 8, ty, shown, TEXT_PRIMARY, text_clip)
+    } else {
+        let shown = fit_text(Weight::Regular, 12, text, max_w);
+        fonts::draw_text(surf, font, Weight::Regular, 12, rect.left + 8, ty, &shown, TEXT_PRIMARY, text_clip)
+    };
     if focused {
         let caret_x = end_x.clamp(rect.left + 8, (text_clip.right - 2).max(rect.left + 8));
         surf.fill_rect(Rect::from_xywh(caret_x + 1, rect.top + 5, 2, rect.height() - 10), ACCENT_SKY);
@@ -486,16 +547,17 @@ fn draw_page_card(
         surf.fill_rounded_rect_alpha(card, 7, BG_CANVAS, 110);
     }
 
-    // Footer title + metadata caption
-    let title_clip = Rect::new(card.left + 7, card.bottom - 35, card.right - 7, card.bottom - 18);
+    // Footer title + metadata caption (clean ellipsis prevents mid-glyph clipping)
+    let title_clip = Rect::new(card.left + 6, card.bottom - 35, card.right - 5, card.bottom - 18);
+    let fitted_title = fit_text(Weight::Bold, 12, &page.spec.title, title_clip.width());
     fonts::draw_text(
         surf,
         font,
         Weight::Bold,
         12,
-        card.left + 7,
+        card.left + 6,
         card.bottom - 35,
-        &page.spec.title,
+        &fitted_title,
         TEXT_PRIMARY,
         title_clip,
     );
@@ -515,15 +577,16 @@ fn draw_page_card(
             deg
         )
     };
-    let sub_clip = Rect::new(card.left + 7, card.bottom - 18, card.right - 7, card.bottom - 3);
+    let sub_clip = Rect::new(card.left + 6, card.bottom - 18, card.right - 5, card.bottom - 3);
+    let fitted_sub = fit_text(Weight::Regular, 12, &sub, sub_clip.width());
     fonts::draw_text(
         surf,
         font,
         Weight::Regular,
         12,
-        card.left + 7,
+        card.left + 6,
         card.bottom - 19,
-        &sub,
+        &fitted_sub,
         TEXT_MUTED,
         sub_clip,
     );
@@ -640,10 +703,25 @@ pub fn paint(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, active: bool, wb: &
     tb_btn(surf, LAYOUT.btn_split_export, "Split All", HitTarget::BtnSplitExport, BtnStyle::Amber);
 
     surf.fill_rect(Rect::new(10, 240, 178, 241), BORDER_SUBTLE);
-    draw_section_label(surf, font, 10, 247, 130, "DOCUMENTS");
+    draw_section_label(surf, font, 10, 247, 90, "DOCUMENTS");
+    tb_btn(
+        surf,
+        LAYOUT.btn_lib_up,
+        "^",
+        HitTarget::BtnLibUp,
+        if wb.lib_scroll > 0 { BtnStyle::Normal } else { BtnStyle::Disabled },
+    );
+    tb_btn(
+        surf,
+        LAYOUT.btn_lib_dn,
+        "v",
+        HitTarget::BtnLibDown,
+        if wb.lib_scroll < wb.max_lib_scroll() { BtnStyle::Normal } else { BtnStyle::Disabled },
+    );
     tb_btn(surf, LAYOUT.btn_refresh_lib, "Sync", HitTarget::BtnRefreshLib, BtnStyle::Normal);
 
-    for (i, row_r) in LAYOUT.lib_rows.iter().enumerate() {
+    for (slot, row_r) in LAYOUT.lib_rows.iter().enumerate() {
+        let i = wb.lib_scroll + slot;
         let Some(entry) = wb.library.get(i) else {
             break;
         };
@@ -679,6 +757,7 @@ pub fn paint(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, active: bool, wb: &
         );
 
         let lbl_clip = Rect::new(row_r.left + 37, row_r.top + 2, row_r.right - 5, row_r.top + 20);
+        let fitted_lbl = fit_text(Weight::Bold, 12, &entry.label, lbl_clip.width());
         fonts::draw_text(
             surf,
             font,
@@ -686,11 +765,12 @@ pub fn paint(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, active: bool, wb: &
             12,
             row_r.left + 37,
             row_r.top + 3,
-            &entry.label,
+            &fitted_lbl,
             TEXT_PRIMARY,
             lbl_clip,
         );
         let det_clip = Rect::new(row_r.left + 37, row_r.top + 19, row_r.right - 5, row_r.bottom - 2);
+        let fitted_det = fit_text(Weight::Regular, 12, &entry.detail, det_clip.width());
         fonts::draw_text(
             surf,
             font,
@@ -698,7 +778,7 @@ pub fn paint(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, active: bool, wb: &
             12,
             row_r.left + 37,
             row_r.top + 20,
-            &entry.detail,
+            &fitted_det,
             TEXT_MUTED,
             det_clip,
         );
@@ -725,7 +805,7 @@ pub fn paint(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, active: bool, wb: &
         77,
         &hdr_txt,
         TEXT_SECONDARY,
-        Rect::new(196, 74, 496, 96),
+        Rect::new(196, 74, 488, 96),
     );
 
     if wb.total_rows() > 2 {
@@ -808,6 +888,7 @@ pub fn paint(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, active: bool, wb: &
         for (mi, line) in meta_lines.iter().enumerate() {
             let my = LAYOUT.meta_box.top + 5 + (mi as i32) * 19;
             let mclip = Rect::new(LAYOUT.meta_box.left + 7, my, LAYOUT.meta_box.right - 6, my + 18);
+            let fitted = fit_text(Weight::Regular, 12, line, mclip.width());
             fonts::draw_text(
                 surf,
                 font,
@@ -815,7 +896,7 @@ pub fn paint(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, active: bool, wb: &
                 12,
                 LAYOUT.meta_box.left + 7,
                 my,
-                line,
+                &fitted,
                 if mi == 0 { TEXT_SECONDARY } else { TEXT_MUTED },
                 mclip,
             );
@@ -879,6 +960,7 @@ pub fn paint(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, active: bool, wb: &
         surf.draw_rounded_outline(LAYOUT.preview_box, 5, BORDER_SUBTLE);
         let mut py = LAYOUT.preview_box.top + 4;
         let sub_clip = Rect::new(LAYOUT.preview_box.left + 7, py, LAYOUT.preview_box.right - 6, py + 17);
+        let fitted_sub = fit_text(Weight::Bold, 12, &page.spec.subtitle, sub_clip.width());
         fonts::draw_text(
             surf,
             font,
@@ -886,13 +968,14 @@ pub fn paint(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, active: bool, wb: &
             12,
             LAYOUT.preview_box.left + 7,
             py,
-            &page.spec.subtitle,
+            &fitted_sub,
             TEXT_SECONDARY,
             sub_clip,
         );
         py += 17;
         for line in page.spec.body_lines.iter().take(3) {
             let lclip = Rect::new(LAYOUT.preview_box.left + 7, py, LAYOUT.preview_box.right - 6, py + 17);
+            let fitted_line = fit_text(Weight::Regular, 12, line, lclip.width());
             fonts::draw_text(
                 surf,
                 font,
@@ -900,7 +983,7 @@ pub fn paint(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, active: bool, wb: &
                 12,
                 LAYOUT.preview_box.left + 7,
                 py,
-                line,
+                &fitted_line,
                 TEXT_MUTED,
                 lclip,
             );
@@ -964,6 +1047,11 @@ pub fn paint(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, active: bool, wb: &
     let sbar_cy = LAYOUT.status_bar.top + LAYOUT.status_bar.height() / 2;
     surf.fill_circle(14, sbar_cy, 4, dot_color, LAYOUT.status_bar);
     let st_y = LAYOUT.status_bar.top + (LAYOUT.status_bar.height() - FONT_H) / 2;
+    let hint = "Tab:Focus  Arrows  R:Rot  S:Split  Ctrl+S:Export";
+    let hw = fonts::text_width(Weight::Regular, 12, hint);
+    let hint_left = (LAYOUT.status_bar.right - hw - 10).max(520);
+    let status_clip = Rect::new(22, LAYOUT.status_bar.top + 2, hint_left - 8, LAYOUT.status_bar.bottom - 1);
+    let fitted_status = fit_text(Weight::Regular, 12, &wb.status_text, status_clip.width());
     fonts::draw_text(
         surf,
         font,
@@ -971,22 +1059,20 @@ pub fn paint(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, active: bool, wb: &
         12,
         24,
         st_y,
-        &wb.status_text,
+        &fitted_status,
         TEXT_PRIMARY,
-        Rect::new(22, LAYOUT.status_bar.top + 2, 540, LAYOUT.status_bar.bottom - 1),
+        status_clip,
     );
 
-    let hint = "Keys: Arrows  R:Rot  D:Dup  S:Split  E:Export";
-    let hw = fonts::text_width(Weight::Regular, 12, hint);
     fonts::draw_text(
         surf,
         font,
         Weight::Regular,
         12,
-        LAYOUT.status_bar.right - hw - 10,
+        hint_left,
         st_y,
         hint,
         TEXT_MUTED,
-        Rect::new(542, LAYOUT.status_bar.top + 2, LAYOUT.status_bar.right - 6, LAYOUT.status_bar.bottom - 1),
+        Rect::new(hint_left - 2, LAYOUT.status_bar.top + 2, LAYOUT.status_bar.right - 6, LAYOUT.status_bar.bottom - 1),
     );
 }

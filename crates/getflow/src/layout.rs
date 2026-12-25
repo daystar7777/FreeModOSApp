@@ -28,11 +28,12 @@ pub enum HitTarget {
     CycleConns,
     SaveQueue,
 
-    // Row 2 URL bar
+    // Row 2 URL & search bar
     UrlInput,
     AddUrl,
     PasteUrl,
     CyclePresetUrl,
+    SearchInput,
 
     // Sidebar
     FilterTab(usize),
@@ -72,18 +73,20 @@ pub fn rect_speed_cap() -> Rect { Rect::from_xywh(528, 38, 108, 28) }
 pub fn rect_conns() -> Rect { Rect::from_xywh(642, 38, 86, 28) }
 pub fn rect_save_queue() -> Rect { Rect::from_xywh(734, 38, 76, 28) }
 
-// --- Row 2 Quick URL Bar ---
-pub fn rect_url_badge() -> Rect { Rect::from_xywh(10, 72, 42, 26) }
-pub fn rect_url_input() -> Rect { Rect::from_xywh(56, 72, 526, 26) }
-pub fn rect_add_url() -> Rect { Rect::from_xywh(588, 72, 84, 26) }
-pub fn rect_paste_url() -> Rect { Rect::from_xywh(678, 72, 58, 26) }
-pub fn rect_preset_url() -> Rect { Rect::from_xywh(742, 72, 68, 26) }
+// --- Row 2 Quick URL & Queue Search Bar ---
+pub fn rect_url_badge() -> Rect { Rect::from_xywh(10, 72, 38, 26) }
+pub fn rect_url_input() -> Rect { Rect::from_xywh(52, 72, 386, 26) }
+pub fn rect_add_url() -> Rect { Rect::from_xywh(442, 72, 80, 26) }
+pub fn rect_paste_url() -> Rect { Rect::from_xywh(526, 72, 52, 26) }
+pub fn rect_preset_url() -> Rect { Rect::from_xywh(582, 72, 56, 26) }
+pub fn rect_search_input() -> Rect { Rect::from_xywh(646, 72, 164, 26) }
 
 // --- Left Sidebar ---
 pub fn rect_sidebar() -> Rect { Rect::from_xywh(10, 106, 152, 422) }
 pub fn rect_filter_tab(idx: usize) -> Rect {
     Rect::from_xywh(16, 132 + (idx as i32) * 32, 140, 28)
 }
+pub fn rect_session_stats_box() -> Rect { Rect::from_xywh(16, 326, 140, 132) }
 pub fn rect_start_all() -> Rect { Rect::from_xywh(16, 466, 140, 26) }
 pub fn rect_pause_all() -> Rect { Rect::from_xywh(16, 496, 140, 26) }
 
@@ -106,15 +109,17 @@ pub fn rect_inspector_tab(idx: usize) -> Rect {
         _ => Rect::from_xywh(448, 336, 74, 24),
     }
 }
+pub fn rect_inspector_title() -> Rect { Rect::from_xywh(528, 336, 180, 24) }
 pub fn rect_cycle_priority() -> Rect { Rect::from_xywh(714, 336, 90, 24) }
 
 // Inspector Tab 0: Speed Chart
 pub fn rect_chart_box() -> Rect { Rect::from_xywh(178, 370, 444, 148) }
-pub fn rect_chart_plot() -> Rect { Rect::from_xywh(236, 382, 378, 118) }
+pub fn rect_chart_plot() -> Rect { Rect::from_xywh(236, 388, 378, 112) }
 pub fn rect_telemetry_box() -> Rect { Rect::from_xywh(628, 370, 174, 148) }
 
 // Inspector Tab 1: Segments
 pub fn rect_piece_map() -> Rect { Rect::from_xywh(178, 386, 624, 14) }
+pub fn rect_segments_grid() -> Rect { Rect::from_xywh(178, 406, 624, 116) }
 pub fn rect_segment_card(slot: usize, cols: usize) -> Rect {
     let col = (slot % cols) as i32;
     let row = (slot / cols) as i32;
@@ -139,11 +144,14 @@ pub fn rect_clear_sha_btn() -> Rect { Rect::from_xywh(438, 464, 92, 28) }
 pub fn rect_sha_badge() -> Rect { Rect::from_xywh(538, 464, 264, 28) }
 
 // Inspector Tab 3: Details & Log
+pub fn rect_details_meta() -> Rect { Rect::from_xywh(178, 370, 540, 60) }
 pub fn rect_copy_url_btn() -> Rect { Rect::from_xywh(724, 370, 78, 22) }
 pub fn rect_log_box() -> Rect { Rect::from_xywh(178, 434, 624, 84) }
 
 // Status Bar
 pub fn rect_status_bar() -> Rect { Rect::from_xywh(0, 532, WIDTH as i32, 28) }
+pub fn rect_status_msg() -> Rect { Rect::from_xywh(8, 534, 628, 24) }
+pub fn rect_status_persist() -> Rect { Rect::from_xywh(640, 534, 172, 24) }
 
 /// Deterministic hit-testing across all interactive regions.
 pub fn hit_test(
@@ -164,11 +172,12 @@ pub fn hit_test(
     if rect_conns().contains_point(x, y) { return Some(HitTarget::CycleConns); }
     if rect_save_queue().contains_point(x, y) { return Some(HitTarget::SaveQueue); }
 
-    // Row 2 URL bar
+    // Row 2 URL & search bar
     if rect_url_input().contains_point(x, y) { return Some(HitTarget::UrlInput); }
     if rect_add_url().contains_point(x, y) { return Some(HitTarget::AddUrl); }
     if rect_paste_url().contains_point(x, y) { return Some(HitTarget::PasteUrl); }
     if rect_preset_url().contains_point(x, y) { return Some(HitTarget::CyclePresetUrl); }
+    if rect_search_input().contains_point(x, y) { return Some(HitTarget::SearchInput); }
 
     // Sidebar
     for i in 0..5 {

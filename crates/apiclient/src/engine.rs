@@ -647,7 +647,7 @@ pub fn collect_effective_headers(req: &ApiRequest, env: Environment) -> Vec<(Str
         }
     }
     if !has_user_agent {
-        out.push((String::from("User-Agent"), String::from("FreeModOS-APIClient/0.1")));
+        out.push((String::from("User-Agent"), String::from("FreeModOS-APIClient/0.2")));
     }
     if !has_accept {
         out.push((String::from("Accept"), String::from("*/*")));
@@ -865,6 +865,61 @@ pub fn build_curl_command(req: &ApiRequest, env: Environment) -> String {
 
 fn escape_single_quotes(s: &str) -> String {
     s.replace('\'', "'\\''")
+}
+
+/// Returns true if an HTTP header key typically carries credentials, tokens, or secrets.
+pub fn is_sensitive_header_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    lower.contains("auth")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("cookie")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower.contains("access-key")
+        || lower.contains("private-key")
+        || lower.ends_with("-key")
+        || lower == "key"
+}
+
+/// Redacts sensitive header values (Authorization, API keys, Cookies, Tokens) from
+/// multi-line previews such as cURL commands, response headers, and wire traces so
+/// credentials never leak into semantic UI node values.
+pub fn redact_sensitive_text(text: &str) -> String {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        // Handle `-H 'Key: Value'` lines in generated cURL
+        if let Some(rest) = trimmed.strip_prefix("-H '") {
+            if let Some(colon) = rest.find(':') {
+                let key = &rest[..colon];
+                if is_sensitive_header_key(key) {
+                    let suffix = if trimmed.ends_with('\\') { " \\" } else { "" };
+                    out.push(format!("  -H '{}: [REDACTED]'{suffix}", key.trim()));
+                    continue;
+                }
+            }
+        }
+        // Handle `> Header: Value`, `< Header: Value`, or `Header: Value`
+        let (prefix, body) = if let Some(b) = line.strip_prefix("> ") {
+            ("> ", b)
+        } else if let Some(b) = line.strip_prefix("< ") {
+            ("< ", b)
+        } else {
+            ("", line)
+        };
+        if let Some(colon) = body.find(':') {
+            let key = &body[..colon];
+            if !key.contains(' ') && is_sensitive_header_key(key) {
+                out.push(format!("{prefix}{}: [REDACTED]", key.trim()));
+                continue;
+            }
+        }
+        out.push(line.to_string());
+    }
+    out.join("\n")
 }
 
 /// Format byte sizes cleanly using integer arithmetic only (zero float!).
@@ -1494,7 +1549,7 @@ fn unescape_line(s: &str) -> String {
 // ============================================================================
 
 pub fn default_starter_collection() -> Vec<ApiRequest> {
-    let r1_body = r#"{"channel":"stable","abi":1,"total":20,"featured":[{"id":"apiclient","name":"API Client","version":"0.1.0","category":"development","pqc_signed":true},{"id":"devkit","name":"DevKit Toolbox","version":"0.1.0","category":"development","pqc_signed":true},{"id":"chess","name":"FreeModOS Chess","version":"0.1.0","category":"games","pqc_signed":true}],"signature":"ed25519+mldsa65"}"#;
+    let r1_body = r#"{"channel":"stable","abi":1,"total":20,"featured":[{"id":"apiclient","name":"API Client","version":"0.2.0","category":"development","pqc_signed":true},{"id":"devkit","name":"DevKit Toolbox","version":"0.1.0","category":"development","pqc_signed":true},{"id":"chess","name":"FreeModOS Chess","version":"0.1.0","category":"games","pqc_signed":true}],"signature":"ed25519+mldsa65"}"#;
     let r1_resp = ApiResponse::from_parts(
         200,
         String::from("OK"),
@@ -1507,7 +1562,7 @@ pub fn default_starter_collection() -> Vec<ApiRequest> {
             (String::from("X-PQC-Signature"), String::from("ML-DSA-65 verified")),
         ],
         r1_body.to_string(),
-        String::from(">>> REQUEST\n> GET /v1/store/catalog?channel=stable&limit=10 HTTP/1.1\n> Host: api.freemodos.com\n> Accept: application/json\n> User-Agent: FreeModOS-APIClient/0.1\n\n<<< RESPONSE\n< HTTP/1.1 200 OK\n< Content-Type: application/json; charset=utf-8\n< X-PQC-Signature: ML-DSA-65 verified\n"),
+        String::from(">>> REQUEST\n> GET /v1/store/catalog?channel=stable&limit=10 HTTP/1.1\n> Host: api.freemodos.com\n> Accept: application/json\n> User-Agent: FreeModOS-APIClient/0.2\n\n<<< RESPONSE\n< HTTP/1.1 200 OK\n< Content-Type: application/json; charset=utf-8\n< X-PQC-Signature: ML-DSA-65 verified\n"),
     );
 
     let r2_req_body = "{\n  \"username\": \"ada_lovelace\",\n  \"display_name\": \"Ada Lovelace\",\n  \"role\": \"developer\",\n  \"capabilities\": [\n    \"home-files\",\n    \"network\"\n  ],\n  \"active\": true\n}";
@@ -1602,7 +1657,7 @@ pub fn default_starter_collection() -> Vec<ApiRequest> {
             url: String::from("{{base_url}}/v1/store/catalog?channel=stable"),
             headers: vec![
                 KvRow::new("Accept", "application/json"),
-                KvRow::new("User-Agent", "FreeModOS-APIClient/0.1"),
+                KvRow::new("User-Agent", "FreeModOS-APIClient/0.2"),
                 KvRow::new("X-OS-ABI", "1"),
             ],
             body: String::new(),
@@ -1907,15 +1962,151 @@ impl AppState {
 
     pub fn cycle_method(&mut self) {
         let next = self.current().method.next();
-        self.current_mut().method = next;
+        self.set_method(next);
+    }
+
+    pub fn set_method(&mut self, method: HttpMethod) {
+        self.current_mut().method = method;
         self.dirty = true;
-        self.status_msg = format!("Method changed to {}", next.as_str());
+        self.status_msg = format!("Method changed to {}", method.as_str());
     }
 
     pub fn cycle_env(&mut self) {
-        self.env = self.env.next();
+        self.set_env(self.env.next());
+    }
+
+    pub fn set_env(&mut self, env: Environment) {
+        self.env = env;
         let resolved = resolve_template(&self.current().url, self.env);
         self.status_msg = format!("{} -> {}", self.env.label(), resolved);
+    }
+
+    pub fn set_url(&mut self, url: &str) {
+        let cleaned: String = url
+            .trim()
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n')
+            .collect();
+        self.current_mut().url = cleaned;
+        self.sync_params_from_url();
+        self.focus = FocusField::Url;
+        self.cursor = self.current().url.len();
+        self.dirty = true;
+        let resolved = resolve_template(&self.current().url, self.env);
+        self.status_msg = format!("URL updated ({resolved})");
+    }
+
+    pub fn set_body(&mut self, body: &str) {
+        let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+        let bytes = normalized.len();
+        let validity = if normalized.trim().is_empty() {
+            "Empty"
+        } else if is_valid_json(&normalized) {
+            "Valid JSON"
+        } else {
+            "Invalid JSON"
+        };
+        self.current_mut().body = normalized;
+        self.body_scroll = 0;
+        self.focus = FocusField::Body;
+        self.cursor = self.current().body.len();
+        self.dirty = true;
+        self.status_msg = format!("Body updated ({bytes} B, {validity})");
+    }
+
+    pub fn set_auth_kind(&mut self, kind: AuthKind) {
+        self.current_mut().auth.kind = kind;
+        self.dirty = true;
+        self.focus = if kind == AuthKind::None {
+            FocusField::None
+        } else {
+            FocusField::AuthPrimary
+        };
+        self.cursor = self.current().auth.primary.len();
+        self.status_msg = format!("Auth mode: {}", kind.label());
+    }
+
+    pub fn set_auth_field(&mut self, is_secondary: bool, value: &str) -> bool {
+        let kind = self.current().auth.kind;
+        if kind == AuthKind::None {
+            return false;
+        }
+        if is_secondary && !matches!(kind, AuthKind::Basic | AuthKind::ApiKey) {
+            return false;
+        }
+        let cleaned: String = value.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        if is_secondary {
+            self.current_mut().auth.secondary = cleaned;
+            self.focus = FocusField::AuthSecondary;
+            self.cursor = self.current().auth.secondary.len();
+        } else {
+            self.current_mut().auth.primary = cleaned;
+            self.focus = FocusField::AuthPrimary;
+            self.cursor = self.current().auth.primary.len();
+        }
+        self.dirty = true;
+        let field_name = match (kind, is_secondary) {
+            (AuthKind::Bearer, false) => "Bearer token",
+            (AuthKind::Basic, false) => "Basic username",
+            (AuthKind::Basic, true) => "Basic password",
+            (AuthKind::ApiKey, false) => "API key",
+            (AuthKind::ApiKey, true) => "API key header",
+            _ => "Auth field",
+        };
+        self.status_msg = format!("Updated {field_name}");
+        true
+    }
+
+    pub fn set_kv_cell(&mut self, abs_idx: usize, is_value: bool, text: &str) -> bool {
+        let cleaned: String = text.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        let is_params = self.req_tab == RequestTab::Params;
+        let kind = if is_params { "query parameter" } else { "header" };
+        let updated = if is_params {
+            if let Some(row) = self.params_cache.get_mut(abs_idx) {
+                if is_value {
+                    row.value = cleaned;
+                } else {
+                    row.key = cleaned;
+                }
+                let key_preview = row.key.clone();
+                self.sync_url_from_params();
+                Some(key_preview)
+            } else {
+                None
+            }
+        } else if let Some(row) = self.current_mut().headers.get_mut(abs_idx) {
+            if is_value {
+                row.value = cleaned;
+            } else {
+                row.key = cleaned;
+            }
+            let key_preview = row.key.clone();
+            self.dirty = true;
+            Some(key_preview)
+        } else {
+            None
+        };
+        let Some(key_name) = updated else {
+            return false;
+        };
+        self.focus = if is_value {
+            FocusField::KvValue(abs_idx)
+        } else {
+            FocusField::KvKey(abs_idx)
+        };
+        self.cursor = self.active_field_text().map(|s| s.len()).unwrap_or(0);
+        self.ensure_kv_visible(abs_idx);
+        let label = if key_name.is_empty() {
+            format!("#{}", abs_idx + 1)
+        } else {
+            key_name
+        };
+        self.status_msg = format!(
+            "Updated {kind} '{}' {}",
+            label,
+            if is_value { "value" } else { "key" }
+        );
+        true
     }
 
     pub fn record_response(&mut self, resolved_url: String, resp: ApiResponse) {
@@ -1989,31 +2180,194 @@ impl AppState {
         }
     }
 
-    pub fn kv_toggle_visible(&mut self, vis_idx: usize) {
+    pub fn kv_toggle_visible(&mut self, vis_idx: usize) -> bool {
         let idx = self.kv_scroll + vis_idx;
         if self.req_tab == RequestTab::Params {
             if let Some(row) = self.params_cache.get_mut(idx) {
                 row.enabled = !row.enabled;
+                let en = row.enabled;
+                let k = row.key.clone();
                 self.sync_url_from_params();
+                self.status_msg = format!(
+                    "{} query param '{}'",
+                    if en { "Enabled" } else { "Disabled" },
+                    k
+                );
+                return true;
             }
         } else if let Some(row) = self.current_mut().headers.get_mut(idx) {
             row.enabled = !row.enabled;
+            let en = row.enabled;
+            let k = row.key.clone();
             self.dirty = true;
+            self.status_msg = format!(
+                "{} header '{}'",
+                if en { "Enabled" } else { "Disabled" },
+                k
+            );
+            return true;
         }
+        false
     }
 
-    pub fn kv_delete_visible(&mut self, vis_idx: usize) {
+    pub fn kv_delete_visible(&mut self, vis_idx: usize) -> bool {
         let idx = self.kv_scroll + vis_idx;
         if self.req_tab == RequestTab::Params {
             if idx < self.params_cache.len() {
-                self.params_cache.remove(idx);
+                let removed = self.params_cache.remove(idx);
+                let max_scroll = self.params_cache.len().saturating_sub(crate::layout::KV_VISIBLE_ROWS);
+                self.kv_scroll = self.kv_scroll.min(max_scroll);
                 self.sync_url_from_params();
                 self.focus = FocusField::None;
+                self.status_msg = format!("Removed query param '{}'", removed.key);
+                return true;
             }
         } else if idx < self.current().headers.len() {
-            self.current_mut().headers.remove(idx);
+            let removed = self.current_mut().headers.remove(idx);
+            let max_scroll = self.current().headers.len().saturating_sub(crate::layout::KV_VISIBLE_ROWS);
+            self.kv_scroll = self.kv_scroll.min(max_scroll);
             self.dirty = true;
             self.focus = FocusField::None;
+            self.status_msg = format!("Removed header '{}'", removed.key);
+            return true;
+        }
+        false
+    }
+
+    pub fn scroll_kv(&mut self, delta: i32) {
+        let total = self.kv_rows().len();
+        let max_scroll = total.saturating_sub(crate::layout::KV_VISIBLE_ROWS);
+        if delta < 0 {
+            self.kv_scroll = self.kv_scroll.saturating_sub((-delta) as usize);
+        } else {
+            self.kv_scroll = (self.kv_scroll + (delta as usize)).min(max_scroll);
+        }
+    }
+
+    /// Navigate up/down within the currently active sidebar filter (All, Saved, or History).
+    pub fn select_sidebar_step(&mut self, delta: i32) -> bool {
+        let indices = self.visible_sidebar_indices();
+        if indices.is_empty() {
+            return false;
+        }
+        let cur_pos = if self.sidebar_filter == SidebarFilter::History {
+            self.selected_history
+                .and_then(|hi| indices.iter().position(|&x| x == hi))
+                .unwrap_or(0)
+        } else {
+            indices
+                .iter()
+                .position(|&x| x == self.selected)
+                .unwrap_or(0)
+        };
+        let next_pos = if delta < 0 {
+            cur_pos.saturating_sub((-delta) as usize)
+        } else {
+            (cur_pos + (delta as usize)).min(indices.len() - 1)
+        };
+        let vis = crate::layout::SIDEBAR_VISIBLE_ROWS;
+        if next_pos < self.sidebar_scroll {
+            self.sidebar_scroll = next_pos;
+        } else if next_pos >= self.sidebar_scroll + vis {
+            self.sidebar_scroll = next_pos + 1 - vis;
+        }
+        let vis_row = next_pos.saturating_sub(self.sidebar_scroll);
+        self.select_sidebar_visible(vis_row)
+    }
+
+    /// Cycle keyboard focus (`Tab` / `Shift+Tab`) cleanly across all active controls.
+    pub fn cycle_focus(&mut self, reverse: bool) {
+        let mut order: Vec<FocusField> = Vec::new();
+        order.push(FocusField::Url);
+        match self.req_tab {
+            RequestTab::Params | RequestTab::Headers => {
+                let count = self.kv_rows().len();
+                for i in 0..count {
+                    order.push(FocusField::KvKey(i));
+                    order.push(FocusField::KvValue(i));
+                }
+            }
+            RequestTab::Body => {
+                order.push(FocusField::Body);
+            }
+            RequestTab::Auth => {
+                let kind = self.current().auth.kind;
+                if kind != AuthKind::None {
+                    order.push(FocusField::AuthPrimary);
+                }
+                if matches!(kind, AuthKind::Basic | AuthKind::ApiKey) {
+                    order.push(FocusField::AuthSecondary);
+                }
+            }
+            RequestTab::Curl => {}
+        }
+        order.push(FocusField::Response);
+        order.push(FocusField::None);
+
+        let cur_idx = order.iter().position(|&f| f == self.focus);
+        let next = match cur_idx {
+            Some(i) if reverse => {
+                if i == 0 {
+                    order[order.len() - 1]
+                } else {
+                    order[i - 1]
+                }
+            }
+            Some(i) => order[(i + 1) % order.len()],
+            None => {
+                if reverse {
+                    order[order.len().saturating_sub(2)]
+                } else {
+                    order[0]
+                }
+            }
+        };
+        self.focus = next;
+        match next {
+            FocusField::KvKey(i) | FocusField::KvValue(i) => self.ensure_kv_visible(i),
+            _ => {}
+        }
+        self.cursor = self.active_field_text().map(|s| s.len()).unwrap_or(0);
+        self.status_msg = match next {
+            FocusField::Url => String::from("Focus: Request URL (Enter to send, Tab to move)"),
+            FocusField::Body => String::from("Focus: JSON Body (F5 to format, Tab to move)"),
+            FocusField::KvKey(i) => format!("Focus: Row {} Key", i + 1),
+            FocusField::KvValue(i) => format!("Focus: Row {} Value", i + 1),
+            FocusField::AuthPrimary => String::from("Focus: Auth Primary Field"),
+            FocusField::AuthSecondary => String::from("Focus: Auth Secondary Field"),
+            FocusField::Response => String::from("Focus: Response Viewer (Up/Down/PgUp/PgDn to scroll)"),
+            FocusField::None => String::from("Focus: Collection List (Up/Down to select, Enter to send)"),
+        };
+    }
+
+    /// Move to the next paired input cell when pressing Enter inside KV or Auth fields.
+    pub fn advance_field_on_enter(&mut self) -> bool {
+        match self.focus {
+            FocusField::KvKey(i) => {
+                self.focus = FocusField::KvValue(i);
+                self.cursor = self.active_field_text().map(|s| s.len()).unwrap_or(0);
+                true
+            }
+            FocusField::KvValue(i) => {
+                if i + 1 < self.kv_rows().len() {
+                    self.focus = FocusField::KvKey(i + 1);
+                    self.ensure_kv_visible(i + 1);
+                } else {
+                    self.focus = FocusField::None;
+                }
+                self.cursor = self.active_field_text().map(|s| s.len()).unwrap_or(0);
+                true
+            }
+            FocusField::AuthPrimary => {
+                if matches!(self.current().auth.kind, AuthKind::Basic | AuthKind::ApiKey) {
+                    self.focus = FocusField::AuthSecondary;
+                    self.cursor = self.active_field_text().map(|s| s.len()).unwrap_or(0);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
         }
     }
 
@@ -2314,7 +2668,7 @@ impl AppState {
 
     pub fn scroll_body(&mut self, delta: i32) {
         let total = self.current().body.lines().count().max(1);
-        let max_scroll = total.saturating_sub(6);
+        let max_scroll = total.saturating_sub(7);
         if delta < 0 {
             self.body_scroll = self.body_scroll.saturating_sub((-delta) as usize);
         } else {

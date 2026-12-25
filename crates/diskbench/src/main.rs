@@ -17,7 +17,8 @@ mod app {
         BenchRunner, StepOutcome,
     };
     use crate::engine::{
-        hit_test, Action, AppState, Hit, Tab, WIN_H, WIN_W, WIN_X, WIN_Y,
+        build_semantic_tree, handle_semantic_act_with_action, hit_test, Action, AppState, Hit, Tab,
+        VISIBLE_HISTORY_ROWS, WIN_H, WIN_W, WIN_X, WIN_Y,
     };
     use crate::ui;
     use alloc::format;
@@ -26,8 +27,10 @@ mod app {
     use uitk::{vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use userlib::syscall;
     use winproto::{
-        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, POINTER_KIND_DOWN, POINTER_KIND_MOVE,
-        POINTER_KIND_UP, VK_DOWN, VK_ESCAPE, VK_UP, WS_VISIBLE,
+        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, MOD_SHIFT,
+        POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP, VK_BACK, VK_DELETE, VK_DOWN,
+        VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_TAB,
+        VK_UP, WS_VISIBLE,
     };
 
     const REDRAW_INTERVAL_NS: u64 = 75_000_000; // ~13 fps live telemetry updates while running
@@ -106,7 +109,7 @@ mod app {
                 let (saved, copied) = export_report(run, &state.volume);
                 state.status_msg = match (saved, copied) {
                     (true, true) => {
-                        String::from("Report copied to clipboard & saved to /home/.appdata/diskbench/report.txt")
+                        String::from("Report copied & saved to /home/.appdata/diskbench/report.txt")
                     }
                     (true, false) => {
                         String::from("Report saved to /home/.appdata/diskbench/report.txt")
@@ -148,8 +151,11 @@ mod app {
         let mut drag: Option<(i32, i32)> = None;
         let mut pressed: Option<Hit> = None;
         let mut last_draw_ns = syscall::clock_ns();
+        let mut semantic_hash: u64 = 0;
+        let mut last_win_pos = (win.x, win.y);
 
         draw(&mut client, &mut win, &font, &state);
+        build_semantic_tree(&state).commit_if_changed(&mut client, &win, &mut semantic_hash);
 
         loop {
             let mut redraw = false;
@@ -178,29 +184,145 @@ mod app {
                         }
                         redraw = true;
                     }
+                    UiEvent::SemanticAct(act) => {
+                        let mut pending_action = Action::None;
+                        let handled = app_semantic::dispatch_semantic_act(
+                            act,
+                            &win,
+                            &mut client,
+                            |nid, sem_act| {
+                                let (outcome, app_act) =
+                                    handle_semantic_act_with_action(&mut state, nid, sem_act);
+                                pending_action = app_act;
+                                outcome
+                            },
+                        );
+                        if handled {
+                            redraw = true;
+                            redraw |= execute_action(pending_action, &mut state, &mut runner);
+                        }
+                    }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
-                        let action = match k.vk {
-                            VK_ESCAPE => {
-                                if runner.is_some() {
-                                    Action::StopBench
-                                } else {
-                                    Action::None
-                                }
-                            }
-                            VK_UP if state.tab == Tab::History => {
-                                state.move_history_selection(-1);
+                        if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            drop(runner);
+                            cleanup_temp_file();
+                            let _ = client.destroy_window(win.wid);
+                            return 0;
+                        }
+
+                        let ctrl = (k.modifiers & MOD_CTRL) != 0;
+                        let alt = (k.modifiers & MOD_ALT) != 0;
+                        let shift = (k.modifiers & MOD_SHIFT) != 0;
+
+                        let action = if ctrl && !alt && k.vk == b'F' as u16 {
+                            state.focus_history_filter();
+                            Action::Redraw
+                        } else if ctrl && !alt && (k.vk == b'S' as u16 || k.vk == b'C' as u16) {
+                            Action::ExportReport
+                        } else if ctrl && !alt && state.is_filter_focused() && (k.vk == b'A' as u16 || k.vk == b'U' as u16) {
+                            if state.clear_history_filter() {
                                 Action::Redraw
+                            } else {
+                                Action::None
                             }
-                            VK_DOWN if state.tab == Tab::History => {
-                                state.move_history_selection(1);
-                                Action::Redraw
-                            }
-                            _ => {
-                                if let Some(ch) = vk_to_ascii(k.vk, k.modifiers) {
-                                    state.apply_ascii_key(ch)
-                                } else {
-                                    Action::None
+                        } else {
+                            match k.vk {
+                                VK_ESCAPE => {
+                                    if runner.is_some() {
+                                        Action::StopBench
+                                    } else if state.is_filter_focused() {
+                                        if !state.clear_history_filter() {
+                                            state.focused_node = None;
+                                        }
+                                        Action::Redraw
+                                    } else if state.tab == Tab::History && state.clear_history_filter() {
+                                        Action::Redraw
+                                    } else if state.focused_node.take().is_some() {
+                                        Action::Redraw
+                                    } else {
+                                        Action::None
+                                    }
                                 }
+                                VK_TAB => {
+                                    let next_tab = if shift {
+                                        state.tab.prev()
+                                    } else {
+                                        state.tab.next()
+                                    };
+                                    state.switch_tab(next_tab);
+                                    Action::Redraw
+                                }
+                                VK_UP => match state.tab {
+                                    Tab::History => {
+                                        state.move_history_selection(-1);
+                                        Action::Redraw
+                                    }
+                                    Tab::Benchmark => {
+                                        state.move_benchmark_focus(-1);
+                                        Action::Redraw
+                                    }
+                                    Tab::Charts => {
+                                        state.cycle_baseline_rev();
+                                        Action::Redraw
+                                    }
+                                },
+                                VK_DOWN => match state.tab {
+                                    Tab::History => {
+                                        state.move_history_selection(1);
+                                        Action::Redraw
+                                    }
+                                    Tab::Benchmark => {
+                                        state.move_benchmark_focus(1);
+                                        Action::Redraw
+                                    }
+                                    Tab::Charts => {
+                                        state.cycle_baseline();
+                                        Action::Redraw
+                                    }
+                                },
+                                VK_LEFT if !state.is_filter_focused() && matches!(state.tab, Tab::Benchmark | Tab::Charts) => {
+                                    let prev_u = match state.config.unit {
+                                        crate::engine::DisplayUnit::Mbps => crate::engine::DisplayUnit::LatencyUs,
+                                        crate::engine::DisplayUnit::Iops => crate::engine::DisplayUnit::Mbps,
+                                        crate::engine::DisplayUnit::LatencyUs => crate::engine::DisplayUnit::Iops,
+                                    };
+                                    state.apply_click(Hit::UnitSeg(prev_u))
+                                }
+                                VK_RIGHT if !state.is_filter_focused() && matches!(state.tab, Tab::Benchmark | Tab::Charts) => {
+                                    let next_u = state.config.unit.next();
+                                    state.apply_click(Hit::UnitSeg(next_u))
+                                }
+                                VK_HOME if state.tab == Tab::History && !state.is_filter_focused() => {
+                                    state.move_history_selection(-(state.history.len() as i32));
+                                    Action::Redraw
+                                }
+                                VK_END if state.tab == Tab::History && !state.is_filter_focused() => {
+                                    state.move_history_selection(state.history.len() as i32);
+                                    Action::Redraw
+                                }
+                                VK_PRIOR if state.tab == Tab::History => {
+                                    state.move_history_selection(-(VISIBLE_HISTORY_ROWS as i32));
+                                    Action::Redraw
+                                }
+                                VK_NEXT if state.tab == Tab::History => {
+                                    state.move_history_selection(VISIBLE_HISTORY_ROWS as i32);
+                                    Action::Redraw
+                                }
+                                VK_DELETE if state.tab == Tab::History && !state.is_filter_focused() => {
+                                    state.apply_click(Hit::HistoryDelete)
+                                }
+                                VK_BACK if state.is_filter_focused() => {
+                                    state.apply_ascii_key(0x08)
+                                }
+                                VK_RETURN => state.apply_ascii_key(b'\r'),
+                                _ if !ctrl && !alt => {
+                                    if let Some(ch) = vk_to_ascii(k.vk, k.modifiers) {
+                                        state.apply_ascii_key(ch)
+                                    } else {
+                                        Action::None
+                                    }
+                                }
+                                _ => Action::None,
                             }
                         };
                         redraw |= execute_action(action, &mut state, &mut runner);
@@ -217,7 +339,7 @@ mod app {
                                 state.tab,
                                 p.x,
                                 p.y,
-                                state.history.len(),
+                                state.filtered_history_len(),
                                 state.history_scroll,
                             );
                             state.hover = hit;
@@ -239,7 +361,7 @@ mod app {
                                     state.tab,
                                     p.x,
                                     p.y,
-                                    state.history.len(),
+                                    state.filtered_history_len(),
                                     state.history_scroll,
                                 );
                                 if state.hover != hit {
@@ -254,7 +376,7 @@ mod app {
                                     state.tab,
                                     p.x,
                                     p.y,
-                                    state.history.len(),
+                                    state.filtered_history_len(),
                                     state.history_scroll,
                                 );
                                 state.hover = cur;
@@ -292,6 +414,11 @@ mod app {
             if redraw {
                 draw(&mut client, &mut win, &font, &state);
                 last_draw_ns = syscall::clock_ns();
+                build_semantic_tree(&state).commit_if_changed(&mut client, &win, &mut semantic_hash);
+                last_win_pos = (win.x, win.y);
+            } else if (win.x, win.y) != last_win_pos {
+                build_semantic_tree(&state).commit_if_changed(&mut client, &win, &mut semantic_hash);
+                last_win_pos = (win.x, win.y);
             }
 
             client.maybe_send_idle_ack(win.pending_commit);

@@ -1,0 +1,11 @@
+[package]
+name = "app-semantic"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+gui-core = { path = "../../../appstore-sdk/user/gui-core" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+uitk = { path = "../../../appstore-sdk/user/uitk" }
+winproto = { path = "../../../appstore-sdk/shared/winproto" }

@@ -31,6 +31,15 @@ pub const PALETTE: [PaletteSwatch; 8] = [
     PaletteSwatch { name: "Lime", rgb: 0xA3E635 },
 ];
 
+pub fn color_name_for_rgb(rgb: u32) -> &'static str {
+    for sw in &PALETTE {
+        if sw.rgb == (rgb & 0x00FF_FFFF) {
+            return sw.name;
+        }
+    }
+    "Custom"
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedactStyle {
     Mosaic,
@@ -1271,6 +1280,9 @@ impl SnapNoteEngine {
             self.zoom_idx += 1;
             self.status_msg = format!("Zoom: {}%", self.zoom_pct());
             self.status_ok = true;
+        } else {
+            self.status_msg = format!("Zoom at maximum ({}%)", self.zoom_pct());
+            self.status_ok = true;
         }
     }
 
@@ -1282,6 +1294,9 @@ impl SnapNoteEngine {
                 self.pan_y = 0;
             }
             self.status_msg = format!("Zoom: {}%", self.zoom_pct());
+            self.status_ok = true;
+        } else {
+            self.status_msg = format!("Zoom at minimum ({}%)", self.zoom_pct());
             self.status_ok = true;
         }
     }
@@ -1412,10 +1427,227 @@ impl SnapNoteEngine {
             self.composite_dirty = true;
             self.status_msg = String::from("Cancelled stroke");
             self.status_ok = true;
-        } else {
-            self.selected_layer = None;
+        } else if self.filename_focused {
             self.filename_focused = false;
+            self.status_msg = String::from("Filename editing closed");
+            self.status_ok = true;
+        } else if self.selected_layer.take().is_some() {
+            self.status_msg = String::from("Selection cleared");
+            self.status_ok = true;
         }
+    }
+
+    pub fn layer_semantic_value(&self, idx: usize) -> String {
+        let Some(ann) = self.annotations.get(idx) else {
+            return String::new();
+        };
+        let b = ann.bounds();
+        let col = color_name_for_rgb(ann.color);
+        format!(
+            "{} | {},{}..{},{} | {}px",
+            col, b.left, b.top, b.right, b.bottom, ann.thickness
+        )
+    }
+
+    pub fn select_next_layer(&mut self) -> bool {
+        let vis = self.annotations.len().min(SIDEBAR_VISIBLE_ROWS);
+        if vis == 0 {
+            self.status_msg = String::from("No annotations to select");
+            self.status_ok = true;
+            return false;
+        }
+        let next_row = match self.selected_layer {
+            Some(sel_idx) => {
+                let cur_row = self.annotations.len().saturating_sub(1).saturating_sub(sel_idx);
+                if cur_row + 1 < vis { cur_row + 1 } else { 0 }
+            }
+            None => 0,
+        };
+        self.select_visible_layer(next_row);
+        true
+    }
+
+    pub fn select_prev_layer(&mut self) -> bool {
+        let vis = self.annotations.len().min(SIDEBAR_VISIBLE_ROWS);
+        if vis == 0 {
+            self.status_msg = String::from("No annotations to select");
+            self.status_ok = true;
+            return false;
+        }
+        let prev_row = match self.selected_layer {
+            Some(sel_idx) => {
+                let cur_row = self.annotations.len().saturating_sub(1).saturating_sub(sel_idx);
+                if cur_row > 0 && cur_row < vis { cur_row - 1 } else { vis - 1 }
+            }
+            None => vis - 1,
+        };
+        self.select_visible_layer(prev_row);
+        true
+    }
+
+    pub fn select_next_file(&mut self) -> bool {
+        let vis = self.file_entries.len().min(SIDEBAR_VISIBLE_ROWS);
+        if vis == 0 {
+            self.status_msg = String::from("No image files in folder");
+            self.status_ok = true;
+            return false;
+        }
+        let next = match self.selected_file {
+            Some(cur) if cur + 1 < vis => cur + 1,
+            _ => 0,
+        };
+        self.selected_file = Some(next);
+        self.status_msg = format!("Selected {} (Enter to open)", self.file_entries[next].name);
+        self.status_ok = true;
+        true
+    }
+
+    pub fn select_prev_file(&mut self) -> bool {
+        let vis = self.file_entries.len().min(SIDEBAR_VISIBLE_ROWS);
+        if vis == 0 {
+            self.status_msg = String::from("No image files in folder");
+            self.status_ok = true;
+            return false;
+        }
+        let prev = match self.selected_file {
+            Some(cur) if cur > 0 && cur < vis => cur - 1,
+            _ => vis - 1,
+        };
+        self.selected_file = Some(prev);
+        self.status_msg = format!("Selected {} (Enter to open)", self.file_entries[prev].name);
+        self.status_ok = true;
+        true
+    }
+
+    pub fn set_save_name(&mut self, raw: &str) -> bool {
+        let mut clean = String::new();
+        for ch in raw.trim().chars() {
+            let ok = ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.');
+            if ok && clean.len() < 32 {
+                clean.push(ch);
+            }
+        }
+        if clean.is_empty() {
+            clean.push_str("snapnote_01.bmp");
+        }
+        self.save_name = clean;
+        self.status_msg = format!("Filename set to {}", self.save_name);
+        self.status_ok = true;
+        true
+    }
+
+    pub fn clear_save_name(&mut self) {
+        self.save_name.clear();
+        self.status_msg = String::from("Filename cleared — type new name");
+        self.status_ok = true;
+    }
+
+    /// Place a clean, cascading annotation on the canvas using the active tool & style.
+    /// Useful for zero-coordinate semantic actions (`Invoke` on canvas).
+    pub fn add_quick_annotation(&mut self) -> bool {
+        let w = (self.base.width as i32).max(16);
+        let h = (self.base.height as i32).max(16);
+        let slot = (self.annotations.len() as i32) % 6;
+        let ox = ((w / 4) + slot * 28).clamp(20, (w - 110).max(20));
+        let oy = ((h / 4) + slot * 22).clamp(20, (h - 70).max(20));
+        let x1 = (ox + 110).min(w - 12);
+        let y1 = (oy + 56).min(h - 12);
+
+        self.begin_stroke(ox, oy);
+        match self.tool {
+            ToolKind::Step => {
+                self.update_stroke(ox + 20, oy + 20);
+            }
+            ToolKind::Highlight => {
+                self.update_stroke(x1, (oy + 18).min(h - 12));
+            }
+            ToolKind::Pen => {
+                self.update_stroke(ox + 28, oy + 16);
+                self.update_stroke(ox + 56, oy + 4);
+                self.update_stroke(ox + 88, oy + 24);
+            }
+            _ => {
+                self.update_stroke(x1, y1);
+            }
+        }
+        self.finish_stroke()
+    }
+
+    /// Parse a structured semantic draw command and add an annotation directly.
+    /// Examples:
+    /// - `"arrow 80,220 240,120"`
+    /// - `"rect 60,60 220,180"`
+    /// - `"highlight 40,280 220,296"`
+    /// - `"redact 44,206 198,238"`
+    /// - `"step 300,150"`
+    /// - `"line 50,50 250,50"`
+    /// - `"pen 40,40 80,60 120,50"`
+    /// - `"100,100 220,180"` (uses current active tool)
+    pub fn add_annotation_from_command(&mut self, cmd: &str) -> bool {
+        let tokens: Vec<&str> = cmd.split_whitespace().collect();
+        if tokens.is_empty() {
+            return false;
+        }
+        let (tool, coord_tokens) = if let Some(t) = ToolKind::from_id_str(&tokens[0].to_ascii_lowercase()) {
+            (t, &tokens[1..])
+        } else if tokens[0].eq_ignore_ascii_case("hilite") {
+            (ToolKind::Highlight, &tokens[1..])
+        } else {
+            (self.tool, &tokens[..])
+        };
+
+        let parse_pt = |s: &str| -> Option<(i32, i32)> {
+            let (xs, ys) = s.split_once(',')?;
+            let x = xs.trim().parse::<i32>().ok()?;
+            let y = ys.trim().parse::<i32>().ok()?;
+            Some((
+                x.clamp(0, (self.base.width as i32).saturating_sub(1)),
+                y.clamp(0, (self.base.height as i32).saturating_sub(1)),
+            ))
+        };
+
+        let mut pts = Vec::new();
+        for &tok in coord_tokens.iter().take(64) {
+            let Some(pt) = parse_pt(tok) else { return false };
+            pts.push(pt);
+        }
+
+        let prev_tool = self.tool;
+        self.tool = tool;
+        let ok = match tool {
+            ToolKind::Step => {
+                let Some(&(x, y)) = pts.first() else {
+                    self.tool = prev_tool;
+                    return false;
+                };
+                self.begin_stroke(x, y);
+                self.finish_stroke()
+            }
+            ToolKind::Pen => {
+                if pts.is_empty() {
+                    self.tool = prev_tool;
+                    return false;
+                }
+                self.begin_stroke(pts[0].0, pts[0].1);
+                for &(x, y) in &pts[1..] {
+                    self.update_stroke(x, y);
+                }
+                self.finish_stroke()
+            }
+            _ => {
+                if pts.len() < 2 {
+                    self.tool = prev_tool;
+                    return false;
+                }
+                self.begin_stroke(pts[0].0, pts[0].1);
+                self.update_stroke(pts[1].0, pts[1].1);
+                self.finish_stroke()
+            }
+        };
+        if !ok {
+            self.tool = prev_tool;
+        }
+        ok
     }
 
     pub fn select_layer_at_canvas(&mut self, cx: i32, cy: i32) {
@@ -1610,6 +1842,7 @@ impl SnapNoteEngine {
         if let Some(tpl) = self.active_template {
             out.push_str(&format!("template={}\n", tpl.id_str()));
         }
+        out.push_str(&format!("ann_count={}\n", self.annotations.len()));
         for ann in &self.annotations {
             match &ann.kind {
                 AnnotationKind::Arrow { x0, y0, x1, y1 } => {
@@ -1650,6 +1883,7 @@ impl SnapNoteEngine {
         }
         let mut parsed_anns = Vec::new();
         let mut parsed_template: Option<TemplateKind> = None;
+        let mut parsed_ann_count: Option<usize> = None;
         let mut max_step = 0u32;
         let mut next_id = 1u32;
 
@@ -1695,6 +1929,9 @@ impl SnapNoteEngine {
                 "template" => {
                     parsed_template = TemplateKind::from_id_str(v);
                 }
+                "ann_count" => {
+                    parsed_ann_count = v.parse::<usize>().ok();
+                }
                 "ann" => {
                     if let Some(ann) = parse_annotation_line(v, next_id) {
                         if let AnnotationKind::Step { number, .. } = ann.kind {
@@ -1718,6 +1955,12 @@ impl SnapNoteEngine {
             self.annotations = parsed_anns;
             self.next_id = next_id;
             self.next_step = (max_step + 1).min(99);
+        } else if parsed_ann_count == Some(0)
+            || (parsed_template.is_some() && parsed_template != Some(TemplateKind::DemoShot))
+        {
+            self.annotations.clear();
+            self.next_id = 1;
+            self.next_step = 1;
         }
         self.composite_dirty = true;
         self.ensure_composite();
@@ -2125,5 +2368,87 @@ mod tests {
         assert!(eng.file_entries.is_empty());
         assert!(eng.selected_file.is_none());
         assert!(eng.cursor_canvas.is_none());
+    }
+
+    #[test]
+    fn blank_template_session_roundtrip_does_not_leak_demo_annotations() {
+        let mut eng = SnapNoteEngine::new_demo();
+        eng.load_template(TemplateKind::DarkBoard);
+        assert!(eng.annotations.is_empty());
+        let saved = eng.serialize_session();
+
+        let mut restored = SnapNoteEngine::new_demo();
+        assert_eq!(restored.annotations.len(), 6);
+        assert!(restored.deserialize_session(&saved));
+        assert_eq!(restored.active_template, Some(TemplateKind::DarkBoard));
+        assert!(restored.annotations.is_empty());
+    }
+
+    #[test]
+    fn keyboard_navigation_tool_cycling_and_command_drawing() {
+        let mut eng = SnapNoteEngine::new_demo();
+        assert_eq!(ToolKind::Arrow.next(), ToolKind::Rect);
+        assert_eq!(ToolKind::Arrow.prev(), ToolKind::Line);
+
+        // Layer up/down selection
+        assert!(eng.select_next_layer());
+        assert_eq!(eng.selected_layer, Some(5)); // newest layer (#6)
+        assert!(eng.select_next_layer());
+        assert_eq!(eng.selected_layer, Some(4));
+        assert!(eng.select_prev_layer());
+        assert_eq!(eng.selected_layer, Some(5));
+
+        // File up/down selection
+        eng.file_entries = vec![
+            FileEntry {
+                name: String::from("a.bmp"),
+                path: String::from("/home/a.bmp"),
+                size: 1024,
+                is_ppm: false,
+            },
+            FileEntry {
+                name: String::from("b.ppm"),
+                path: String::from("/home/b.ppm"),
+                size: 2048,
+                is_ppm: true,
+            },
+        ];
+        assert!(eng.select_next_file());
+        assert_eq!(eng.selected_file, Some(0));
+        assert!(eng.select_next_file());
+        assert_eq!(eng.selected_file, Some(1));
+        assert!(eng.select_prev_file());
+        assert_eq!(eng.selected_file, Some(0));
+
+        // Save name sanitization & clear
+        eng.set_save_name("  report / 2026!.bmp ");
+        assert_eq!(eng.save_name, "report2026.bmp");
+        eng.clear_save_name();
+        assert!(eng.save_name.is_empty());
+        eng.set_save_name("   ");
+        assert_eq!(eng.save_name, "snapnote_01.bmp");
+
+        // Structured draw commands across tools
+        let base_count = eng.annotations.len();
+        assert!(eng.add_annotation_from_command("rect 20,20 120,90"));
+        assert!(eng.add_annotation_from_command("step 250,140"));
+        assert!(eng.add_annotation_from_command("pen 10,10 30,20 50,15"));
+        assert!(eng.add_annotation_from_command("line 40,40 140,40"));
+        assert!(eng.add_annotation_from_command("highlight 40,200 180,220"));
+        assert!(eng.add_annotation_from_command("redact 50,50 130,90"));
+        assert_eq!(eng.annotations.len(), base_count + 6);
+        assert!(!eng.add_annotation_from_command(""));
+        assert!(!eng.add_annotation_from_command("arrow only_one_arg"));
+
+        // Verify updated Files tab buttons & layer label/delete rects are disjoint
+        let r_home = browse_dir_rect(BrowseDir::Home);
+        let r_app = browse_dir_rect(BrowseDir::AppData);
+        let r_rel = refresh_files_rect();
+        assert!(r_home.intersect(r_app).is_empty());
+        assert!(r_app.intersect(r_rel).is_empty());
+        assert!(r_home.intersect(r_rel).is_empty());
+        for row in 0..SIDEBAR_VISIBLE_ROWS {
+            assert!(layer_row_label_rect(row).intersect(layer_delete_rect(row)).is_empty());
+        }
     }
 }

@@ -136,7 +136,6 @@ impl Frame {
         out
     }
 
-    #[cfg(test)]
     pub fn non_empty_count(&self) -> usize {
         self.pixels.iter().filter(|&&p| (p >> 24) != 0).count()
     }
@@ -286,11 +285,42 @@ impl SpriteEngine {
         self.status = format!("Palette switched to {}", kind.name());
     }
 
+    pub fn cycle_palette(&mut self, delta: isize) {
+        let len = PaletteKind::ALL.len() as isize;
+        let next = (self.palette_kind.index() as isize + delta).rem_euclid(len) as usize;
+        self.set_palette(PaletteKind::from_index(next));
+    }
+
     pub fn set_tool(&mut self, tool: Tool) {
         self.tool = tool;
         self.shape_drag = None;
         self.stroke_active = false;
         self.status = format!("Tool: {} ({})", tool.name(), tool.shortcut());
+    }
+
+    pub fn step_tool(&mut self, delta: isize) {
+        let cur = Tool::ALL
+            .iter()
+            .position(|&t| t == self.tool)
+            .unwrap_or(0) as isize;
+        let len = Tool::ALL.len() as isize;
+        let next = (cur + delta).rem_euclid(len) as usize;
+        self.set_tool(Tool::from_index(next));
+    }
+
+    pub fn fg_hex_string(&self) -> String {
+        format!("#{:06X}", self.fg_color & 0x00FF_FFFF)
+    }
+
+    pub fn set_fg_hex(&mut self, input: &str) -> bool {
+        if let Some(color) = parse_hex_color(input) {
+            self.fg_color = color;
+            self.status = format!("Set FG color #{:06X}", color & 0x00FF_FFFF);
+            true
+        } else {
+            self.status = String::from("Invalid hex color (expected #RRGGBB or #RGB)");
+            false
+        }
     }
 
     pub fn swap_colors(&mut self) {
@@ -335,12 +365,30 @@ impl SpriteEngine {
         };
     }
 
+    pub fn can_zoom_in(&self) -> bool {
+        self.cell_px < max_cell_px(self.width)
+    }
+
+    pub fn can_zoom_out(&self) -> bool {
+        self.cell_px > min_cell_px(self.width)
+    }
+
+    pub fn can_fps_up(&self) -> bool {
+        self.fps < MAX_FPS
+    }
+
+    pub fn can_fps_down(&self) -> bool {
+        self.fps > MIN_FPS
+    }
+
     pub fn zoom_in(&mut self) {
         let max_px = max_cell_px(self.width);
         let step = if self.width <= 16 { 2 } else { 1 };
         if self.cell_px < max_px {
             self.cell_px = (self.cell_px + step).min(max_px);
             self.status = format!("Zoom: {}px/cell", self.cell_px);
+        } else {
+            self.status = format!("Zoom at max ({}px/cell)", self.cell_px);
         }
     }
 
@@ -350,6 +398,8 @@ impl SpriteEngine {
         if self.cell_px > min_px {
             self.cell_px = (self.cell_px - step).max(min_px);
             self.status = format!("Zoom: {}px/cell", self.cell_px);
+        } else {
+            self.status = format!("Zoom at min ({}px/cell)", self.cell_px);
         }
     }
 
@@ -610,10 +660,10 @@ impl SpriteEngine {
                     return false;
                 }
                 self.push_undo();
-                let filled = self.flood_fill_at(x, y, paint_color);
+                let mut filled = self.flood_fill_at(x, y, paint_color);
                 if self.mirror_x {
                     let mx = self.width - 1 - x;
-                    let _ = self.flood_fill_at(mx, y, paint_color);
+                    filled += self.flood_fill_at(mx, y, paint_color);
                 }
                 if filled > 0 {
                     self.modified = true;
@@ -740,6 +790,154 @@ impl SpriteEngine {
             }
         }
         count
+    }
+
+    /// Executes a textual pixel-art command (for semantic `SetValue` on the Sprite Canvas).
+    /// Supported: `"x,y"`, `"plot x,y"`, `"erase x,y"`, `"fill x,y"`,
+    /// `"line x0,y0 x1,y1"`, `"rect x0,y0 x1,y1"`, `"clear"`, `"flip"`.
+    pub fn apply_canvas_command(&mut self, raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.status = String::from("Canvas cmd: plot x,y | line x0,y0 x1,y1 | rect | fill | clear");
+            return false;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let first = parts.next().unwrap_or("");
+        if first.eq_ignore_ascii_case("clear") {
+            self.clear_current_frame();
+            return true;
+        }
+        if first.eq_ignore_ascii_case("flip") {
+            self.flip_current_frame();
+            return true;
+        }
+
+        let rest: Vec<&str> = parts.collect();
+        let parse_nums = |slice: &[&str]| -> Option<Vec<usize>> {
+            let mut out = Vec::new();
+            for &tok in slice {
+                for sub in tok.split(',') {
+                    let s = sub.trim();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    let v = s.parse::<usize>().ok()?;
+                    out.push(v);
+                }
+            }
+            Some(out)
+        };
+
+        // Bare "x,y" shorthand
+        if first.contains(',') && rest.is_empty() {
+            let Some(nums) = parse_nums(&[first]) else {
+                self.status = String::from("Invalid canvas coords (use x,y)");
+                return false;
+            };
+            if nums.len() == 2 && nums[0] < self.width && nums[1] < self.height {
+                self.push_undo();
+                let color = self.fg_color;
+                self.plot_with_mirror(nums[0], nums[1], color);
+                self.modified = true;
+                self.status = format!("Plotted ({},{}) #{:06X}", nums[0], nums[1], color & 0x00FF_FFFF);
+                return true;
+            }
+            self.status = format!("Coords out of bounds (0..{}, 0..{})", self.width, self.height);
+            return false;
+        }
+
+        let Some(nums) = parse_nums(&rest) else {
+            self.status = String::from("Canvas cmd: plot x,y | erase x,y | fill x,y | line | rect");
+            return false;
+        };
+
+        if first.eq_ignore_ascii_case("plot") || first.eq_ignore_ascii_case("pixel") {
+            if nums.len() == 2 && nums[0] < self.width && nums[1] < self.height {
+                self.push_undo();
+                let color = self.fg_color;
+                self.plot_with_mirror(nums[0], nums[1], color);
+                self.modified = true;
+                self.status = format!("Plotted ({},{}) #{:06X}", nums[0], nums[1], color & 0x00FF_FFFF);
+                return true;
+            }
+            self.status = format!("Plot coords out of bounds (0..{}, 0..{})", self.width, self.height);
+            return false;
+        }
+        if first.eq_ignore_ascii_case("erase") {
+            if nums.len() == 2 && nums[0] < self.width && nums[1] < self.height {
+                self.push_undo();
+                self.plot_with_mirror(nums[0], nums[1], TRANSPARENT);
+                self.modified = true;
+                self.status = format!("Erased ({},{})", nums[0], nums[1]);
+                return true;
+            }
+            self.status = format!("Erase coords out of bounds (0..{}, 0..{})", self.width, self.height);
+            return false;
+        }
+        if first.eq_ignore_ascii_case("fill") || first.eq_ignore_ascii_case("bucket") {
+            if nums.len() == 2 && nums[0] < self.width && nums[1] < self.height {
+                let (x, y) = (nums[0], nums[1]);
+                let color = self.fg_color;
+                if self.current_frame().get(x, y) == color {
+                    self.status = format!("Cell ({},{}) already #{:06X}", x, y, color & 0x00FF_FFFF);
+                    return true;
+                }
+                self.push_undo();
+                let mut filled = self.flood_fill_at(x, y, color);
+                if self.mirror_x {
+                    let mx = self.width - 1 - x;
+                    filled += self.flood_fill_at(mx, y, color);
+                }
+                self.modified = true;
+                self.status = format!("Bucket filled {} px", filled);
+                return true;
+            }
+            self.status = format!("Fill coords out of bounds (0..{}, 0..{})", self.width, self.height);
+            return false;
+        }
+        if first.eq_ignore_ascii_case("line") {
+            if nums.len() == 4
+                && nums[0] < self.width
+                && nums[1] < self.height
+                && nums[2] < self.width
+                && nums[3] < self.height
+            {
+                let pts = bresenham_line(nums[0], nums[1], nums[2], nums[3]);
+                self.push_undo();
+                let color = self.fg_color;
+                for (px, py) in pts {
+                    self.plot_with_mirror(px, py, color);
+                }
+                self.modified = true;
+                self.status = format!("Drew line ({},{})->({},{})", nums[0], nums[1], nums[2], nums[3]);
+                return true;
+            }
+            self.status = String::from("Line syntax: line x0,y0 x1,y1 (in canvas bounds)");
+            return false;
+        }
+        if first.eq_ignore_ascii_case("rect") {
+            if nums.len() == 4
+                && nums[0] < self.width
+                && nums[1] < self.height
+                && nums[2] < self.width
+                && nums[3] < self.height
+            {
+                let pts = rect_outline_points(nums[0], nums[1], nums[2], nums[3]);
+                self.push_undo();
+                let color = self.fg_color;
+                for (px, py) in pts {
+                    self.plot_with_mirror(px, py, color);
+                }
+                self.modified = true;
+                self.status = format!("Drew rect ({},{})-({},{})", nums[0], nums[1], nums[2], nums[3]);
+                return true;
+            }
+            self.status = String::from("Rect syntax: rect x0,y0 x1,y1 (in canvas bounds)");
+            return false;
+        }
+
+        self.status = String::from("Canvas cmd: plot x,y | erase | fill | line | rect | clear | flip");
+        false
     }
 
     /// Composes all frames side-by-side into a flat `0x00RRGGBB` sprite sheet buffer.
@@ -884,6 +1082,30 @@ impl SpriteEngine {
             self.project_name, w, h, frame_count
         );
         true
+    }
+}
+
+/// Parses `#RRGGBB`, `RRGGBB`, `#RGB`, `RGB`, or `0xRRGGBB` into an opaque `0xFFRRGGBB` pixel.
+pub fn parse_hex_color(input: &str) -> Option<u32> {
+    let trimmed = input.trim();
+    let hex = trimmed
+        .strip_prefix('#')
+        .or_else(|| trimmed.strip_prefix("0x"))
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        6 => u32::from_str_radix(hex, 16).ok().map(opaque),
+        3 => {
+            let v = u32::from_str_radix(hex, 16).ok()?;
+            let r = ((v >> 8) & 0xF) * 17;
+            let g = ((v >> 4) & 0xF) * 17;
+            let b = (v & 0xF) * 17;
+            Some(opaque((r << 16) | (g << 8) | b))
+        }
+        _ => None,
     }
 }
 
@@ -1180,13 +1402,18 @@ mod tests {
             layout::BTN_OPT_ONION,
             layout::BTN_OPT_GRID,
             layout::BTN_ZOOM_OUT,
+            layout::ZOOM_READOUT_RECT,
             layout::BTN_ZOOM_IN,
             layout::BTN_PLAY,
             layout::BTN_FPS_DOWN,
+            layout::FPS_READOUT_RECT,
             layout::BTN_FPS_UP,
             layout::BTN_PREV_FRAME,
             layout::BTN_NEXT_FRAME,
+            layout::SWATCH_FG_RECT,
+            layout::SWATCH_BG_RECT,
             layout::BTN_SWAP_COLORS,
+            layout::HEX_INPUT_RECT,
             layout::BTN_FRAME_ADD,
             layout::BTN_FRAME_DUP,
             layout::BTN_FRAME_DEL,

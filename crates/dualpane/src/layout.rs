@@ -182,6 +182,13 @@ pub struct DialogModalLayout {
     pub btn_cancel: Rect,
 }
 
+impl PaneLayout {
+    pub fn row_rect(&self, row_i: usize) -> Rect {
+        let row_y = self.list_rect.top + (row_i as i32) * ROW_H;
+        Rect::new(self.list_rect.left, row_y, self.list_rect.right, row_y + ROW_H)
+    }
+}
+
 impl AppLayout {
     pub fn compute(preview_open: bool) -> Self {
         let pane_top = 68;
@@ -242,7 +249,6 @@ impl AppLayout {
         }
     }
 
-    #[cfg(test)]
     pub fn pane(&self, side: PaneSide) -> &PaneLayout {
         match side {
             PaneSide::Left => &self.left,

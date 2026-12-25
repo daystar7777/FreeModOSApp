@@ -17,7 +17,8 @@ pub const PALETTE_PANEL_RECT: Rect = Rect::from_xywh(620, 212, 212, 220);
 pub const TIMELINE_PANEL_RECT: Rect = Rect::from_xywh(8, 440, 824, 90);
 pub const STATUS_BAR_RECT: Rect = Rect::from_xywh(8, 534, 824, 22);
 
-// Canvas inner drawing viewport
+// Canvas inner drawing viewport & header strip
+pub const CANVAS_HEADER_RECT: Rect = Rect::from_xywh(182, 76, 298, 20);
 pub const CANVAS_VIEWPORT: Rect = Rect::from_xywh(182, 98, 420, 326);
 
 // Preview box inside PREVIEW_PANEL_RECT
@@ -46,12 +47,14 @@ pub const BTN_OPT_MIRROR: Rect = Rect::from_xywh(16, 306, 140, 26);
 pub const BTN_OPT_ONION: Rect = Rect::from_xywh(16, 337, 140, 26);
 pub const BTN_OPT_GRID: Rect = Rect::from_xywh(16, 368, 140, 26);
 pub const BTN_ZOOM_OUT: Rect = Rect::from_xywh(16, 399, 30, 26);
+pub const ZOOM_READOUT_RECT: Rect = Rect::from_xywh(48, 399, 76, 26);
 pub const BTN_ZOOM_IN: Rect = Rect::from_xywh(126, 399, 30, 26);
 
 // Right preview panel controls
 pub const BTN_PLAY: Rect = Rect::from_xywh(718, 102, 106, 26);
-pub const BTN_FPS_DOWN: Rect = Rect::from_xywh(718, 134, 28, 24);
-pub const BTN_FPS_UP: Rect = Rect::from_xywh(796, 134, 28, 24);
+pub const BTN_FPS_DOWN: Rect = Rect::from_xywh(718, 134, 24, 24);
+pub const FPS_READOUT_RECT: Rect = Rect::from_xywh(744, 134, 54, 24);
+pub const BTN_FPS_UP: Rect = Rect::from_xywh(800, 134, 24, 24);
 pub const BTN_PREV_FRAME: Rect = Rect::from_xywh(718, 162, 51, 22);
 pub const BTN_NEXT_FRAME: Rect = Rect::from_xywh(773, 162, 51, 22);
 
@@ -59,6 +62,7 @@ pub const BTN_NEXT_FRAME: Rect = Rect::from_xywh(773, 162, 51, 22);
 pub const SWATCH_FG_RECT: Rect = Rect::from_xywh(630, 238, 28, 28);
 pub const SWATCH_BG_RECT: Rect = Rect::from_xywh(664, 242, 22, 22);
 pub const BTN_SWAP_COLORS: Rect = Rect::from_xywh(694, 240, 46, 24);
+pub const HEX_INPUT_RECT: Rect = Rect::from_xywh(744, 240, 80, 24);
 
 // Timeline panel left controls
 pub const BTN_FRAME_ADD: Rect = Rect::from_xywh(16, 466, 56, 24);
@@ -148,7 +152,10 @@ pub enum HitTarget {
     FpsUp,
     PrevFrame,
     NextFrame,
+    SwatchFg,
+    SwatchBg,
     SwapColors,
+    HexInput,
     Swatch(usize),
     PaletteTab(usize),
     FrameAdd,
@@ -157,6 +164,7 @@ pub enum HitTarget {
     FrameMoveLeft,
     FrameMoveRight,
     FrameCard(usize),
+    EmptyFrameSlot(usize),
     Canvas(usize, usize),
 }
 
@@ -208,7 +216,10 @@ pub fn hit_test(
     if BTN_NEXT_FRAME.contains_point(x, y) { return Some(HitTarget::NextFrame); }
 
     // Right palette panel
+    if SWATCH_FG_RECT.contains_point(x, y) { return Some(HitTarget::SwatchFg); }
+    if SWATCH_BG_RECT.contains_point(x, y) { return Some(HitTarget::SwatchBg); }
     if BTN_SWAP_COLORS.contains_point(x, y) { return Some(HitTarget::SwapColors); }
+    if HEX_INPUT_RECT.contains_point(x, y) { return Some(HitTarget::HexInput); }
     for i in 0..24 {
         if swatch_rect(i).contains_point(x, y) {
             return Some(HitTarget::Swatch(i));
@@ -231,6 +242,11 @@ pub fn hit_test(
     for i in 0..visible_frames {
         if frame_card_rect(i).contains_point(x, y) {
             return Some(HitTarget::FrameCard(i));
+        }
+    }
+    for i in visible_frames..MAX_FRAMES {
+        if frame_card_rect(i).contains_point(x, y) {
+            return Some(HitTarget::EmptyFrameSlot(i));
         }
     }
 

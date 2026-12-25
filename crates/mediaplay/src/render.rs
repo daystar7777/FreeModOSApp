@@ -101,7 +101,7 @@ fn draw_toolbar(
             badge_r,
         );
 
-        let title_clip = Rect::new(54, lo.toolbar.top + 4, lo.btn_scan.left - 134, lo.toolbar.bottom - 4);
+        let title_clip = Rect::new(54, lo.toolbar.top + 4, lo.btn_scan.left - 174, lo.toolbar.bottom - 4);
         let title_txt = fit_text(&cur.title, title_clip.width(), Weight::Bold, 14);
         fonts::draw_text(
             surf,
@@ -115,8 +115,8 @@ fn draw_toolbar(
             title_clip,
         );
 
-        let meta_txt = format!("{}  {}", cur.codec, cur.resolution);
-        let meta_r = Rect::new(lo.btn_scan.left - 130, lo.toolbar.top + 8, lo.btn_scan.left - 8, lo.toolbar.top + 28);
+        let meta_txt = format!("{} · {}", cur.codec, cur.resolution);
+        let meta_r = Rect::new(lo.btn_scan.left - 168, lo.toolbar.top + 8, lo.btn_scan.left - 8, lo.toolbar.top + 28);
         surf.fill_rounded_rect(meta_r, 4, ink(p.inset));
         surf.draw_rounded_outline(meta_r, 4, ink(p.line));
         let m_fit = fit_text(&meta_txt, meta_r.width() - 8, Weight::Regular, 12);
@@ -1656,6 +1656,8 @@ fn draw_playlist_tab(
         );
     }
 
+    draw_scrollbar(surf, p, lo.pl_list, st.items.len(), PLAYLIST_VISIBLE_ROWS, st.pl_scroll);
+
     // Bottom active track metadata summary box
     surf.fill_rounded_rect(lo.pl_meta, 5, ink(p.inset));
     surf.draw_rounded_outline(lo.pl_meta, 5, ink(p.line));
@@ -1840,6 +1842,15 @@ fn draw_subtitles_tab(
             }
         }
 
+        draw_scrollbar(
+            surf,
+            p,
+            lo.sub_list,
+            cur.subtitles.len(),
+            SUBTITLE_VISIBLE_ROWS,
+            st.sub_scroll,
+        );
+
         // Inline SRT Cue Editor Box
         let eb = lo.sub_editor_box;
         surf.fill_rounded_rect(eb, 6, ink(p.inset));
@@ -1942,8 +1953,13 @@ fn draw_subtitles_tab(
         }
 
         let focused = st.edit_focus == EditFocus::SubtitleText;
-        draw_live_input(surf, font, p, lo.sub_text_input, &st.edit_buf, focused, "Click to edit subtitle text...");
+        draw_live_input(surf, font, p, lo.sub_text_input, &st.edit_buf, focused, "Click or press Enter to edit cue...");
 
+        let hint_txt = if focused {
+            "Editing live on video • Enter:Done  Esc:Exit"
+        } else {
+            "Click or Enter to edit • Use ' / ' for line 2"
+        };
         fonts::draw_text(
             surf,
             font,
@@ -1951,8 +1967,8 @@ fn draw_subtitles_tab(
             12,
             eb.left + 8,
             lo.sub_text_input.bottom + 6,
-            "Live preview on video • Use ' / ' for line 2",
-            ink(p.muted),
+            hint_txt,
+            if focused { COL_CYAN } else { ink(p.muted) },
             eb,
         );
     }
@@ -2091,6 +2107,15 @@ fn draw_chapters_tab(
             }
         }
 
+        draw_scrollbar(
+            surf,
+            p,
+            lo.ch_list,
+            cur.chapters.len(),
+            CHAPTER_VISIBLE_ROWS,
+            st.ch_scroll,
+        );
+
         // Bottom chapter rename card
         let eb = lo.ch_editor_box;
         surf.fill_rounded_rect(eb, 6, ink(p.inset));
@@ -2153,7 +2178,7 @@ fn draw_footer(
         ink(p.line),
     );
 
-    let keys_hint = "Space:Play  Left/Right:Seek  S:Speed  L:Loop  A:A-B  V:Sub  O:OSD  1-3:Tabs";
+    let keys_hint = "Space:Play  L/R:Seek  Up/Dn:List  Tab:Focus  1-3:Tabs  Ctrl+S:Save";
     let kw = fonts::text_width(Weight::Regular, 12, keys_hint);
     let kx = (lo.footer.right - kw - 10).max(lo.footer.left + 260);
     fonts::draw_text(
@@ -2230,21 +2255,53 @@ fn draw_live_input(
     placeholder: &str,
 ) {
     let ink = Color::from_xrgb_u32;
-    surf.fill_rounded_rect(rect, 5, Color::rgb(10, 15, 24));
+    let fill = if focused {
+        Color::rgb(15, 27, 46)
+    } else {
+        Color::rgb(10, 15, 24)
+    };
+    surf.fill_rounded_rect(rect, 5, fill);
     surf.draw_rounded_outline(rect, 5, if focused { COL_CYAN } else { ink(p.line) });
+    if focused {
+        let inner_ring = Rect::new(rect.left + 1, rect.top + 1, rect.right - 1, rect.bottom - 1);
+        surf.draw_rounded_outline(inner_ring, 4, Color::rgb(38, 130, 196));
+    }
     let inner = Rect::new(rect.left + 8, rect.top + 2, rect.right - 8, rect.bottom - 2);
     let y = rect.top + (rect.height() - FONT_H) / 2;
     if text.is_empty() && !focused {
         fonts::draw_text(surf, font, Weight::Regular, 12, inner.left, y, placeholder, ink(p.muted), inner);
-    } else {
+    } else if focused {
         let w = fonts::text_width(Weight::Regular, 12, text);
         let x = inner.left.min(inner.right - 4 - w);
-        fonts::draw_text(surf, font, Weight::Regular, 12, x, y, text, ink(p.text), inner);
-        if focused {
-            let cx = (x + w + 1).clamp(inner.left, inner.right - 2);
-            surf.fill_rect(Rect::from_xywh(cx, rect.top + 6, 2, rect.height() - 12), COL_CYAN);
-        }
+        fonts::draw_text(surf, font, Weight::Regular, 12, x, y, text, Color::rgb(244, 250, 255), inner);
+        let cx = (x + w + 1).clamp(inner.left, inner.right - 2);
+        surf.fill_rect(Rect::from_xywh(cx, rect.top + 6, 2, rect.height() - 12), COL_CYAN);
+    } else {
+        let display = fit_text(text, inner.width(), Weight::Regular, 12);
+        fonts::draw_text(surf, font, Weight::Regular, 12, inner.left, y, &display, ink(p.text), inner);
     }
+}
+
+fn draw_scrollbar(
+    surf: &mut SurfaceMut<'_>,
+    p: &Palette,
+    list_rect: Rect,
+    total: usize,
+    visible: usize,
+    scroll: usize,
+) {
+    if total <= visible || visible == 0 {
+        return;
+    }
+    let ink = Color::from_xrgb_u32;
+    let track = Rect::from_xywh(list_rect.right + 2, list_rect.top, 4, list_rect.height());
+    surf.fill_rounded_rect(track, 2, ink(p.inset));
+    let thumb_h = ((list_rect.height() as usize * visible) / total).clamp(18, list_rect.height() as usize) as i32;
+    let max_scroll = total - visible;
+    let travel = (list_rect.height() - thumb_h).max(1);
+    let thumb_y = list_rect.top + ((scroll.min(max_scroll) as i32 * travel) / max_scroll.max(1) as i32);
+    let thumb = Rect::from_xywh(track.left, thumb_y, track.width(), thumb_h);
+    surf.fill_rounded_rect(thumb, 2, COL_CYAN);
 }
 
 fn kind_color(kind: MediaKind) -> Color {

@@ -11,6 +11,7 @@ mod layout;
 mod native_fs;
 #[cfg(target_os = "none")]
 mod render;
+mod semantic;
 
 #[cfg(target_os = "none")]
 mod app {
@@ -33,11 +34,12 @@ mod app {
         },
         layout::{
             editor_modal_layout, hit_test_dialog, hit_test_editor, hit_test_viewer,
-            viewer_modal_layout, AppLayout, FKeyAction, HitTarget, ModalHit, PreviewAction,
-            ToolbarAction, HEIGHT, WIDTH, WIN_X, WIN_Y,
+            viewer_modal_layout, AppLayout, FKeyAction, HitTarget, ModalHit, PaneSide,
+            PreviewAction, ToolbarAction, HEIGHT, WIDTH, WIN_X, WIN_Y,
         },
         native_fs::NativeFs,
         render,
+        semantic,
     };
 
     const VK_F2: u16 = VK_F1 + 1;
@@ -56,7 +58,10 @@ mod app {
         engine: CommanderEngine,
         layout: AppLayout,
         hover: Option<HitTarget>,
+        modal_hover: Option<ModalHit>,
         drag: Option<(i32, i32)>,
+        semantic_hash: u64,
+        last_win_pos: (i32, i32),
     }
 
     impl App {
@@ -73,8 +78,17 @@ mod app {
                 engine,
                 layout,
                 hover: None,
+                modal_hover: None,
                 drag: None,
+                semantic_hash: 0,
+                last_win_pos: (WIN_X, WIN_Y),
             }
+        }
+
+        fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
+            self.last_win_pos = (win.x, win.y);
+            let tree = semantic::build_semantic_tree(&self.engine, &self.layout);
+            tree.commit_if_changed(client, win, &mut self.semantic_hash);
         }
 
         fn visible_rows(&self) -> usize {
@@ -237,10 +251,12 @@ mod app {
                         }
                         PreviewAction::ModeText => {
                             self.engine.preview_mode = PreviewMode::Text;
+                            self.engine.set_status("Preview mode: Text", StatusKind::Info);
                             self.engine.save_state(&mut self.fs);
                         }
                         PreviewAction::ModeHex => {
                             self.engine.preview_mode = PreviewMode::Hex;
+                            self.engine.set_status("Preview mode: Hex", StatusKind::Info);
                             self.engine.save_state(&mut self.fs);
                         }
                     }
@@ -263,6 +279,7 @@ mod app {
                             *mode = PreviewMode::Text;
                             *scroll = 0;
                         }
+                        self.engine.set_status("Viewer mode: Text", StatusKind::Info);
                         true
                     }
                     ModalHit::ViewerModeHex => {
@@ -270,6 +287,7 @@ mod app {
                             *mode = PreviewMode::Hex;
                             *scroll = 0;
                         }
+                        self.engine.set_status("Viewer mode: Hex", StatusKind::Info);
                         true
                     }
                     ModalHit::ViewerCopy => {
@@ -284,34 +302,61 @@ mod app {
                     }
                     ModalHit::ViewerClose => {
                         self.engine.cancel_modal();
+                        self.engine.set_status("Closed viewer", StatusKind::Info);
                         true
                     }
                     _ => false,
                 },
-                ModalState::Editor { .. } => match hit_test_editor(x, y) {
-                    ModalHit::EditorSave => {
-                        self.engine.save_editor(&mut self.fs, vr);
-                        true
-                    }
-                    ModalHit::EditorCancel => {
-                        self.engine.cancel_modal();
-                        true
-                    }
-                    _ => false,
-                },
-                ModalState::Input { .. } | ModalState::ConfirmDelete { .. } => {
-                    match hit_test_dialog(x, y) {
-                        ModalHit::ConfirmOk => {
-                            self.engine.confirm_modal(&mut self.fs, vr);
+                ModalState::Editor { scroll, .. } => {
+                    let cur_scroll = *scroll;
+                    match hit_test_editor(x, y) {
+                        ModalHit::EditorSave => {
+                            self.engine.save_editor(&mut self.fs, vr);
                             true
                         }
-                        ModalHit::ConfirmCancel => {
+                        ModalHit::EditorCancel => {
                             self.engine.cancel_modal();
+                            self.engine.set_status("Editor closed without saving", StatusKind::Info);
                             true
                         }
-                        _ => false,
+                        _ => {
+                            let el = editor_modal_layout();
+                            if el.body.contains_point(x, y) {
+                                let rel_y = (y - (el.body.top + 6)).max(0) as usize;
+                                let row = cur_scroll + rel_y / 18;
+                                let text_x = el.body.left + 38;
+                                let col = ((x - text_x).max(0) / 8) as usize;
+                                self.engine.editor_set_cursor(row, col, el.visible_lines);
+                                return true;
+                            }
+                            false
+                        }
                     }
                 }
+                ModalState::Input { .. } => match hit_test_dialog(x, y) {
+                    ModalHit::ConfirmOk => {
+                        self.engine.confirm_modal(&mut self.fs, vr);
+                        true
+                    }
+                    ModalHit::ConfirmCancel => {
+                        self.engine.cancel_modal();
+                        self.engine.set_status("Action cancelled", StatusKind::Info);
+                        true
+                    }
+                    _ => false,
+                },
+                ModalState::ConfirmDelete { .. } => match hit_test_dialog(x, y) {
+                    ModalHit::ConfirmOk => {
+                        self.engine.confirm_modal(&mut self.fs, vr);
+                        true
+                    }
+                    ModalHit::ConfirmCancel => {
+                        self.engine.cancel_modal();
+                        self.engine.set_status("Delete cancelled", StatusKind::Info);
+                        true
+                    }
+                    _ => false,
+                },
                 ModalState::None => false,
             }
         }
@@ -347,6 +392,7 @@ mod app {
         fn handle_key(&mut self, vk: u16, mods: u32) -> bool {
             let ctrl = (mods & MOD_CTRL) != 0;
             let shift = (mods & MOD_SHIFT) != 0;
+            let alt = (mods & app_semantic::MOD_ALT_BIT) != 0;
             let vr = self.visible_rows();
 
             // 1. Active Modal keyboard routing
@@ -354,7 +400,10 @@ mod app {
                 ModalState::Viewer { .. } => {
                     let vl = viewer_modal_layout();
                     match vk {
-                        VK_ESCAPE | VK_F3 => self.engine.cancel_modal(),
+                        VK_ESCAPE | VK_F3 => {
+                            self.engine.cancel_modal();
+                            self.engine.set_status("Closed viewer", StatusKind::Info);
+                        }
                         VK_UP => self.engine.viewer_scroll(-1, vl.visible_lines),
                         VK_DOWN => self.engine.viewer_scroll(1, vl.visible_lines),
                         VK_PRIOR => self.engine.viewer_scroll(-(vl.visible_lines as isize), vl.visible_lines),
@@ -363,13 +412,37 @@ mod app {
                         VK_END => self.engine.viewer_scroll(10000, vl.visible_lines),
                         0x48 => {
                             // 'H' toggles Text/Hex inside viewer
+                            let mut is_hex = false;
                             if let ModalState::Viewer { mode, scroll, .. } = &mut self.engine.modal {
                                 *mode = if *mode == PreviewMode::Hex {
                                     PreviewMode::Text
                                 } else {
+                                    is_hex = true;
                                     PreviewMode::Hex
                                 };
                                 *scroll = 0;
+                            }
+                            self.engine.set_status(
+                                if is_hex { "Viewer mode: Hex" } else { "Viewer mode: Text" },
+                                StatusKind::Info,
+                            );
+                        }
+                        0x54 => {
+                            // 'T' switches to Text mode inside viewer
+                            if let ModalState::Viewer { mode, scroll, .. } = &mut self.engine.modal {
+                                *mode = PreviewMode::Text;
+                                *scroll = 0;
+                            }
+                            self.engine.set_status("Viewer mode: Text", StatusKind::Info);
+                        }
+                        0x43 => {
+                            // 'C' or Ctrl+C copies preview text
+                            let text = match &self.engine.modal {
+                                ModalState::Viewer { raw_text, .. } => raw_text.clone(),
+                                _ => String::new(),
+                            };
+                            if !text.is_empty() {
+                                self.copy_to_clipboard(&text, "file preview");
                             }
                         }
                         _ => return false,
@@ -384,19 +457,27 @@ mod app {
                         return true;
                     }
                     match vk {
-                        VK_ESCAPE => self.engine.cancel_modal(),
+                        VK_ESCAPE => {
+                            self.engine.cancel_modal();
+                            self.engine.set_status("Editor closed without saving", StatusKind::Info);
+                        }
                         VK_UP => self.engine.editor_move(-1, 0, el.visible_lines),
                         VK_DOWN => self.engine.editor_move(1, 0, el.visible_lines),
+                        VK_PRIOR => self.engine.editor_move(-(el.visible_lines as isize), 0, el.visible_lines),
+                        VK_NEXT => self.engine.editor_move(el.visible_lines as isize, 0, el.visible_lines),
                         VK_LEFT => self.engine.editor_move(0, -1, el.visible_lines),
                         VK_RIGHT => self.engine.editor_move(0, 1, el.visible_lines),
+                        VK_HOME => self.engine.editor_home(),
+                        VK_END => self.engine.editor_end(),
                         VK_RETURN => self.engine.editor_enter(el.visible_lines),
                         VK_BACK => self.engine.editor_backspace(el.visible_lines),
+                        VK_DELETE => self.engine.editor_delete_forward(el.visible_lines),
                         VK_TAB => {
                             self.engine.editor_insert_char(' ', el.visible_lines);
                             self.engine.editor_insert_char(' ', el.visible_lines);
                         }
                         _ => {
-                            if !ctrl {
+                            if !ctrl && !alt {
                                 if let Some(b) = vk_to_ascii(vk, mods) {
                                     if (0x20..=0x7E).contains(&b) {
                                         self.engine.editor_insert_char(b as char, el.visible_lines);
@@ -410,8 +491,19 @@ mod app {
                     return true;
                 }
                 ModalState::Input { .. } => {
+                    if ctrl && vk == 0x55 {
+                        // Ctrl+U clears the input line quickly
+                        if let ModalState::Input { value, error, .. } = &mut self.engine.modal {
+                            value.clear();
+                            error.clear();
+                        }
+                        return true;
+                    }
                     match vk {
-                        VK_ESCAPE => self.engine.cancel_modal(),
+                        VK_ESCAPE => {
+                            self.engine.cancel_modal();
+                            self.engine.set_status("Action cancelled", StatusKind::Info);
+                        }
                         VK_RETURN => {
                             self.engine.confirm_modal(&mut self.fs, vr);
                         }
@@ -422,7 +514,7 @@ mod app {
                             }
                         }
                         _ => {
-                            if !ctrl {
+                            if !ctrl && !alt {
                                 if let Some(b) = vk_to_ascii(vk, mods) {
                                     if (0x20..=0x7E).contains(&b) {
                                         if let ModalState::Input { value, error, .. } =
@@ -444,7 +536,10 @@ mod app {
                 }
                 ModalState::ConfirmDelete { .. } => {
                     match vk {
-                        VK_ESCAPE => self.engine.cancel_modal(),
+                        VK_ESCAPE | 0x4E => {
+                            self.engine.cancel_modal();
+                            self.engine.set_status("Delete cancelled", StatusKind::Info);
+                        }
                         VK_RETURN | 0x59 => {
                             self.engine.confirm_modal(&mut self.fs, vr);
                         }
@@ -457,6 +552,17 @@ mod app {
 
             // 2. Inline Filter Input focus
             if self.engine.filter_focused {
+                if ctrl {
+                    match vk {
+                        0x55 => {
+                            // Ctrl+U clears filter text while keeping filter focused
+                            self.engine.apply_filter(&self.fs, String::new(), vr);
+                            return true;
+                        }
+                        0x46 => return true, // Ctrl+F already focused
+                        _ => return false,
+                    }
+                }
                 match vk {
                     VK_ESCAPE => {
                         self.engine.clear_filter(&self.fs, vr);
@@ -486,7 +592,7 @@ mod app {
                         return true;
                     }
                     _ => {
-                        if !ctrl {
+                        if !alt {
                             if let Some(b) = vk_to_ascii(vk, mods) {
                                 if (0x20..=0x7E).contains(&b) {
                                     self.engine.filter_push_char(&self.fs, b as char, vr);
@@ -525,6 +631,8 @@ mod app {
             // 4. Orthodox Commander Navigation & F-Key Workflow
             match vk {
                 VK_TAB => self.engine.toggle_active_pane(&self.fs),
+                VK_LEFT => self.engine.switch_pane(&self.fs, PaneSide::Left),
+                VK_RIGHT => self.engine.switch_pane(&self.fs, PaneSide::Right),
                 VK_UP => self.engine.move_cursor(&self.fs, -1, vr),
                 VK_DOWN => self.engine.move_cursor(&self.fs, 1, vr),
                 VK_PRIOR => self.engine.move_cursor(&self.fs, -(vr as isize), vr),
@@ -562,11 +670,20 @@ mod app {
             true
         }
 
-        fn draw(&self, client: &mut GuiClient, win: &mut ShmWindow, font: &Font8x16<'_>) {
+        fn draw(&mut self, client: &mut GuiClient, win: &mut ShmWindow, font: &Font8x16<'_>) {
             let mut surf = client.surface_mut(win);
-            render::paint(&mut surf, font, &self.engine, &self.layout, win.active, self.hover);
+            render::paint(
+                &mut surf,
+                font,
+                &self.engine,
+                &self.layout,
+                win.active,
+                self.hover,
+                self.modal_hover,
+            );
             drop(surf);
             let _ = client.commit_full(win);
+            self.publish_semantic(client, win);
         }
     }
 
@@ -612,10 +729,45 @@ mod app {
                         if !win.focused {
                             app.drag = None;
                             app.hover = None;
+                            app.modal_hover = None;
                         }
                         redraw = true;
                     }
+                    UiEvent::SemanticAct(act) => {
+                        let mut effects = semantic::SemanticSideEffects::default();
+                        let handled = app_semantic::dispatch_semantic_act(
+                            act,
+                            &win,
+                            &mut client,
+                            |nid, action| {
+                                semantic::handle_semantic_act(
+                                    &mut app.engine,
+                                    &mut app.fs,
+                                    &mut app.layout,
+                                    nid,
+                                    action,
+                                    &mut effects,
+                                )
+                            },
+                        );
+                        if handled {
+                            app.hover = None;
+                            app.modal_hover = None;
+                            if let Some((text, label)) = effects.copy_clipboard {
+                                app.copy_to_clipboard(&text, label);
+                            }
+                            if effects.persist {
+                                app.engine.save_state(&mut app.fs);
+                            }
+                            redraw = true;
+                        }
+                    }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
+                        if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            app.engine.save_state(&mut app.fs);
+                            let _ = client.destroy_window(win.wid);
+                            return 0;
+                        }
                         redraw |= app.handle_key(k.vk, k.modifiers);
                     }
                     UiEvent::Pointer(p) => match p.kind {
@@ -639,13 +791,40 @@ mod app {
                                 let (nx, ny) = (p.screen_x - dx, (p.screen_y - dy).max(0));
                                 if (nx, ny) != (win.x, win.y) {
                                     let _ = client.move_window(&mut win, nx, ny);
+                                    app.publish_semantic(&mut client, &win);
                                 }
-                            } else if matches!(app.engine.modal, ModalState::None) {
-                                let has_filter = !app.engine.active_pane().filter.is_empty();
-                                let next_hover = app.layout.hit_test(p.x, p.y, has_filter);
-                                if next_hover != app.hover {
-                                    app.hover = next_hover;
-                                    redraw = true;
+                            } else {
+                                match &app.engine.modal {
+                                    ModalState::None => {
+                                        app.modal_hover = None;
+                                        let has_filter = !app.engine.active_pane().filter.is_empty();
+                                        let next_hover = app.layout.hit_test(p.x, p.y, has_filter);
+                                        if next_hover != app.hover {
+                                            app.hover = next_hover;
+                                            redraw = true;
+                                        }
+                                    }
+                                    ModalState::Viewer { .. } => {
+                                        let next = Some(hit_test_viewer(p.x, p.y));
+                                        if next != app.modal_hover {
+                                            app.modal_hover = next;
+                                            redraw = true;
+                                        }
+                                    }
+                                    ModalState::Editor { .. } => {
+                                        let next = Some(hit_test_editor(p.x, p.y));
+                                        if next != app.modal_hover {
+                                            app.modal_hover = next;
+                                            redraw = true;
+                                        }
+                                    }
+                                    ModalState::Input { .. } | ModalState::ConfirmDelete { .. } => {
+                                        let next = Some(hit_test_dialog(p.x, p.y));
+                                        if next != app.modal_hover {
+                                            app.modal_hover = next;
+                                            redraw = true;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -664,6 +843,8 @@ mod app {
             }
             if redraw {
                 app.draw(&mut client, &mut win, &font);
+            } else if (win.x, win.y) != app.last_win_pos {
+                app.publish_semantic(&mut client, &win);
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {

@@ -14,6 +14,10 @@ mod engine;
 mod formula;
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod layout;
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod semantic;
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod state;
 #[cfg(target_os = "none")]
 mod fs_os;
 #[cfg(target_os = "none")]
@@ -23,16 +27,17 @@ mod ui;
 mod app {
     use crate::{
         csv_io::format_bytes,
-        engine::{NumberFormat, QuickFormula, SavedFileEntry, Workbook, APPDATA_DIR, COLS},
-        formula::{col_to_letters, CellAddr},
+        engine::{NumberFormat, Workbook, APPDATA_DIR, COLS},
+        formula::CellAddr,
         fs_os,
         layout::{
-            FocusTarget, Hit, Layout, SideTab, VISIBLE_COLS, VISIBLE_ROWS, WIN_H, WIN_W, WIN_X,
-            WIN_Y,
+            FocusTarget, Hit, SideTab, VISIBLE_COLS, VISIBLE_ROWS, WIN_H, WIN_W, WIN_X, WIN_Y,
         },
-        ui::{self, StatusTone, UiSnapshot},
+        semantic::{build_semantic_tree, handle_semantic_act},
+        state::{AppEffect, SheetState, StatusTone, FILTER_MAX_BYTES, FORMULA_MAX_BYTES},
+        ui::{self, UiSnapshot},
     };
-    use alloc::{format, string::String, vec::Vec};
+    use alloc::{format, string::String};
     use gui_core::Font8x16;
     use uitk::{clipboard, key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use winproto::{
@@ -43,38 +48,29 @@ mod app {
     };
 
     const VK_F2: u16 = 0x71;
+    const VK_F6: u16 = 0x75;
     const VK_B: u16 = 0x42;
     const VK_C: u16 = 0x43;
     const VK_F: u16 = 0x46;
+    const VK_N: u16 = 0x4E;
     const VK_S: u16 = 0x53;
     const VK_V: u16 = 0x56;
     const VK_Z: u16 = 0x5A;
 
     struct App {
-        layout: Layout,
-        workbook: Workbook,
-        side_tab: SideTab,
-        focus: FocusTarget,
-        formula_buf: String,
-        formula_caret: usize,
-        filter_caret: usize,
-        files: Vec<SavedFileEntry>,
+        state: SheetState,
         hover: Option<Hit>,
         pressed: Option<Hit>,
         drag: Option<(i32, i32)>,
-        status_msg: String,
-        status_tone: StatusTone,
-        fx_cycle: usize,
+        semantic_hash: u64,
+        last_title: String,
     }
 
     impl App {
         fn new() -> Self {
             let seeded = fs_os::seed_starter_csvs(false);
             let (workbook, status_msg) = if let Some(saved) = fs_os::load_workbook() {
-                (
-                    saved,
-                    format!("Loaded saved workbook from {APPDATA_DIR}"),
-                )
+                (saved, format!("Loaded saved workbook from {APPDATA_DIR}"))
             } else {
                 let wb = Workbook::starter();
                 let msg = if seeded > 0 {
@@ -85,399 +81,124 @@ mod app {
                 (wb, msg)
             };
             let files = fs_os::list_spreadsheet_files();
-            let raw = workbook
-                .active_sheet()
-                .cell(
-                    workbook.active_sheet().cursor_col,
-                    workbook.active_sheet().cursor_row,
-                )
-                .raw
-                .clone();
-            let caret = raw.len();
+            let state = SheetState::new(workbook, files, status_msg);
+            let last_title = state.window_title();
             Self {
-                layout: Layout::compute(),
-                workbook,
-                side_tab: SideTab::Inspector,
-                focus: FocusTarget::Grid,
-                formula_buf: raw,
-                formula_caret: caret,
-                filter_caret: 0,
-                files,
+                state,
                 hover: None,
                 pressed: None,
                 drag: None,
-                status_msg,
-                status_tone: StatusTone::Ok,
-                fx_cycle: 0,
+                semantic_hash: 0,
+                last_title,
             }
         }
 
-        fn window_title(&self) -> String {
-            let s = self.workbook.active_sheet();
-            if s.dirty {
-                format!("SheetLite — {}*", s.name)
-            } else {
-                format!("SheetLite — {}", s.name)
+        fn sync_title(&mut self, client: &mut GuiClient, win: &ShmWindow) {
+            let title = self.state.window_title();
+            if title != self.last_title {
+                let _ = client.set_title(win.wid, &title);
+                self.last_title = title;
             }
         }
 
-        fn set_status(&mut self, tone: StatusTone, msg: impl Into<String>) {
-            self.status_tone = tone;
-            self.status_msg = msg.into();
-        }
-
-        fn sync_formula_from_cursor(&mut self) {
-            let s = self.workbook.active_sheet();
-            self.formula_buf = s.cell(s.cursor_col, s.cursor_row).raw.clone();
-            self.formula_caret = self.formula_buf.len();
-        }
-
-        fn begin_formula_edit(&mut self, replace_with: Option<char>) {
-            if let Some(ch) = replace_with {
-                self.formula_buf.clear();
-                self.formula_buf.push(ch);
-                self.formula_caret = self.formula_buf.len();
-            } else {
-                self.sync_formula_from_cursor();
-            }
-            self.focus = FocusTarget::FormulaBar;
-        }
-
-        fn commit_formula_edit(&mut self) -> bool {
-            if self.focus != FocusTarget::FormulaBar {
-                return false;
-            }
-            let text = self.formula_buf.clone();
-            let (col, row) = {
-                let s = self.workbook.active_sheet_mut();
-                let (c, r) = (s.cursor_col, s.cursor_row);
-                s.set_raw(c, r, text, true);
-                (c, r)
-            };
-            self.focus = FocusTarget::Grid;
-            let addr = CellAddr { col, row }.format_a1();
-            let val = self.workbook.active_sheet().display_text(col, row);
-            self.set_status(StatusTone::Ok, format!("Updated {addr} -> {val}"));
-            true
-        }
-
-        fn cancel_formula_edit(&mut self) {
-            self.sync_formula_from_cursor();
-            self.focus = FocusTarget::Grid;
-            self.set_status(StatusTone::Info, "Edit cancelled.");
+        fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
+            let tree = build_semantic_tree(&self.state);
+            tree.commit_if_changed(client, win, &mut self.semantic_hash);
         }
 
         fn save_all(&mut self) {
-            self.commit_formula_edit();
-            match fs_os::save_workbook(&self.workbook) {
+            self.state.commit_formula_edit();
+            match fs_os::save_workbook(&self.state.workbook) {
                 Ok(bytes) => {
-                    for s in &mut self.workbook.sheets {
+                    for s in &mut self.state.workbook.sheets {
                         s.dirty = false;
                     }
-                    self.files = fs_os::list_spreadsheet_files();
-                    self.set_status(
+                    self.state.files = fs_os::list_spreadsheet_files();
+                    self.state.set_status(
                         StatusTone::Ok,
-                        format!("Saved workbook + CSV ({}) to {APPDATA_DIR}", format_bytes(bytes)),
+                        format!(
+                            "Saved workbook + CSV ({}) to {APPDATA_DIR}",
+                            format_bytes(bytes)
+                        ),
                     );
                 }
                 Err(e) => {
-                    self.set_status(StatusTone::Warn, format!("Save note: {e}"));
+                    self.state
+                        .set_status(StatusTone::Warn, format!("Save note: {e}"));
                 }
             }
         }
 
         fn export_file(&mut self, delimiter: char, ext: &str) {
-            self.commit_formula_edit();
+            self.state.commit_formula_edit();
             let (slug, content) = {
-                let s = self.workbook.active_sheet();
+                let s = self.state.workbook.active_sheet();
                 (s.slug.clone(), s.export_delimited(delimiter, true))
             };
             match fs_os::export_sheet_file(&slug, ext, &content) {
                 Ok((name, bytes)) => {
-                    self.files = fs_os::list_spreadsheet_files();
-                    self.set_status(
+                    self.state.files = fs_os::list_spreadsheet_files();
+                    self.state.set_status(
                         StatusTone::Ok,
-                        format!("Exported {name} ({}) to {APPDATA_DIR}", format_bytes(bytes)),
+                        format!(
+                            "Exported {name} ({}) to {APPDATA_DIR}",
+                            format_bytes(bytes)
+                        ),
                     );
                 }
                 Err(e) => {
-                    self.set_status(StatusTone::Error, format!("Export failed: {e}"));
+                    self.state
+                        .set_status(StatusTone::Error, format!("Export failed: {e}"));
                 }
             }
         }
 
-        fn apply_quick_formula(&mut self, kind: QuickFormula) {
-            self.commit_formula_edit();
-            let expr = self.workbook.active_sheet().build_quick_formula(kind);
-            self.formula_buf = expr;
-            self.formula_caret = self.formula_buf.len();
-            self.focus = FocusTarget::FormulaBar;
-            self.set_status(
-                StatusTone::Info,
-                format!("Inserted {} — press Enter to apply.", kind.label()),
-            );
-        }
-
-        fn click(&mut self, hit: Hit, client: &mut GuiClient, win: &mut ShmWindow) {
-            match hit {
-                Hit::BtnSave => self.save_all(),
-                Hit::BtnCsv => self.export_file(',', "csv"),
-                Hit::BtnTsv => self.export_file('\t', "tsv"),
-                Hit::BtnFiles => {
-                    self.side_tab = if self.side_tab == SideTab::Files {
-                        SideTab::Inspector
-                    } else {
-                        self.files = fs_os::list_spreadsheet_files();
-                        SideTab::Files
-                    };
-                }
-                Hit::BtnSortAsc => {
-                    self.commit_formula_edit();
-                    let col = self.workbook.active_sheet().cursor_col;
-                    let n = self.workbook.active_sheet_mut().sort_by_column(col, true);
-                    self.sync_formula_from_cursor();
-                    self.set_status(
-                        StatusTone::Info,
-                        format!("Sorted {n} rows by Col {} ascending.", col_to_letters(col)),
-                    );
-                }
-                Hit::BtnSortDesc => {
-                    self.commit_formula_edit();
-                    let col = self.workbook.active_sheet().cursor_col;
-                    let n = self.workbook.active_sheet_mut().sort_by_column(col, false);
-                    self.sync_formula_from_cursor();
-                    self.set_status(
-                        StatusTone::Info,
-                        format!("Sorted {n} rows by Col {} descending.", col_to_letters(col)),
-                    );
-                }
-                Hit::BtnFormat(fmt) => {
-                    self.commit_formula_edit();
-                    let s = self.workbook.active_sheet_mut();
-                    let (c, r) = (s.cursor_col, s.cursor_row);
-                    s.set_format(c, r, fmt, true);
-                    self.set_status(
-                        StatusTone::Ok,
-                        format!(
-                            "Formatted {} as {}.",
-                            CellAddr { col: c, row: r }.format_a1(),
-                            fmt.name()
-                        ),
-                    );
-                }
-                Hit::BtnBold => {
-                    self.commit_formula_edit();
-                    let s = self.workbook.active_sheet_mut();
-                    let (c, r) = (s.cursor_col, s.cursor_row);
-                    s.toggle_bold(c, r, true);
-                    self.set_status(
-                        StatusTone::Info,
-                        format!("Toggled bold on {}.", CellAddr { col: c, row: r }.format_a1()),
-                    );
-                }
-                Hit::BtnAddRow => {
-                    self.commit_formula_edit();
-                    if let Some(r) = self.workbook.active_sheet_mut().insert_data_row() {
-                        self.workbook
-                            .active_sheet_mut()
-                            .ensure_cursor_visible(VISIBLE_COLS, VISIBLE_ROWS);
-                        self.sync_formula_from_cursor();
-                        self.set_status(StatusTone::Ok, format!("Inserted new row {}.", r + 1));
-                    } else {
-                        self.set_status(StatusTone::Warn, "Sheet row limit reached (50 rows).");
-                    }
-                }
-                Hit::BtnUndo => {
-                    self.focus = FocusTarget::Grid;
-                    if self.workbook.active_sheet_mut().undo() {
-                        self.sync_formula_from_cursor();
-                        self.set_status(StatusTone::Info, "Undid last edit.");
-                    } else {
-                        self.set_status(StatusTone::Warn, "Nothing to undo.");
-                    }
-                }
-                Hit::FilterInput => {
-                    self.commit_formula_edit();
-                    self.focus = FocusTarget::FilterBox;
-                    self.filter_caret = self.workbook.active_sheet().filter_query.len();
-                }
-                Hit::FilterClear => {
-                    self.workbook.active_sheet_mut().set_filter("");
-                    self.filter_caret = 0;
-                    self.focus = FocusTarget::Grid;
-                    self.set_status(StatusTone::Info, "Cleared row filter.");
-                }
-                Hit::BtnFx => {
-                    let qf = QuickFormula::ALL[self.fx_cycle % QuickFormula::ALL.len()];
-                    self.fx_cycle = self.fx_cycle.wrapping_add(1);
-                    self.apply_quick_formula(qf);
-                }
-                Hit::FormulaInput => {
-                    if self.focus != FocusTarget::FormulaBar {
-                        self.begin_formula_edit(None);
-                    }
-                }
-                Hit::BtnFormulaApply => {
-                    self.commit_formula_edit();
-                }
-                Hit::BtnFormulaCancel => {
-                    self.cancel_formula_edit();
-                }
-                Hit::ColHeader(vc) => {
-                    self.commit_formula_edit();
-                    let col = (self.workbook.active_sheet().scroll_col + vc).min(COLS - 1);
-                    let already_selected = self.workbook.active_sheet().cursor_col == col;
-                    if already_selected {
-                        let asc = match self.workbook.active_sheet().sort_col {
-                            Some(sc) if sc == col => !self.workbook.active_sheet().sort_asc,
-                            _ => true,
-                        };
-                        let n = self.workbook.active_sheet_mut().sort_by_column(col, asc);
-                        self.set_status(
+        fn flush_pending_effect(&mut self) {
+            let Some(eff) = self.state.take_effect() else {
+                return;
+            };
+            match eff {
+                AppEffect::SaveWorkbook => self.save_all(),
+                AppEffect::ExportCsv => self.export_file(',', "csv"),
+                AppEffect::ExportTsv => self.export_file('\t', "tsv"),
+                AppEffect::RefreshFiles => {
+                    self.state.files = fs_os::list_spreadsheet_files();
+                    if self.state.side_tab == SideTab::Files
+                        && self.state.status_msg.starts_with("Found ")
+                    {
+                        self.state.set_status(
                             StatusTone::Info,
-                            format!(
-                                "Sorted {n} rows by Col {} ({}).",
-                                col_to_letters(col),
-                                if asc { "A-Z" } else { "Z-A" }
-                            ),
-                        );
-                    } else {
-                        self.workbook.active_sheet_mut().cursor_col = col;
-                        self.set_status(
-                            StatusTone::Info,
-                            format!("Selected Column {} (click again to sort).", col_to_letters(col)),
+                            format!("Found {} CSV/TSV files.", self.state.files.len()),
                         );
                     }
-                    self.sync_formula_from_cursor();
-                    self.focus = FocusTarget::Grid;
                 }
-                Hit::RowHeader(vr) => {
-                    self.commit_formula_edit();
-                    let s = self.workbook.active_sheet_mut();
-                    let vis_idx = s.scroll_row + vr;
-                    if let Some(&row) = s.visible_rows.get(vis_idx) {
-                        s.cursor_row = row;
-                    }
-                    self.sync_formula_from_cursor();
-                    self.focus = FocusTarget::Grid;
-                }
-                Hit::Cell(vc, vr) => {
-                    let (target_col, target_row_opt) = {
-                        let s = self.workbook.active_sheet();
-                        let c = (s.scroll_col + vc).min(COLS - 1);
-                        let r = s.visible_rows.get(s.scroll_row + vr).copied();
-                        (c, r)
-                    };
-                    if let Some(target_row) = target_row_opt {
-                        let same = target_col == self.workbook.active_sheet().cursor_col
-                            && target_row == self.workbook.active_sheet().cursor_row;
-                        if same && self.focus == FocusTarget::Grid {
-                            self.begin_formula_edit(None);
-                        } else {
-                            self.commit_formula_edit();
-                            let s = self.workbook.active_sheet_mut();
-                            s.cursor_col = target_col;
-                            s.cursor_row = target_row;
-                            self.sync_formula_from_cursor();
-                            self.focus = FocusTarget::Grid;
-                        }
-                    }
-                }
-                Hit::VScrollTrack => {}
-                Hit::HScrollLeft => {
-                    let s = self.workbook.active_sheet_mut();
-                    s.scroll_col = s.scroll_col.saturating_sub(1);
-                }
-                Hit::HScrollRight => {
-                    let s = self.workbook.active_sheet_mut();
-                    let max_sc = COLS.saturating_sub(VISIBLE_COLS);
-                    if s.scroll_col < max_sc {
-                        s.scroll_col += 1;
-                    }
-                }
-                Hit::HScrollTrack => {}
-                Hit::SideTabInspector => {
-                    self.side_tab = SideTab::Inspector;
-                }
-                Hit::SideTabFiles => {
-                    self.files = fs_os::list_spreadsheet_files();
-                    self.side_tab = SideTab::Files;
-                }
-                Hit::QuickFormula(qf) => {
-                    self.apply_quick_formula(qf);
-                }
-                Hit::BtnFileRefresh => {
-                    self.files = fs_os::list_spreadsheet_files();
-                    self.set_status(
-                        StatusTone::Info,
-                        format!("Found {} CSV/TSV files.", self.files.len()),
-                    );
-                }
-                Hit::BtnNewSheet | Hit::SheetAdd => {
-                    self.commit_formula_edit();
-                    if let Some(idx) = self.workbook.add_blank_sheet() {
-                        self.sync_formula_from_cursor();
-                        self.focus = FocusTarget::Grid;
-                        let title = self.window_title();
-                        let _ = client.set_title(win.wid, &title);
-                        self.set_status(
-                            StatusTone::Ok,
-                            format!("Created blank sheet '{}'.", self.workbook.sheets[idx].name),
-                        );
-                    } else {
-                        self.set_status(StatusTone::Warn, "Maximum 6 sheets open.");
-                    }
-                }
-                Hit::BtnFileReset => {
+                AppEffect::ResetStarter => {
                     let n = fs_os::seed_starter_csvs(true);
-                    self.workbook = Workbook::starter();
-                    self.files = fs_os::list_spreadsheet_files();
-                    self.sync_formula_from_cursor();
-                    self.focus = FocusTarget::Grid;
-                    let title = self.window_title();
-                    let _ = client.set_title(win.wid, &title);
-                    self.set_status(
+                    self.state.files = fs_os::list_spreadsheet_files();
+                    let _ = fs_os::save_workbook(&self.state.workbook);
+                    self.state.set_status(
                         StatusTone::Ok,
                         format!("Restored 3 starter sheets ({n} CSV files refreshed)."),
                     );
                 }
-                Hit::FileRow(i) => {
-                    if let Some(entry) = self.files.get(i).cloned() {
-                        self.commit_formula_edit();
+                AppEffect::OpenFile(i) => {
+                    if let Some(entry) = self.state.files.get(i).cloned() {
                         if let Some(text) = fs_os::read_file_text(&entry.path) {
-                            let idx = self.workbook.open_delimited(&entry.name, &text);
-                            self.sync_formula_from_cursor();
-                            self.focus = FocusTarget::Grid;
-                            self.side_tab = SideTab::Inspector;
-                            let title = self.window_title();
-                            let _ = client.set_title(win.wid, &title);
-                            self.set_status(
+                            let idx = self.state.workbook.open_delimited(&entry.name, &text);
+                            self.state.sync_formula_from_cursor();
+                            self.state.focus = FocusTarget::Grid;
+                            self.state.side_tab = SideTab::Inspector;
+                            let rows = self.state.workbook.sheets[idx].populated_row_count();
+                            self.state.set_status(
                                 StatusTone::Ok,
-                                format!(
-                                    "Opened {} ({} rows).",
-                                    entry.name,
-                                    self.workbook.sheets[idx].populated_row_count()
-                                ),
+                                format!("Opened {} ({rows} rows).", entry.name),
                             );
                         } else {
-                            self.set_status(
+                            self.state.set_status(
                                 StatusTone::Error,
                                 format!("Could not read {}.", entry.name),
                             );
                         }
-                    }
-                }
-                Hit::SheetTab(idx) => {
-                    self.commit_formula_edit();
-                    if self.workbook.select_sheet(idx) {
-                        self.sync_formula_from_cursor();
-                        self.focus = FocusTarget::Grid;
-                        let title = self.window_title();
-                        let _ = client.set_title(win.wid, &title);
-                        self.set_status(
-                            StatusTone::Info,
-                            format!("Switched to sheet '{}'.", self.workbook.active_sheet().name),
-                        );
                     }
                 }
             }
@@ -486,17 +207,18 @@ mod app {
         fn handle_scrollbar_click(&mut self, hit: Hit, px: i32, py: i32) {
             match hit {
                 Hit::VScrollTrack => {
-                    let track = self.layout.vscroll_track;
-                    let s = self.workbook.active_sheet_mut();
+                    let track = self.state.layout.vscroll_track;
+                    let s = self.state.workbook.active_sheet_mut();
                     let max_scroll = s.visible_rows.len().saturating_sub(VISIBLE_ROWS);
                     if max_scroll > 0 && track.height() > 1 {
                         let rel = (py - track.top).clamp(0, track.height() - 1);
-                        s.scroll_row = ((rel as usize) * max_scroll) / (track.height() as usize - 1);
+                        s.scroll_row =
+                            ((rel as usize) * max_scroll) / (track.height() as usize - 1);
                     }
                 }
                 Hit::HScrollTrack => {
-                    let track = self.layout.hscroll_track;
-                    let s = self.workbook.active_sheet_mut();
+                    let track = self.state.layout.hscroll_track;
+                    let s = self.state.workbook.active_sheet_mut();
                     let max_sc = COLS.saturating_sub(VISIBLE_COLS);
                     if max_sc > 0 && track.width() > 1 {
                         let rel = (px - track.left).clamp(0, track.width() - 1);
@@ -507,14 +229,7 @@ mod app {
             }
         }
 
-        fn keyboard(
-            &mut self,
-            vk: u16,
-            mods: u32,
-            input: u32,
-            client: &mut GuiClient,
-            win: &mut ShmWindow,
-        ) -> bool {
+        fn keyboard(&mut self, vk: u16, mods: u32, input: u32) -> bool {
             let ctrl = (mods & MOD_CTRL) != 0;
             let alt = (mods & MOD_ALT) != 0;
             let shift = (mods & MOD_SHIFT) != 0;
@@ -522,19 +237,13 @@ mod app {
             // Alt+1..6 switches sheet tabs
             if alt && (0x31..=0x36).contains(&vk) {
                 let idx = (vk - 0x31) as usize;
-                self.commit_formula_edit();
-                if self.workbook.select_sheet(idx) {
-                    self.sync_formula_from_cursor();
-                    self.focus = FocusTarget::Grid;
-                    let title = self.window_title();
-                    let _ = client.set_title(win.wid, &title);
-                    self.set_status(
-                        StatusTone::Info,
-                        format!("Switched to sheet '{}'.", self.workbook.active_sheet().name),
-                    );
-                    return true;
-                }
-                return false;
+                return self.state.select_sheet_tab(idx);
+            }
+
+            // F6 cycles keyboard focus: Grid -> FormulaBar -> FilterBox
+            if vk == VK_F6 && !ctrl && !alt {
+                self.state.cycle_focus_pane(shift);
+                return true;
             }
 
             // Global Ctrl shortcuts
@@ -545,63 +254,82 @@ mod app {
                         return true;
                     }
                     VK_Z => {
-                        self.focus = FocusTarget::Grid;
-                        if self.workbook.active_sheet_mut().undo() {
-                            self.sync_formula_from_cursor();
-                            self.set_status(StatusTone::Info, "Undid last edit.");
-                        }
+                        self.state.undo_last_edit();
                         return true;
                     }
                     VK_F => {
-                        self.commit_formula_edit();
-                        self.focus = FocusTarget::FilterBox;
-                        self.filter_caret = self.workbook.active_sheet().filter_query.len();
+                        self.state.handle_hit(Hit::FilterInput);
                         return true;
                     }
                     VK_B => {
-                        self.commit_formula_edit();
-                        let s = self.workbook.active_sheet_mut();
-                        let (c, r) = (s.cursor_col, s.cursor_row);
-                        s.toggle_bold(c, r, true);
+                        self.state.toggle_bold_cursor();
                         return true;
                     }
+                    VK_N => {
+                        self.state.add_blank_sheet();
+                        return true;
+                    }
+                    VK_TAB => {
+                        return self.state.step_sheet_tab(if shift { -1 } else { 1 });
+                    }
                     VK_C => {
-                        let s = self.workbook.active_sheet();
-                        let raw = s.cell(s.cursor_col, s.cursor_row).raw.clone();
-                        let payload = if raw.is_empty() {
-                            s.display_text(s.cursor_col, s.cursor_row)
-                        } else {
-                            raw
+                        let (payload, label) = match self.state.focus {
+                            FocusTarget::FormulaBar => {
+                                (self.state.formula_buf.clone(), String::from("Formula Bar"))
+                            }
+                            FocusTarget::FilterBox => (
+                                self.state.workbook.active_sheet().filter_query.clone(),
+                                String::from("Filter"),
+                            ),
+                            FocusTarget::Grid => {
+                                let s = self.state.workbook.active_sheet();
+                                let raw = s.cell(s.cursor_col, s.cursor_row).raw.clone();
+                                let text = if raw.is_empty() {
+                                    s.display_text(s.cursor_col, s.cursor_row)
+                                } else {
+                                    raw
+                                };
+                                let addr = CellAddr {
+                                    col: s.cursor_col,
+                                    row: s.cursor_row,
+                                }
+                                .format_a1();
+                                (text, addr)
+                            }
                         };
                         let _ = clipboard::fs_set_text(&payload);
-                        self.set_status(
-                            StatusTone::Info,
-                            format!(
-                                "Copied {} to clipboard.",
-                                CellAddr {
-                                    col: s.cursor_col,
-                                    row: s.cursor_row
-                                }
-                                .format_a1()
-                            ),
-                        );
+                        self.state
+                            .set_status(StatusTone::Info, format!("Copied {label} to clipboard."));
                         return true;
                     }
                     VK_V => {
                         if let Some(clip) = clipboard::fs_get_text() {
-                            let first_line = clip.lines().next().unwrap_or("").trim_end_matches('\r');
-                            if self.focus == FocusTarget::FormulaBar {
-                                insert_str_at(&mut self.formula_buf, &mut self.formula_caret, first_line);
-                            } else if self.focus == FocusTarget::FilterBox {
-                                let mut q = self.workbook.active_sheet().filter_query.clone();
-                                insert_str_at(&mut q, &mut self.filter_caret, first_line);
-                                self.workbook.active_sheet_mut().set_filter(q);
+                            let first_line =
+                                clip.lines().next().unwrap_or("").trim_end_matches('\r');
+                            if self.state.focus == FocusTarget::FormulaBar {
+                                insert_str_at(
+                                    &mut self.state.formula_buf,
+                                    &mut self.state.formula_caret,
+                                    first_line,
+                                    FORMULA_MAX_BYTES,
+                                );
+                            } else if self.state.focus == FocusTarget::FilterBox {
+                                let mut q =
+                                    self.state.workbook.active_sheet().filter_query.clone();
+                                insert_str_at(
+                                    &mut q,
+                                    &mut self.state.filter_caret,
+                                    first_line,
+                                    FILTER_MAX_BYTES,
+                                );
+                                self.state.workbook.active_sheet_mut().set_filter(q);
                             } else {
-                                let s = self.workbook.active_sheet_mut();
-                                let (c, r) = (s.cursor_col, s.cursor_row);
-                                s.set_raw(c, r, first_line, true);
-                                self.sync_formula_from_cursor();
-                                self.set_status(
+                                let (c, r) = {
+                                    let s = self.state.workbook.active_sheet();
+                                    (s.cursor_col, s.cursor_row)
+                                };
+                                self.state.set_cell_raw_direct(c, r, first_line);
+                                self.state.set_status(
                                     StatusTone::Ok,
                                     format!(
                                         "Pasted into {}.",
@@ -615,20 +343,16 @@ mod app {
                     }
                     0x31..=0x34 => {
                         let fmt = NumberFormat::ALL[(vk - 0x31) as usize];
-                        self.commit_formula_edit();
-                        let s = self.workbook.active_sheet_mut();
-                        let (c, r) = (s.cursor_col, s.cursor_row);
-                        s.set_format(c, r, fmt, true);
-                        self.set_status(StatusTone::Ok, format!("Format set to {}.", fmt.name()));
+                        self.state.set_format_cursor(fmt);
                         return true;
                     }
                     _ => return false,
                 }
             }
 
-            match self.focus {
+            match self.state.focus {
                 FocusTarget::FormulaBar => self.keyboard_formula(vk, mods, input, shift),
-                FocusTarget::FilterBox => self.keyboard_filter(vk, mods, input),
+                FocusTarget::FilterBox => self.keyboard_filter(vk, mods, input, shift),
                 FocusTarget::Grid => self.keyboard_grid(vk, mods, input, shift),
             }
         }
@@ -636,56 +360,63 @@ mod app {
         fn keyboard_formula(&mut self, vk: u16, mods: u32, input: u32, shift: bool) -> bool {
             match vk {
                 VK_RETURN => {
-                    self.commit_formula_edit();
-                    self.workbook
+                    self.state.commit_formula_edit();
+                    self.state
+                        .workbook
                         .active_sheet_mut()
                         .move_cursor(0, 1, VISIBLE_COLS, VISIBLE_ROWS);
-                    self.sync_formula_from_cursor();
+                    self.state.sync_formula_from_cursor();
                     true
                 }
                 VK_TAB => {
-                    self.commit_formula_edit();
-                    self.workbook.active_sheet_mut().move_cursor(
+                    self.state.commit_formula_edit();
+                    self.state.workbook.active_sheet_mut().move_cursor(
                         if shift { -1 } else { 1 },
                         0,
                         VISIBLE_COLS,
                         VISIBLE_ROWS,
                     );
-                    self.sync_formula_from_cursor();
+                    self.state.sync_formula_from_cursor();
                     true
                 }
                 VK_ESCAPE => {
-                    self.cancel_formula_edit();
+                    self.state.cancel_formula_edit();
                     true
                 }
                 VK_LEFT => {
-                    self.formula_caret = prev_char_boundary(&self.formula_buf, self.formula_caret);
+                    self.state.formula_caret =
+                        prev_char_boundary(&self.state.formula_buf, self.state.formula_caret);
                     true
                 }
                 VK_RIGHT => {
-                    self.formula_caret = next_char_boundary(&self.formula_buf, self.formula_caret);
+                    self.state.formula_caret =
+                        next_char_boundary(&self.state.formula_buf, self.state.formula_caret);
                     true
                 }
                 VK_HOME => {
-                    self.formula_caret = 0;
+                    self.state.formula_caret = 0;
                     true
                 }
                 VK_END => {
-                    self.formula_caret = self.formula_buf.len();
+                    self.state.formula_caret = self.state.formula_buf.len();
                     true
                 }
                 VK_BACK => {
-                    delete_prev_char(&mut self.formula_buf, &mut self.formula_caret);
+                    delete_prev_char(&mut self.state.formula_buf, &mut self.state.formula_caret);
                     true
                 }
                 VK_DELETE => {
-                    delete_next_char(&mut self.formula_buf, self.formula_caret);
+                    delete_next_char(&mut self.state.formula_buf, self.state.formula_caret);
                     true
                 }
                 _ => {
                     if let Some(ch) = typed_char(vk, mods, input) {
-                        if self.formula_buf.len() < 160 {
-                            insert_char_at(&mut self.formula_buf, &mut self.formula_caret, ch);
+                        if self.state.formula_buf.len() + ch.len_utf8() <= FORMULA_MAX_BYTES {
+                            insert_char_at(
+                                &mut self.state.formula_buf,
+                                &mut self.state.formula_caret,
+                                ch,
+                            );
                             return true;
                         }
                     }
@@ -694,55 +425,67 @@ mod app {
             }
         }
 
-        fn keyboard_filter(&mut self, vk: u16, mods: u32, input: u32) -> bool {
+        fn keyboard_filter(&mut self, vk: u16, mods: u32, input: u32, shift: bool) -> bool {
             match vk {
                 VK_RETURN => {
-                    self.focus = FocusTarget::Grid;
+                    self.state.focus = FocusTarget::Grid;
+                    self.state.set_status(StatusTone::Info, "Focus: Sheet Grid.");
+                    true
+                }
+                VK_TAB => {
+                    if shift {
+                        self.state.begin_formula_edit(None);
+                        self.state
+                            .set_status(StatusTone::Info, "Focus: Formula Bar.");
+                    } else {
+                        self.state.focus = FocusTarget::Grid;
+                        self.state.set_status(StatusTone::Info, "Focus: Sheet Grid.");
+                    }
                     true
                 }
                 VK_ESCAPE => {
-                    self.workbook.active_sheet_mut().set_filter("");
-                    self.filter_caret = 0;
-                    self.focus = FocusTarget::Grid;
-                    self.set_status(StatusTone::Info, "Cleared row filter.");
+                    self.state.clear_filter();
                     true
                 }
                 VK_LEFT => {
-                    let q = &self.workbook.active_sheet().filter_query;
-                    self.filter_caret = prev_char_boundary(q, self.filter_caret);
+                    let q = &self.state.workbook.active_sheet().filter_query;
+                    self.state.filter_caret = prev_char_boundary(q, self.state.filter_caret);
                     true
                 }
                 VK_RIGHT => {
-                    let q = &self.workbook.active_sheet().filter_query;
-                    self.filter_caret = next_char_boundary(q, self.filter_caret);
+                    let q = &self.state.workbook.active_sheet().filter_query;
+                    self.state.filter_caret = next_char_boundary(q, self.state.filter_caret);
                     true
                 }
                 VK_HOME => {
-                    self.filter_caret = 0;
+                    self.state.filter_caret = 0;
                     true
                 }
                 VK_END => {
-                    self.filter_caret = self.workbook.active_sheet().filter_query.len();
+                    self.state.filter_caret = self.state.workbook.active_sheet().filter_query.len();
                     true
                 }
                 VK_BACK => {
-                    let mut q = self.workbook.active_sheet().filter_query.clone();
-                    delete_prev_char(&mut q, &mut self.filter_caret);
-                    self.workbook.active_sheet_mut().set_filter(q);
+                    let mut q = self.state.workbook.active_sheet().filter_query.clone();
+                    delete_prev_char(&mut q, &mut self.state.filter_caret);
+                    self.state.workbook.active_sheet_mut().set_filter(q);
+                    self.state.sync_formula_from_cursor();
                     true
                 }
                 VK_DELETE => {
-                    let mut q = self.workbook.active_sheet().filter_query.clone();
-                    delete_next_char(&mut q, self.filter_caret);
-                    self.workbook.active_sheet_mut().set_filter(q);
+                    let mut q = self.state.workbook.active_sheet().filter_query.clone();
+                    delete_next_char(&mut q, self.state.filter_caret);
+                    self.state.workbook.active_sheet_mut().set_filter(q);
+                    self.state.sync_formula_from_cursor();
                     true
                 }
                 _ => {
                     if let Some(ch) = typed_char(vk, mods, input) {
-                        let mut q = self.workbook.active_sheet().filter_query.clone();
-                        if q.len() < 48 {
-                            insert_char_at(&mut q, &mut self.filter_caret, ch);
-                            self.workbook.active_sheet_mut().set_filter(q);
+                        let mut q = self.state.workbook.active_sheet().filter_query.clone();
+                        if q.len() + ch.len_utf8() <= FILTER_MAX_BYTES {
+                            insert_char_at(&mut q, &mut self.state.filter_caret, ch);
+                            self.state.workbook.active_sheet_mut().set_filter(q);
+                            self.state.sync_formula_from_cursor();
                             return true;
                         }
                     }
@@ -754,101 +497,120 @@ mod app {
         fn keyboard_grid(&mut self, vk: u16, mods: u32, input: u32, shift: bool) -> bool {
             match vk {
                 VK_LEFT => {
-                    self.workbook
+                    self.state
+                        .workbook
                         .active_sheet_mut()
                         .move_cursor(-1, 0, VISIBLE_COLS, VISIBLE_ROWS);
-                    self.sync_formula_from_cursor();
+                    self.state.sync_formula_from_cursor();
                     true
                 }
                 VK_RIGHT => {
-                    self.workbook
+                    self.state
+                        .workbook
                         .active_sheet_mut()
                         .move_cursor(1, 0, VISIBLE_COLS, VISIBLE_ROWS);
-                    self.sync_formula_from_cursor();
+                    self.state.sync_formula_from_cursor();
                     true
                 }
                 VK_UP => {
-                    self.workbook
+                    self.state
+                        .workbook
                         .active_sheet_mut()
                         .move_cursor(0, -1, VISIBLE_COLS, VISIBLE_ROWS);
-                    self.sync_formula_from_cursor();
+                    self.state.sync_formula_from_cursor();
                     true
                 }
                 VK_DOWN => {
-                    self.workbook
+                    self.state
+                        .workbook
                         .active_sheet_mut()
                         .move_cursor(0, 1, VISIBLE_COLS, VISIBLE_ROWS);
-                    self.sync_formula_from_cursor();
+                    self.state.sync_formula_from_cursor();
                     true
                 }
                 VK_TAB => {
-                    self.workbook.active_sheet_mut().move_cursor(
+                    self.state.workbook.active_sheet_mut().move_cursor(
                         if shift { -1 } else { 1 },
                         0,
                         VISIBLE_COLS,
                         VISIBLE_ROWS,
                     );
-                    self.sync_formula_from_cursor();
+                    self.state.sync_formula_from_cursor();
                     true
                 }
                 VK_PRIOR => {
-                    self.workbook
+                    self.state
+                        .workbook
                         .active_sheet_mut()
                         .move_cursor(0, -10, VISIBLE_COLS, VISIBLE_ROWS);
-                    self.sync_formula_from_cursor();
+                    self.state.sync_formula_from_cursor();
                     true
                 }
                 VK_NEXT => {
-                    self.workbook
+                    self.state
+                        .workbook
                         .active_sheet_mut()
                         .move_cursor(0, 10, VISIBLE_COLS, VISIBLE_ROWS);
-                    self.sync_formula_from_cursor();
+                    self.state.sync_formula_from_cursor();
                     true
                 }
                 VK_HOME => {
-                    let s = self.workbook.active_sheet_mut();
+                    let s = self.state.workbook.active_sheet_mut();
                     s.cursor_col = 0;
                     s.ensure_cursor_visible(VISIBLE_COLS, VISIBLE_ROWS);
-                    self.sync_formula_from_cursor();
+                    self.state.sync_formula_from_cursor();
                     true
                 }
                 VK_END => {
-                    let s = self.workbook.active_sheet_mut();
-                    s.cursor_col = 5;
+                    let s = self.state.workbook.active_sheet_mut();
+                    let row = s.cursor_row;
+                    s.cursor_col = s.last_populated_col(row);
                     s.ensure_cursor_visible(VISIBLE_COLS, VISIBLE_ROWS);
-                    self.sync_formula_from_cursor();
+                    self.state.sync_formula_from_cursor();
                     true
                 }
                 VK_F2 | VK_RETURN => {
-                    self.begin_formula_edit(None);
+                    self.state.begin_formula_edit(None);
+                    let s = self.state.workbook.active_sheet();
+                    let addr = CellAddr {
+                        col: s.cursor_col,
+                        row: s.cursor_row,
+                    }
+                    .format_a1();
+                    self.state
+                        .set_status(StatusTone::Info, format!("Editing {addr} in Formula Bar."));
                     true
                 }
                 VK_DELETE | VK_BACK => {
                     let (c, r) = {
-                        let s = self.workbook.active_sheet_mut();
+                        let s = self.state.workbook.active_sheet_mut();
                         let (c, r) = (s.cursor_col, s.cursor_row);
                         s.clear_cell(c, r);
                         (c, r)
                     };
-                    self.sync_formula_from_cursor();
-                    self.set_status(
+                    self.state.sync_formula_from_cursor();
+                    self.state.set_status(
                         StatusTone::Info,
                         format!("Cleared {}.", CellAddr { col: c, row: r }.format_a1()),
                     );
                     true
                 }
                 VK_ESCAPE => {
-                    if !self.workbook.active_sheet().filter_query.is_empty() {
-                        self.workbook.active_sheet_mut().set_filter("");
-                        self.filter_caret = 0;
-                        self.set_status(StatusTone::Info, "Cleared row filter.");
+                    if !self.state.workbook.active_sheet().filter_query.is_empty() {
+                        self.state.clear_filter();
+                        return true;
+                    }
+                    if self.state.side_tab == SideTab::Files {
+                        self.state.side_tab = SideTab::Inspector;
+                        self.state
+                            .set_status(StatusTone::Info, "Viewing Inspector panel.");
                         return true;
                     }
                     false
                 }
                 _ => {
                     if let Some(ch) = typed_char(vk, mods, input) {
-                        self.begin_formula_edit(Some(ch));
+                        self.state.begin_formula_edit(Some(ch));
                         return true;
                     }
                     false
@@ -857,22 +619,22 @@ mod app {
         }
 
         fn draw(&self, client: &mut GuiClient, win: &mut ShmWindow, font: &Font8x16<'_>) {
-            let title = self.window_title();
+            let title = self.state.window_title();
             let snap = UiSnapshot {
-                layout: &self.layout,
-                workbook: &self.workbook,
+                layout: &self.state.layout,
+                workbook: &self.state.workbook,
                 active_title: &title,
                 window_active: win.active,
-                side_tab: self.side_tab,
-                focus: self.focus,
-                formula_buf: &self.formula_buf,
-                formula_caret: self.formula_caret,
-                filter_caret: self.filter_caret,
-                files: &self.files,
+                side_tab: self.state.side_tab,
+                focus: self.state.focus,
+                formula_buf: &self.state.formula_buf,
+                formula_caret: self.state.formula_caret,
+                filter_caret: self.state.filter_caret,
+                files: &self.state.files,
                 hover: self.hover,
                 pressed: self.pressed,
-                status_msg: &self.status_msg,
-                status_tone: self.status_tone,
+                status_msg: &self.state.status_msg,
+                status_tone: self.state.status_tone,
             };
             {
                 let mut surf = client.surface_mut(win);
@@ -883,7 +645,6 @@ mod app {
     }
 
     fn typed_char(vk: u16, mods: u32, input: u32) -> Option<char> {
-        // Numpad digits & operators
         match vk {
             0x60..=0x69 => return Some((b'0' + (vk - 0x60) as u8) as char),
             0x6A => return Some('*'),
@@ -947,10 +708,16 @@ mod app {
         *caret = pos + ch.len_utf8();
     }
 
-    fn insert_str_at(s: &mut String, caret: &mut usize, add: &str) {
-        let pos = clamp_boundary(s, *caret);
-        s.insert_str(pos, add);
-        *caret = pos + add.len();
+    fn insert_str_at(s: &mut String, caret: &mut usize, add: &str, max_bytes: usize) {
+        for ch in add.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            if s.len() + ch.len_utf8() > max_bytes {
+                break;
+            }
+            insert_char_at(s, caret, ch);
+        }
     }
 
     fn delete_prev_char(s: &mut String, caret: &mut usize) {
@@ -979,7 +746,7 @@ mod app {
             return 1;
         };
         let mut app = App::new();
-        let initial_title = app.window_title();
+        let initial_title = app.state.window_title();
         let Ok(mut win) = client.create_window(
             WIN_X,
             WIN_Y,
@@ -993,9 +760,12 @@ mod app {
         };
         let font = Font8x16::embedded();
         app.draw(&mut client, &mut win, &font);
+        app.publish_semantic(&mut client, &win);
+        let mut last_win_pos = (win.x, win.y);
 
         loop {
             let mut redraw = false;
+            let mut persist_dirty = false;
             for ev in client.drain_events() {
                 client.apply_event_to_window(&mut win, &ev);
                 if client.handle_caption_minimize(&win, &ev, false) {
@@ -1016,14 +786,37 @@ mod app {
                         }
                         redraw = true;
                     }
+                    UiEvent::SemanticAct(act) => {
+                        let mutated = app_semantic::dispatch_semantic_act(
+                            act,
+                            &win,
+                            &mut client,
+                            |nid, action| {
+                                let outcome = handle_semantic_act(&mut app.state, nid, action);
+                                app.flush_pending_effect();
+                                outcome
+                            },
+                        );
+                        if mutated {
+                            persist_dirty = true;
+                            redraw = true;
+                        }
+                    }
                     UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
-                        redraw |= app.keyboard(k.vk, k.modifiers, k.input, &mut client, &mut win);
+                        if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            let _ = client.destroy_window(win.wid);
+                            return 0;
+                        }
+                        if app.keyboard(k.vk, k.modifiers, k.input) {
+                            app.flush_pending_effect();
+                            redraw = true;
+                        }
                     }
                     UiEvent::Pointer(p) => {
-                        let editing = app.focus == FocusTarget::FormulaBar;
-                        let has_filter = !app.workbook.active_sheet().filter_query.is_empty();
-                        let sheet_count = app.workbook.sheets.len();
-                        let file_count = app.files.len();
+                        let editing = app.state.focus == FocusTarget::FormulaBar;
+                        let has_filter = !app.state.workbook.active_sheet().filter_query.is_empty();
+                        let sheet_count = app.state.workbook.sheets.len();
+                        let file_count = app.state.files.len();
 
                         match p.kind {
                             POINTER_KIND_DOWN if (p.buttons & MK_LBUTTON) != 0 => {
@@ -1031,10 +824,10 @@ mod app {
                                     let _ = client.destroy_window(win.wid);
                                     return 0;
                                 }
-                                let hit = app.layout.hit_test(
+                                let hit = app.state.layout.hit_test(
                                     p.x,
                                     p.y,
-                                    app.side_tab,
+                                    app.state.side_tab,
                                     editing,
                                     has_filter,
                                     sheet_count,
@@ -1057,10 +850,10 @@ mod app {
                                         let _ = client.move_window(&mut win, nx, ny);
                                     }
                                 } else {
-                                    let hit = app.layout.hit_test(
+                                    let hit = app.state.layout.hit_test(
                                         p.x,
                                         p.y,
-                                        app.side_tab,
+                                        app.state.side_tab,
                                         editing,
                                         has_filter,
                                         sheet_count,
@@ -1074,10 +867,10 @@ mod app {
                             }
                             POINTER_KIND_UP => {
                                 if let Some(target) = app.pressed.take() {
-                                    let now = app.layout.hit_test(
+                                    let now = app.state.layout.hit_test(
                                         p.x,
                                         p.y,
-                                        app.side_tab,
+                                        app.state.side_tab,
                                         editing,
                                         has_filter,
                                         sheet_count,
@@ -1085,16 +878,18 @@ mod app {
                                     );
                                     app.hover = now;
                                     if now == Some(target) {
-                                        app.click(target, &mut client, &mut win);
+                                        app.state.handle_hit(target);
+                                        app.flush_pending_effect();
                                     }
                                     redraw = true;
                                 }
                                 app.drag = None;
                             }
                             POINTER_KIND_WHEEL => {
-                                if app.layout.grid_panel.contains_point(p.x, p.y) {
-                                    let s = app.workbook.active_sheet_mut();
-                                    let max_scroll = s.visible_rows.len().saturating_sub(VISIBLE_ROWS);
+                                if app.state.layout.grid_panel.contains_point(p.x, p.y) {
+                                    let s = app.state.workbook.active_sheet_mut();
+                                    let max_scroll =
+                                        s.visible_rows.len().saturating_sub(VISIBLE_ROWS);
                                     if p.wheel < 0 {
                                         s.scroll_row = (s.scroll_row + 3).min(max_scroll);
                                     } else if p.wheel > 0 {
@@ -1110,7 +905,16 @@ mod app {
                 }
             }
             if redraw {
+                app.sync_title(&mut client, &win);
                 app.draw(&mut client, &mut win, &font);
+                app.publish_semantic(&mut client, &win);
+                last_win_pos = (win.x, win.y);
+            } else if (win.x, win.y) != last_win_pos {
+                app.publish_semantic(&mut client, &win);
+                last_win_pos = (win.x, win.y);
+            }
+            if persist_dirty && app.state.workbook.any_dirty() {
+                let _ = fs_os::save_workbook(&app.state.workbook);
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {

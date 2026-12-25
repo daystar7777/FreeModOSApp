@@ -10,6 +10,7 @@ extern crate alloc;
 
 mod engine;
 mod layout;
+mod semantic;
 
 #[cfg(target_os = "none")]
 mod storage;
@@ -23,23 +24,26 @@ mod app {
     use uitk::{clipboard, key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use userlib::syscall;
     use winproto::{
-        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, POINTER_KIND_DOWN,
-        POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN,
-        VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_TAB, VK_UP, WS_VISIBLE,
+        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, MOD_SHIFT,
+        POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK,
+        VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN,
+        VK_RIGHT, VK_TAB, VK_UP, WS_VISIBLE,
     };
 
-    use crate::engine::{apply_transform, wrap_lines, ClipTrayEngine, StatusTone, TransformKind};
+    use crate::engine::{
+        apply_transform, plural_s, wrap_lines, ClipTrayEngine, StatusTone, TransformKind,
+    };
     use crate::layout::{
         self, HitTarget, PREVIEW_MAX_COLS, PREVIEW_VISIBLE_LINES, VISIBLE_ROWS, WIN_H, WIN_W,
         WIN_X, WIN_Y,
     };
+    use crate::semantic::{self, SemanticEffect};
     use crate::storage;
     use crate::ui::{self, PointerState};
 
     const POLL_INTERVAL_NS: u64 = 500_000_000;
     const DOUBLE_CLICK_NS: u64 = 420_000_000;
     const STARTUP_WARMUP_NS: u64 = 1_800_000_000;
-    const VK_F4: u16 = 0x73;
 
     struct ClipTrayApp {
         eng: ClipTrayEngine,
@@ -49,6 +53,8 @@ mod app {
         last_fs_seq: u32,
         last_poll_ns: u64,
         last_row_click: Option<(u64, u64)>,
+        semantic_hash: u64,
+        last_win_pos: (i32, i32),
     }
 
     impl ClipTrayApp {
@@ -62,6 +68,8 @@ mod app {
                 last_fs_seq: 0,
                 last_poll_ns: syscall::clock_ns(),
                 last_row_click: None,
+                semantic_hash: 0,
+                last_win_pos: (i32::MIN, i32::MIN),
             };
             // Sync initial clipboard state without failing if empty.
             let (gui_seq, fmts) = client.clipboard_formats();
@@ -364,9 +372,68 @@ mod app {
             }
         }
 
+        fn apply_semantic_effect(&mut self, client: &mut GuiClient, effect: SemanticEffect) {
+            match effect {
+                SemanticEffect::None => {}
+                SemanticEffect::CaptureClipboard => {
+                    self.poll_clipboard(client, true);
+                }
+                SemanticEffect::RestoreClipboard { id, payload } => {
+                    let gui_ok = client.clipboard_set_text(&payload).is_ok();
+                    let _ = clipboard::fs_set_text(&payload);
+                    let (seq, _) = client.clipboard_formats();
+                    self.last_gui_seq = seq;
+                    self.eng.clipboard_seq = seq;
+                    self.last_fs_seq = clipboard::fs_sequence();
+                    if !gui_ok {
+                        self.eng.set_status(
+                            format!("Clip #{id} saved to session store (compositor busy)"),
+                            StatusTone::Warning,
+                        );
+                    }
+                }
+            }
+        }
+
+        fn save_now(&mut self) {
+            self.eng.saved_ok = storage::save_history(&self.eng);
+            self.eng.dirty = false;
+            if self.eng.saved_ok {
+                let count = self.eng.items.len();
+                self.eng.set_status(
+                    format!(
+                        "Saved {count} clip{} to /home/.appdata/cliptray",
+                        plural_s(count)
+                    ),
+                    StatusTone::Success,
+                );
+            } else {
+                self.eng.set_status(
+                    "Unable to persist history to /home/.appdata/cliptray",
+                    StatusTone::Warning,
+                );
+            }
+        }
+
+        fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
+            self.last_win_pos = (win.x, win.y);
+            semantic::build_semantic_tree(&self.eng).commit_if_changed(
+                client,
+                win,
+                &mut self.semantic_hash,
+            );
+        }
+
+        fn sync_semantic_if_moved(&mut self, client: &mut GuiClient, win: &ShmWindow) {
+            if (win.x, win.y) != self.last_win_pos {
+                self.publish_semantic(client, win);
+            }
+        }
+
         fn handle_key(&mut self, client: &mut GuiClient, vk: u16, mods: u32, input: u32) -> bool {
             let ctrl = (mods & MOD_CTRL) != 0;
             let alt = (mods & MOD_ALT) != 0;
+            let shift = (mods & MOD_SHIFT) != 0;
 
             if self.eng.compose.is_some() {
                 if vk == VK_ESCAPE {
@@ -376,6 +443,12 @@ mod app {
                 }
                 if ctrl && (vk == VK_RETURN || vk == b'S' as u16) {
                     self.commit_compose(client, true);
+                    return true;
+                }
+                if ctrl && vk == b'P' as u16 {
+                    if let Some(comp) = self.eng.compose.as_mut() {
+                        comp.pin_on_save = !comp.pin_on_save;
+                    }
                     return true;
                 }
                 if vk == VK_RETURN {
@@ -416,26 +489,44 @@ mod app {
             // Global shortcuts in normal/search mode
             if ctrl {
                 match vk {
+                    0x43 => {
+                        // Ctrl+C: copy selected clip to clipboard
+                        return self.copy_selected(client);
+                    }
+                    0x45 => {
+                        // Ctrl+E: edit selected clip
+                        self.eng.open_compose_edit_selected();
+                        return true;
+                    }
                     0x46 => {
-                        // Ctrl+F
+                        // Ctrl+F: focus search box
                         self.eng.search_focused = true;
+                        self.eng.set_status(
+                            "Search focused — type to filter, Esc to clear",
+                            StatusTone::Neutral,
+                        );
                         return true;
                     }
                     0x4E => {
-                        // Ctrl+N
+                        // Ctrl+N: compose new clip
                         self.eng.open_compose_new();
                         return true;
                     }
                     0x50 => {
-                        // Ctrl+P
+                        // Ctrl+P: pin/unpin selected clip
                         if let Some(id) = self.eng.selected_id {
                             self.eng.toggle_pin(id, VISIBLE_ROWS);
                             self.persist_if_dirty();
                             return true;
                         }
                     }
+                    0x53 => {
+                        // Ctrl+S: persist history immediately
+                        self.save_now();
+                        return true;
+                    }
                     0x44 => {
-                        // Ctrl+D
+                        // Ctrl+D: delete selected clip
                         if let Some(id) = self.eng.selected_id {
                             self.eng.delete_item(id, VISIBLE_ROWS);
                             self.persist_if_dirty();
@@ -443,7 +534,7 @@ mod app {
                         }
                     }
                     0x52 => {
-                        // Ctrl+R
+                        // Ctrl+R: capture system clipboard now
                         self.poll_clipboard(client, true);
                         return true;
                     }
@@ -455,12 +546,17 @@ mod app {
             }
 
             if alt {
-                if vk == 0x50 {
-                    if let Some(id) = self.eng.selected_id {
-                        self.eng.toggle_pin(id, VISIBLE_ROWS);
-                        self.persist_if_dirty();
-                        return true;
+                match vk {
+                    0x50 => {
+                        if let Some(id) = self.eng.selected_id {
+                            self.eng.toggle_pin(id, VISIBLE_ROWS);
+                            self.persist_if_dirty();
+                            return true;
+                        }
                     }
+                    VK_UP => return self.scroll_preview(-3),
+                    VK_DOWN => return self.scroll_preview(3),
+                    _ => {}
                 }
                 return false;
             }
@@ -472,6 +568,16 @@ mod app {
                 }
                 VK_DOWN => {
                     self.eng.move_selection(1, VISIBLE_ROWS);
+                    return true;
+                }
+                VK_LEFT if !self.eng.search_focused && self.eng.query.is_empty() => {
+                    let prev = self.eng.filter.prev();
+                    self.eng.set_filter(prev, VISIBLE_ROWS);
+                    return true;
+                }
+                VK_RIGHT if !self.eng.search_focused && self.eng.query.is_empty() => {
+                    let next = self.eng.filter.next();
+                    self.eng.set_filter(next, VISIBLE_ROWS);
                     return true;
                 }
                 VK_PRIOR => {
@@ -494,7 +600,11 @@ mod app {
                     return self.copy_selected(client);
                 }
                 VK_TAB => {
-                    let next = self.eng.filter.next();
+                    let next = if shift {
+                        self.eng.filter.prev()
+                    } else {
+                        self.eng.filter.next()
+                    };
                     self.eng.set_filter(next, VISIBLE_ROWS);
                     return true;
                 }
@@ -509,8 +619,12 @@ mod app {
                         self.eng.set_status("Search cleared", StatusTone::Neutral);
                         return true;
                     }
-                    self.eng.search_focused = false;
-                    return true;
+                    if self.eng.search_focused {
+                        self.eng.search_focused = false;
+                        self.eng.set_status("List focused — use Up/Down and Enter to copy", StatusTone::Neutral);
+                        return true;
+                    }
+                    return false;
                 }
                 VK_DELETE if self.eng.query.is_empty() => {
                     if let Some(id) = self.eng.selected_id {
@@ -546,11 +660,12 @@ mod app {
             false
         }
 
-        fn draw(&self, client: &mut GuiClient, win: &mut ShmWindow, font: &Font8x16<'_>) {
+        fn draw(&mut self, client: &mut GuiClient, win: &mut ShmWindow, font: &Font8x16<'_>) {
             let mut surf = client.surface_mut(win);
             ui::paint(&mut surf, font, win.active, &self.eng, self.ptr);
             drop(surf);
             let _ = client.commit_full(win);
+            self.publish_semantic(client, win);
         }
     }
 
@@ -645,12 +760,33 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
-                        if (k.modifiers & MOD_ALT) != 0 && k.vk == VK_F4 {
+                        if app_semantic::is_alt_f4(k.vk, k.modifiers) {
                             app.persist_if_dirty();
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
                         redraw |= app.handle_key(&mut client, k.vk, k.modifiers, k.input);
+                    }
+                    UiEvent::SemanticAct(act) => {
+                        let mut pending_effect = SemanticEffect::None;
+                        let handled = app_semantic::dispatch_semantic_act(
+                            act,
+                            &win,
+                            &mut client,
+                            |nid, action| {
+                                let (outcome, effect) =
+                                    semantic::handle_semantic_act(&mut app.eng, nid, action);
+                                if outcome == app_semantic::SemanticOutcome::Ok {
+                                    pending_effect = effect;
+                                }
+                                outcome
+                            },
+                        );
+                        if handled {
+                            app.apply_semantic_effect(&mut client, pending_effect);
+                            app.persist_if_dirty();
+                            redraw = true;
+                        }
                     }
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
@@ -714,6 +850,8 @@ mod app {
             }
             if redraw {
                 app.draw(&mut client, &mut win, &font);
+            } else {
+                app.sync_semantic_if_moved(&mut client, &win);
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_next(&[], POLL_INTERVAL_NS).is_err() {

@@ -9,6 +9,7 @@ extern crate alloc;
 
 mod engine;
 mod layout;
+mod semantic;
 
 #[cfg(target_os = "none")]
 mod storage;
@@ -22,16 +23,19 @@ mod app {
     use uitk::{clipboard, key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use userlib::syscall;
     use winproto::{
-        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_CTRL, POINTER_KIND_DOWN,
+        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_CTRL, MOD_SHIFT, POINTER_KIND_DOWN,
         POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN,
-        VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP, WS_VISIBLE,
+        VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+        WS_VISIBLE,
     };
 
     use crate::{
         engine::{
-            month_grid, next_time_slot, PlannerState, PomodoroPhase, ViewTab, MAX_TITLE_LEN,
+            format_hhmm, month_grid, next_time_slot, truncate_chars, PlannerState, PomodoroPhase,
+            TaskFilter, ViewTab, MAX_TITLE_LEN,
         },
         layout::{self, Hit, HEIGHT, ICS_PREVIEW_LINES, TASK_VISIBLE_ROWS, WIDTH, WIN_X, WIN_Y},
+        semantic::{self, SideEffect},
         storage,
         ui::{self, PointerUi},
     };
@@ -43,6 +47,7 @@ mod app {
         ptr: PointerUi,
         drag: Option<(i32, i32)>,
         last_clock_ns: u64,
+        semantic_hash: u64,
     }
 
     impl App {
@@ -57,6 +62,36 @@ mod app {
                 ptr: PointerUi::default(),
                 drag: None,
                 last_clock_ns: syscall::clock_ns(),
+                semantic_hash: 0,
+            }
+        }
+
+        fn sync_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
+            semantic::build_semantic_tree(&self.state).commit_if_changed(
+                client,
+                win,
+                &mut self.semantic_hash,
+            );
+        }
+
+        fn apply_side_effect(&mut self, eff: SideEffect) {
+            match eff {
+                SideEffect::None => {}
+                SideEffect::SyncClock => {
+                    self.last_clock_ns = syscall::clock_ns();
+                }
+                SideEffect::ExportIcs => {
+                    self.export_ics();
+                }
+                SideEffect::CopyIcs => {
+                    self.copy_ics();
+                }
+                SideEffect::SaveNow => {
+                    self.save_now();
+                }
+                SideEffect::RefreshFiles => {
+                    self.state.saved_files = storage::list_appdata_files();
+                }
             }
         }
 
@@ -183,6 +218,8 @@ mod app {
                     self.state.filter = f;
                     self.state.task_scroll = 0;
                     self.state.ensure_valid_selection();
+                    let count = self.state.visible_task_indices().len();
+                    self.state.status = format!("Filter: {} ({count} shown)", f.label());
                 }
                 Hit::QuickInput => {
                     self.state.draft_focused = true;
@@ -191,15 +228,23 @@ mod app {
                 }
                 Hit::QuickTime => {
                     self.state.draft_time = next_time_slot(self.state.draft_time);
+                    let slot = match self.state.draft_time {
+                        Some(m) => format_hhmm(m),
+                        None => String::from("Todo"),
+                    };
+                    self.state.status = format!("Draft time slot: {slot}");
                 }
                 Hit::QuickPrio => {
                     self.state.draft_priority = self.state.draft_priority.next();
+                    self.state.status =
+                        format!("Draft priority: {}", self.state.draft_priority.label());
                 }
                 Hit::QuickAdd => {
                     self.state.add_draft_task();
                 }
                 Hit::DraftCategory(cat) => {
                     self.state.draft_category = cat;
+                    self.state.status = format!("Draft tag: {}", cat.label());
                 }
                 Hit::TaskCheck(id) => {
                     self.state.selected_task_id = Some(id);
@@ -218,6 +263,10 @@ mod app {
                 }
                 Hit::TaskSelect(id) => {
                     self.state.selected_task_id = Some(id);
+                    if let Some(t) = self.state.selected_task() {
+                        let title = truncate_chars(&t.title, 40);
+                        self.state.status = format!("Selected: {title}");
+                    }
                 }
                 Hit::DetailDecDur => {
                     if let Some(id) = self.state.selected_task_id {
@@ -270,10 +319,20 @@ mod app {
                 Hit::FocusMinus5 => {
                     self.state.pomodoro.adjust_current_minutes(-5);
                     self.state.dirty = true;
+                    self.state.status = format!(
+                        "{} duration set to {}",
+                        self.state.pomodoro.phase.label(),
+                        self.state.pomodoro.format_mmss()
+                    );
                 }
                 Hit::FocusPlus5 => {
                     self.state.pomodoro.adjust_current_minutes(5);
                     self.state.dirty = true;
+                    self.state.status = format!(
+                        "{} duration set to {}",
+                        self.state.pomodoro.phase.label(),
+                        self.state.pomodoro.format_mmss()
+                    );
                 }
                 Hit::FocusPreset(preset) => {
                     self.state.pomodoro.apply_preset(preset);
@@ -294,19 +353,32 @@ mod app {
                 Hit::ExportScope(scope) => {
                     self.state.ics_options.scope = scope;
                     self.state.ics_scroll = 0;
+                    self.state.status = format!("Export scope: {}", scope.label());
                 }
                 Hit::ExportToggleVevent => {
                     self.state.ics_options.include_vevent = !self.state.ics_options.include_vevent;
                     self.state.ics_scroll = 0;
+                    self.state.status = format!(
+                        "Timed Events (VEVENT): {}",
+                        if self.state.ics_options.include_vevent { "ON" } else { "OFF" }
+                    );
                 }
                 Hit::ExportToggleVtodo => {
                     self.state.ics_options.include_vtodo = !self.state.ics_options.include_vtodo;
                     self.state.ics_scroll = 0;
+                    self.state.status = format!(
+                        "Tasks & Checklists (VTODO): {}",
+                        if self.state.ics_options.include_vtodo { "ON" } else { "OFF" }
+                    );
                 }
                 Hit::ExportToggleDone => {
                     self.state.ics_options.include_completed =
                         !self.state.ics_options.include_completed;
                     self.state.ics_scroll = 0;
+                    self.state.status = format!(
+                        "Include Completed: {}",
+                        if self.state.ics_options.include_completed { "ON" } else { "OFF" }
+                    );
                 }
                 Hit::ExportCopyClip => {
                     self.copy_ics();
@@ -325,12 +397,15 @@ mod app {
                 }
                 Hit::ExportScrollUp => {
                     self.state.ics_scroll = self.state.ics_scroll.saturating_sub(5);
+                    self.state.status =
+                        format!("Preview scrolled to line {}", self.state.ics_scroll + 1);
                 }
                 Hit::ExportScrollDown => {
-                    let (ics, _) = self.state.build_ics();
-                    let lines = ics.split("\r\n").filter(|l| !l.is_empty()).count();
+                    let lines = self.state.ics_line_count();
                     let max_s = lines.saturating_sub(ICS_PREVIEW_LINES);
                     self.state.ics_scroll = (self.state.ics_scroll + 5).min(max_s);
+                    self.state.status =
+                        format!("Preview scrolled to line {}", self.state.ics_scroll + 1);
                 }
             }
             self.persist_if_dirty();
@@ -338,6 +413,7 @@ mod app {
 
         fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
             let ctrl = (mods & MOD_CTRL) != 0;
+            let shift = (mods & MOD_SHIFT) != 0;
 
             if ctrl {
                 if let Some(ch) = vk_to_ascii(vk, 0) {
@@ -350,6 +426,32 @@ mod app {
                             self.save_now();
                             return true;
                         }
+                        b'f' | b'F' | b'n' | b'N' => {
+                            self.state.tab = ViewTab::Planner;
+                            self.state.draft_focused = true;
+                            self.state.status =
+                                String::from("New task input focused — type title and press Enter");
+                            return true;
+                        }
+                        b'1' => {
+                            self.state.draft_focused = false;
+                            self.state.tab = ViewTab::Planner;
+                            self.state.status = String::from("Switched to Planner view");
+                            return true;
+                        }
+                        b'2' => {
+                            self.state.draft_focused = false;
+                            self.state.tab = ViewTab::Focus;
+                            self.state.status = String::from("Switched to Focus view");
+                            return true;
+                        }
+                        b'3' => {
+                            self.state.draft_focused = false;
+                            self.state.tab = ViewTab::Export;
+                            self.state.saved_files = storage::list_appdata_files();
+                            self.state.status = String::from("Switched to Export .ICS view");
+                            return true;
+                        }
                         _ => {}
                     }
                 }
@@ -359,7 +461,20 @@ mod app {
             if self.state.draft_focused {
                 match vk {
                     VK_ESCAPE => {
+                        let had_text = !self.state.draft_title.is_empty();
+                        self.state.draft_title.clear();
                         self.state.draft_focused = false;
+                        self.state.status = if had_text {
+                            String::from("Cleared draft and exited task input")
+                        } else {
+                            String::from("Exited task input")
+                        };
+                        return true;
+                    }
+                    VK_TAB => {
+                        self.state.draft_focused = false;
+                        self.state.status =
+                            String::from("Focus moved to task list (Space: Done · Enter: Focus)");
                         return true;
                     }
                     VK_RETURN => {
@@ -391,45 +506,133 @@ mod app {
 
             match vk {
                 VK_TAB => {
-                    self.state.tab = self.state.tab.next();
+                    self.state.tab = if shift {
+                        self.state.tab.prev()
+                    } else {
+                        self.state.tab.next()
+                    };
                     if self.state.tab == ViewTab::Export {
                         self.state.saved_files = storage::list_appdata_files();
                     }
+                    self.state.status = format!("Switched to {} view", self.state.tab.label());
                     return true;
                 }
-                VK_LEFT => {
-                    if self.state.tab == ViewTab::Planner {
+                VK_ESCAPE => {
+                    if self.state.tab != ViewTab::Planner {
+                        self.state.tab = ViewTab::Planner;
+                        self.state.status = String::from("Returned to Planner view");
+                        return true;
+                    } else if self.state.filter != TaskFilter::All {
+                        self.state.filter = TaskFilter::All;
+                        self.state.task_scroll = 0;
+                        self.state.ensure_valid_selection();
+                        self.state.status = String::from("Filter reset to All");
+                        return true;
+                    }
+                }
+                VK_RETURN => match self.state.tab {
+                    ViewTab::Planner => {
+                        if let Some(id) = self.state.selected_task_id {
+                            self.state.focus_task(id, true);
+                        } else {
+                            self.state.draft_focused = true;
+                            self.state.status =
+                                String::from("New task input focused — type title and press Enter");
+                        }
+                        return true;
+                    }
+                    ViewTab::Focus => {
+                        self.handle_click(Hit::PomoToggle);
+                        return true;
+                    }
+                    ViewTab::Export => {
+                        self.export_ics();
+                        return true;
+                    }
+                },
+                VK_LEFT => match self.state.tab {
+                    ViewTab::Planner => {
                         self.state.step_day(-1);
                         return true;
                     }
-                }
-                VK_RIGHT => {
-                    if self.state.tab == ViewTab::Planner {
+                    ViewTab::Focus => {
+                        let phase = self.state.pomodoro.phase.prev();
+                        self.state.pomodoro.set_phase(phase);
+                        self.state.status = format!(
+                            "Selected {} ({})",
+                            phase.label(),
+                            self.state.pomodoro.format_mmss()
+                        );
+                        return true;
+                    }
+                    ViewTab::Export => {}
+                },
+                VK_RIGHT => match self.state.tab {
+                    ViewTab::Planner => {
                         self.state.step_day(1);
                         return true;
                     }
-                }
+                    ViewTab::Focus => {
+                        let phase = self.state.pomodoro.phase.next();
+                        self.state.pomodoro.set_phase(phase);
+                        self.state.status = format!(
+                            "Selected {} ({})",
+                            phase.label(),
+                            self.state.pomodoro.format_mmss()
+                        );
+                        return true;
+                    }
+                    ViewTab::Export => {}
+                },
                 VK_UP => match self.state.tab {
                     ViewTab::Planner => {
                         self.state.select_task_offset(-1, TASK_VISIBLE_ROWS);
                         return true;
                     }
+                    ViewTab::Focus => {
+                        return self.state.select_focus_picker_offset(-1);
+                    }
                     ViewTab::Export => {
                         self.state.ics_scroll = self.state.ics_scroll.saturating_sub(3);
                         return true;
                     }
-                    ViewTab::Focus => {}
                 },
                 VK_DOWN => match self.state.tab {
                     ViewTab::Planner => {
                         self.state.select_task_offset(1, TASK_VISIBLE_ROWS);
                         return true;
                     }
+                    ViewTab::Focus => {
+                        return self.state.select_focus_picker_offset(1);
+                    }
                     ViewTab::Export => {
-                        let (ics, _) = self.state.build_ics();
-                        let lines = ics.split("\r\n").filter(|l| !l.is_empty()).count();
+                        let lines = self.state.ics_line_count();
                         let max_s = lines.saturating_sub(ICS_PREVIEW_LINES);
                         self.state.ics_scroll = (self.state.ics_scroll + 3).min(max_s);
+                        return true;
+                    }
+                },
+                VK_HOME => match self.state.tab {
+                    ViewTab::Planner => {
+                        self.state.select_task_offset(-256, TASK_VISIBLE_ROWS);
+                        return true;
+                    }
+                    ViewTab::Export => {
+                        self.state.ics_scroll = 0;
+                        self.state.status = String::from("Preview scrolled to top");
+                        return true;
+                    }
+                    ViewTab::Focus => {}
+                },
+                VK_END => match self.state.tab {
+                    ViewTab::Planner => {
+                        self.state.select_task_offset(256, TASK_VISIBLE_ROWS);
+                        return true;
+                    }
+                    ViewTab::Export => {
+                        let lines = self.state.ics_line_count();
+                        self.state.ics_scroll = lines.saturating_sub(ICS_PREVIEW_LINES);
+                        self.state.status = String::from("Preview scrolled to bottom");
                         return true;
                     }
                     ViewTab::Focus => {}
@@ -462,15 +665,18 @@ mod app {
                 match ch {
                     b'1' => {
                         self.state.tab = ViewTab::Planner;
+                        self.state.status = String::from("Switched to Planner view");
                         return true;
                     }
                     b'2' => {
                         self.state.tab = ViewTab::Focus;
+                        self.state.status = String::from("Switched to Focus view");
                         return true;
                     }
                     b'3' => {
                         self.state.tab = ViewTab::Export;
                         self.state.saved_files = storage::list_appdata_files();
+                        self.state.status = String::from("Switched to Export .ICS view");
                         return true;
                     }
                     b'n' | b'N' | b'a' | b'A' | b'/' => {
@@ -557,11 +763,12 @@ mod app {
             }
         }
 
-        fn draw(&self, client: &mut GuiClient, win: &mut ShmWindow, font: &Font8x16<'_>) {
+        fn draw(&mut self, client: &mut GuiClient, win: &mut ShmWindow, font: &Font8x16<'_>) {
             let mut surf = client.surface_mut(win);
             ui::paint(&mut surf, font, win.active, &self.state, self.ptr);
             drop(surf);
             let _ = client.commit_full(win);
+            self.sync_semantic(client, win);
         }
     }
 
@@ -582,6 +789,7 @@ mod app {
 
         loop {
             let mut redraw = false;
+            let mut moved = false;
 
             // Advance live Pomodoro timer if running
             let now_ns = syscall::clock_ns();
@@ -593,7 +801,11 @@ mod app {
             }
 
             for ev in client.drain_events() {
+                let prev_pos = (win.x, win.y);
                 client.apply_event_to_window(&mut win, &ev);
+                if (win.x, win.y) != prev_pos {
+                    moved = true;
+                }
                 if client.handle_caption_minimize(&win, &ev, false) {
                     continue;
                 }
@@ -604,6 +816,28 @@ mod app {
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
+                    UiEvent::SemanticAct(act) => {
+                        let mut effect = SideEffect::None;
+                        let mutated = app_semantic::dispatch_semantic_act(
+                            act,
+                            &win,
+                            &mut client,
+                            |nid, action| {
+                                let (outcome, eff) = semantic::handle_semantic_act_with_effect(
+                                    &mut app.state,
+                                    nid,
+                                    action,
+                                );
+                                effect = eff;
+                                outcome
+                            },
+                        );
+                        if mutated {
+                            app.apply_side_effect(effect);
+                            app.persist_if_dirty();
+                            redraw = true;
+                        }
+                    }
                     UiEvent::ThemeChanged(_) => redraw = true,
                     UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
                         if !win.focused {
@@ -613,6 +847,11 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
+                        if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            app.persist_if_dirty();
+                            let _ = client.destroy_window(win.wid);
+                            return 0;
+                        }
                         redraw |= app.handle_key(k.vk, k.modifiers, k.input);
                     }
                     UiEvent::Pointer(p) => match p.kind {
@@ -635,6 +874,7 @@ mod app {
                                 let (x, y) = (p.screen_x - dx, (p.screen_y - dy).max(0));
                                 if (x, y) != (win.x, win.y) {
                                     let _ = client.move_window(&mut win, x, y);
+                                    moved = true;
                                 }
                             } else {
                                 let hover = layout::hit_test(p.x, p.y, &app.state);
@@ -666,6 +906,8 @@ mod app {
 
             if redraw {
                 app.draw(&mut client, &mut win, &font);
+            } else if moved {
+                app.sync_semantic(&mut client, &win);
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() {

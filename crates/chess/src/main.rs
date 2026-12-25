@@ -1,5 +1,6 @@
 //! FreeModOS Chess — Native `uitk` desktop chess application with complete rules,
-//! alpha-beta minimax AI, opening detector, built-in tactical presets, and PGN export.
+//! alpha-beta minimax AI, opening detector, built-in tactical presets, PGN export,
+//! and full OS-native Semantic UI + `OP_SEMANTIC_ACT` support.
 
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
@@ -9,7 +10,9 @@ extern crate alloc;
 
 mod engine;
 mod layout;
+mod semantic;
 mod sprites;
+mod ui_state;
 
 #[cfg(target_os = "none")]
 mod render;
@@ -18,24 +21,22 @@ mod render;
 mod app {
     use abi::{Errno, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY};
     use alloc::format;
-    use alloc::string::{String, ToString};
+    use alloc::string::String;
     use alloc::vec::Vec;
     use gui_core::Font8x16;
     use uitk::{vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use userlib::{io, syscall};
     use winproto::{
-        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, POINTER_KIND_DOWN,
-        POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_DOWN, VK_ESCAPE, VK_LEFT,
-        VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP, WS_VISIBLE,
+        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_CTRL, MOD_SHIFT, POINTER_KIND_DOWN,
+        POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN,
+        VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP, WS_VISIBLE,
     };
-    const VK_F4: u16 = 0x73;
 
-    use crate::engine::{
-        format_eval_cp, ChessGame, ChessMove, GameOutcome, OpponentMode, PieceKind, PresetKind,
-        Square,
-    };
+    use crate::engine::{ChessGame, PieceKind, PresetKind};
     use crate::layout::{self, Hit, InspectorTab, HEIGHT, WIDTH, WIN_X, WIN_Y};
     use crate::render::{self, ViewState};
+    use crate::semantic;
+    use crate::ui_state::{FocusArea, UiState};
 
     const APP_ROOT_DIR: &str = "/home/.appdata";
     const APP_DATA_DIR: &str = "/home/.appdata/chess";
@@ -85,225 +86,92 @@ mod app {
     }
 
     struct App {
-        game: ChessGame,
-        selected: Option<Square>,
-        legal_targets: Vec<ChessMove>,
-        hint: Option<ChessMove>,
-        cursor: Option<Square>,
-        pending_promo: Option<(Square, Square)>,
-        tab: InspectorTab,
-        move_scroll: usize,
+        ui: UiState,
         hover: Option<Hit>,
         pressed: Option<Hit>,
         drag: Option<(i32, i32)>,
-        status_msg: String,
+        semantic_hash: u64,
     }
 
     impl App {
         fn load_or_new() -> Self {
-            let (game, status_msg) = if let Some(raw) = read_text_file(STATE_PATH, 32_768) {
+            let ui = if let Some(raw) = read_text_file(STATE_PATH, 32_768) {
                 if let Some(restored) = ChessGame::deserialize_state(&raw) {
-                    (
+                    UiState::from_game(
                         restored,
                         String::from("Restored saved game from /home/.appdata/chess"),
                     )
                 } else {
-                    (
-                        ChessGame::from_preset(PresetKind::Italian),
-                        String::from("Italian Game ready — click a piece or press AI Move"),
-                    )
+                    UiState::new_default()
                 }
             } else {
-                (
-                    ChessGame::from_preset(PresetKind::Italian),
-                    String::from("Italian Game ready — click a piece or press AI Move"),
-                )
+                UiState::new_default()
             };
 
-            let mut app = Self {
-                game,
-                selected: None,
-                legal_targets: Vec::new(),
-                hint: None,
-                cursor: None,
-                pending_promo: None,
-                tab: InspectorTab::Moves,
-                move_scroll: 0,
+            Self {
+                ui,
                 hover: None,
                 pressed: None,
                 drag: None,
-                status_msg,
-            };
-            app.scroll_moves_to_end();
-            app
-        }
-
-        fn save_state_silent(&self) -> bool {
-            let data = self.game.serialize_state();
-            write_text_file(STATE_PATH, &data)
-        }
-
-        fn export_pgn(&mut self) {
-            let pgn = self.game.export_pgn();
-            let file_ok = write_text_file(PGN_PATH, &pgn);
-            let clip_ok = uitk::clipboard::fs_set(uitk::clipboard::CF_UTF8, pgn.as_bytes()).is_ok();
-            self.tab = InspectorTab::Pgn;
-            self.status_msg = match (file_ok, clip_ok) {
-                (true, true) => String::from("PGN saved to export.pgn & copied to clipboard"),
-                (true, false) => String::from("PGN saved to /home/.appdata/chess/export.pgn"),
-                (false, true) => String::from("PGN copied to clipboard"),
-                (false, false) => String::from("PGN ready in Inspector panel"),
-            };
-        }
-
-        fn clear_selection(&mut self) {
-            self.selected = None;
-            self.legal_targets.clear();
-            self.pending_promo = None;
-        }
-
-        fn scroll_moves_to_end(&mut self) {
-            let rows = (self.game.history.len() + 1) / 2;
-            self.move_scroll = rows.saturating_sub(layout::MOVE_ROWS_VISIBLE);
-        }
-
-        fn select_square(&mut self, sq: Square) {
-            if self.game.outcome().is_over() {
-                self.clear_selection();
-                return;
+                semantic_hash: 0,
             }
-            if let Some(piece) = self.game.position.piece_at(sq) {
-                if piece.side == self.game.position.side_to_move {
-                    let targets = self.game.legal_moves_from(sq);
-                    if !targets.is_empty() {
-                        self.selected = Some(sq);
-                        self.legal_targets = targets;
-                        self.status_msg = format!(
-                            "Selected {} ({} legal moves)",
-                            sq.to_string_alg(),
-                            self.legal_targets.len()
-                        );
-                        return;
-                    }
+        }
+
+        fn save_state_silent(&mut self) -> bool {
+            let data = self.ui.game.serialize_state();
+            let ok = write_text_file(STATE_PATH, &data);
+            if ok {
+                self.ui.dirty = false;
+            }
+            ok
+        }
+
+        fn flush_side_effects(&mut self) {
+            if self.ui.pending_export_pgn {
+                self.ui.pending_export_pgn = false;
+                let pgn = self.ui.game.export_pgn();
+                let file_ok = write_text_file(PGN_PATH, &pgn);
+                let clip_ok =
+                    uitk::clipboard::fs_set(uitk::clipboard::CF_UTF8, pgn.as_bytes()).is_ok();
+                self.ui.tab = InspectorTab::Pgn;
+                self.ui.status_msg = match (file_ok, clip_ok) {
+                    (true, true) => String::from("PGN saved to export.pgn & copied to clipboard"),
+                    (true, false) => String::from("PGN saved to /home/.appdata/chess/export.pgn"),
+                    (false, true) => String::from("PGN copied to clipboard"),
+                    (false, false) => String::from("PGN ready in Inspector panel"),
+                };
+            }
+            if self.ui.pending_save {
+                self.ui.pending_save = false;
+                if self.save_state_silent() {
+                    self.ui.status_msg =
+                        String::from("Saved game to /home/.appdata/chess/state.txt");
+                } else {
+                    self.ui.status_msg =
+                        String::from("Could not write /home/.appdata/chess/state.txt");
                 }
-            }
-            self.clear_selection();
-        }
-
-        /// Attempts a human move or square selection. Returns `true` if a move was committed.
-        fn click_square(&mut self, sq: Square) -> bool {
-            if self.game.outcome().is_over() {
-                self.status_msg = String::from("Game over — press New or pick an Opening");
-                return false;
-            }
-
-            // If we already have a selected piece and clicked a legal target square
-            if let Some(from) = self.selected {
-                if from == sq {
-                    self.clear_selection();
-                    self.status_msg = String::from("Selection cleared");
-                    return false;
-                }
-                let matching: Vec<ChessMove> = self
-                    .legal_targets
-                    .iter()
-                    .copied()
-                    .filter(|m| m.to == sq)
-                    .collect();
-                if matching.len() > 1 && matching[0].promotion.is_some() {
-                    self.pending_promo = Some((from, sq));
-                    self.status_msg = String::from("Choose promotion piece (Q / R / B / N)");
-                    return false;
-                } else if let Some(&mv) = matching.first() {
-                    return self.commit_move(mv, "Played");
-                }
-            }
-
-            // Otherwise try selecting this square
-            self.select_square(sq);
-            false
-        }
-
-        fn commit_move(&mut self, mv: ChessMove, prefix: &str) -> bool {
-            match self.game.play_move(mv) {
-                Ok(san) => {
-                    self.clear_selection();
-                    self.hint = None;
-                    self.scroll_moves_to_end();
-                    self.save_state_silent();
-                    self.status_msg = match self.game.outcome() {
-                        GameOutcome::Checkmate(w) => format!("{prefix} {san} — Checkmate! {} wins", w.name()),
-                        GameOutcome::DrawStalemate => format!("{prefix} {san} — Stalemate"),
-                        GameOutcome::DrawFiftyMove => format!("{prefix} {san} — Draw (50-move rule)"),
-                        GameOutcome::DrawRepetition => format!("{prefix} {san} — Draw (3x repetition)"),
-                        GameOutcome::DrawInsufficientMaterial => {
-                            format!("{prefix} {san} — Draw (insufficient material)")
-                        }
-                        GameOutcome::Ongoing => format!(
-                            "{prefix} {san}  •  Eval {}",
-                            format_eval_cp(self.game.last_eval_cp)
-                        ),
-                    };
-                    true
-                }
-                Err(e) => {
-                    self.status_msg = e.to_string();
-                    false
-                }
+            } else if self.ui.dirty {
+                let _ = self.save_state_silent();
             }
         }
 
-        fn perform_ai_move(&mut self, label: &str) -> bool {
-            if self.game.outcome().is_over() {
-                return false;
-            }
-            let res = self.game.run_ai_search();
-            if let Some(mv) = res.best_move {
-                if self.commit_move(mv, label) {
-                    if !self.game.outcome().is_over() {
-                        if let Some(last) = self.game.history.last() {
-                            self.status_msg = format!(
-                                "{label} {} (D{}, {} nodes, Eval {})",
-                                last.san,
-                                res.depth,
-                                res.nodes,
-                                format_eval_cp(res.white_cp)
-                            );
-                        }
-                    }
-                    return true;
-                }
-            }
-            false
+        fn publish_semantics(&mut self, client: &mut GuiClient, win: &ShmWindow) {
+            let tree = semantic::build_semantic_tree(&self.ui);
+            let _ = tree.commit_if_changed(client, win, &mut self.semantic_hash);
         }
 
-        fn maybe_ai_reply(&mut self, client: &mut GuiClient, win: &mut ShmWindow, font: &Font8x16<'_>) {
-            if !self.game.outcome().is_over()
-                && self.game.mode.is_ai_side(self.game.position.side_to_move)
-            {
+        fn maybe_ai_reply(
+            &mut self,
+            client: &mut GuiClient,
+            win: &mut ShmWindow,
+            font: &Font8x16<'_>,
+        ) {
+            if self.ui.take_pending_ai_reply() {
                 // Show human's move immediately before AI thinks
                 self.draw(client, win, font);
-                self.perform_ai_move("AI replied");
-            }
-        }
-
-        fn compute_hint(&mut self) {
-            if self.game.outcome().is_over() {
-                self.status_msg = String::from("Game over — no hints available");
-                return;
-            }
-            let res = self.game.run_ai_search();
-            if let Some(mv) = res.best_move {
-                let legal = self.game.position.legal_moves();
-                let san = self.game.position.move_to_san(mv, &legal);
-                self.hint = Some(mv);
-                self.status_msg = format!(
-                    "Hint: {} ({} -> {}, Eval {})",
-                    san,
-                    mv.from.to_string_alg(),
-                    mv.to.to_string_alg(),
-                    format_eval_cp(res.white_cp)
-                );
+                if self.ui.perform_ai_move("AI replied") {
+                    self.flush_side_effects();
+                }
             }
         }
 
@@ -314,148 +182,9 @@ mod app {
             win: &mut ShmWindow,
             font: &Font8x16<'_>,
         ) {
-            match hit {
-                Hit::PromoteChoice(kind) => {
-                    if let Some((from, to)) = self.pending_promo.take() {
-                        let mv = ChessMove {
-                            from,
-                            to,
-                            promotion: Some(kind),
-                            is_en_passant: false,
-                            is_castle: false,
-                        };
-                        if self.commit_move(mv, "Promoted") {
-                            self.maybe_ai_reply(client, win, font);
-                        }
-                    }
-                }
-                Hit::PromoteCancel => {
-                    self.pending_promo = None;
-                    self.status_msg = String::from("Promotion cancelled");
-                }
-                Hit::Square(sq) => {
-                    self.cursor = None;
-                    if self.click_square(sq) {
-                        self.maybe_ai_reply(client, win, font);
-                    }
-                }
-                Hit::ModeAiBlack => {
-                    self.game.mode = OpponentMode::AiPlaysBlack;
-                    self.game.flipped = false;
-                    self.clear_selection();
-                    self.save_state_silent();
-                    self.status_msg = String::from("Mode: You play White vs Minimax AI");
-                    self.maybe_ai_reply(client, win, font);
-                }
-                Hit::ModeAiWhite => {
-                    self.game.mode = OpponentMode::AiPlaysWhite;
-                    self.game.flipped = true;
-                    self.clear_selection();
-                    self.save_state_silent();
-                    self.status_msg = String::from("Mode: You play Black vs Minimax AI");
-                    self.maybe_ai_reply(client, win, font);
-                }
-                Hit::ModeTwoPlayer => {
-                    self.game.mode = OpponentMode::TwoPlayer;
-                    self.clear_selection();
-                    self.save_state_silent();
-                    self.status_msg = String::from("Mode: Local 2-Player pass & play");
-                }
-                Hit::Depth(d) => {
-                    self.game.ai_depth = d.clamp(1, 3);
-                    self.save_state_silent();
-                    self.status_msg = format!("AI search depth set to Depth {}", self.game.ai_depth);
-                }
-                Hit::Tab(tab) => {
-                    self.tab = tab;
-                }
-                Hit::ScrollUp => {
-                    self.move_scroll = self.move_scroll.saturating_sub(2);
-                }
-                Hit::ScrollDown => {
-                    let max_scroll = ((self.game.history.len() + 1) / 2)
-                        .saturating_sub(layout::MOVE_ROWS_VISIBLE);
-                    self.move_scroll = (self.move_scroll + 2).min(max_scroll);
-                }
-                Hit::Preset(preset) => {
-                    self.game.load_preset(preset);
-                    self.clear_selection();
-                    self.hint = None;
-                    self.scroll_moves_to_end();
-                    self.tab = InspectorTab::Moves;
-                    self.save_state_silent();
-                    self.status_msg = format!("Loaded: {}", preset.title());
-                    self.maybe_ai_reply(client, win, font);
-                }
-                Hit::BtnNew => {
-                    self.game.load_preset(PresetKind::Standard);
-                    self.clear_selection();
-                    self.hint = None;
-                    self.scroll_moves_to_end();
-                    self.save_state_silent();
-                    self.status_msg = String::from("Started new standard chess game");
-                    self.maybe_ai_reply(client, win, font);
-                }
-                Hit::BtnUndo => {
-                    let n = self.game.undo_turn();
-                    self.clear_selection();
-                    self.hint = None;
-                    self.scroll_moves_to_end();
-                    if n > 0 {
-                        self.save_state_silent();
-                        self.status_msg = format!("Undid {n} ply(s)");
-                    } else {
-                        self.status_msg = String::from("No moves to undo");
-                    }
-                }
-                Hit::BtnHint => {
-                    self.compute_hint();
-                }
-                Hit::BtnFlip => {
-                    self.game.flipped = !self.game.flipped;
-                    self.save_state_silent();
-                    self.status_msg = if self.game.flipped {
-                        String::from("Board flipped — Black at bottom")
-                    } else {
-                        String::from("Board flipped — White at bottom")
-                    };
-                }
-                Hit::BtnAiMove => {
-                    if self.perform_ai_move("AI played") {
-                        self.maybe_ai_reply(client, win, font);
-                    } else {
-                        self.status_msg = String::from("Game is already over — press New");
-                    }
-                }
-                Hit::BtnPgn => {
-                    self.export_pgn();
-                }
-                Hit::BtnSave => {
-                    if self.save_state_silent() {
-                        self.status_msg = String::from("Saved game to /home/.appdata/chess/state.txt");
-                    } else {
-                        self.status_msg = String::from("Could not write /home/.appdata/chess/state.txt");
-                    }
-                }
-                Hit::BtnTheme => {
-                    self.game.board_theme = (self.game.board_theme + 1) % 3;
-                    self.save_state_silent();
-                    self.status_msg = format!("Board theme: {}", render::board_theme_name(self.game.board_theme));
-                }
-            }
-        }
-
-        fn move_cursor(&mut self, df: i32, dr: i32) {
-            let cur = self.cursor.unwrap_or_else(|| {
-                self.selected
-                    .unwrap_or_else(|| Square::from_algebraic("e4").unwrap_or(Square(28)))
-            });
-            let (adj_df, adj_dr) = if self.game.flipped { (-df, -dr) } else { (df, dr) };
-            let nf = (cur.file() as i32 + adj_df).clamp(0, 7) as u8;
-            let nr = (cur.rank() as i32 + adj_dr).clamp(0, 7) as u8;
-            if let Some(sq) = Square::from_coords(nf, nr) {
-                self.cursor = Some(sq);
-            }
+            let _ = self.ui.apply_hit(hit);
+            self.flush_side_effects();
+            self.maybe_ai_reply(client, win, font);
         }
 
         fn handle_key(
@@ -466,8 +195,8 @@ mod app {
             win: &mut ShmWindow,
             font: &Font8x16<'_>,
         ) -> bool {
-            // Promotion modal shortcuts
-            if self.pending_promo.is_some() {
+            // Promotion modal shortcuts take highest priority
+            if self.ui.pending_promo.is_some() {
                 if vk == VK_ESCAPE {
                     self.handle_hit(Hit::PromoteCancel, client, win, font);
                     return true;
@@ -492,7 +221,7 @@ mod app {
                 return false;
             }
 
-            // Ctrl shortcuts
+            // Global Ctrl shortcuts work regardless of focus area
             if mods & MOD_CTRL != 0 {
                 match vk {
                     0x5A => {
@@ -505,58 +234,185 @@ mod app {
                         self.handle_hit(Hit::BtnSave, client, win, font);
                         return true;
                     }
+                    0x46 | 0x4C => {
+                        // Ctrl+F / Ctrl+L -> Focus Move Input
+                        self.handle_hit(Hit::MoveInput, client, win, font);
+                        return true;
+                    }
+                    0x55 if self.ui.focus == FocusArea::MoveInput => {
+                        // Ctrl+U -> Clear Move Input
+                        self.ui.move_input.clear();
+                        self.ui.status_msg = String::from("Move input cleared");
+                        return true;
+                    }
                     _ => return false,
                 }
             }
 
+            // Tab / Shift+Tab focus switching across Board -> MoveInput -> Inspector
+            if vk == VK_TAB {
+                let reverse = (mods & MOD_SHIFT) != 0;
+                self.ui.cycle_focus(reverse);
+                return true;
+            }
+
+            // Dedicated text-editing handling while Move Input is focused
+            if self.ui.focus == FocusArea::MoveInput {
+                match vk {
+                    VK_ESCAPE => {
+                        if !self.ui.move_input.is_empty() {
+                            self.ui.move_input.clear();
+                            self.ui.status_msg = String::from("Move input cleared");
+                        } else {
+                            self.ui.focus = FocusArea::Board;
+                            self.ui.status_msg = String::from("Returned focus to chessboard");
+                        }
+                        return true;
+                    }
+                    VK_RETURN => {
+                        self.handle_hit(Hit::BtnPlayMove, client, win, font);
+                        return true;
+                    }
+                    VK_BACK | VK_DELETE => {
+                        if self.ui.pop_move_input_char() {
+                            return true;
+                        }
+                        return false;
+                    }
+                    _ => {
+                        if let Some(ch) = vk_to_ascii(vk, mods) {
+                            let c = ch as char;
+                            if c.is_ascii_alphanumeric()
+                                || matches!(c, '-' | '=' | '+' | '#' | '/' | ' ')
+                            {
+                                self.ui.push_move_input_char(c);
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                }
+            }
+
+            // Inspector keyboard navigation (Left/Right tabs, Up/Down scroll/preset, Enter load)
+            if self.ui.focus == FocusArea::Inspector {
+                match vk {
+                    VK_ESCAPE => {
+                        self.ui.focus = FocusArea::Board;
+                        self.ui.status_msg = String::from("Returned focus to chessboard");
+                        return true;
+                    }
+                    VK_LEFT => {
+                        let prev = match self.ui.tab {
+                            InspectorTab::Moves => InspectorTab::Pgn,
+                            InspectorTab::Openings => InspectorTab::Moves,
+                            InspectorTab::Pgn => InspectorTab::Openings,
+                        };
+                        self.handle_hit(Hit::Tab(prev), client, win, font);
+                        return true;
+                    }
+                    VK_RIGHT => {
+                        let next = match self.ui.tab {
+                            InspectorTab::Moves => InspectorTab::Openings,
+                            InspectorTab::Openings => InspectorTab::Pgn,
+                            InspectorTab::Pgn => InspectorTab::Moves,
+                        };
+                        self.handle_hit(Hit::Tab(next), client, win, font);
+                        return true;
+                    }
+                    VK_UP => {
+                        match self.ui.tab {
+                            InspectorTab::Moves => self.handle_hit(Hit::ScrollUp, client, win, font),
+                            InspectorTab::Openings => {
+                                let len = PresetKind::ALL.len();
+                                self.ui.preset_cursor = (self.ui.preset_cursor + len - 1) % len;
+                                let p = PresetKind::ALL[self.ui.preset_cursor];
+                                self.ui.status_msg = format!("Selected preset: {} (Enter to load)", p.title());
+                            }
+                            InspectorTab::Pgn => {}
+                        }
+                        return true;
+                    }
+                    VK_DOWN => {
+                        match self.ui.tab {
+                            InspectorTab::Moves => {
+                                self.handle_hit(Hit::ScrollDown, client, win, font)
+                            }
+                            InspectorTab::Openings => {
+                                self.ui.preset_cursor =
+                                    (self.ui.preset_cursor + 1) % PresetKind::ALL.len();
+                                let p = PresetKind::ALL[self.ui.preset_cursor];
+                                self.ui.status_msg = format!("Selected preset: {} (Enter to load)", p.title());
+                            }
+                            InspectorTab::Pgn => {}
+                        }
+                        return true;
+                    }
+                    VK_RETURN | VK_SPACE => {
+                        match self.ui.tab {
+                            InspectorTab::Openings => {
+                                let preset = PresetKind::ALL
+                                    .get(self.ui.preset_cursor)
+                                    .copied()
+                                    .unwrap_or(PresetKind::Standard);
+                                self.handle_hit(Hit::Preset(preset), client, win, font);
+                            }
+                            InspectorTab::Pgn => {
+                                self.handle_hit(Hit::BtnPgn, client, win, font);
+                            }
+                            InspectorTab::Moves => {}
+                        }
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+
+            // Board navigation keys
             match vk {
                 VK_ESCAPE => {
-                    self.clear_selection();
-                    self.hint = None;
-                    self.cursor = None;
-                    self.status_msg = String::from("Cleared selection");
+                    self.ui.clear_selection();
+                    self.ui.hint = None;
+                    self.ui.cursor = None;
+                    self.ui.status_msg = String::from("Cleared selection");
                     return true;
                 }
                 VK_LEFT => {
-                    self.move_cursor(-1, 0);
+                    self.ui.move_cursor(-1, 0);
                     return true;
                 }
                 VK_RIGHT => {
-                    self.move_cursor(1, 0);
+                    self.ui.move_cursor(1, 0);
                     return true;
                 }
                 VK_UP => {
-                    self.move_cursor(0, 1);
+                    self.ui.move_cursor(0, 1);
                     return true;
                 }
                 VK_DOWN => {
-                    self.move_cursor(0, -1);
+                    self.ui.move_cursor(0, -1);
                     return true;
                 }
                 VK_RETURN | VK_SPACE => {
-                    if let Some(sq) = self.cursor {
-                        if self.click_square(sq) {
-                            self.maybe_ai_reply(client, win, font);
+                    if let Some(sq) = self.ui.cursor {
+                        if self.ui.click_square(sq) {
+                            self.ui.pending_ai_reply = true;
                         }
+                        self.flush_side_effects();
+                        self.maybe_ai_reply(client, win, font);
                         return true;
                     }
                     return false;
                 }
-                VK_TAB => {
-                    self.tab = match self.tab {
-                        InspectorTab::Moves => InspectorTab::Openings,
-                        InspectorTab::Openings => InspectorTab::Pgn,
-                        InspectorTab::Pgn => InspectorTab::Moves,
-                    };
-                    return true;
-                }
                 _ => {}
             }
 
+            // Quick single-key shortcuts when not typing in Move Input
             let Some(ch) = vk_to_ascii(vk, mods) else {
                 return false;
             };
             match ch.to_ascii_lowercase() {
+                b'/' | b'm' => self.handle_hit(Hit::MoveInput, client, win, font),
                 b'n' => self.handle_hit(Hit::BtnNew, client, win, font),
                 b'u' => self.handle_hit(Hit::BtnUndo, client, win, font),
                 b'h' => self.handle_hit(Hit::BtnHint, client, win, font),
@@ -573,24 +429,28 @@ mod app {
             true
         }
 
-        fn draw(&self, client: &mut GuiClient, win: &mut ShmWindow, font: &Font8x16<'_>) {
+        fn draw(&mut self, client: &mut GuiClient, win: &mut ShmWindow, font: &Font8x16<'_>) {
             let mut surf = client.surface_mut(win);
             let vs = ViewState {
-                game: &self.game,
-                selected: self.selected,
-                legal_targets: &self.legal_targets,
-                hint: self.hint,
-                cursor: self.cursor,
-                pending_promo: self.pending_promo,
-                tab: self.tab,
-                move_scroll: self.move_scroll,
+                game: &self.ui.game,
+                selected: self.ui.selected,
+                legal_targets: &self.ui.legal_targets,
+                hint: self.ui.hint,
+                cursor: self.ui.cursor,
+                pending_promo: self.ui.pending_promo,
+                tab: self.ui.tab,
+                move_scroll: self.ui.move_scroll,
+                preset_cursor: self.ui.preset_cursor,
+                focus: self.ui.focus,
+                move_input: &self.ui.move_input,
                 hover: self.hover,
-                status_msg: &self.status_msg,
+                status_msg: &self.ui.status_msg,
                 window_active: win.active,
             };
             render::paint(&mut surf, font, &vs);
             drop(surf);
             let _ = client.commit_full(win);
+            self.publish_semantics(client, win);
         }
     }
 
@@ -604,7 +464,7 @@ mod app {
         let font = Font8x16::embedded();
         let mut app = App::load_or_new();
         // Run initial opening evaluation so the eval bar & telemetry are immediately populated
-        let _ = app.game.run_ai_search();
+        let _ = app.ui.game.run_ai_search();
 
         // Allow launcher terminal command echo to settle cleanly before opening the window
         if start_ns > 0 {
@@ -629,6 +489,7 @@ mod app {
             return 2;
         };
         app.draw(&mut client, &mut win, &font);
+        let mut last_win_pos = (win.x, win.y);
 
         loop {
             let mut redraw = false;
@@ -653,8 +514,22 @@ mod app {
                         }
                         redraw = true;
                     }
+                    UiEvent::SemanticAct(act) => {
+                        let ui = &mut app.ui;
+                        let handled = app_semantic::dispatch_semantic_act(
+                            act,
+                            &win,
+                            &mut client,
+                            |nid, action| semantic::handle_semantic_act(ui, nid, action),
+                        );
+                        if handled {
+                            app.flush_side_effects();
+                            app.maybe_ai_reply(&mut client, &mut win, &font);
+                            redraw = true;
+                        }
+                    }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
-                        if k.modifiers & MOD_ALT != 0 && k.vk == VK_F4 {
+                        if app_semantic::is_alt_f4(k.vk, k.modifiers) {
                             app.save_state_silent();
                             let _ = client.destroy_window(win.wid);
                             return 0;
@@ -675,13 +550,12 @@ mod app {
                             let hit = layout::hit_test(
                                 p.x,
                                 p.y,
-                                app.game.flipped,
-                                app.tab,
-                                app.pending_promo.is_some(),
+                                app.ui.game.flipped,
+                                app.ui.tab,
+                                app.ui.pending_promo.is_some(),
                             );
                             app.hover = hit;
                             app.pressed = hit;
-                            // Respond immediately on press for snappy chess board clicks & buttons
                             if let Some(target) = hit {
                                 app.handle_hit(target, &mut client, &mut win, &font);
                                 app.pressed = None;
@@ -693,14 +567,16 @@ mod app {
                                 let (nx, ny) = (p.screen_x - dx, (p.screen_y - dy).max(0));
                                 if (nx, ny) != (win.x, win.y) {
                                     let _ = client.move_window(&mut win, nx, ny);
+                                    app.publish_semantics(&mut client, &win);
+                                    last_win_pos = (win.x, win.y);
                                 }
                             } else {
                                 let hit = layout::hit_test(
                                     p.x,
                                     p.y,
-                                    app.game.flipped,
-                                    app.tab,
-                                    app.pending_promo.is_some(),
+                                    app.ui.game.flipped,
+                                    app.ui.tab,
+                                    app.ui.pending_promo.is_some(),
                                 );
                                 if app.hover != hit {
                                     app.hover = hit;
@@ -713,15 +589,13 @@ mod app {
                             app.pressed = None;
                         }
                         POINTER_KIND_WHEEL => {
-                            if app.tab == InspectorTab::Moves
+                            if app.ui.tab == InspectorTab::Moves
                                 && layout::INSPECTOR_BODY.contains_point(p.x, p.y)
                             {
                                 if p.wheel > 0 {
-                                    app.move_scroll = app.move_scroll.saturating_sub(1);
+                                    app.ui.scroll_up(1);
                                 } else if p.wheel < 0 {
-                                    let max_scroll = ((app.game.history.len() + 1) / 2)
-                                        .saturating_sub(layout::MOVE_ROWS_VISIBLE);
-                                    app.move_scroll = (app.move_scroll + 1).min(max_scroll);
+                                    app.ui.scroll_down(1);
                                 }
                                 redraw = true;
                             }
@@ -734,6 +608,10 @@ mod app {
 
             if redraw {
                 app.draw(&mut client, &mut win, &font);
+                last_win_pos = (win.x, win.y);
+            } else if (win.x, win.y) != last_win_pos {
+                app.publish_semantics(&mut client, &win);
+                last_win_pos = (win.x, win.y);
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {

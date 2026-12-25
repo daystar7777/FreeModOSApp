@@ -8,6 +8,8 @@ extern crate alloc;
 mod engine;
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod layout;
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod semantic;
 
 #[cfg(target_os = "none")]
 mod net_http;
@@ -24,10 +26,10 @@ mod app {
     use gui_core::Font8x16;
     use uitk::{clipboard, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use winproto::{
-        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, POINTER_KIND_DOWN,
-        POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN,
-        VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_TAB,
-        VK_UP, WS_VISIBLE,
+        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, MOD_SHIFT,
+        POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK,
+        VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN,
+        VK_RIGHT, VK_TAB, VK_UP, WS_VISIBLE,
     };
 
     use crate::engine::{
@@ -35,9 +37,8 @@ mod app {
         ResponseTab, SidebarFilter,
     };
     use crate::layout::{self, HitTarget, HEIGHT, WIDTH, WIN_X, WIN_Y};
-    use crate::{net_http, storage, ui};
+    use crate::{net_http, semantic, storage, ui};
 
-    const VK_F4: u16 = 0x73;
     const VK_F5: u16 = 0x74;
 
     struct Runtime {
@@ -46,10 +47,12 @@ mod app {
         pressed: Option<HitTarget>,
         drag: Option<(i32, i32)>,
         font: Font8x16<'static>,
+        semantic_hash: u64,
+        last_win_pos: (i32, i32),
     }
 
     impl Runtime {
-        fn new() -> Self {
+        fn new(win_x: i32, win_y: i32) -> Self {
             let loaded = storage::load_collections();
             let mut state = AppState::new(loaded);
             if state.requests.is_empty() {
@@ -61,14 +64,32 @@ mod app {
                 pressed: None,
                 drag: None,
                 font: Font8x16::embedded(),
+                semantic_hash: 0,
+                last_win_pos: (win_x, win_y),
             }
         }
 
-        fn draw(&self, client: &mut GuiClient, win: &mut ShmWindow) {
+        fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
+            let tree = semantic::build_semantic_tree(&self.state);
+            tree.commit_if_changed(client, win, &mut self.semantic_hash);
+            self.last_win_pos = (win.x, win.y);
+        }
+
+        fn draw(&mut self, client: &mut GuiClient, win: &mut ShmWindow) {
             let mut surf = client.surface_mut(win);
             ui::paint(&mut surf, &self.font, win.active, &self.state, self.hover);
             drop(surf);
             let _ = client.commit_full(win);
+            self.publish_semantic(client, win);
+        }
+
+        fn current_response_copy_text(&self) -> String {
+            match self.state.resp_tab {
+                ResponseTab::Pretty => self.state.active_response().pretty_body.clone(),
+                ResponseTab::Raw => self.state.active_response().raw_body.clone(),
+                ResponseTab::Headers => self.state.response_display_lines().join("\n"),
+                ResponseTab::Wire => self.state.active_response().wire_trace.clone(),
+            }
         }
 
         fn current_hit(&self, x: i32, y: i32) -> Option<HitTarget> {
@@ -164,10 +185,14 @@ mod app {
                 }
                 HitTarget::CycleEnv => self.state.cycle_env(),
                 HitTarget::KvAdd => self.state.kv_add_row(),
-                HitTarget::KvToggle(vis_i) => self.state.kv_toggle_visible(vis_i),
+                HitTarget::KvToggle(vis_i) => {
+                    let _ = self.state.kv_toggle_visible(vis_i);
+                }
                 HitTarget::KvKey(vis_i) => self.state.kv_focus_cell(vis_i, false),
                 HitTarget::KvValue(vis_i) => self.state.kv_focus_cell(vis_i, true),
-                HitTarget::KvDelete(vis_i) => self.state.kv_delete_visible(vis_i),
+                HitTarget::KvDelete(vis_i) => {
+                    let _ = self.state.kv_delete_visible(vis_i);
+                }
                 HitTarget::BodyFormat => self.state.format_body_json(),
                 HitTarget::BodyMinify => self.state.minify_body_json(),
                 HitTarget::BodyClear => self.state.clear_body(),
@@ -176,23 +201,19 @@ mod app {
                     self.state.cursor = self.state.current().body.len();
                 }
                 HitTarget::AuthType(i) => {
-                    self.state.current_mut().auth.kind = AuthKind::from_idx(i);
-                    self.state.dirty = true;
-                    self.state.focus = if i == 0 {
-                        FocusField::None
-                    } else {
-                        FocusField::AuthPrimary
-                    };
-                    self.state.cursor = self.state.current().auth.primary.len();
-                    self.state.status_msg = format!("Auth mode: {}", AuthKind::from_idx(i).label());
+                    self.state.set_auth_kind(AuthKind::from_idx(i));
                 }
                 HitTarget::AuthField1 => {
-                    self.state.focus = FocusField::AuthPrimary;
-                    self.state.cursor = self.state.current().auth.primary.len();
+                    if self.state.current().auth.kind != AuthKind::None {
+                        self.state.focus = FocusField::AuthPrimary;
+                        self.state.cursor = self.state.current().auth.primary.len();
+                    }
                 }
                 HitTarget::AuthField2 => {
-                    self.state.focus = FocusField::AuthSecondary;
-                    self.state.cursor = self.state.current().auth.secondary.len();
+                    if matches!(self.state.current().auth.kind, AuthKind::Basic | AuthKind::ApiKey) {
+                        self.state.focus = FocusField::AuthSecondary;
+                        self.state.cursor = self.state.current().auth.secondary.len();
+                    }
                 }
                 HitTarget::CopyCurl => {
                     let cmd = build_curl_command(self.state.current(), self.state.env);
@@ -203,12 +224,7 @@ mod app {
                     self.state.resp_scroll = 0;
                 }
                 HitTarget::CopyResponse => {
-                    let text = match self.state.resp_tab {
-                        ResponseTab::Pretty => self.state.active_response().pretty_body.clone(),
-                        ResponseTab::Raw => self.state.active_response().raw_body.clone(),
-                        ResponseTab::Headers => self.state.response_display_lines().join("\n"),
-                        ResponseTab::Wire => self.state.active_response().wire_trace.clone(),
-                    };
+                    let text = self.current_response_copy_text();
                     self.copy_to_clipboard(&text, "response");
                 }
                 HitTarget::RespScrollUp => self.state.scroll_response(-3),
@@ -227,7 +243,7 @@ mod app {
             win: &mut ShmWindow,
         ) -> (bool, bool) {
             // Returns (should_redraw, should_exit)
-            if (mods & MOD_ALT != 0) && vk == VK_F4 {
+            if app_semantic::is_alt_f4(vk, mods) {
                 return (false, true);
             }
 
@@ -253,10 +269,11 @@ mod app {
                         self.state.duplicate_selected();
                         return (true, false);
                     }
-                    0x4C => {
-                        // Ctrl+L: Focus URL bar
+                    0x46 | 0x4C => {
+                        // Ctrl+F / Ctrl+L: Focus URL bar
                         self.state.focus = FocusField::Url;
                         self.state.cursor = self.state.current().url.len();
+                        self.state.status_msg = String::from("Focused Request URL");
                         return (true, false);
                     }
                     0x43 => {
@@ -265,7 +282,7 @@ mod app {
                             let s = String::from(txt);
                             self.copy_to_clipboard(&s, "field");
                         } else {
-                            let s = self.state.active_response().pretty_body.clone();
+                            let s = self.current_response_copy_text();
                             self.copy_to_clipboard(&s, "response");
                         }
                         return (true, false);
@@ -312,7 +329,17 @@ mod app {
             }
 
             if vk == VK_ESCAPE {
-                self.state.focus = FocusField::None;
+                if self.state.focus != FocusField::None {
+                    self.state.focus = FocusField::None;
+                    self.state.status_msg = String::from("Cleared input focus");
+                    return (true, false);
+                }
+                return (false, false);
+            }
+
+            // Tab / Shift+Tab: full keyboard focus cycling across all active inputs & panes
+            if vk == VK_TAB {
+                self.state.cycle_focus((mods & MOD_SHIFT) != 0);
                 return (true, false);
             }
 
@@ -339,14 +366,9 @@ mod app {
                             return (true, false);
                         } else if self.state.focus == FocusField::Body {
                             return (self.state.insert_char('\n'), false);
+                        } else {
+                            return (self.state.advance_field_on_enter(), false);
                         }
-                        return (false, false);
-                    }
-                    VK_TAB => {
-                        if self.state.focus == FocusField::Body {
-                            return (self.state.insert_char('\t'), false);
-                        }
-                        return (false, false);
                     }
                     _ => {
                         if let Some(b) = vk_to_ascii(vk, mods) {
@@ -364,28 +386,18 @@ mod app {
                 VK_UP => {
                     if self.state.focus == FocusField::Response {
                         self.state.scroll_response(-2);
-                    } else if self.state.selected > 0 {
-                        let prev = self.state.selected - 1;
-                        self.state.sidebar_filter = SidebarFilter::All;
-                        self.state.sidebar_scroll = prev.saturating_sub(layout::SIDEBAR_VISIBLE_ROWS - 1).min(self.state.sidebar_scroll);
-                        let vis = prev.saturating_sub(self.state.sidebar_scroll);
-                        self.state.select_sidebar_visible(vis);
+                        (true, false)
+                    } else {
+                        (self.state.select_sidebar_step(-1), false)
                     }
-                    (true, false)
                 }
                 VK_DOWN => {
                     if self.state.focus == FocusField::Response {
                         self.state.scroll_response(2);
-                    } else if self.state.selected + 1 < self.state.requests.len() {
-                        let next = self.state.selected + 1;
-                        self.state.sidebar_filter = SidebarFilter::All;
-                        if next >= self.state.sidebar_scroll + layout::SIDEBAR_VISIBLE_ROWS {
-                            self.state.sidebar_scroll = next + 1 - layout::SIDEBAR_VISIBLE_ROWS;
-                        }
-                        let vis = next.saturating_sub(self.state.sidebar_scroll);
-                        self.state.select_sidebar_visible(vis);
+                        (true, false)
+                    } else {
+                        (self.state.select_sidebar_step(1), false)
                     }
-                    (true, false)
                 }
                 VK_PRIOR => {
                     self.state.scroll_response(-6);
@@ -434,7 +446,7 @@ mod app {
             return 2;
         };
 
-        let mut rt = Runtime::new();
+        let mut rt = Runtime::new(win.x, win.y);
         rt.draw(&mut client, &mut win);
 
         loop {
@@ -461,6 +473,48 @@ mod app {
                             rt.drag = None;
                         }
                         redraw = true;
+                    }
+                    UiEvent::SemanticAct(act) => {
+                        let mut effect = semantic::SemanticSideEffect::None;
+                        let mutated = app_semantic::dispatch_semantic_act(
+                            act,
+                            &win,
+                            &mut client,
+                            |nid, action| {
+                                let (outcome, eff) = semantic::handle_semantic_act_with_effect(
+                                    &mut rt.state,
+                                    nid,
+                                    action,
+                                );
+                                effect = eff;
+                                outcome
+                            },
+                        );
+                        if mutated {
+                            match effect {
+                                semantic::SemanticSideEffect::None => {}
+                                semantic::SemanticSideEffect::SendRequest => {
+                                    rt.execute_send(&mut client, &mut win);
+                                }
+                                semantic::SemanticSideEffect::SaveCollection => {
+                                    rt.save_now();
+                                }
+                                semantic::SemanticSideEffect::CopyCurl => {
+                                    let cmd = build_curl_command(rt.state.current(), rt.state.env);
+                                    rt.copy_to_clipboard(&cmd, "cURL");
+                                }
+                                semantic::SemanticSideEffect::CopyResponse => {
+                                    let text = rt.current_response_copy_text();
+                                    rt.copy_to_clipboard(&text, "response");
+                                }
+                            }
+                            if rt.state.dirty {
+                                if storage::save_collections(&rt.state.requests).is_ok() {
+                                    rt.state.dirty = false;
+                                }
+                            }
+                            redraw = true;
+                        }
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         let (r, exit) = rt.handle_key(k.vk, k.modifiers, &mut client, &mut win);
@@ -521,9 +575,16 @@ mod app {
                                 rt.state.scroll_sidebar(step);
                                 redraw = true;
                             } else if layout::REQ_PANEL_RECT.contains_point(p.x, p.y) {
-                                if rt.state.req_tab == RequestTab::Body {
-                                    rt.state.scroll_body(step);
-                                    redraw = true;
+                                match rt.state.req_tab {
+                                    RequestTab::Body => {
+                                        rt.state.scroll_body(step);
+                                        redraw = true;
+                                    }
+                                    RequestTab::Params | RequestTab::Headers => {
+                                        rt.state.scroll_kv(if p.wheel > 0 { -1 } else { 1 });
+                                        redraw = true;
+                                    }
+                                    _ => {}
                                 }
                             } else if layout::RESP_PANEL_RECT.contains_point(p.x, p.y) {
                                 rt.state.scroll_response(step);
@@ -537,6 +598,8 @@ mod app {
             }
             if redraw {
                 rt.draw(&mut client, &mut win);
+            } else if (win.x, win.y) != rt.last_win_pos {
+                rt.publish_semantic(&mut client, &win);
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {

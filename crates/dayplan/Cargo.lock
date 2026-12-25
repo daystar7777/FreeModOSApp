@@ -13,14 +13,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "app-semantic"
+version = "0.1.0"
+dependencies = [
+ "gui-core",
+ "uitk",
+ "winproto",
+]
+
+[[package]]
 name = "audioproto"
 version = "0.1.0"
 
 [[package]]
 name = "dayplan"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "abi",
+ "app-semantic",
  "gui-core",
  "uitk",
  "userlib",

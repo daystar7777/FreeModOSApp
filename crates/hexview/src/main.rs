@@ -8,6 +8,7 @@ extern crate alloc;
 mod engine;
 mod formats;
 mod ieee754;
+mod semantic;
 #[cfg(target_os = "none")]
 mod fs_os;
 #[cfg(target_os = "none")]
@@ -31,6 +32,7 @@ mod app {
         STRUCT_VISIBLE_ROWS, VISIBLE_ROWS, WIN_H, WIN_W, WIN_X, WIN_Y,
     };
     use crate::fs_os;
+    use crate::semantic::{self, SemanticEffect};
     use crate::ui::{self, PointerUi};
 
     const VK_F3: u16 = 0x72;
@@ -42,6 +44,7 @@ mod app {
         drag_win: Option<(i32, i32)>,
         drag_select: Option<EditPane>,
         drag_scroll: bool,
+        semantic_hash: u64,
     }
 
     fn key_ascii(vk: u16, mods: u32) -> Option<u8> {
@@ -79,9 +82,53 @@ mod app {
                 drag_win: None,
                 drag_select: None,
                 drag_scroll: false,
+                semantic_hash: 0,
             };
             app.refresh_file_list(false);
             app
+        }
+
+        fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
+            let tree = semantic::build_semantic_tree(&self.state);
+            tree.commit_if_changed(client, win, &mut self.semantic_hash);
+        }
+
+        fn apply_semantic_effect(&mut self, client: &mut GuiClient, eff: SemanticEffect) {
+            match eff {
+                SemanticEffect::PersistState => {
+                    self.persist_state();
+                }
+                SemanticEffect::SaveBuffer { force_appdata } => {
+                    self.save_current_buffer(force_appdata);
+                }
+                SemanticEffect::CopySelection => {
+                    let hex = self.state.selected_hex_string();
+                    if !hex.is_empty() {
+                        copy_text(client, &hex);
+                    }
+                }
+                SemanticEffect::CopyInspectorRow(row) => {
+                    let insp = self.state.inspect_cursor();
+                    let (_lbl, val, _span) = insp.row_entry(row);
+                    if val != "--" {
+                        copy_text(client, val);
+                    }
+                }
+                SemanticEffect::RefreshFileList { notify } => {
+                    self.refresh_file_list(notify);
+                    if self.state.dirty_state_persist {
+                        self.persist_state();
+                    }
+                }
+                SemanticEffect::NavigateSamplesDir => {
+                    let _ = fs_os::seed_samples();
+                    self.refresh_file_list(true);
+                    self.persist_state();
+                }
+                SemanticEffect::OpenFileEntry(idx) => {
+                    self.open_file_entry(idx);
+                }
+            }
         }
 
         fn persist_state(&mut self) {
@@ -406,6 +453,36 @@ mod app {
                         self.state.set_status(StatusTone::Info, "Goto offset — enter 0xHEX or decimal + Enter");
                         return true;
                     }
+                    0x41 => {
+                        // Ctrl+A: Select all bytes (when not typing in search box)
+                        if !self.state.search_focused {
+                            let _ = self.state.select_all();
+                            return true;
+                        }
+                        return false;
+                    }
+                    0x4D => {
+                        // Ctrl+M: Cycle search mode (HEX / TXT / GOTO)
+                        self.state.search_mode = self.state.search_mode.next();
+                        self.state.search_matches.clear();
+                        self.state.active_match = None;
+                        if !self.state.search_query.is_empty() && self.state.search_mode != SearchMode::Goto {
+                            self.state.run_search(true);
+                        } else {
+                            self.state.set_status(
+                                StatusTone::Info,
+                                format!("Search mode: {}", self.state.search_mode.label()),
+                            );
+                        }
+                        return true;
+                    }
+                    0x4F => {
+                        // Ctrl+O: Open Files tab & refresh
+                        self.state.search_focused = false;
+                        self.state.sidebar_tab = SidebarTab::Files;
+                        self.refresh_file_list(true);
+                        return true;
+                    }
                     0x53 => {
                         // Ctrl+S: Save
                         self.save_current_buffer(false);
@@ -413,11 +490,13 @@ mod app {
                     }
                     0x5A => {
                         // Ctrl+Z: Undo
-                        return self.state.undo();
+                        let _ = self.state.undo();
+                        return true;
                     }
                     0x59 => {
                         // Ctrl+Y: Redo
-                        return self.state.redo();
+                        let _ = self.state.redo();
+                        return true;
                     }
                     0x45 => {
                         // Ctrl+E: Toggle endianness
@@ -471,6 +550,10 @@ mod app {
                 match vk {
                     VK_ESCAPE => {
                         self.state.search_focused = false;
+                        self.state.set_status(
+                            StatusTone::Info,
+                            format!("Focus: {} editor", self.state.edit_pane.short()),
+                        );
                         return true;
                     }
                     VK_RETURN => {
@@ -484,6 +567,13 @@ mod app {
                         }
                         return true;
                     }
+                    VK_DELETE => {
+                        self.state.search_query.clear();
+                        self.state.search_matches.clear();
+                        self.state.active_match = None;
+                        self.state.set_status(StatusTone::Info, "Cleared search query.");
+                        return true;
+                    }
                     VK_BACK => {
                         self.state.search_query.pop();
                         if self.state.search_query.is_empty() {
@@ -495,9 +585,22 @@ mod app {
                         return true;
                     }
                     VK_TAB => {
-                        self.state.search_mode = self.state.search_mode.next();
-                        if !self.state.search_query.is_empty() && self.state.search_mode != SearchMode::Goto {
-                            self.state.run_search(true);
+                        if shift {
+                            self.state.search_mode = self.state.search_mode.next();
+                            if !self.state.search_query.is_empty() && self.state.search_mode != SearchMode::Goto {
+                                self.state.run_search(true);
+                            } else {
+                                self.state.set_status(
+                                    StatusTone::Info,
+                                    format!("Search mode: {}", self.state.search_mode.label()),
+                                );
+                            }
+                        } else {
+                            self.state.search_focused = false;
+                            self.state.set_status(
+                                StatusTone::Info,
+                                format!("Focus: {} editor (Tab toggles HEX/ASC)", self.state.edit_pane.short()),
+                            );
                         }
                         return true;
                     }
@@ -519,17 +622,41 @@ mod app {
             // Main Hex/ASCII navigation & byte editing
             match vk {
                 VK_ESCAPE => {
-                    self.state.sel_anchor = None;
-                    self.state.low_nibble = false;
+                    if self.state.sel_anchor.is_some() || self.state.low_nibble {
+                        self.state.sel_anchor = None;
+                        self.state.low_nibble = false;
+                        self.state.set_status(StatusTone::Info, "Selection cleared.");
+                    } else if !self.state.search_matches.is_empty() {
+                        self.state.search_matches.clear();
+                        self.state.active_match = None;
+                        self.state.set_status(StatusTone::Info, "Cleared search highlights.");
+                    }
                     return true;
                 }
                 VK_TAB => {
-                    self.state.edit_pane = self.state.edit_pane.toggle();
-                    self.state.low_nibble = false;
-                    self.state.set_status(
-                        StatusTone::Info,
-                        format!("Active edit pane: {}", self.state.edit_pane.short()),
-                    );
+                    if shift {
+                        self.state.sidebar_tab = match self.state.sidebar_tab {
+                            SidebarTab::Inspect => SidebarTab::Struct,
+                            SidebarTab::Struct => SidebarTab::Files,
+                            SidebarTab::Files => SidebarTab::Inspect,
+                        };
+                        if self.state.sidebar_tab == SidebarTab::Files {
+                            self.refresh_file_list(false);
+                        }
+                        let name = match self.state.sidebar_tab {
+                            SidebarTab::Inspect => "Inspect",
+                            SidebarTab::Struct => "Struct",
+                            SidebarTab::Files => "Files",
+                        };
+                        self.state.set_status(StatusTone::Info, format!("Sidebar tab: {name}"));
+                    } else {
+                        self.state.edit_pane = self.state.edit_pane.toggle();
+                        self.state.low_nibble = false;
+                        self.state.set_status(
+                            StatusTone::Info,
+                            format!("Active edit pane: {}", self.state.edit_pane.short()),
+                        );
+                    }
                     return true;
                 }
                 VK_LEFT => {
@@ -568,7 +695,8 @@ mod app {
                     return true;
                 }
                 VK_DELETE => {
-                    return self.state.zero_selection();
+                    let _ = self.state.zero_selection();
+                    return true;
                 }
                 VK_BACK => {
                     if self.state.low_nibble {
@@ -663,6 +791,8 @@ mod app {
         let font = Font8x16::embedded();
         let mut app = App::new();
         app.draw(&mut client, &mut win, &font);
+        app.publish_semantic(&mut client, &win);
+        let mut last_win_pos = (win.x, win.y);
 
         loop {
             let mut redraw = false;
@@ -695,7 +825,42 @@ mod app {
                         }
                         redraw = true;
                     }
+                    UiEvent::SemanticAct(act) => {
+                        let mut pending_effect: Option<SemanticEffect> = None;
+                        let mutated = app_semantic::dispatch_semantic_act(
+                            act,
+                            &win,
+                            &mut client,
+                            |nid, action| {
+                                let (outcome, eff) = semantic::handle_semantic_act_with_effect(
+                                    &mut app.state,
+                                    nid,
+                                    action,
+                                );
+                                if outcome == app_semantic::SemanticOutcome::Ok {
+                                    pending_effect = eff;
+                                }
+                                outcome
+                            },
+                        );
+                        if let Some(eff) = pending_effect {
+                            app.apply_semantic_effect(&mut client, eff);
+                        }
+                        if mutated {
+                            if app.state.dirty_state_persist {
+                                app.persist_state();
+                            }
+                            redraw = true;
+                        }
+                    }
                     UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
+                        if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            if app.state.dirty_state_persist {
+                                app.persist_state();
+                            }
+                            let _ = client.destroy_window(win.wid);
+                            return 0;
+                        }
                         redraw |= app.handle_key(&mut client, k.vk, k.modifiers);
                     }
                     UiEvent::Pointer(p) => match p.kind {
@@ -791,8 +956,15 @@ mod app {
                     _ => {}
                 }
             }
+            let pos_changed = (win.x, win.y) != last_win_pos;
+            if pos_changed {
+                last_win_pos = (win.x, win.y);
+            }
             if redraw {
                 app.draw(&mut client, &mut win, &font);
+            }
+            if redraw || pos_changed {
+                app.publish_semantic(&mut client, &win);
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {

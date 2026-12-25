@@ -8,8 +8,8 @@ use uitk::{desktop_theme, fonts, fonts::Weight, widgets};
 
 use crate::engine::{
     build_curl_command, char_boundary_floor, format_size, is_valid_json, resolve_template,
-    short_url_subtitle, tokenize_json_line, AppState, AuthKind, FocusField, HttpMethod,
-    JsonTokenKind, RequestTab, ResponseTab, SidebarFilter,
+    short_url_subtitle, tokenize_json_line, wrap_lines, AppState, AuthKind, FocusField,
+    HttpMethod, JsonTokenKind, RequestTab, ResponseTab, SidebarFilter,
 };
 use crate::layout::{self, HitTarget};
 
@@ -213,17 +213,16 @@ fn draw_sidebar(
     hover: Option<HitTarget>,
 ) {
     // Sidebar title
-    let hdr_clip = Rect::new(10, 36, 144, 62);
     fonts::draw_text(
         surf,
         font,
         Weight::Bold,
         12,
-        10,
+        layout::SIDEBAR_HDR_RECT.left,
         42,
         "COLLECTIONS",
         c.muted,
-        hdr_clip,
+        layout::SIDEBAR_HDR_RECT,
     );
 
     // + New button
@@ -365,6 +364,24 @@ fn draw_sidebar(
                 fonts::draw_text(surf, font, Weight::Regular, 12, row.left + 9, row.top + 24, &sub, c.muted, sub_clip);
             }
         }
+
+        // Subtle sidebar scrollbar when collection/history exceeds visible rows
+        if indices.len() > layout::SIDEBAR_VISIBLE_ROWS {
+            let sb_track = Rect::new(
+                layout::SIDEBAR_W - 5,
+                layout::SIDEBAR_LIST_RECT.top + 2,
+                layout::SIDEBAR_W - 2,
+                layout::SIDEBAR_LIST_RECT.bottom - 2,
+            );
+            surf.fill_rounded_rect(sb_track, 1, c.inset);
+            let total = indices.len();
+            let track_h = sb_track.height();
+            let thumb_h = ((track_h as usize * layout::SIDEBAR_VISIBLE_ROWS) / total).max(20) as i32;
+            let max_scroll = total.saturating_sub(layout::SIDEBAR_VISIBLE_ROWS).max(1);
+            let travel = (track_h - thumb_h).max(0);
+            let thumb_y = sb_track.top + ((travel as usize * state.sidebar_scroll.min(max_scroll)) / max_scroll) as i32;
+            surf.fill_rounded_rect(Rect::from_xywh(sb_track.left, thumb_y, 3, thumb_h), 1, c.accent);
+        }
     }
 
     // Sidebar bottom divider + Dup / Del / Save buttons
@@ -454,8 +471,39 @@ fn draw_mono_input(
     cursor_byte: usize,
     placeholder: &str,
 ) {
+    draw_mono_input_impl(surf, font, c, rect, text, focused, cursor_byte, placeholder, false);
+}
+
+fn draw_mono_input_masked(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    c: &Colors,
+    rect: Rect,
+    text: &str,
+    focused: bool,
+    cursor_byte: usize,
+    placeholder: &str,
+) {
+    draw_mono_input_impl(surf, font, c, rect, text, focused, cursor_byte, placeholder, true);
+}
+
+fn draw_mono_input_impl(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    c: &Colors,
+    rect: Rect,
+    text: &str,
+    focused: bool,
+    cursor_byte: usize,
+    placeholder: &str,
+    masked: bool,
+) {
     surf.fill_rounded_rect(rect, 5, c.inset);
     surf.draw_rounded_outline(rect, 5, if focused { c.accent } else { c.line });
+    if focused && rect.width() > 4 && rect.height() > 4 {
+        let inner_ring = Rect::new(rect.left + 1, rect.top + 1, rect.right - 1, rect.bottom - 1);
+        surf.draw_rounded_outline(inner_ring, 4, c.accent);
+    }
 
     let inner = Rect::new(rect.left + 8, rect.top + 2, rect.right - 8, rect.bottom - 2);
     let ty = rect.top + (rect.height() - FONT_H) / 2;
@@ -474,7 +522,15 @@ fn draw_mono_input(
         0
     };
 
-    let visible: String = text.chars().skip(scroll_col).take(max_cols + 1).collect();
+    let visible: String = if masked {
+        text.chars()
+            .skip(scroll_col)
+            .take(max_cols + 1)
+            .map(|_| '*')
+            .collect()
+    } else {
+        text.chars().skip(scroll_col).take(max_cols + 1).collect()
+    };
     surf.draw_text_8x16(font, inner.left, ty, &visible, c.text, None, inner);
 
     if focused {
@@ -484,6 +540,24 @@ fn draw_mono_input(
             surf.fill_rect(Rect::from_xywh(cx, rect.top + 5, 2, rect.height() - 10), c.accent);
         }
     }
+}
+
+/// Draw a crisp vector checkmark inside an 18x18 checkbox (clearly distinct from 'x' delete).
+fn draw_checkmark(surf: &mut SurfaceMut<'_>, chk: Rect, fg: Color) {
+    let x0 = chk.left + 4;
+    let y0 = chk.top + 9;
+    // Down-right short stroke
+    surf.fill_rect(Rect::from_xywh(x0, y0, 2, 2), fg);
+    surf.fill_rect(Rect::from_xywh(x0 + 1, y0 + 1, 2, 2), fg);
+    surf.fill_rect(Rect::from_xywh(x0 + 2, y0 + 2, 2, 2), fg);
+    surf.fill_rect(Rect::from_xywh(x0 + 3, y0 + 3, 2, 2), fg);
+    // Up-right long stroke
+    surf.fill_rect(Rect::from_xywh(x0 + 4, y0 + 2, 2, 2), fg);
+    surf.fill_rect(Rect::from_xywh(x0 + 5, y0 + 1, 2, 2), fg);
+    surf.fill_rect(Rect::from_xywh(x0 + 6, y0, 2, 2), fg);
+    surf.fill_rect(Rect::from_xywh(x0 + 7, y0 - 1, 2, 2), fg);
+    surf.fill_rect(Rect::from_xywh(x0 + 8, y0 - 2, 2, 2), fg);
+    surf.fill_rect(Rect::from_xywh(x0 + 9, y0 - 3, 2, 2), fg);
 }
 
 fn draw_request_section(
@@ -605,6 +679,21 @@ fn draw_kv_pane(
     );
 
     let rows = state.kv_rows();
+    if rows.len() > layout::KV_VISIBLE_ROWS {
+        let end = (state.kv_scroll + layout::KV_VISIBLE_ROWS).min(rows.len());
+        let range_lbl = format!("Rows {}-{}/{}", state.kv_scroll + 1, end, rows.len());
+        fonts::draw_text(
+            surf,
+            font,
+            Weight::Regular,
+            12,
+            636,
+            ty,
+            &range_lbl,
+            c.muted,
+            layout::REQ_TOOLBAR_RECT,
+        );
+    }
     if rows.is_empty() {
         let msg = if is_params {
             "No query parameters. Click '+ Add' or append ?key=value to the URL."
@@ -625,6 +714,7 @@ fn draw_kv_pane(
         return;
     }
 
+    let key_placeholder = if is_params { "param_key" } else { "Header-Name" };
     for vis_i in 0..layout::KV_VISIBLE_ROWS {
         let abs = state.kv_scroll + vis_i;
         let Some(row) = rows.get(abs) else {
@@ -633,37 +723,38 @@ fn draw_kv_pane(
         let top = layout::kv_row_top(vis_i);
         let row_h = layout::KV_ROW_H - 2;
 
-        // Enable toggle checkbox
+        // Enable toggle checkbox (with crisp vector checkmark)
         let chk = Rect::from_xywh(layout::KV_TOGGLE_X0, top + 2, 18, 18);
+        let chk_hov = hover == Some(HitTarget::KvToggle(vis_i));
         surf.fill_rounded_rect(chk, 3, if row.enabled { c.selection } else { c.surface });
-        surf.draw_rounded_outline(chk, 3, if row.enabled { c.accent } else { c.line });
+        surf.draw_rounded_outline(
+            chk,
+            3,
+            if row.enabled || chk_hov { c.accent } else { c.line },
+        );
         if row.enabled {
-            surf.draw_text_8x16(font, chk.left + 5, chk.top + 1, "x", c.on_selection, None, chk);
+            draw_checkmark(surf, chk, c.on_selection);
         }
 
         // Key cell
         let kr = Rect::from_xywh(layout::KV_KEY_X0, top, layout::KV_KEY_W, row_h);
         let k_foc = state.focus == FocusField::KvKey(abs);
-        draw_mono_input(surf, font, c, kr, &row.key, k_foc, state.cursor, "Header-Name");
+        draw_mono_input(surf, font, c, kr, &row.key, k_foc, state.cursor, key_placeholder);
 
         // Value cell
         let vr = Rect::from_xywh(layout::KV_VAL_X0, top, layout::KV_VAL_W, row_h);
         let v_foc = state.focus == FocusField::KvValue(abs);
         draw_mono_input(surf, font, c, vr, &row.value, v_foc, state.cursor, "value");
 
-        // Delete button
+        // Delete button (danger-tinted on hover)
         let dr = Rect::from_xywh(layout::KV_DEL_X0, top + 1, layout::KV_DEL_W, row_h - 2);
         let d_hov = hover == Some(HitTarget::KvDelete(vis_i));
-        draw_pill_btn(
-            surf,
-            font,
-            dr,
-            "x",
-            if d_hov { c.hover_bg } else { c.raised },
-            if d_hov { c.accent } else { c.line },
-            c.muted,
-            false,
-        );
+        let (dbg, dbd, dfg) = if d_hov {
+            method_colors(HttpMethod::Delete, c.is_light)
+        } else {
+            (c.raised, c.line, c.muted)
+        };
+        draw_pill_btn(surf, font, dr, "x", dbg, dbd, dfg, d_hov);
     }
 }
 
@@ -690,7 +781,6 @@ fn draw_body_pane(
     );
 
     // Valid/Invalid JSON badge
-    let badge_r = Rect::from_xywh(316, 114, 96, 20);
     let (bbg, bbd, bfg, blbl) = if body.trim().is_empty() {
         (c.inset, c.line, c.muted, "Empty")
     } else if valid {
@@ -700,7 +790,28 @@ fn draw_body_pane(
         let (bg, bd, fg) = method_colors(HttpMethod::Delete, c.is_light);
         (bg, bd, fg, "Invalid JSON")
     };
-    draw_pill_btn(surf, font, badge_r, blbl, bbg, bbd, bfg, true);
+    draw_pill_btn(surf, font, layout::BODY_BADGE_RECT, blbl, bbg, bbd, bfg, true);
+
+    let total_lines = body.split('\n').count();
+    if !body.is_empty() {
+        let line_info = if total_lines > 7 {
+            let end = (state.body_scroll + 7).min(total_lines);
+            format!("Ln {}-{}/{total_lines}", state.body_scroll + 1, end)
+        } else {
+            format!("{total_lines} lines")
+        };
+        fonts::draw_text(
+            surf,
+            font,
+            Weight::Regular,
+            12,
+            422,
+            ty,
+            &line_info,
+            c.muted,
+            layout::REQ_TOOLBAR_RECT,
+        );
+    }
 
     // Format / Minify / Clear toolbar buttons
     let tool_btns = [
@@ -734,13 +845,13 @@ fn draw_body_pane(
 
     let focused = state.focus == FocusField::Body;
     if focused {
-        surf.draw_rect_outline(layout::REQ_INNER_RECT, c.accent, 1);
+        surf.draw_rect_outline(layout::REQ_INNER_RECT, c.accent, 2);
     }
 
     let code_clip = Rect::new(
         gutter.right + 6,
         layout::REQ_INNER_RECT.top + 2,
-        layout::REQ_INNER_RECT.right - 6,
+        layout::REQ_INNER_RECT.right - 14,
         layout::REQ_INNER_RECT.bottom - 2,
     );
 
@@ -779,6 +890,23 @@ fn draw_body_pane(
                 surf.fill_rect(Rect::from_xywh(cx, y, 2, FONT_H), c.accent);
             }
         }
+    }
+
+    // Subtle vertical scrollbar when body exceeds 7 visible lines
+    if total_lines > visible_lines {
+        let track = Rect::new(
+            layout::REQ_INNER_RECT.right - 9,
+            layout::REQ_INNER_RECT.top + 6,
+            layout::REQ_INNER_RECT.right - 3,
+            layout::REQ_INNER_RECT.bottom - 6,
+        );
+        surf.fill_rounded_rect(track, 2, c.gutter_bg);
+        let track_h = track.height();
+        let thumb_h = ((track_h as usize * visible_lines) / total_lines).max(18) as i32;
+        let max_scroll = total_lines.saturating_sub(visible_lines).max(1);
+        let travel = (track_h - thumb_h).max(0);
+        let thumb_y = track.top + ((travel as usize * state.body_scroll.min(max_scroll)) / max_scroll) as i32;
+        surf.fill_rounded_rect(Rect::from_xywh(track.left + 1, thumb_y, 4, thumb_h), 2, c.accent);
     }
 }
 
@@ -871,7 +999,7 @@ fn draw_auth_pane(
                 "username",
             );
             fonts::draw_text(surf, font, Weight::Bold, 12, 240, 221, "Password", c.text, layout::REQ_INNER_RECT);
-            draw_mono_input(
+            draw_mono_input_masked(
                 surf,
                 font,
                 c,
@@ -947,7 +1075,8 @@ fn draw_curl_pane(
         layout::REQ_INNER_RECT.right - 10,
         layout::REQ_INNER_RECT.bottom - 4,
     );
-    for (i, line) in cmd.lines().take(7).enumerate() {
+    let wrapped = wrap_lines(&cmd, 72);
+    for (i, line) in wrapped.iter().take(7).enumerate() {
         let y = clip.top + (i as i32) * 18;
         let color = if i == 0 { c.tok_key } else { c.tok_str };
         surf.draw_text_8x16(font, clip.left, y, line, color, None, clip);
@@ -1031,6 +1160,15 @@ fn draw_response_section(
         6,
         if state.focus == FocusField::Response { c.accent } else { c.line },
     );
+    if state.focus == FocusField::Response {
+        let inner = Rect::new(
+            layout::RESP_PANEL_RECT.left + 1,
+            layout::RESP_PANEL_RECT.top + 1,
+            layout::RESP_PANEL_RECT.right - 1,
+            layout::RESP_PANEL_RECT.bottom - 1,
+        );
+        surf.draw_rounded_outline(inner, 5, c.accent);
+    }
 
     // Line-number gutter
     let gutter = Rect::new(

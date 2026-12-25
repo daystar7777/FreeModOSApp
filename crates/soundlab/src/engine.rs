@@ -458,7 +458,12 @@ fn osc_sample(shape: WaveShape, phase: u32) -> i32 {
 
 /// Synthesizes a stereo PCM clip from `SynthParams` with smooth anti-click attack/release ramps.
 pub fn synthesize_tone(p: &SynthParams) -> AudioClip {
-    let sr = p.sample_rate();
+    synthesize_tone_at_rate(p, p.sample_rate())
+}
+
+/// Synthesizes a stereo PCM clip from `SynthParams` at an explicit target sample rate.
+pub fn synthesize_tone_at_rate(p: &SynthParams, sr: u32) -> AudioClip {
+    let sr = sr.clamp(4_000, 192_000);
     let frames = ((sr as u64 * p.duration_ms.clamp(200, 10_000) as u64) / 1_000)
         .clamp(64, MAX_FRAMES as u64) as usize;
     let amp = (p.amplitude_pct.clamp(5, 100) as i32 * 32_767) / 100;
@@ -972,6 +977,15 @@ pub fn compute_spectrum(clip: &AudioClip, center_frame: usize) -> [u8; SPECTRUM_
 // Directory File Entry & Full Editor Engine State
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusedInput {
+    None,
+    Filename,
+    SynthFreq,
+    SynthDur,
+    SynthAmp,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WavFileEntry {
     pub name: String,
@@ -1018,6 +1032,9 @@ pub struct SoundLabEngine {
     pub file_scroll: usize,
     pub export_name: String,
     pub export_focused: bool,
+    pub focused_input: FocusedInput,
+    pub param_edit_buf: String,
+    pub focused_semantic_id: Option<u32>,
 
     // Analysis cache
     pub metrics: AudioMetrics,
@@ -1061,6 +1078,9 @@ impl SoundLabEngine {
             file_scroll: 0,
             export_name: String::from("soundlab_mix.wav"),
             export_focused: false,
+            focused_input: FocusedInput::None,
+            param_edit_buf: String::new(),
+            focused_semantic_id: None,
             metrics: AudioMetrics::default(),
             live_peak: 0,
             live_rms: 0,
@@ -1439,21 +1459,7 @@ impl SoundLabEngine {
         let mix_frames = (end - start).max(1);
         let dur_ms = ((mix_frames as u64 * 1_000) / target_sr.max(1) as u64).clamp(200, 10_000);
         p.duration_ms = dur_ms as u32;
-        let mut synth_clip = synthesize_tone(&p);
-        // Re-synthesize at exact clip sample rate if different
-        if synth_clip.sample_rate != target_sr {
-            let amp = (p.amplitude_pct.clamp(5, 100) as i32 * 32_767) / 100;
-            let inc = phase_inc(p.freq_hz, target_sr);
-            let mut ph = 0u32;
-            let mut s = Vec::with_capacity(mix_frames * 2);
-            for _ in 0..mix_frames {
-                let v = ((osc_sample(p.shape, ph) as i64 * amp as i64) >> 15) as i16;
-                s.push(v);
-                s.push(v);
-                ph = ph.wrapping_add(inc);
-            }
-            synth_clip = AudioClip::new(target_sr, 2, s);
-        }
+        let synth_clip = synthesize_tone_at_rate(&p, target_sr);
 
         let ch = self.clip.channels as usize;
         let n = mix_frames.min(synth_clip.frames());
@@ -1933,8 +1939,282 @@ impl SoundLabEngine {
     }
 
     // ========================================================================
-    // Synth Parameter Steppers
+    // Synth Parameter Steppers, Inline Input & Semantic Helpers
     // ========================================================================
+
+    pub fn focus_input(&mut self, input: FocusedInput) {
+        self.focused_input = input;
+        self.export_focused = input == FocusedInput::Filename;
+        self.param_edit_buf.clear();
+        match input {
+            FocusedInput::None => {}
+            FocusedInput::Filename => {
+                self.status_msg = String::from("Editing filename — Enter to save, Esc to cancel");
+                self.status_ok = true;
+            }
+            FocusedInput::SynthFreq => {
+                self.param_edit_buf = format!("{}", self.synth.freq_hz);
+                self.status_msg =
+                    String::from("Editing frequency (55-4000 Hz) — Enter to apply, Esc to cancel");
+                self.status_ok = true;
+            }
+            FocusedInput::SynthDur => {
+                let s = self.synth.duration_ms / 1000;
+                let h = (self.synth.duration_ms % 1000) / 10;
+                self.param_edit_buf = format!("{s}.{h:02}");
+                self.status_msg =
+                    String::from("Editing duration (0.50-6.00s) — Enter to apply, Esc to cancel");
+                self.status_ok = true;
+            }
+            FocusedInput::SynthAmp => {
+                self.param_edit_buf = format!("{}", self.synth.amplitude_pct);
+                self.status_msg =
+                    String::from("Editing amplitude (10-100%) — Enter to apply, Esc to cancel");
+                self.status_ok = true;
+            }
+        }
+    }
+
+    pub fn clear_input_focus(&mut self) {
+        self.focused_input = FocusedInput::None;
+        self.export_focused = false;
+        self.param_edit_buf.clear();
+    }
+
+    pub fn commit_param_input(&mut self) -> bool {
+        let buf = self.param_edit_buf.clone();
+        let kind = self.focused_input;
+        self.clear_input_focus();
+        match kind {
+            FocusedInput::SynthFreq => self.set_freq_from_str(&buf),
+            FocusedInput::SynthDur => self.set_duration_from_str(&buf),
+            FocusedInput::SynthAmp => self.set_amp_from_str(&buf),
+            _ => false,
+        }
+    }
+
+    pub fn set_freq_from_str(&mut self, raw: &str) -> bool {
+        let mut digits = String::new();
+        for ch in raw.trim().chars() {
+            if ch.is_ascii_digit() {
+                digits.push(ch);
+            } else if !digits.is_empty() {
+                break;
+            }
+        }
+        let Ok(val) = digits.parse::<u32>() else {
+            self.status_msg = String::from("Invalid frequency — enter 55..4000 Hz");
+            self.status_ok = false;
+            return false;
+        };
+        self.synth.freq_hz = val.clamp(55, 4000);
+        let note = freq_note_hint(self.synth.freq_hz);
+        self.status_msg = if note.is_empty() {
+            format!("Tone frequency: {} Hz", self.synth.freq_hz)
+        } else {
+            format!("Tone frequency: {} Hz ({note})", self.synth.freq_hz)
+        };
+        self.status_ok = true;
+        true
+    }
+
+    /// Parses seconds (`"2.5"`, `"2.50s"`) or milliseconds (`"2500ms"`, `"2500"`) using pure integer math.
+    pub fn parse_time_ms(raw: &str) -> Option<u64> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let is_ms = lower.ends_with("ms");
+        let core_str = if is_ms {
+            lower.trim_end_matches("ms").trim()
+        } else {
+            lower.trim_end_matches('s').trim()
+        };
+        if core_str.is_empty() {
+            return None;
+        }
+        if let Some((whole_s, frac_s)) = core_str.split_once('.') {
+            let whole: u64 = if whole_s.is_empty() {
+                0
+            } else {
+                whole_s.parse().ok()?
+            };
+            let mut frac_ms = 0u64;
+            let mut weight = 100u64;
+            let mut saw_digit = false;
+            for ch in frac_s.chars() {
+                if let Some(d) = ch.to_digit(10) {
+                    saw_digit = true;
+                    if weight > 0 {
+                        frac_ms += (d as u64) * weight;
+                        weight /= 10;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            if !saw_digit && whole_s.is_empty() {
+                return None;
+            }
+            Some(whole.saturating_mul(1_000).saturating_add(frac_ms))
+        } else {
+            let n: u64 = core_str.parse().ok()?;
+            if is_ms || (!lower.ends_with('s') && n >= 100) {
+                Some(n)
+            } else {
+                Some(n.saturating_mul(1_000))
+            }
+        }
+    }
+
+    pub fn set_duration_from_str(&mut self, raw: &str) -> bool {
+        let Some(ms) = Self::parse_time_ms(raw) else {
+            self.status_msg = String::from("Invalid duration — enter e.g. 2.5s or 1500ms");
+            self.status_ok = false;
+            return false;
+        };
+        self.synth.duration_ms = (ms as u32).clamp(500, 6000);
+        self.status_msg = format!(
+            "Tone duration: {}",
+            format_short_sec(self.synth.duration_ms as u64)
+        );
+        self.status_ok = true;
+        true
+    }
+
+    pub fn set_amp_from_str(&mut self, raw: &str) -> bool {
+        let mut digits = String::new();
+        for ch in raw.trim().chars() {
+            if ch.is_ascii_digit() {
+                digits.push(ch);
+            } else if !digits.is_empty() {
+                break;
+            }
+        }
+        let Ok(val) = digits.parse::<u32>() else {
+            self.status_msg = String::from("Invalid amplitude — enter 10..100%");
+            self.status_ok = false;
+            return false;
+        };
+        self.synth.amplitude_pct = val.clamp(10, 100) as u8;
+        self.status_msg = format!("Tone amplitude: {}%", self.synth.amplitude_pct);
+        self.status_ok = true;
+        true
+    }
+
+    pub fn set_export_name_sanitized(&mut self, raw: &str) -> bool {
+        let mut clean = String::new();
+        for ch in raw.trim().chars() {
+            if (ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')) && clean.len() < 36 {
+                clean.push(ch);
+            }
+        }
+        if clean.is_empty() || clean == "." || clean == ".." {
+            self.status_msg = String::from("Invalid filename — use letters, digits, _, -, .");
+            self.status_ok = false;
+            return false;
+        }
+        self.export_name = clean;
+        self.status_msg = format!("Export filename: {}", self.export_name);
+        self.status_ok = true;
+        true
+    }
+
+    /// Parses `"<start>-<end>"` (in seconds or ms) to set waveform selection, or `"<pos>"` to seek.
+    pub fn apply_waveform_spec(&mut self, raw: &str) -> bool {
+        let total = self.clip.frames();
+        if total == 0 {
+            return false;
+        }
+        let sr = self.clip.sample_rate.max(1) as u64;
+        let trimmed = raw.trim();
+        if let Some((a_str, b_str)) = trimmed.split_once('-') {
+            let Some(ms_a) = Self::parse_time_ms(a_str) else {
+                return false;
+            };
+            let Some(ms_b) = Self::parse_time_ms(b_str) else {
+                return false;
+            };
+            let f_a = ((ms_a.saturating_mul(sr)) / 1_000).min(total as u64) as usize;
+            let f_b = ((ms_b.saturating_mul(sr)) / 1_000).min(total as u64) as usize;
+            let lo = f_a.min(f_b);
+            let hi = f_a.max(f_b);
+            if hi <= lo + 1 {
+                return false;
+            }
+            self.set_selection(lo, hi);
+            self.playhead = lo;
+            self.ensure_playhead_visible();
+            self.status_msg = format!(
+                "Selected {} - {} ({})",
+                format_short_sec(self.clip.frame_to_ms(lo)),
+                format_short_sec(self.clip.frame_to_ms(hi)),
+                format_short_sec(self.clip.frame_to_ms(hi - lo))
+            );
+            self.status_ok = true;
+            true
+        } else {
+            let Some(ms) = Self::parse_time_ms(trimmed) else {
+                return false;
+            };
+            let f = ((ms.saturating_mul(sr)) / 1_000).min(total as u64) as usize;
+            self.seek(f);
+            self.status_msg = format!(
+                "Playhead at {}",
+                format_timecode(self.clip.frame_to_ms(self.playhead))
+            );
+            self.status_ok = true;
+            true
+        }
+    }
+
+    pub fn toggle_split_stereo(&mut self) -> bool {
+        if self.clip.channels != 2 {
+            self.status_msg =
+                String::from("Track is Mono — use Stereo Wide in FX / Info to convert");
+            self.status_ok = false;
+            return false;
+        }
+        self.split_stereo = !self.split_stereo;
+        self.status_msg = if self.split_stereo {
+            String::from("View: Split L / R channels")
+        } else {
+            String::from("View: Merged waveform")
+        };
+        self.status_ok = true;
+        true
+    }
+
+    pub fn spectrum_summary(&self) -> String {
+        let mut peak_idx = 0usize;
+        let mut peak_val = 0u8;
+        let mut first_active: Option<usize> = None;
+        let mut last_active: Option<usize> = None;
+        for (i, &v) in self.spectrum.iter().enumerate() {
+            if v > peak_val {
+                peak_val = v;
+                peak_idx = i;
+            }
+            if v >= 15 {
+                if first_active.is_none() {
+                    first_active = Some(i);
+                }
+                last_active = Some(i);
+            }
+        }
+        if peak_val == 0 {
+            return String::from("Silent (0% across 24 bands)");
+        }
+        let peak_hz = SPECTRUM_FREQS[peak_idx];
+        match (first_active, last_active) {
+            (Some(lo), Some(hi)) => format!(
+                "Peak {}Hz ({}%), active {}-{}Hz",
+                peak_hz, peak_val, SPECTRUM_FREQS[lo], SPECTRUM_FREQS[hi]
+            ),
+            _ => format!("Peak {}Hz ({}%)", peak_hz, peak_val),
+        }
+    }
 
     pub fn step_freq(&mut self, delta: i32) {
         const FREQS: [u32; 16] = [
@@ -1950,16 +2230,30 @@ impl SoundLabEngine {
             pos.saturating_sub(1)
         };
         self.synth.freq_hz = FREQS[next];
+        let note = freq_note_hint(self.synth.freq_hz);
+        self.status_msg = if note.is_empty() {
+            format!("Tone frequency: {} Hz", self.synth.freq_hz)
+        } else {
+            format!("Tone frequency: {} Hz ({note})", self.synth.freq_hz)
+        };
+        self.status_ok = true;
     }
 
     pub fn step_duration(&mut self, delta: i32) {
         let cur = self.synth.duration_ms as i32;
         self.synth.duration_ms = (cur + delta * 500).clamp(500, 6000) as u32;
+        self.status_msg = format!(
+            "Tone duration: {}",
+            format_short_sec(self.synth.duration_ms as u64)
+        );
+        self.status_ok = true;
     }
 
     pub fn step_amp(&mut self, delta: i32) {
         let cur = self.synth.amplitude_pct as i32;
         self.synth.amplitude_pct = (cur + delta * 10).clamp(10, 100) as u8;
+        self.status_msg = format!("Tone amplitude: {}%", self.synth.amplitude_pct);
+        self.status_ok = true;
     }
 
     // ========================================================================
@@ -2489,5 +2783,55 @@ mod tests {
         assert_eq!(eng.formatted_export_path(), "/home/.appdata/soundlab/....wav");
         eng.export_name = String::from("..");
         assert_eq!(eng.formatted_export_path(), "/home/.appdata/soundlab/soundlab_export.wav");
+    }
+
+    #[test]
+    fn test_inline_param_parsing_mono_guard_and_cross_rate_mix() {
+        let mut eng = SoundLabEngine::new_demo();
+
+        // Hit-testing inline synth parameter inputs
+        let center = |r: gui_core::Rect| ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        let (fx, fy) = center(layout::freq_value_rect());
+        assert_eq!(
+            layout::hit_test(fx, fy, SidebarTab::Synth, 0),
+            Some(layout::HitTarget::FreqInput)
+        );
+        let (dx, dy) = center(layout::dur_value_rect());
+        assert_eq!(
+            layout::hit_test(dx, dy, SidebarTab::Synth, 0),
+            Some(layout::HitTarget::DurInput)
+        );
+        let (ax, ay) = center(layout::amp_value_rect());
+        assert_eq!(
+            layout::hit_test(ax, ay, SidebarTab::Synth, 0),
+            Some(layout::HitTarget::AmpInput)
+        );
+
+        // Inline input focus + commit
+        eng.focus_input(FocusedInput::SynthFreq);
+        eng.param_edit_buf = String::from("523");
+        assert!(eng.commit_param_input());
+        assert_eq!(eng.synth.freq_hz, 523);
+        assert!(eng.status_msg.contains("C5"));
+
+        // Time parser (seconds, decimals, ms)
+        assert_eq!(SoundLabEngine::parse_time_ms("2.5s"), Some(2500));
+        assert_eq!(SoundLabEngine::parse_time_ms("0.75"), Some(750));
+        assert_eq!(SoundLabEngine::parse_time_ms("1500ms"), Some(1500));
+        assert_eq!(SoundLabEngine::parse_time_ms("bad"), None);
+
+        // Mono track rejects Split L/R toggle cleanly
+        eng.load_preset(1); // A440 Calibration (Mono, 44100 Hz)
+        assert_eq!(eng.clip.channels, 1);
+        assert!(!eng.toggle_split_stereo());
+        assert!(!eng.status_ok);
+
+        // Cross-rate Chord mix-over (clip is 44.1 kHz, synth rate is 22.05 kHz)
+        eng.synth.rate_index = 0;
+        eng.synth.shape = WaveShape::Chord;
+        let before = eng.clip.samples.clone();
+        eng.mix_synth_over();
+        assert_ne!(eng.clip.samples, before);
+        assert_eq!(eng.clip.sample_rate, 44_100);
     }
 }

@@ -12,6 +12,7 @@ extern crate alloc;
 mod engine;
 mod json;
 mod layout;
+mod semantic;
 
 #[cfg(target_os = "none")]
 mod net;
@@ -28,22 +29,22 @@ mod app {
     use uitk::{clipboard, key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use userlib::syscall;
     use winproto::{
-        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, POINTER_KIND_DOWN,
-        POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN,
-        VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_TAB,
-        VK_UP, WS_VISIBLE,
+        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, MOD_SHIFT,
+        POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK,
+        VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN,
+        VK_RIGHT, VK_TAB, VK_UP, WS_VISIBLE,
     };
 
-    const VK_F4: u16 = 0x73;
     const STARTUP_SETTLE_NS: u64 = 1_800_000_000;
 
     use crate::engine::{
         build_chat_request_json, AppState, ProviderKind, TransportMode, QUICK_PROMPTS,
     };
     use crate::layout::{
-        EndpointField, Hit, Layout, Tab, WIN_H, WIN_W, WIN_X, WIN_Y,
+        EndpointField, Hit, InspectorSubTab, Layout, Tab, WIN_H, WIN_W, WIN_X, WIN_Y,
     };
     use crate::net;
+    use crate::semantic::{self, SemanticSideEffect};
     use crate::storage;
     use crate::ui::{self, PointerUi};
 
@@ -53,6 +54,7 @@ mod app {
         ptr: PointerUi,
         drag: Option<(i32, i32)>,
         font: Font8x16<'static>,
+        semantic_hash: u64,
     }
 
     impl ModChatApp {
@@ -65,7 +67,13 @@ mod app {
                 ptr: PointerUi::default(),
                 drag: None,
                 font: Font8x16::embedded(),
+                semantic_hash: 0,
             }
+        }
+
+        fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
+            let tree = semantic::build_semantic_tree(&self.state, &self.lay);
+            let _ = tree.commit_if_changed(client, win, &mut self.semantic_hash);
         }
 
         fn draw(&mut self, client: &mut GuiClient, win: &mut ShmWindow) {
@@ -80,6 +88,62 @@ mod app {
             );
             drop(surf);
             let _ = client.commit_full(win);
+            self.publish_semantic(client, win);
+        }
+
+        fn execute_live_prompt(&mut self, client: &mut GuiClient, win: &mut ShmWindow) {
+            self.draw(client, win);
+            let json_body = build_chat_request_json(&self.state, self.state.current_conv());
+            let profile = self.state.active_profile().clone();
+            let res = net::send_chat_request(&profile, &json_body);
+            self.state.apply_live_reply(
+                res.status_code,
+                res.rtt_ms,
+                &res.body,
+                res.transport_err,
+            );
+            let _ = storage::save_history(&self.state);
+        }
+
+        fn apply_semantic_side_effect(
+            &mut self,
+            effect: SemanticSideEffect,
+            client: &mut GuiClient,
+            win: &mut ShmWindow,
+        ) {
+            match effect {
+                SemanticSideEffect::None => {}
+                SemanticSideEffect::PersistConfig => {
+                    let _ = storage::save_config(&self.state);
+                }
+                SemanticSideEffect::PersistHistory => {
+                    let _ = storage::save_history(&self.state);
+                }
+                SemanticSideEffect::PersistAll => {
+                    if !storage::save_all(&mut self.state) {
+                        self.state.set_status(
+                            String::from("Could not write /home/.appdata/modchat (read-only fs?)"),
+                            true,
+                        );
+                    }
+                }
+                SemanticSideEffect::SendLivePrompt => {
+                    self.execute_live_prompt(client, win);
+                }
+                SemanticSideEffect::RunEndpointProbe => {
+                    self.run_endpoint_probe(client, win);
+                }
+                SemanticSideEffect::CopyLastReply => {
+                    if let Some(reply) = self.state.current_conv().last_assistant_reply() {
+                        let owned = String::from(reply);
+                        self.copy_to_clipboard(&owned, "last assistant reply");
+                    }
+                }
+                SemanticSideEffect::CopyInspector => {
+                    let payload = self.state.build_inspector_text();
+                    self.copy_to_clipboard(&payload, "inspector wire view");
+                }
+            }
         }
 
         fn hit(&self, x: i32, y: i32) -> Option<Hit> {
@@ -101,6 +165,7 @@ mod app {
             };
             self.state.tab = Tab::Chat;
             self.state.composer_focused = true;
+            self.state.sidebar_focused = false;
 
             match self.state.transport {
                 TransportMode::OfflineDemo => {
@@ -111,18 +176,7 @@ mod app {
                     let prov_name = self.state.active_provider.title();
                     self.state
                         .set_status(format!("Sending request to {prov_name} (5s timeout)..."), false);
-                    self.draw(client, win);
-
-                    let json_body = build_chat_request_json(&self.state, self.state.current_conv());
-                    let profile = self.state.active_profile().clone();
-                    let res = net::send_chat_request(&profile, &json_body);
-                    self.state.apply_live_reply(
-                        res.status_code,
-                        res.rtt_ms,
-                        &res.body,
-                        res.transport_err,
-                    );
-                    let _ = storage::save_history(&self.state);
+                    self.execute_live_prompt(client, win);
                 }
             }
         }
@@ -189,22 +243,7 @@ mod app {
         fn handle_click(&mut self, hit: Hit, client: &mut GuiClient, win: &mut ShmWindow) {
             match hit {
                 Hit::Tab(tab) => {
-                    self.state.tab = tab;
-                    if tab == Tab::Chat {
-                        self.state.composer_focused = true;
-                        self.state.active_ep_field = None;
-                    } else if tab == Tab::Endpoints {
-                        self.state.composer_focused = false;
-                    } else {
-                        self.state.composer_focused = false;
-                        self.state.active_ep_field = None;
-                    }
-                    let label = match tab {
-                        Tab::Chat => "Chat view",
-                        Tab::Endpoints => "Endpoints & provider settings",
-                        Tab::Inspector => "HTTP/JSON Wire Inspector",
-                    };
-                    self.state.set_status(String::from(label), false);
+                    self.state.switch_tab(tab);
                 }
                 Hit::QuickProviderCycle => {
                     let next = self.state.active_provider.next();
@@ -226,6 +265,7 @@ mod app {
                     self.state.select_conversation(start + vis_i);
                     self.state.tab = Tab::Chat;
                     self.state.composer_focused = true;
+                    self.state.sidebar_focused = false;
                 }
                 Hit::ThreadDelete(vis_i) => {
                     let (start, _) = self.state.visible_thread_range();
@@ -275,6 +315,7 @@ mod app {
                 }
                 Hit::ChatFeed => {
                     self.state.composer_focused = true;
+                    self.state.sidebar_focused = false;
                 }
                 Hit::QuickChip(idx) => {
                     if let Some((_, prompt)) = QUICK_PROMPTS.get(idx) {
@@ -283,6 +324,7 @@ mod app {
                 }
                 Hit::Composer => {
                     self.state.composer_focused = true;
+                    self.state.sidebar_focused = false;
                     self.state.composer_cursor = self.state.composer.chars().count();
                 }
                 Hit::SendBtn => {
@@ -345,13 +387,11 @@ mod app {
                     let _ = storage::save_config(&self.state);
                 }
                 Hit::JumpInspector => {
-                    self.state.tab = Tab::Inspector;
+                    self.state.switch_tab(Tab::Inspector);
                     self.state.inspector_scroll_lines = 0;
-                    self.state.active_ep_field = None;
                 }
                 Hit::InspectorSub(sub) => {
-                    self.state.inspector_sub = sub;
-                    self.state.inspector_scroll_lines = 0;
+                    self.state.select_inspector_sub(sub);
                 }
                 Hit::CopyInspector => {
                     let payload = self.state.build_inspector_text();
@@ -378,29 +418,75 @@ mod app {
             win: &mut ShmWindow,
         ) -> bool {
             let ctrl = (mods & MOD_CTRL) != 0;
+            let shift = (mods & MOD_SHIFT) != 0;
+            let alt = (mods & MOD_ALT) != 0;
+
+            if alt {
+                match vk {
+                    VK_UP => return self.state.step_conversation(-1),
+                    VK_DOWN => return self.state.step_conversation(1),
+                    _ => {}
+                }
+            }
+
             if ctrl {
                 match vk {
                     0x31 => {
-                        self.state.tab = Tab::Chat;
-                        self.state.composer_focused = true;
-                        self.state.active_ep_field = None;
+                        self.state.switch_tab(Tab::Chat);
                         return true;
                     }
                     0x32 => {
-                        self.state.tab = Tab::Endpoints;
-                        self.state.composer_focused = false;
+                        self.state.switch_tab(Tab::Endpoints);
                         return true;
                     }
                     0x33 => {
-                        self.state.tab = Tab::Inspector;
-                        self.state.composer_focused = false;
-                        self.state.active_ep_field = None;
+                        self.state.switch_tab(Tab::Inspector);
+                        return true;
+                    }
+                    VK_TAB => {
+                        let next = match (self.state.tab, shift) {
+                            (Tab::Chat, false) => Tab::Endpoints,
+                            (Tab::Endpoints, false) => Tab::Inspector,
+                            (Tab::Inspector, false) => Tab::Chat,
+                            (Tab::Chat, true) => Tab::Inspector,
+                            (Tab::Endpoints, true) => Tab::Chat,
+                            (Tab::Inspector, true) => Tab::Endpoints,
+                        };
+                        self.state.switch_tab(next);
+                        return true;
+                    }
+                    0x46 => {
+                        // Ctrl+F: Toggle focus to Conversation List for quick keyboard navigation
+                        self.state.tab = Tab::Chat;
+                        self.state.sidebar_focused = !self.state.sidebar_focused;
+                        self.state.composer_focused = !self.state.sidebar_focused;
+                        self.state.set_status(
+                            String::from(if self.state.sidebar_focused {
+                                "Chat list focused — Up/Down to switch, Enter to chat, Esc to cancel"
+                            } else {
+                                "Message composer focused"
+                            }),
+                            false,
+                        );
                         return true;
                     }
                     0x4E => {
                         // Ctrl+N: New chat
                         self.state.new_conversation();
                         let _ = storage::save_history(&self.state);
+                        return true;
+                    }
+                    0x50 => {
+                        // Ctrl+P: Cycle AI provider
+                        let next = self.state.active_provider.next();
+                        self.state.set_provider(next);
+                        let _ = storage::save_config(&self.state);
+                        return true;
+                    }
+                    0x4D => {
+                        // Ctrl+M: Toggle Demo / Live HTTP transport mode
+                        self.state.toggle_transport();
+                        let _ = storage::save_config(&self.state);
                         return true;
                     }
                     0x53 => {
@@ -432,6 +518,7 @@ mod app {
                         if let Some(clip) = clipboard::fs_get_text() {
                             if self.state.tab == Tab::Chat {
                                 self.state.composer_focused = true;
+                                self.state.sidebar_focused = false;
                             }
                             return self.state.paste_text_active(&clip);
                         }
@@ -440,9 +527,12 @@ mod app {
                     0x4C => {
                         // Ctrl+L: Focus/clear composer
                         self.state.tab = Tab::Chat;
+                        self.state.sidebar_focused = false;
                         if self.state.composer_focused && !self.state.composer.is_empty() {
                             self.state.composer.clear();
                             self.state.composer_cursor = 0;
+                            self.state
+                                .set_status(String::from("Cleared message composer"), false);
                         }
                         self.state.composer_focused = true;
                         return true;
@@ -453,35 +543,76 @@ mod app {
 
             match vk {
                 VK_TAB => {
-                    if self.state.tab == Tab::Endpoints {
-                        let next = match self.state.active_ep_field {
-                            None => EndpointField::Url,
-                            Some(EndpointField::Url) => EndpointField::Model,
-                            Some(EndpointField::Model) => EndpointField::ApiKey,
-                            Some(EndpointField::ApiKey) => EndpointField::SystemPrompt,
-                            Some(EndpointField::SystemPrompt) => EndpointField::Url,
-                        };
-                        self.state.focus_endpoint_field(next);
-                    } else {
-                        self.state.tab = match self.state.tab {
-                            Tab::Chat => Tab::Endpoints,
-                            Tab::Endpoints => Tab::Inspector,
-                            Tab::Inspector => Tab::Chat,
-                        };
-                        self.state.composer_focused = self.state.tab == Tab::Chat;
+                    match self.state.tab {
+                        Tab::Chat => {
+                            self.state.sidebar_focused = !self.state.sidebar_focused;
+                            self.state.composer_focused = !self.state.sidebar_focused;
+                            self.state.set_status(
+                                String::from(if self.state.sidebar_focused {
+                                    "Focused Chats list (Up/Down to select, Enter/Tab for composer)"
+                                } else {
+                                    "Focused Message Composer"
+                                }),
+                                false,
+                            );
+                        }
+                        Tab::Endpoints => {
+                            let next = match (self.state.active_ep_field, shift) {
+                                (None, false) => EndpointField::Url,
+                                (Some(EndpointField::Url), false) => EndpointField::Model,
+                                (Some(EndpointField::Model), false) => EndpointField::ApiKey,
+                                (Some(EndpointField::ApiKey), false) => EndpointField::SystemPrompt,
+                                (Some(EndpointField::SystemPrompt), false) => EndpointField::Url,
+                                (None, true) => EndpointField::SystemPrompt,
+                                (Some(EndpointField::Url), true) => EndpointField::SystemPrompt,
+                                (Some(EndpointField::Model), true) => EndpointField::Url,
+                                (Some(EndpointField::ApiKey), true) => EndpointField::Model,
+                                (Some(EndpointField::SystemPrompt), true) => EndpointField::ApiKey,
+                            };
+                            self.state.focus_endpoint_field(next);
+                        }
+                        Tab::Inspector => {
+                            let next = match (self.state.inspector_sub, shift) {
+                                (InspectorSubTab::Request, false) => InspectorSubTab::Response,
+                                (InspectorSubTab::Response, false) => InspectorSubTab::Trace,
+                                (InspectorSubTab::Trace, false) => InspectorSubTab::Request,
+                                (InspectorSubTab::Request, true) => InspectorSubTab::Trace,
+                                (InspectorSubTab::Response, true) => InspectorSubTab::Request,
+                                (InspectorSubTab::Trace, true) => InspectorSubTab::Response,
+                            };
+                            self.state.select_inspector_sub(next);
+                        }
                     }
                     return true;
                 }
                 VK_ESCAPE => {
-                    if self.state.active_ep_field.is_some() {
-                        self.state.active_ep_field = None;
-                    } else if self.state.tab != Tab::Chat {
-                        self.state.tab = Tab::Chat;
+                    if self.state.sidebar_focused {
+                        self.state.sidebar_focused = false;
                         self.state.composer_focused = true;
+                        self.state
+                            .set_status(String::from("Focused Message Composer"), false);
+                    } else if self.state.active_ep_field.is_some() {
+                        self.state.active_ep_field = None;
+                        self.state
+                            .set_status(String::from("Exited endpoint field edit"), false);
+                    } else if self.state.tab != Tab::Chat {
+                        self.state.switch_tab(Tab::Chat);
+                    } else if !self.state.composer.is_empty() {
+                        self.state.composer.clear();
+                        self.state.composer_cursor = 0;
+                        self.state
+                            .set_status(String::from("Cleared message composer draft"), false);
                     }
                     return true;
                 }
                 VK_RETURN => {
+                    if self.state.tab == Tab::Chat && self.state.sidebar_focused {
+                        self.state.sidebar_focused = false;
+                        self.state.composer_focused = true;
+                        self.state
+                            .set_status(String::from("Focused Message Composer"), false);
+                        return true;
+                    }
                     if self.state.tab == Tab::Chat && !self.state.composer.trim().is_empty() {
                         let text = core::mem::take(&mut self.state.composer);
                         self.state.composer_cursor = 0;
@@ -498,12 +629,23 @@ mod app {
                     return false;
                 }
                 VK_BACK => return self.state.backspace_active(),
-                VK_DELETE => return self.state.delete_active(),
+                VK_DELETE => {
+                    if self.state.tab == Tab::Chat && self.state.sidebar_focused {
+                        let idx = self.state.active_conv;
+                        self.state.delete_conversation(idx);
+                        let _ = storage::save_history(&self.state);
+                        return true;
+                    }
+                    return self.state.delete_active();
+                }
                 VK_LEFT => return self.state.move_cursor_active(-1),
                 VK_RIGHT => return self.state.move_cursor_active(1),
                 VK_HOME => return self.state.cursor_home_end(false),
                 VK_END => return self.state.cursor_home_end(true),
                 VK_UP | VK_PRIOR => {
+                    if self.state.tab == Tab::Chat && self.state.sidebar_focused {
+                        return self.state.step_conversation(-1);
+                    }
                     let delta = if vk == VK_PRIOR { 160 } else { 42 };
                     if self.state.tab == Tab::Chat {
                         self.state.chat_stick_bottom = false;
@@ -518,6 +660,9 @@ mod app {
                     return false;
                 }
                 VK_DOWN | VK_NEXT => {
+                    if self.state.tab == Tab::Chat && self.state.sidebar_focused {
+                        return self.state.step_conversation(1);
+                    }
                     let delta = if vk == VK_NEXT { 160 } else { 42 };
                     if self.state.tab == Tab::Chat {
                         self.state.chat_scroll_px =
@@ -543,7 +688,8 @@ mod app {
                     .map(|b| b as char)
             });
             if let Some(c) = ch {
-                if self.state.tab == Tab::Chat && !self.state.composer_focused {
+                if self.state.tab == Tab::Chat {
+                    self.state.sidebar_focused = false;
                     self.state.composer_focused = true;
                 }
                 return self.state.insert_char_active(c);
@@ -585,6 +731,7 @@ mod app {
 
         loop {
             let mut redraw = false;
+            let prev_pos = (win.x, win.y);
             for ev in client.drain_events() {
                 client.apply_event_to_window(&mut win, &ev);
                 if client.handle_caption_minimize(&win, &ev, false) {
@@ -605,8 +752,29 @@ mod app {
                         }
                         redraw = true;
                     }
+                    UiEvent::SemanticAct(act) => {
+                        let mut side_effect = SemanticSideEffect::None;
+                        let handled = app_semantic::dispatch_semantic_act(
+                            act,
+                            &win,
+                            &mut client,
+                            |nid, action| {
+                                let (outcome, fx) = semantic::handle_semantic_act_with_effect(
+                                    &mut app.state,
+                                    nid,
+                                    action,
+                                );
+                                side_effect = fx;
+                                outcome
+                            },
+                        );
+                        if handled {
+                            app.apply_semantic_side_effect(side_effect, &mut client, &mut win);
+                            redraw = true;
+                        }
+                    }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
-                        if (k.modifiers & MOD_ALT) != 0 && k.vk == VK_F4 {
+                        if app_semantic::is_alt_f4(k.vk, k.modifiers) {
                             let _ = storage::save_all(&mut app.state);
                             let _ = client.destroy_window(win.wid);
                             return 0;
@@ -625,6 +793,7 @@ mod app {
                             app.ptr.pressed = h;
                             if let Some(Hit::Composer) = h {
                                 app.state.composer_focused = true;
+                                app.state.sidebar_focused = false;
                                 app.state.composer_cursor = app.state.composer.chars().count();
                             } else if let Some(Hit::EndpointInput(field)) = h {
                                 app.state.focus_endpoint_field(field);
@@ -692,6 +861,8 @@ mod app {
             }
             if redraw {
                 app.draw(&mut client, &mut win);
+            } else if (win.x, win.y) != prev_pos {
+                app.publish_semantic(&mut client, &win);
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {

@@ -10,7 +10,7 @@ use crate::drills::{
     build_default_custom_drills, format_prose_text, normalize_drill_text, Category, Drill,
     DurationMode, PROSE_DRILLS, PYTHON_DRILLS, QUICK_TEMPLATES, RUST_DRILLS,
 };
-use crate::layout::{ActiveTab, Hit};
+use crate::layout::{ActiveTab, Hit, DRILL_VISIBLE_ROWS};
 
 pub const MAX_HISTORY: usize = 36;
 pub const MAX_CUSTOM_DRILLS: usize = 12;
@@ -64,6 +64,7 @@ pub struct TypeFlowEngine {
     pub category: Category,
     pub duration: DurationMode,
     pub punct_enabled: bool,
+    pub auto_indent: bool,
     pub snippet_idx: [usize; 4],
 
     // Active typing session
@@ -96,6 +97,7 @@ pub struct TypeFlowEngine {
     pub custom_drills: Vec<Drill>,
     pub drill_filter: usize, // 0=All, 1=Prose, 2=Rust, 3=Python, 4=Custom
     pub selected_drill_row: usize,
+    pub drill_scroll: usize,
     pub editor_focus: EditorFocus,
     pub editor_title: String,
     pub editor_body: String,
@@ -114,6 +116,7 @@ impl TypeFlowEngine {
             category: Category::Prose,
             duration: DurationMode::Sec30,
             punct_enabled: false,
+            auto_indent: true,
             snippet_idx: [0; 4],
 
             phase: SessionPhase::Ready,
@@ -143,6 +146,7 @@ impl TypeFlowEngine {
             custom_drills: build_default_custom_drills(),
             drill_filter: 0,
             selected_drill_row: 0,
+            drill_scroll: 0,
             editor_focus: EditorFocus::None,
             editor_title: String::from("Daily Warmup"),
             editor_body: String::from(
@@ -400,10 +404,27 @@ impl TypeFlowEngine {
             self.load_current_passage();
         } else {
             self.status_msg = if self.punct_enabled {
-                String::from("Strict mode ON (affects Prose passages)")
+                String::from("Punctuation & casing ON (applies to Prose passages)")
             } else {
-                String::from("Clean lowercase mode ON (affects Prose passages)")
+                String::from("Clean lowercase mode ON (applies to Prose passages)")
             };
+        }
+    }
+
+    pub fn toggle_auto_indent(&mut self) {
+        self.auto_indent = !self.auto_indent;
+        self.status_msg = if self.auto_indent {
+            String::from("Code auto-indent ON — Enter skips leading indentation")
+        } else {
+            String::from("Code auto-indent OFF — type indentation manually")
+        };
+    }
+
+    pub fn toggle_mode_modifier(&mut self) {
+        if self.category.is_code() {
+            self.toggle_auto_indent();
+        } else {
+            self.toggle_punct();
         }
     }
 
@@ -465,8 +486,8 @@ impl TypeFlowEngine {
             self.errors_this_sec = self.errors_this_sec.saturating_add(1);
         }
 
-        // In code mode, pressing Enter on '\n' cleanly auto-advances past leading spaces
-        if self.category.is_code() && expected == '\n' && ch == '\n' {
+        // In code mode with auto-indent enabled, pressing Enter on '\n' skips leading spaces
+        if self.category.is_code() && self.auto_indent && expected == '\n' && ch == '\n' {
             while self.typed.len() < self.target.len() && self.target[self.typed.len()] == ' ' {
                 self.typed.push(' ');
                 self.auto_skipped.push(true);
@@ -857,12 +878,185 @@ impl TypeFlowEngine {
         list
     }
 
+    /// Types a full text burst programmatically (used by `SemanticAction::SetValue` on TypingArea).
+    pub fn type_text_semantic(&mut self, text: &str, now_ns: u64) -> bool {
+        if self.tab != ActiveTab::Practice {
+            return false;
+        }
+        if text.is_empty() {
+            self.reset_session();
+            return true;
+        }
+        if self.phase == SessionPhase::Finished {
+            self.reset_session();
+        }
+        let step_ns: u64 = 120_000_000; // 120ms/char (~100 WPM realistic cadence)
+        let mut t = now_ns.max(self.last_tick_ns.saturating_add(step_ns)).max(1_000_000_000);
+        let mut typed_any = false;
+        for ch in text.chars() {
+            if self.phase == SessionPhase::Finished || self.typed.len() >= self.target.len() {
+                break;
+            }
+            let mapped = match ch {
+                '\r' => continue,
+                '\n' => {
+                    if self.category.is_code() {
+                        '\n'
+                    } else {
+                        ' '
+                    }
+                }
+                ' '..='~' => ch,
+                _ => continue,
+            };
+            if self.type_char(mapped, t) {
+                typed_any = true;
+                t = t.saturating_add(step_ns);
+            }
+        }
+        typed_any
+    }
+
+    pub fn clamp_drill_selection(&mut self) {
+        let total = self.filtered_drills().len();
+        if total == 0 {
+            self.selected_drill_row = 0;
+            self.drill_scroll = 0;
+            return;
+        }
+        if self.selected_drill_row >= total {
+            self.selected_drill_row = total - 1;
+        }
+        let max_scroll = total.saturating_sub(DRILL_VISIBLE_ROWS);
+        if self.drill_scroll > max_scroll {
+            self.drill_scroll = max_scroll;
+        }
+        if self.selected_drill_row < self.drill_scroll {
+            self.drill_scroll = self.selected_drill_row;
+        } else if self.selected_drill_row >= self.drill_scroll + DRILL_VISIBLE_ROWS {
+            self.drill_scroll = self.selected_drill_row + 1 - DRILL_VISIBLE_ROWS;
+        }
+    }
+
+    pub fn scroll_drills(&mut self, delta: i32) -> bool {
+        let total = self.filtered_drills().len();
+        let max_scroll = total.saturating_sub(DRILL_VISIBLE_ROWS);
+        if max_scroll == 0 {
+            return false;
+        }
+        let next = if delta < 0 {
+            self.drill_scroll.saturating_sub((-delta) as usize)
+        } else {
+            (self.drill_scroll + delta as usize).min(max_scroll)
+        };
+        if next != self.drill_scroll {
+            self.drill_scroll = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn move_drill_selection(&mut self, delta: i32) -> bool {
+        let total = self.filtered_drills().len();
+        if total == 0 {
+            return false;
+        }
+        let next = if delta < 0 {
+            self.selected_drill_row.saturating_sub((-delta) as usize)
+        } else {
+            (self.selected_drill_row + delta as usize).min(total - 1)
+        };
+        if next != self.selected_drill_row || self.editor_focus == EditorFocus::None {
+            self.load_drill_into_editor(next);
+            self.clamp_drill_selection();
+            return true;
+        }
+        false
+    }
+
+    pub fn move_history_selection(&mut self, delta: i32) -> bool {
+        let count = self.history.len().min(6);
+        if count == 0 {
+            return false;
+        }
+        let next = if delta < 0 {
+            self.selected_history_row.saturating_sub((-delta) as usize)
+        } else {
+            (self.selected_history_row + delta as usize).min(count - 1)
+        };
+        if next != self.selected_history_row {
+            self.select_history_row(next);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn select_history_row(&mut self, row: usize) {
+        let count = self.history.len().min(6);
+        if count == 0 {
+            self.selected_history_row = 0;
+            return;
+        }
+        self.selected_history_row = row.min(count - 1);
+        if let Some(rec) = self.history.iter().rev().nth(self.selected_history_row) {
+            let run_no = self.history.len().saturating_sub(self.selected_history_row);
+            self.status_msg = format!(
+                "Run #{}: {} {} — {} WPM ({}.{}% acc, {} err, {}% con)",
+                run_no,
+                rec.category.label(),
+                rec.duration.label(),
+                rec.wpm,
+                rec.acc_x10 / 10,
+                rec.acc_x10 % 10,
+                rec.errors,
+                rec.consistency
+            );
+        }
+    }
+
+    pub fn set_editor_title(&mut self, raw: &str) {
+        let mut clean = String::new();
+        for ch in raw.chars() {
+            if (' '..='~').contains(&ch) && clean.len() < 36 {
+                clean.push(ch);
+            }
+        }
+        self.editor_title = clean;
+        self.editor_focus = EditorFocus::Title;
+        self.status_msg = format!("Drill title updated ({} chars)", self.editor_title.len());
+    }
+
+    pub fn set_editor_body(&mut self, raw: &str) {
+        let mut clean = String::new();
+        for ch in raw.chars() {
+            if clean.len() >= 420 {
+                break;
+            }
+            match ch {
+                '\r' => {}
+                '\t' => {
+                    if clean.len() + 2 <= 420 {
+                        clean.push_str("  ");
+                    }
+                }
+                '\n' | ' '..='~' => clean.push(ch),
+                _ => {}
+            }
+        }
+        self.editor_body = clean;
+        self.editor_focus = EditorFocus::Body;
+        self.status_msg = format!("Drill text updated ({}/420 chars)", self.editor_body.len());
+    }
+
     pub fn load_drill_into_editor(&mut self, row: usize) {
         let list = self.filtered_drills();
         let Some((cat, idx, title, _, _)) = list.get(row).cloned() else {
             return;
         };
         self.selected_drill_row = row;
+        self.clamp_drill_selection();
         let text = match cat {
             Category::Prose => String::from(PROSE_DRILLS[idx].text),
             Category::Rust => String::from(RUST_DRILLS[idx].text),
@@ -955,6 +1149,40 @@ impl TypeFlowEngine {
                 if t != ActiveTab::Drills {
                     self.editor_focus = EditorFocus::None;
                 }
+                match t {
+                    ActiveTab::Practice => {
+                        self.status_msg = format!(
+                            "{} • {} • {}",
+                            self.category.label(),
+                            self.duration.label(),
+                            match self.phase {
+                                SessionPhase::Ready => "Ready — start typing anytime",
+                                SessionPhase::Running => "Session active — keep typing",
+                                SessionPhase::Finished => "Run finished — Tab to retry",
+                            }
+                        );
+                    }
+                    ActiveTab::Analytics => {
+                        if self.selected_history_row >= self.history.len().min(6) {
+                            self.selected_history_row = 0;
+                        }
+                        self.status_msg = format!(
+                            "Analytics — {} runs logged, peak {} WPM, avg {}.{}% acc",
+                            self.history.len(),
+                            self.overall_best_wpm(),
+                            self.average_acc_x10() / 10,
+                            self.average_acc_x10() % 10
+                        );
+                    }
+                    ActiveTab::Drills => {
+                        self.clamp_drill_selection();
+                        let count = self.filtered_drills().len();
+                        self.status_msg = format!(
+                            "Drills Studio — {} drills available (Up/Down browse, Ctrl+S save)",
+                            count
+                        );
+                    }
+                }
                 true
             }
             Hit::HeaderRestart => {
@@ -979,7 +1207,7 @@ impl TypeFlowEngine {
                 }
             }
             Hit::TogglePunct => {
-                self.toggle_punct();
+                self.toggle_mode_modifier();
                 true
             }
             Hit::PrevSnippet => {
@@ -997,6 +1225,12 @@ impl TypeFlowEngine {
             Hit::TypingArea => {
                 if self.phase == SessionPhase::Finished {
                     self.reset_session();
+                } else {
+                    self.status_msg = format!(
+                        "{} • {} • Focused — start typing anytime",
+                        self.category.label(),
+                        self.duration.label()
+                    );
                 }
                 true
             }
@@ -1018,12 +1252,12 @@ impl TypeFlowEngine {
                 if self.phase == SessionPhase::Finished {
                     self.next_snippet();
                 } else {
-                    self.tab = ActiveTab::Analytics;
+                    return self.handle_hit(Hit::Tab(ActiveTab::Analytics));
                 }
                 true
             }
             Hit::HistoryRow(row) => {
-                self.selected_history_row = row;
+                self.select_history_row(row);
                 true
             }
             Hit::ClearHistoryBtn => {
@@ -1036,6 +1270,7 @@ impl TypeFlowEngine {
                     self.key_hits = [0; KEY_BUCKETS];
                     self.key_errors = [0; KEY_BUCKETS];
                     self.last_samples_preview.clear();
+                    self.selected_history_row = 0;
                     self.confirm_clear = false;
                     self.dirty_stats = true;
                     self.status_msg = String::from("Cleared typing history and personal bests");
@@ -1045,18 +1280,31 @@ impl TypeFlowEngine {
             Hit::DrillFilter(f) => {
                 self.drill_filter = f.min(4);
                 self.selected_drill_row = 0;
+                self.drill_scroll = 0;
+                let filter_name = match self.drill_filter {
+                    0 => "All",
+                    1 => "Prose",
+                    2 => "Rust",
+                    3 => "Python",
+                    _ => "Custom",
+                };
+                let count = self.filtered_drills().len();
+                self.status_msg = format!("Filter: {} ({} drills)", filter_name, count);
                 true
             }
-            Hit::DrillRow(row) => {
-                self.load_drill_into_editor(row);
+            Hit::DrillRow(vis_row) => {
+                let abs_row = self.drill_scroll.saturating_add(vis_row);
+                self.load_drill_into_editor(abs_row);
                 true
             }
             Hit::EditorTitle => {
                 self.editor_focus = EditorFocus::Title;
+                self.status_msg = String::from("Editing drill title (Tab for body, Ctrl+S to save)");
                 true
             }
             Hit::EditorBody => {
                 self.editor_focus = EditorFocus::Body;
+                self.status_msg = String::from("Editing drill text (Ctrl+S to save, Esc to browse)");
                 true
             }
             Hit::QuickTemplate(idx) => {
@@ -1071,7 +1319,10 @@ impl TypeFlowEngine {
                     false
                 }
             }
-            Hit::SaveCustomBtn => self.save_custom_drill(),
+            Hit::SaveCustomBtn => {
+                let _ = self.save_custom_drill();
+                true
+            }
             Hit::PracticeDrillBtn => {
                 // If user selected a built-in drill and didn't edit it, launch it directly;
                 // otherwise save/launch as Custom drill!
@@ -1591,5 +1842,56 @@ mod tests {
         assert!(!eng.confirm_clear);
         assert!(eng.history.is_empty());
         assert_eq!(eng.overall_best_wpm(), 0);
+    }
+
+    #[test]
+    fn test_auto_indent_toggle_and_drill_scroll_navigation() {
+        let mut eng = TypeFlowEngine::new();
+        eng.set_category(Category::Rust);
+        eng.target = "fn a() {\n  ok\n}".chars().collect();
+        eng.reset_session();
+        assert!(eng.auto_indent);
+
+        // Disable auto-indent via Hit::TogglePunct in code mode
+        assert!(eng.handle_hit(Hit::TogglePunct));
+        assert!(!eng.auto_indent);
+
+        let t0 = 3_000_000_000u64;
+        for (i, ch) in "fn a() {".chars().enumerate() {
+            eng.type_char(ch, t0 + i as u64 * 50_000_000);
+        }
+        eng.type_char('\n', t0 + 500_000_000);
+        // With auto-indent OFF, Enter only consumes '\n' and does NOT skip leading spaces!
+        assert_eq!(eng.typed.len(), 9);
+        assert_eq!(eng.target[eng.typed.len()], ' ');
+
+        // Drills scrolling reaches all 18 drills in "All" filter
+        eng.handle_hit(Hit::Tab(ActiveTab::Drills));
+        let total = eng.filtered_drills().len();
+        assert!(total > DRILL_VISIBLE_ROWS);
+        for _ in 0..total {
+            eng.move_drill_selection(1);
+        }
+        assert_eq!(eng.selected_drill_row, total - 1);
+        assert_eq!(eng.drill_scroll, total - DRILL_VISIBLE_ROWS);
+
+        // Saving too-short custom drill returns true from handle_hit so error status paints
+        eng.handle_hit(Hit::NewCustomBtn);
+        eng.editor_body = String::from("short");
+        assert!(eng.handle_hit(Hit::SaveCustomBtn));
+        assert!(eng.status_msg.contains("at least 12"));
+
+        // Analytics header and first history row do not overlap
+        assert!(analytics_runs_header_rect()
+            .intersect(analytics_run_row_rect(0))
+            .is_empty());
+        assert_eq!(
+            analytics_run_row_rect(5).intersect(analytics_runs_rect()),
+            analytics_run_row_rect(5)
+        );
+        assert_eq!(
+            analytics_clear_btn_rect().intersect(analytics_heatmap_rect()),
+            analytics_clear_btn_rect()
+        );
     }
 }

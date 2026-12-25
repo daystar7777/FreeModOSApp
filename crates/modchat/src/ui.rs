@@ -11,8 +11,9 @@ use crate::engine::{
     mask_secret, AppState, ProviderKind, Role, TransportMode, QUICK_PROMPTS, SYSTEM_PRESETS,
 };
 use crate::layout::{
-    parse_message_blocks, truncate_ellipsis, wrap_hard, wrap_words, EndpointField, Hit,
-    InspectorSubTab, Layout, MessageBlock, Tab, BODY_BOT, BODY_TOP, MAIN_LEFT, SIDEBAR_W, WIN_W,
+    parse_message_blocks, truncate_ellipsis, wrap_composer_with_caret, wrap_hard, EndpointField,
+    Hit, InspectorSubTab, Layout, MessageBlock, Tab, BODY_BOT, BODY_TOP, MAIN_LEFT, SIDEBAR_W,
+    WIN_W,
 };
 
 // Cohesive dark-glass AI client palette
@@ -149,7 +150,7 @@ fn draw_toolbar(
         12,
         118,
         42,
-        "v0.1",
+        "v0.2",
         TEXT_MUTED,
         Rect::from_xywh(116, 36, 90, 28),
     );
@@ -307,6 +308,11 @@ fn draw_sidebar(
         Weight::Bold,
         12,
     );
+
+    // Focus indicator when keyboard focus is on the conversation list
+    if state.sidebar_focused {
+        surf.draw_rounded_outline(lay.thread_list_box, 8, ACCENT);
+    }
 
     // Conversation rows
     for vis_i in 0..(end - start) {
@@ -802,11 +808,12 @@ fn draw_chat_tab(
 
     // Prompt Composer box
     let comp = lay.composer;
+    let comp_active = state.composer_focused && !state.sidebar_focused;
     surf.fill_rounded_rect(comp, 8, BG_INSET);
     surf.draw_rounded_outline(
         comp,
         8,
-        if state.composer_focused {
+        if comp_active {
             ACCENT
         } else {
             BORDER_STRONG
@@ -814,7 +821,7 @@ fn draw_chat_tab(
     );
     let comp_clip = Rect::new(comp.left + 10, comp.top + 6, comp.right - 10, comp.bottom - 6);
     if state.composer.is_empty() {
-        if state.composer_focused {
+        if comp_active {
             surf.fill_rect(Rect::from_xywh(comp_clip.left, comp_clip.top + 4, 2, 16), ACCENT);
         }
         fonts::draw_text(
@@ -829,10 +836,19 @@ fn draw_chat_tab(
             comp_clip,
         );
     } else {
-        let wrapped = wrap_words(&state.composer, 56);
-        let skip = wrapped.len().saturating_sub(3);
+        let (wrapped, caret_line, caret_col) =
+            wrap_composer_with_caret(&state.composer, 56, state.composer_cursor);
+        let vis_max = 3usize;
+        let skip = if wrapped.len() <= vis_max {
+            0
+        } else if caret_line + 1 > vis_max {
+            (caret_line + 1 - vis_max).min(wrapped.len() - vis_max)
+        } else {
+            0
+        };
         let mut cy = comp_clip.top + 1;
-        for (line_idx, line) in wrapped.iter().skip(skip).enumerate() {
+        for (rel_idx, line) in wrapped.iter().skip(skip).take(vis_max).enumerate() {
+            let abs_line = skip + rel_idx;
             fonts::draw_text(
                 surf,
                 font,
@@ -844,9 +860,10 @@ fn draw_chat_tab(
                 TEXT_PRIMARY,
                 comp_clip,
             );
-            if state.composer_focused && skip + line_idx + 1 == wrapped.len() {
-                let lw = fonts::text_width(Weight::Regular, 14, line);
-                let cx = (comp_clip.left + lw + 1).min(comp_clip.right - 3);
+            if comp_active && abs_line == caret_line {
+                let prefix: String = line.chars().take(caret_col).collect();
+                let lw = fonts::text_width(Weight::Regular, 14, &prefix);
+                let cx = (comp_clip.left + lw).clamp(comp_clip.left, comp_clip.right - 3);
                 surf.fill_rect(Rect::from_xywh(cx, cy + 1, 2, 15), ACCENT);
             }
             cy += 16;
@@ -1014,12 +1031,14 @@ fn draw_endpoints_tab(
         12,
     );
 
-    // Editable input rows
+    // Editable input rows (never expose API key in plaintext unless Show is toggled on)
     let prof = state.active_profile();
-    let masked_key = if state.show_api_key || state.active_ep_field == Some(EndpointField::ApiKey) {
+    let masked_key = if state.show_api_key {
         prof.api_key.clone()
     } else if prof.api_key.is_empty() {
         String::new()
+    } else if state.active_ep_field == Some(EndpointField::ApiKey) {
+        "*".repeat(prof.api_key.chars().count())
     } else {
         mask_secret(&prof.api_key)
     };
@@ -1251,9 +1270,9 @@ fn draw_endpoints_tab(
         Rect::new(dc.left + 10, dc.top + 26, dc.right - 10, dc.top + 46),
     );
     let auth_line = format!(
-        "Auth: {}   |   Probe: {}",
-        prof.provider.auth_header_label(),
-        truncate_ellipsis(&prof.probe_url(), 34)
+        "Auth: {} | Probe: {}",
+        prof.provider.auth_header_short(),
+        truncate_ellipsis(&prof.probe_url(), 30)
     );
     fonts::draw_text(
         surf,
@@ -1422,14 +1441,16 @@ fn draw_inspector_tab(
             TEXT_MUTED,
             r,
         );
+        let val_disp = truncate_ellipsis(val, 16);
+        let val_px = if val_disp.chars().count() > 13 { 12 } else { 14 };
         fonts::draw_text(
             surf,
             font,
             Weight::Bold,
-            14,
+            val_px,
             r.left + 10,
             r.top + 23,
-            val,
+            &val_disp,
             *col,
             Rect::new(r.left + 8, r.top + 20, r.right - 6, r.bottom - 2),
         );
@@ -1579,7 +1600,7 @@ fn draw_status_bar(
         Rect::new(sb.left + 20, sb.top, 534, sb.bottom),
     );
 
-    let hint = "Enter:Send  Ctrl+N:New  Ctrl+1-3:Tabs";
+    let hint = "Tab:Focus  Ctrl+S:Save  Ctrl+1-3:Tabs";
     let hw = fonts::text_width(Weight::Regular, 12, hint);
     fonts::draw_text(
         surf,

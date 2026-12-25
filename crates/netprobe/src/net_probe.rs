@@ -185,7 +185,7 @@ pub fn run_live_probe(raw_target: &str, proto: ProbeProto) -> ProbeSample {
         format!("{host}:{port}")
     };
     let req = format!(
-        "HEAD {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: NetProbe/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        "HEAD {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: NetProbe/0.2\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     );
 
     if let Err(e) = cli.send_all(sock_id, req.as_bytes()) {

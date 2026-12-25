@@ -8,6 +8,7 @@ extern crate alloc;
 mod engine;
 mod layout;
 mod raster;
+mod semantic;
 
 #[cfg(target_os = "none")]
 mod app {
@@ -23,17 +24,24 @@ mod app {
         CLIENT_FLAG_NONE, CURSOR_ARROW, CURSOR_CROSS, CURSOR_HAND, CURSOR_IBEAM, CURSOR_SIZEALL,
         KEY_FLAG_DOWN, MK_LBUTTON, MK_MBUTTON, MOD_CTRL, MOD_SHIFT, POINTER_KIND_DOWN,
         POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN,
-        VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP, WS_VISIBLE,
+        VK_ESCAPE, VK_F1, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
+        WS_VISIBLE,
     };
 
     use crate::{
         engine::{
-            fill_color, stroke_color, CanvasTheme, Document, ShapeKind, StrokeStyle, Tool,
-            GRID_STEP,
+            fill_color, fill_color_name, stroke_color, stroke_color_name, CanvasTheme, Document,
+            ShapeKind, StrokeStyle, Tool, GRID_STEP,
         },
-        layout::{self, UiTarget, CANVAS_RECT, SIDEBAR_RECT, STATUS_RECT, TOOLBAR_RECT, WIN_H, WIN_W, WIN_X, WIN_Y},
+        layout::{
+            self, UiTarget, CANVAS_RECT, SIDEBAR_RECT, STATUS_RECT, TOOLBAR_RECT, WIN_H, WIN_W,
+            WIN_X, WIN_Y,
+        },
         raster,
+        semantic::{self, SemanticEffect},
     };
+
+    const VK_F2: u16 = VK_F1 + 1;
 
     const APP_DIR: &str = "/home/.appdata/drawboard";
     const SCENE_PATH: &str = "/home/.appdata/drawboard/scene.dbd";
@@ -51,6 +59,7 @@ mod app {
         hover: Option<UiTarget>,
         layer_scroll: usize,
         win_drag: Option<(i32, i32)>,
+        semantic_hash: u64,
     }
 
     impl App {
@@ -63,13 +72,21 @@ mod app {
                     doc.load_preset(doc.preset, false);
                 }
             }
+            let mut layer_scroll = 0usize;
+            doc.ensure_layer_scroll(&mut layer_scroll);
             Self {
                 doc,
                 font: Font8x16::embedded(),
                 hover: None,
-                layer_scroll: 0,
+                layer_scroll,
                 win_drag: None,
+                semantic_hash: 0,
             }
+        }
+
+        fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
+            let tree = semantic::build_semantic_tree(&self.doc, self.layer_scroll);
+            tree.commit_if_changed(client, win, &mut self.semantic_hash);
         }
 
         fn visible_layer_count(&self) -> usize {
@@ -115,14 +132,16 @@ mod app {
             match target {
                 UiTarget::Tool(i) => {
                     self.doc.tool = Tool::from_index(i);
-                    self.doc.editing_label = false;
+                    self.doc.set_editing_label(false);
                     self.doc.set_status(format!("Tool: {}", self.doc.tool.name()), false);
                 }
                 UiTarget::Undo => {
                     self.doc.undo();
+                    self.doc.ensure_layer_scroll(&mut self.layer_scroll);
                 }
                 UiTarget::Redo => {
                     self.doc.redo();
+                    self.doc.ensure_layer_scroll(&mut self.layer_scroll);
                 }
                 UiTarget::GridToggle => {
                     self.doc.show_grid = !self.doc.show_grid;
@@ -153,17 +172,21 @@ mod app {
                     let next = self.doc.preset.next();
                     self.doc.load_preset(next, true);
                     self.layer_scroll = 0;
+                    self.doc.ensure_layer_scroll(&mut self.layer_scroll);
                 }
                 UiTarget::SaveBtn => self.save_scene(),
                 UiTarget::ExportSvgBtn => self.export_svg(),
                 UiTarget::StrokeSwatch(i) => {
                     self.doc.set_stroke(i as u8);
-                    self.doc.set_status("Updated stroke color", false);
+                    self.doc.set_status(
+                        format!("Stroke: {}", stroke_color_name(i as u8)),
+                        false,
+                    );
                 }
                 UiTarget::FillSwatch(i) => {
                     self.doc.set_fill(i as u8);
                     self.doc.set_status(
-                        if i == 0 { "Fill: Transparent" } else { "Updated fill tint" },
+                        format!("Fill: {}", fill_color_name(i as u8)),
                         false,
                     );
                 }
@@ -184,27 +207,48 @@ mod app {
                         }
                     }
                     if self.doc.selected.is_some() {
-                        self.doc.editing_label = true;
+                        self.doc.set_editing_label(true);
+                        self.doc.ensure_layer_scroll(&mut self.layer_scroll);
                         self.doc.set_status("Editing label - type text, Enter to finish", false);
                     }
                 }
                 UiTarget::DupBtn => {
-                    self.doc.duplicate_selected();
+                    if self.doc.duplicate_selected() {
+                        self.doc.ensure_layer_scroll(&mut self.layer_scroll);
+                    }
                 }
                 UiTarget::DelBtn => {
-                    self.doc.delete_selected();
+                    if self.doc.delete_selected() {
+                        self.doc.ensure_layer_scroll(&mut self.layer_scroll);
+                    }
                 }
                 UiTarget::FrontBtn => {
-                    self.doc.bring_to_front();
+                    if self.doc.bring_to_front() {
+                        self.doc.ensure_layer_scroll(&mut self.layer_scroll);
+                    }
                 }
                 UiTarget::BackBtn => {
-                    self.doc.send_to_back();
+                    if self.doc.send_to_back() {
+                        self.doc.ensure_layer_scroll(&mut self.layer_scroll);
+                    }
+                }
+                UiTarget::LayerScrollUp => {
+                    self.layer_scroll = self.layer_scroll.saturating_sub(1);
+                }
+                UiTarget::LayerScrollDown => {
+                    let max_scroll = self
+                        .doc
+                        .elements
+                        .len()
+                        .saturating_sub(layout::MAX_VISIBLE_LAYERS);
+                    self.layer_scroll = (self.layer_scroll + 1).min(max_scroll);
                 }
                 UiTarget::ClearBtn => {
                     self.doc.clear_all();
                     self.layer_scroll = 0;
                 }
                 UiTarget::ZoomOut => self.doc.zoom_out(),
+                UiTarget::ZoomReset => self.doc.reset_view(),
                 UiTarget::ZoomIn => self.doc.zoom_in(),
                 UiTarget::LayerRow(row) => {
                     // Display top-most elements first
@@ -212,8 +256,10 @@ mod app {
                     let rev_idx = self.layer_scroll + row;
                     if rev_idx < len {
                         let id = self.doc.elements[len - 1 - rev_idx].id;
+                        let tag = self.doc.elements[len - 1 - rev_idx].kind.tag();
+                        let title = String::from(self.doc.elements[len - 1 - rev_idx].display_title());
                         self.doc.select_id(Some(id));
-                        self.doc.set_status("Selected layer element", false);
+                        self.doc.set_status(format!("Selected {} '{}'", tag, title), false);
                     }
                 }
                 UiTarget::Canvas => {}
@@ -227,13 +273,30 @@ mod app {
             if ctrl {
                 match vk {
                     0x5A => {
-                        if shift {
-                            return self.doc.redo();
+                        let changed = if shift {
+                            self.doc.redo()
+                        } else {
+                            self.doc.undo()
+                        };
+                        if changed {
+                            self.doc.ensure_layer_scroll(&mut self.layer_scroll);
                         }
-                        return self.doc.undo();
+                        return changed;
                     }
-                    0x59 => return self.doc.redo(),
-                    0x44 => return self.doc.duplicate_selected(),
+                    0x59 => {
+                        let changed = self.doc.redo();
+                        if changed {
+                            self.doc.ensure_layer_scroll(&mut self.layer_scroll);
+                        }
+                        return changed;
+                    }
+                    0x44 => {
+                        let changed = self.doc.duplicate_selected();
+                        if changed {
+                            self.doc.ensure_layer_scroll(&mut self.layer_scroll);
+                        }
+                        return changed;
+                    }
                     0x53 => {
                         self.save_scene();
                         return true;
@@ -242,6 +305,13 @@ mod app {
                         self.export_svg();
                         return true;
                     }
+                    0x30 => {
+                        self.doc.reset_view();
+                        return true;
+                    }
+                    0x55 | VK_BACK if self.doc.editing_label => {
+                        return self.doc.clear_selected_label();
+                    }
                     _ => return false,
                 }
             }
@@ -249,7 +319,7 @@ mod app {
             if self.doc.editing_label {
                 match vk {
                     VK_ESCAPE | VK_RETURN => {
-                        self.doc.editing_label = false;
+                        self.doc.set_editing_label(false);
                         self.doc.set_status("Label updated", true);
                         return true;
                     }
@@ -279,9 +349,16 @@ mod app {
                     self.doc.set_status("Select mode", false);
                     true
                 }
-                VK_RETURN => {
+                VK_RETURN | VK_F2 => {
+                    if self.doc.selected.is_none() {
+                        if let Some(first) = self.doc.elements.first() {
+                            let id = first.id;
+                            self.doc.select_id(Some(id));
+                        }
+                    }
                     if self.doc.selected.is_some() {
-                        self.doc.editing_label = true;
+                        self.doc.set_editing_label(true);
+                        self.doc.ensure_layer_scroll(&mut self.layer_scroll);
                         self.doc.set_status("Editing label - type text, Enter to finish", false);
                         true
                     } else {
@@ -289,10 +366,34 @@ mod app {
                     }
                 }
                 VK_TAB => {
-                    self.doc.cycle_selection();
+                    if shift {
+                        self.doc.cycle_selection_prev();
+                    } else {
+                        self.doc.cycle_selection();
+                    }
+                    self.doc.ensure_layer_scroll(&mut self.layer_scroll);
                     true
                 }
-                VK_DELETE | VK_BACK => self.doc.delete_selected(),
+                VK_PRIOR => {
+                    self.layer_scroll = self.layer_scroll.saturating_sub(1);
+                    true
+                }
+                VK_NEXT => {
+                    let max_scroll = self
+                        .doc
+                        .elements
+                        .len()
+                        .saturating_sub(layout::MAX_VISIBLE_LAYERS);
+                    self.layer_scroll = (self.layer_scroll + 1).min(max_scroll);
+                    true
+                }
+                VK_DELETE | VK_BACK => {
+                    let changed = self.doc.delete_selected();
+                    if changed {
+                        self.doc.ensure_layer_scroll(&mut self.layer_scroll);
+                    }
+                    changed
+                }
                 VK_LEFT => self.doc.nudge_selected(-step, 0),
                 VK_RIGHT => self.doc.nudge_selected(step, 0),
                 VK_UP => self.doc.nudge_selected(0, -step),
@@ -314,11 +415,16 @@ mod app {
                         b'w' => self.handle_ui_click(UiTarget::CanvasThemeToggle),
                         b'p' => self.handle_ui_click(UiTarget::PresetCycle),
                         b'e' => self.export_svg(),
+                        b'0' => self.doc.reset_view(),
                         b'[' => {
-                            self.doc.send_to_back();
+                            if self.doc.send_to_back() {
+                                self.doc.ensure_layer_scroll(&mut self.layer_scroll);
+                            }
                         }
                         b']' => {
-                            self.doc.bring_to_front();
+                            if self.doc.bring_to_front() {
+                                self.doc.ensure_layer_scroll(&mut self.layer_scroll);
+                            }
                         }
                         b'+' | b'=' => self.doc.zoom_in(),
                         b'-' => self.doc.zoom_out(),
@@ -353,7 +459,7 @@ mod app {
             }
         }
 
-        fn draw(&self, client: &mut GuiClient, win: &mut ShmWindow) {
+        fn draw(&mut self, client: &mut GuiClient, win: &mut ShmWindow) {
             let mut surf = client.surface_mut(win);
             let appearance = desktop_theme();
             let p = appearance.palette();
@@ -372,6 +478,7 @@ mod app {
 
             drop(surf);
             let _ = client.commit_full(win);
+            self.publish_semantic(client, win);
         }
 
         fn draw_toolbar(&self, surf: &mut SurfaceMut<'_>, p: &gui_core::appearance::Palette) {
@@ -397,7 +504,12 @@ mod app {
                 let ink = if active { c(p.on_selection) } else { c(p.text) };
                 surf.fill_rounded_rect(r, 5, bg);
                 surf.draw_rounded_outline(r, 5, border);
-                raster::draw_tool_icon(surf, Rect::new(r.left, r.top, r.right - 4, r.bottom), tool, ink);
+                raster::draw_tool_icon(
+                    surf,
+                    Rect::new(r.left + 1, r.top, r.right - 8, r.bottom - 2),
+                    tool,
+                    ink,
+                );
 
                 // Tiny shortcut number 1..7 in bottom-right
                 let num = [b'1' + (i as u8)];
@@ -574,6 +686,7 @@ mod app {
                 let r = layout::stroke_swatch_rect(i);
                 let col = stroke_color(i as u8, self.doc.canvas_theme);
                 let sel = self.doc.active_stroke as usize == i;
+                let hov = self.hover == Some(UiTarget::StrokeSwatch(i));
                 surf.fill_rounded_rect(r, 5, col);
                 if sel {
                     surf.draw_rounded_outline(
@@ -581,8 +694,15 @@ mod app {
                         6,
                         c(p.accent),
                     );
+                } else if hov {
+                    surf.draw_rounded_outline(r, 5, c(p.text));
                 } else {
-                    surf.draw_rounded_outline(r, 5, c(p.line));
+                    let outline = if i == 0 && self.doc.canvas_theme == CanvasTheme::Paper {
+                        c(p.muted)
+                    } else {
+                        c(p.line)
+                    };
+                    surf.draw_rounded_outline(r, 5, outline);
                 }
             }
 
@@ -601,6 +721,7 @@ mod app {
             for i in 0..layout::SWATCH_COUNT {
                 let r = layout::fill_swatch_rect(i);
                 let sel = self.doc.active_fill as usize == i;
+                let hov = self.hover == Some(UiTarget::FillSwatch(i));
                 if let Some(fc) = fill_color(i as u8, self.doc.canvas_theme) {
                     surf.fill_rounded_rect(r, 5, fc);
                 } else {
@@ -624,6 +745,8 @@ mod app {
                         6,
                         c(p.accent),
                     );
+                } else if hov {
+                    surf.draw_rounded_outline(r, 5, c(p.text));
                 } else {
                     surf.draw_rounded_outline(r, 5, c(p.line));
                 }
@@ -692,14 +815,43 @@ mod app {
                 .selected_element()
                 .map(|e| e.label.as_str())
                 .unwrap_or("(no selection)");
-            surf.fill_rounded_rect(input_r, 5, c(p.inset));
-            surf.draw_rounded_outline(
-                input_r,
-                5,
-                if self.doc.editing_label { c(p.accent) } else { c(p.line) },
-            );
+            let input_bg = if self.doc.editing_label {
+                c(p.raised)
+            } else {
+                c(p.inset)
+            };
+            surf.fill_rounded_rect(input_r, 5, input_bg);
+            if self.doc.editing_label {
+                surf.draw_rounded_outline(
+                    Rect::new(input_r.left - 1, input_r.top - 1, input_r.right + 1, input_r.bottom + 1),
+                    6,
+                    c(p.accent),
+                );
+                surf.draw_rounded_outline(input_r, 5, c(p.accent));
+            } else {
+                let border = if self.hover == Some(UiTarget::LabelInput) {
+                    c(p.accent)
+                } else {
+                    c(p.line)
+                };
+                surf.draw_rounded_outline(input_r, 5, border);
+            }
             let inner = Rect::new(input_r.left + 7, input_r.top + 2, input_r.right - 7, input_r.bottom - 2);
-            let txt_col = if self.doc.selected.is_some() { c(p.text) } else { c(p.muted) };
+            let show_placeholder = self.doc.selected.is_some() && sel_label.is_empty();
+            let display_txt = if show_placeholder {
+                if self.doc.editing_label {
+                    "Type label..."
+                } else {
+                    "(click or Enter)"
+                }
+            } else {
+                sel_label
+            };
+            let txt_col = if self.doc.selected.is_some() && !show_placeholder {
+                c(p.text)
+            } else {
+                c(p.muted)
+            };
             let end_x = fonts::draw_text(
                 surf,
                 &self.font,
@@ -707,12 +859,16 @@ mod app {
                 12,
                 inner.left,
                 input_r.top + (input_r.height() - FONT_H) / 2,
-                sel_label,
+                display_txt,
                 txt_col,
                 inner,
             );
             if self.doc.editing_label {
-                let caret_x = end_x.min(inner.right - 2);
+                let caret_x = if show_placeholder {
+                    inner.left
+                } else {
+                    end_x.min(inner.right - 2)
+                };
                 surf.fill_rect(Rect::from_xywh(caret_x, input_r.top + 5, 2, input_r.height() - 10), c(p.accent));
             }
 
@@ -724,7 +880,10 @@ mod app {
 
             // Section 5: Layers list
             surf.fill_rect(Rect::from_xywh(12, layout::WORK_TOP + 262, 173, 1), c(p.line));
-            let layer_hdr = format!("LAYERS ({})", self.doc.elements.len());
+            let total = self.doc.elements.len();
+            let max_scroll = total.saturating_sub(layout::MAX_VISIBLE_LAYERS);
+            let scroll = self.layer_scroll.min(max_scroll);
+            let layer_hdr = format!("LAYERS ({})", total);
             fonts::draw_text(
                 surf,
                 &self.font,
@@ -734,22 +893,39 @@ mod app {
                 layout::WORK_TOP + 269,
                 &layer_hdr,
                 c(p.muted),
-                SIDEBAR_RECT,
+                layout::layers_header_rect(),
+            );
+            self.draw_pill(
+                surf,
+                layout::layer_scroll_up_rect(),
+                "^",
+                false,
+                scroll > 0,
+                self.hover == Some(UiTarget::LayerScrollUp),
+                p,
+            );
+            self.draw_pill(
+                surf,
+                layout::layer_scroll_down_rect(),
+                "v",
+                false,
+                scroll + layout::MAX_VISIBLE_LAYERS < total,
+                self.hover == Some(UiTarget::LayerScrollDown),
+                p,
             );
             self.draw_pill(
                 surf,
                 layout::clear_btn_rect(),
                 "Clear",
                 false,
-                !self.doc.elements.is_empty(),
+                total > 0,
                 self.hover == Some(UiTarget::ClearBtn),
                 p,
             );
 
-            let total = self.doc.elements.len();
             let visible = self.visible_layer_count();
             for row in 0..visible {
-                let idx = total - 1 - (self.layer_scroll + row);
+                let idx = total - 1 - (scroll + row);
                 let el = &self.doc.elements[idx];
                 let r = layout::layer_row_rect(row);
                 let is_sel = self.doc.selected == Some(el.id);
@@ -791,6 +967,25 @@ mod app {
                     el.display_title(),
                     name_col,
                     name_clip,
+                );
+            }
+
+            // Crisp proportional scrollbar indicator when more than MAX_VISIBLE_LAYERS exist
+            if total > layout::MAX_VISIBLE_LAYERS {
+                let track = layout::layer_scrollbar_rect();
+                surf.fill_rounded_rect(track, 2, c(p.inset));
+                let track_h = track.height();
+                let thumb_h = ((track_h * (layout::MAX_VISIBLE_LAYERS as i32)) / (total as i32)).clamp(20, track_h);
+                let travel = (track_h - thumb_h).max(0);
+                let thumb_y = if max_scroll > 0 {
+                    track.top + (travel * (scroll as i32)) / (max_scroll as i32)
+                } else {
+                    track.top
+                };
+                surf.fill_rounded_rect(
+                    Rect::from_xywh(track.left, thumb_y, track.width(), thumb_h),
+                    2,
+                    c(p.accent),
                 );
             }
         }
@@ -886,18 +1081,14 @@ mod app {
             surf.draw_rounded_outline(z_bar, 6, c(p.line));
             self.draw_pill(surf, layout::zoom_out_rect(), "-", false, self.doc.zoom_pct > 75, self.hover == Some(UiTarget::ZoomOut), p);
             let z_txt = format!("{}%", self.doc.zoom_pct);
-            let zr = layout::zoom_label_rect();
-            let zw = fonts::text_width(Weight::Regular, 12, &z_txt);
-            fonts::draw_text(
+            self.draw_pill(
                 surf,
-                &self.font,
-                Weight::Regular,
-                12,
-                zr.left + (zr.width() - zw) / 2,
-                zr.top + (zr.height() - FONT_H) / 2,
+                layout::zoom_label_rect(),
                 &z_txt,
-                c(p.text),
-                zr,
+                false,
+                true,
+                self.hover == Some(UiTarget::ZoomReset),
+                p,
             );
             self.draw_pill(surf, layout::zoom_in_rect(), "+", false, self.doc.zoom_pct < 150, self.hover == Some(UiTarget::ZoomIn), p);
         }
@@ -922,12 +1113,12 @@ mod app {
                     el.h
                 ),
                 None => format!(
-                    "Tool: {}  |  {} objs  |  Keys: 1-7 tools, G grid, P preset, W theme",
+                    "Tool: {}  |  {} objs  |  Keys: 1-7 tools, F2 label, G grid, P preset",
                     self.doc.tool.name(),
                     self.doc.elements.len()
                 ),
             };
-            let left_clip = Rect::new(STATUS_RECT.left + 8, STATUS_RECT.top, STATUS_RECT.right - 290, STATUS_RECT.bottom);
+            let left_clip = layout::status_left_rect();
             fonts::draw_text(
                 surf,
                 &self.font,
@@ -942,9 +1133,9 @@ mod app {
 
             // Right status toast
             let msg_col = if self.doc.status_is_ok { theme::SUCCESS } else { c(p.accent) };
+            let right_clip = layout::status_right_rect();
             let mw = fonts::text_width(Weight::Regular, 12, &self.doc.status);
-            let mx = (STATUS_RECT.right - 12 - mw).max(STATUS_RECT.right - 285);
-            let right_clip = Rect::new(STATUS_RECT.right - 288, STATUS_RECT.top, STATUS_RECT.right - 8, STATUS_RECT.bottom);
+            let mx = (STATUS_RECT.right - 12 - mw).max(right_clip.left + 3);
             fonts::draw_text(
                 surf,
                 &self.font,
@@ -1020,6 +1211,7 @@ mod app {
 
         let mut app = App::new();
         app.draw(&mut client, &mut win);
+        let mut last_win_pos = (win.x, win.y);
 
         loop {
             let mut redraw = false;
@@ -1042,7 +1234,37 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
+                        if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            let _ = client.destroy_window(win.wid);
+                            return 0;
+                        }
                         redraw |= app.handle_key(k.vk, k.modifiers);
+                    }
+                    UiEvent::SemanticAct(act) => {
+                        let mut effect = SemanticEffect::None;
+                        let mutated = app_semantic::dispatch_semantic_act(
+                            act,
+                            &win,
+                            &mut client,
+                            |nid, action| {
+                                let (outcome, eff) = semantic::handle_semantic_act_with_effect(
+                                    &mut app.doc,
+                                    &mut app.layer_scroll,
+                                    nid,
+                                    action,
+                                );
+                                effect = eff;
+                                outcome
+                            },
+                        );
+                        match effect {
+                            SemanticEffect::SaveScene => app.save_scene(),
+                            SemanticEffect::ExportSvg => app.export_svg(),
+                            SemanticEffect::None => {}
+                        }
+                        if mutated {
+                            redraw = true;
+                        }
                     }
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN => {
@@ -1059,6 +1281,7 @@ mod app {
                                 match hit {
                                     Some(UiTarget::Canvas) => {
                                         app.doc.begin_canvas_press(p.x, p.y, false);
+                                        app.doc.ensure_layer_scroll(&mut app.layer_scroll);
                                         redraw = true;
                                     }
                                     Some(target) => {
@@ -1066,7 +1289,7 @@ mod app {
                                         redraw = true;
                                     }
                                     None => {
-                                        app.doc.editing_label = false;
+                                        app.doc.set_editing_label(false);
                                         redraw = true;
                                     }
                                 }
@@ -1097,6 +1320,7 @@ mod app {
                             app.win_drag = None;
                             if app.doc.drag.is_some() {
                                 redraw |= app.doc.finish_canvas_drag();
+                                app.doc.ensure_layer_scroll(&mut app.layer_scroll);
                             }
                             let _ = client.set_cursor(app.cursor_for_pos(p.x, p.y));
                         }
@@ -1129,6 +1353,10 @@ mod app {
             }
             if redraw {
                 app.draw(&mut client, &mut win);
+                last_win_pos = (win.x, win.y);
+            } else if (win.x, win.y) != last_win_pos {
+                app.publish_semantic(&mut client, &win);
+                last_win_pos = (win.x, win.y);
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {

@@ -8,6 +8,8 @@ extern crate alloc;
 mod engine;
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod layout;
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod semantic;
 
 #[cfg(target_os = "none")]
 mod net_fetch;
@@ -21,10 +23,11 @@ mod app {
     use alloc::format;
     use alloc::string::String;
 
+    use app_semantic::SemanticOutcome;
     use gui_core::Font8x16;
     use uitk::{clipboard, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use winproto::{
-        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, POINTER_KIND_DOWN,
+        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_CTRL, MOD_SHIFT, POINTER_KIND_DOWN,
         POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN,
         VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
         WS_VISIBLE,
@@ -32,9 +35,9 @@ mod app {
 
     use crate::engine::{FilterTab, FocusField, InspectorTab, QueueState};
     use crate::layout::{self, HitTarget, HEIGHT, WIDTH, WIN_X, WIN_Y};
+    use crate::semantic::{self, SemanticEffect};
     use crate::{net_fetch, storage, ui};
 
-    const VK_F4: u16 = 0x73;
     const VK_F5: u16 = 0x74;
 
     struct Runtime {
@@ -42,6 +45,7 @@ mod app {
         hover: Option<HitTarget>,
         pressed: Option<HitTarget>,
         drag: Option<(i32, i32)>,
+        semantic_hash: u64,
         font: Font8x16<'static>,
     }
 
@@ -55,15 +59,25 @@ mod app {
                 hover: None,
                 pressed: None,
                 drag: None,
+                semantic_hash: 0,
                 font: Font8x16::embedded(),
             }
         }
 
-        fn draw(&self, client: &mut GuiClient, win: &mut ShmWindow) {
+        fn sync_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
+            semantic::build_semantic_tree(&self.state).commit_if_changed(
+                client,
+                win,
+                &mut self.semantic_hash,
+            );
+        }
+
+        fn draw(&mut self, client: &mut GuiClient, win: &mut ShmWindow) {
             let mut surf = client.surface_mut(win);
             ui::paint(&mut surf, &self.font, win.active, &self.state, self.hover);
             drop(surf);
             let _ = client.commit_full(win);
+            self.sync_semantic(client, win);
         }
 
         fn current_hit(&self, x: i32, y: i32) -> Option<HitTarget> {
@@ -141,11 +155,59 @@ mod app {
             }
         }
 
+        fn apply_semantic_effect(
+            &mut self,
+            effect: SemanticEffect,
+            client: &mut GuiClient,
+            win: &mut ShmWindow,
+        ) {
+            match effect {
+                SemanticEffect::None => {}
+                SemanticEffect::FetchLive => self.run_live_fetch(client, win),
+                SemanticEffect::VerifySha => self.run_verify_sha(),
+                SemanticEffect::SaveQueue => self.save_now(),
+                SemanticEffect::CopySha => {
+                    let digest = self
+                        .state
+                        .selected_item()
+                        .map(|i| i.computed_sha256.clone())
+                        .unwrap_or_default();
+                    self.copy_text(&digest, "SHA-256");
+                }
+                SemanticEffect::PasteUrl => {
+                    self.state.focus = FocusField::UrlInput;
+                    self.state.url_input.clear();
+                    self.state.url_cursor = 0;
+                    self.paste_into_focus();
+                }
+                SemanticEffect::PasteSha => {
+                    self.state.focus = FocusField::ExpectedSha;
+                    if let Some(item) = self.state.selected_item_mut() {
+                        item.expected_sha256.clear();
+                    }
+                    self.state.sha_cursor = 0;
+                    self.paste_into_focus();
+                }
+                SemanticEffect::CopyUrl => {
+                    let url = self
+                        .state
+                        .selected_item()
+                        .map(|i| i.url.clone())
+                        .unwrap_or_default();
+                    self.copy_text(&url, "URL");
+                }
+            }
+        }
+
         fn handle_click(&mut self, target: HitTarget, client: &mut GuiClient, win: &mut ShmWindow) {
             // Clear text focus unless clicking into an input field
             if !matches!(
                 target,
-                HitTarget::UrlInput | HitTarget::ExpectedShaInput | HitTarget::PasteUrl | HitTarget::PasteSha
+                HitTarget::UrlInput
+                    | HitTarget::SearchInput
+                    | HitTarget::ExpectedShaInput
+                    | HitTarget::PasteUrl
+                    | HitTarget::PasteSha
             ) {
                 self.state.focus = FocusField::None;
             }
@@ -168,6 +230,8 @@ mod app {
                 HitTarget::UrlInput => {
                     self.state.focus = FocusField::UrlInput;
                     self.state.url_cursor = self.state.url_input.len();
+                    self.state.status_msg =
+                        String::from("Focus: Download URL (Enter to enqueue, Esc to exit)");
                 }
                 HitTarget::AddUrl => {
                     self.state.add_url_from_input();
@@ -180,6 +244,12 @@ mod app {
                 }
                 HitTarget::CyclePresetUrl => {
                     self.state.cycle_preset_url();
+                }
+                HitTarget::SearchInput => {
+                    self.state.focus = FocusField::SearchInput;
+                    self.state.search_cursor = self.state.search_query.len();
+                    self.state.status_msg =
+                        String::from("Focus: Queue Search Filter (type to filter, Esc to clear)");
                 }
 
                 HitTarget::FilterTab(i) => self.state.set_filter(FilterTab::from_idx(i)),
@@ -211,6 +281,9 @@ mod app {
                         .selected_item()
                         .map(|i| i.expected_sha256.len())
                         .unwrap_or(0);
+                    self.state.status_msg = String::from(
+                        "Focus: Expected SHA-256 (Enter to verify, Esc to exit)",
+                    );
                 }
                 HitTarget::PasteSha => {
                     self.state.focus = FocusField::ExpectedSha;
@@ -240,7 +313,7 @@ mod app {
             client: &mut GuiClient,
             win: &mut ShmWindow,
         ) -> (bool, bool) {
-            if (mods & MOD_ALT != 0) && vk == VK_F4 {
+            if app_semantic::is_alt_f4(vk, mods) {
                 return (false, true);
             }
 
@@ -257,18 +330,52 @@ mod app {
                         self.run_live_fetch(client, win);
                         return (true, false);
                     }
+                    0x46 => {
+                        // Ctrl+F: Focus Queue Search Filter
+                        self.state.focus = FocusField::SearchInput;
+                        self.state.search_cursor = self.state.search_query.len();
+                        self.state.status_msg = String::from(
+                            "Focus: Queue Search Filter (type to filter, Esc to clear)",
+                        );
+                        return (true, false);
+                    }
                     0x4C => {
                         // Ctrl+L: Focus URL bar
                         self.state.focus = FocusField::UrlInput;
                         self.state.url_cursor = self.state.url_input.len();
+                        self.state.status_msg =
+                            String::from("Focus: Download URL (Enter to enqueue, Esc to exit)");
+                        return (true, false);
+                    }
+                    0x43 => {
+                        // Ctrl+C: Copy selected SHA-256 (on Checksum tab) or URL
+                        if self.state.inspector_tab == InspectorTab::Checksum {
+                            let sha = self
+                                .state
+                                .selected_item()
+                                .map(|i| i.computed_sha256.clone())
+                                .unwrap_or_default();
+                            if !sha.is_empty() {
+                                self.copy_text(&sha, "SHA-256");
+                                return (true, false);
+                            }
+                        }
+                        let url = self
+                            .state
+                            .selected_item()
+                            .map(|i| i.url.clone())
+                            .unwrap_or_default();
+                        self.copy_text(&url, "URL");
                         return (true, false);
                     }
                     0x56 => {
-                        // Ctrl+V: Paste into focused field
-                        if self.state.focus != FocusField::None {
-                            return (self.paste_into_focus(), false);
+                        // Ctrl+V: Paste into focused field (or URL bar if none focused)
+                        if self.state.focus == FocusField::None {
+                            self.state.focus = FocusField::UrlInput;
+                            self.state.url_input.clear();
+                            self.state.url_cursor = 0;
                         }
-                        return (false, false);
+                        return (self.paste_into_focus(), false);
                     }
                     _ => return (false, false),
                 }
@@ -279,9 +386,26 @@ mod app {
                 return (true, false);
             }
 
+            if vk == VK_TAB {
+                self.state.cycle_focus((mods & MOD_SHIFT) != 0);
+                return (true, false);
+            }
+
             if vk == VK_ESCAPE {
+                if self.state.focus == FocusField::SearchInput {
+                    let cleared = self.state.clear_search();
+                    self.state.focus = FocusField::None;
+                    if !cleared {
+                        self.state.status_msg = String::from("Focus: Queue Table");
+                    }
+                    return (true, false);
+                }
                 if self.state.focus != FocusField::None {
                     self.state.focus = FocusField::None;
+                    self.state.status_msg = String::from("Focus: Queue Table");
+                    return (true, false);
+                }
+                if self.state.clear_search() {
                     return (true, false);
                 }
                 return (false, false);
@@ -291,21 +415,39 @@ mod app {
             if self.state.focus != FocusField::None {
                 match vk {
                     VK_RETURN => {
-                        if self.state.focus == FocusField::UrlInput {
-                            self.state.add_url_from_input();
-                            self.state.focus = FocusField::None;
-                        } else if self.state.focus == FocusField::ExpectedSha {
-                            self.run_verify_sha();
-                            self.state.focus = FocusField::None;
+                        match self.state.focus {
+                            FocusField::UrlInput => {
+                                self.state.add_url_from_input();
+                                self.state.focus = FocusField::None;
+                            }
+                            FocusField::SearchInput => {
+                                self.state.focus = FocusField::None;
+                                let matches = self.state.visible_indices().len();
+                                self.state.status_msg = if self.state.search_query.is_empty() {
+                                    format!("Focus: Queue Table ({matches} items)")
+                                } else {
+                                    format!(
+                                        "Filtered '{}' ({matches} match(es) — Esc to clear)",
+                                        self.state.search_query
+                                    )
+                                };
+                            }
+                            FocusField::ExpectedSha => {
+                                self.run_verify_sha();
+                                self.state.focus = FocusField::None;
+                            }
+                            FocusField::None => {}
                         }
                         return (true, false);
                     }
                     VK_BACK => return (self.state.backspace(), false),
+                    VK_DELETE => return (self.state.delete_char(), false),
                     VK_LEFT => return (self.state.move_cursor_left(), false),
                     VK_RIGHT => return (self.state.move_cursor_right(), false),
                     VK_HOME => {
                         match self.state.focus {
                             FocusField::UrlInput => self.state.url_cursor = 0,
+                            FocusField::SearchInput => self.state.search_cursor = 0,
                             FocusField::ExpectedSha => self.state.sha_cursor = 0,
                             FocusField::None => {}
                         }
@@ -313,7 +455,12 @@ mod app {
                     }
                     VK_END => {
                         match self.state.focus {
-                            FocusField::UrlInput => self.state.url_cursor = self.state.url_input.len(),
+                            FocusField::UrlInput => {
+                                self.state.url_cursor = self.state.url_input.len();
+                            }
+                            FocusField::SearchInput => {
+                                self.state.search_cursor = self.state.search_query.len();
+                            }
                             FocusField::ExpectedSha => {
                                 self.state.sha_cursor = self
                                     .state
@@ -323,10 +470,6 @@ mod app {
                             }
                             FocusField::None => {}
                         }
-                        return (true, false);
-                    }
-                    VK_TAB => {
-                        self.state.focus = FocusField::None;
                         return (true, false);
                     }
                     _ => {
@@ -350,18 +493,20 @@ mod app {
                     self.state.move_selection(1);
                     (true, false)
                 }
-                VK_SPACE => {
+                VK_HOME => {
+                    self.state.select_edge(true);
+                    (true, false)
+                }
+                VK_END => {
+                    self.state.select_edge(false);
+                    (true, false)
+                }
+                VK_RETURN | VK_SPACE => {
                     self.state.toggle_pause_selected();
                     (true, false)
                 }
                 VK_DELETE => {
                     self.state.remove_selected();
-                    (true, false)
-                }
-                VK_TAB => {
-                    let next = (self.state.inspector_tab.to_idx() + 1) % 4;
-                    self.state.inspector_tab = InspectorTab::from_idx(next);
-                    self.state.status_msg = format!("Inspector: {}", self.state.inspector_tab.label());
                     (true, false)
                 }
                 _ => {
@@ -393,22 +538,37 @@ mod app {
                         b'a' | b'A' => {
                             self.state.focus = FocusField::UrlInput;
                             self.state.url_cursor = self.state.url_input.len();
+                            self.state.status_msg = String::from(
+                                "Focus: Download URL (Enter to enqueue, Esc to exit)",
+                            );
+                            (true, false)
+                        }
+                        b'/' => {
+                            self.state.focus = FocusField::SearchInput;
+                            self.state.search_cursor = self.state.search_query.len();
+                            self.state.status_msg = String::from(
+                                "Focus: Queue Search Filter (type to filter, Esc to clear)",
+                            );
                             (true, false)
                         }
                         b'1' => {
                             self.state.inspector_tab = InspectorTab::SpeedChart;
+                            self.state.status_msg = String::from("Inspector: Speed Chart");
                             (true, false)
                         }
                         b'2' => {
                             self.state.inspector_tab = InspectorTab::Segments;
+                            self.state.status_msg = String::from("Inspector: Segments");
                             (true, false)
                         }
                         b'3' => {
                             self.state.inspector_tab = InspectorTab::Checksum;
+                            self.state.status_msg = String::from("Inspector: SHA-256");
                             (true, false)
                         }
                         b'4' => {
                             self.state.inspector_tab = InspectorTab::Details;
+                            self.state.status_msg = String::from("Inspector: Details");
                             (true, false)
                         }
                         _ => (false, false),
@@ -441,8 +601,13 @@ mod app {
 
         loop {
             let mut redraw = false;
+            let mut pos_changed = false;
             for ev in client.drain_events() {
+                let prev_pos = (win.x, win.y);
                 client.apply_event_to_window(&mut win, &ev);
+                if (win.x, win.y) != prev_pos {
+                    pos_changed = true;
+                }
                 if client.handle_caption_minimize(&win, &ev, false) {
                     continue;
                 }
@@ -460,6 +625,32 @@ mod app {
                             rt.drag = None;
                         }
                         redraw = true;
+                    }
+                    UiEvent::SemanticAct(act) => {
+                        let mut effect = SemanticEffect::None;
+                        let handled = app_semantic::dispatch_semantic_act(
+                            act,
+                            &win,
+                            &mut client,
+                            |nid, action| {
+                                let (outcome, eff) = semantic::handle_semantic_act_with_effect(
+                                    &mut rt.state,
+                                    nid,
+                                    action,
+                                );
+                                if outcome == SemanticOutcome::Ok {
+                                    effect = eff;
+                                }
+                                outcome
+                            },
+                        );
+                        if handled {
+                            rt.apply_semantic_effect(effect, &mut client, &mut win);
+                            if rt.state.dirty && storage::save_queue(&rt.state).is_ok() {
+                                rt.state.dirty = false;
+                            }
+                            redraw = true;
+                        }
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         let (dirty, exit) = rt.handle_key(k.vk, k.modifiers, &mut client, &mut win);
@@ -488,6 +679,7 @@ mod app {
                                 let (nx, ny) = (p.screen_x - dx, (p.screen_y - dy).max(0));
                                 if (nx, ny) != (win.x, win.y) {
                                     let _ = client.move_window(&mut win, nx, ny);
+                                    pos_changed = true;
                                 }
                             } else {
                                 let hit = rt.current_hit(p.x, p.y);
@@ -522,6 +714,8 @@ mod app {
             }
             if redraw {
                 rt.draw(&mut client, &mut win);
+            } else if pos_changed {
+                rt.sync_semantic(&mut client, &win);
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {

@@ -27,7 +27,7 @@ pub const BTN_CLEAR: Rect = Rect::from_xywh(714, 40, 92, 32);
 
 // Filter & Sort bar (y = 80..114)
 pub const FILTER_BAR: Rect = Rect::new(1, 80, WIN_W as i32 - 1, 114);
-pub const COUNT_LABEL_RECT: Rect = Rect::new(466, 85, 668, 109);
+pub const COUNT_LABEL_RECT: Rect = Rect::new(472, 85, 668, 109);
 pub const BTN_SORT: Rect = Rect::from_xywh(676, 85, 130, 24);
 
 // Split workspace (y = 114..528)
@@ -62,15 +62,17 @@ pub const BTN_COMPOSE_CANCEL: Rect = Rect::from_xywh(712, 442, 84, 36);
 
 // Bottom status bar (y = 528..559)
 pub const STATUS_BAR: Rect = Rect::new(1, 528, WIN_W as i32 - 1, WIN_H as i32 - 1);
+pub const STATUS_LEFT_RECT: Rect = Rect::new(1, 528, 536, WIN_H as i32 - 1);
+pub const STATUS_RIGHT_RECT: Rect = Rect::new(536, 528, WIN_W as i32 - 1, WIN_H as i32 - 1);
 
 pub const fn tab_rect(tab: FilterTab) -> Rect {
     match tab {
         FilterTab::All => Rect::from_xywh(14, 85, 76, 24),
-        FilterTab::Pinned => Rect::from_xywh(96, 85, 86, 24),
-        FilterTab::Code => Rect::from_xywh(188, 85, 62, 24),
-        FilterTab::Urls => Rect::from_xywh(256, 85, 62, 24),
-        FilterTab::Commands => Rect::from_xywh(324, 85, 66, 24),
-        FilterTab::Text => Rect::from_xywh(396, 85, 62, 24),
+        FilterTab::Pinned => Rect::from_xywh(96, 85, 92, 24),
+        FilterTab::Code => Rect::from_xywh(194, 85, 62, 24),
+        FilterTab::Urls => Rect::from_xywh(262, 85, 62, 24),
+        FilterTab::Commands => Rect::from_xywh(330, 85, 66, 24),
+        FilterTab::Text => Rect::from_xywh(402, 85, 62, 24),
     }
 }
 

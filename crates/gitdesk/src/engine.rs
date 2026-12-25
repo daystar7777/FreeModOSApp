@@ -39,6 +39,7 @@ pub enum FocusField {
     None,
     CommitMessage,
     NewBranch,
+    GraphFilter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,10 +208,12 @@ pub struct Workbench {
     pub amend_mode: bool,
     pub new_branch_input: String,
     pub graph_filter_branch: bool,
+    pub graph_search: String,
     pub graph_scroll: usize,
     pub selected_commit_idx: usize,
     pub selected_commit_file: usize,
     pub commit_diff_scroll: usize,
+    pub selected_branch_idx: usize,
     pub status_msg: String,
     pub home_entries: Vec<String>,
     pub last_copied_sha: String,
@@ -239,10 +242,12 @@ impl Workbench {
             amend_mode: false,
             new_branch_input: String::new(),
             graph_filter_branch: false,
+            graph_search: String::new(),
             graph_scroll: 0,
             selected_commit_idx: 0,
             selected_commit_file: 0,
             commit_diff_scroll: 0,
+            selected_branch_idx: 0,
             status_msg: String::from("Ready - 2 staged, 3 unstaged on main"),
             home_entries: vec![
                 String::from("/home/.appdata/gitdesk"),
@@ -263,6 +268,51 @@ impl Workbench {
     pub fn repo_mut(&mut self) -> &mut Repo {
         let idx = self.active_repo.min(self.repos.len().saturating_sub(1));
         &mut self.repos[idx]
+    }
+
+    pub fn window_title(&self) -> String {
+        let r = self.repo();
+        if let Some(d) = &r.detached_head {
+            format!("GitDesk - {} (@{})", r.name, short_sha(d))
+        } else {
+            format!("GitDesk - {} ({})", r.name, r.current_branch)
+        }
+    }
+
+    pub fn set_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.focus = FocusField::None;
+        self.ensure_valid_selection();
+        let repo = self.repo();
+        self.status_msg = match tab {
+            Tab::Changes => format!(
+                "Changes - {} staged, {} unstaged on {}",
+                self.staged_indices().len(),
+                self.unstaged_indices().len(),
+                repo.current_branch
+            ),
+            Tab::Graph => {
+                let n = self.compute_graph_rows().len();
+                format!("Commit Graph - {} commit(s) in {}", n, repo.name)
+            }
+            Tab::Branches => format!(
+                "Branches - {} branch(es), {} stash(es) on {}",
+                repo.branches.len(),
+                repo.stashes.len(),
+                repo.current_branch
+            ),
+        };
+    }
+
+    pub fn commit_diff_row_count(&self) -> usize {
+        let Some(c) = self.repo().commits.get(self.selected_commit_idx) else {
+            return 0;
+        };
+        let Some(cf) = c.files.get(self.selected_commit_file).or_else(|| c.files.first()) else {
+            return 0;
+        };
+        let hunks = diff_hunks(&cf.old_text, &cf.new_text, 2);
+        build_unified_rows(&hunks).len()
     }
 
     pub fn head_sha(&self) -> String {
@@ -398,6 +448,23 @@ impl Workbench {
         } else if self.selected_commit_idx >= c_len {
             self.selected_commit_idx = 0;
         }
+        let g_rows = self.compute_graph_rows();
+        let max_g = g_rows.len().saturating_sub(layout::GRAPH_VISIBLE_ROWS);
+        if self.graph_scroll > max_g {
+            self.graph_scroll = max_g;
+        }
+        let max_cd = self
+            .commit_diff_row_count()
+            .saturating_sub(layout::COMMIT_DIFF_VISIBLE);
+        if self.commit_diff_scroll > max_cd {
+            self.commit_diff_scroll = max_cd;
+        }
+        let b_len = self.repo().branches.len();
+        if b_len == 0 {
+            self.selected_branch_idx = 0;
+        } else if self.selected_branch_idx >= b_len {
+            self.selected_branch_idx = b_len - 1;
+        }
     }
 
     pub fn switch_repo(&mut self, index: usize) {
@@ -407,9 +474,11 @@ impl Workbench {
             self.unstaged_scroll = 0;
             self.diff_scroll = 0;
             self.graph_scroll = 0;
+            self.graph_search.clear();
             self.selected_commit_idx = 0;
             self.selected_commit_file = 0;
             self.commit_diff_scroll = 0;
+            self.selected_branch_idx = 0;
             self.selected_path.clear();
             self.ensure_valid_selection();
             let name = self.repo().name.clone();
@@ -439,10 +508,12 @@ impl Workbench {
         let staged = self.staged_indices();
         let abs = self.staged_scroll + vis_idx;
         if let Some(&file_idx) = staged.get(abs) {
+            let p = self.repo().files[file_idx].path.clone();
             self.selected_pane = FilePane::Staged;
-            self.selected_path = self.repo().files[file_idx].path.clone();
+            self.selected_path = p.clone();
             self.diff_scroll = 0;
             self.focus = FocusField::None;
+            self.status_msg = format!("Viewing staged diff: {}", p);
         }
     }
 
@@ -450,11 +521,70 @@ impl Workbench {
         let unstaged = self.unstaged_indices();
         let abs = self.unstaged_scroll + vis_idx;
         if let Some(&file_idx) = unstaged.get(abs) {
+            let p = self.repo().files[file_idx].path.clone();
             self.selected_pane = FilePane::Unstaged;
-            self.selected_path = self.repo().files[file_idx].path.clone();
+            self.selected_path = p.clone();
             self.diff_scroll = 0;
             self.focus = FocusField::None;
+            self.status_msg = format!("Viewing unstaged diff: {}", p);
         }
+    }
+
+    pub fn set_commit_msg(&mut self, text: &str) {
+        let clean: String = text
+            .chars()
+            .filter(|&c| (c as u32) >= 0x20 && (c as u32) != 0x7F)
+            .take(72)
+            .collect();
+        self.commit_msg = clean;
+        self.focus = FocusField::CommitMessage;
+        self.status_msg = if self.commit_msg.is_empty() {
+            String::from("Commit message cleared")
+        } else {
+            format!("Commit message set ({} chars)", self.commit_msg.len())
+        };
+    }
+
+    pub fn set_new_branch_input(&mut self, text: &str) {
+        let clean: String = text
+            .chars()
+            .filter(|&c| (c as u32) >= 0x20 && (c as u32) != 0x7F)
+            .take(28)
+            .collect();
+        self.new_branch_input = clean;
+        self.focus = FocusField::NewBranch;
+        self.status_msg = if self.new_branch_input.is_empty() {
+            String::from("Branch name input cleared")
+        } else {
+            format!("New branch name: {}", self.new_branch_input)
+        };
+    }
+
+    pub fn set_graph_search(&mut self, text: &str) {
+        let clean: String = text
+            .chars()
+            .filter(|&c| (c as u32) >= 0x20 && (c as u32) != 0x7F)
+            .take(40)
+            .collect();
+        self.graph_search = clean;
+        self.graph_scroll = 0;
+        let rows = self.compute_graph_rows();
+        if let Some(first) = rows.first() {
+            if !rows.iter().any(|r| r.commit_idx == self.selected_commit_idx) {
+                self.selected_commit_idx = first.commit_idx;
+                self.selected_commit_file = 0;
+                self.commit_diff_scroll = 0;
+            }
+        }
+        self.status_msg = if self.graph_search.is_empty() {
+            format!("Graph filter cleared ({} commits)", rows.len())
+        } else {
+            format!(
+                "Filter '{}': {} matching commit(s)",
+                self.graph_search,
+                rows.len()
+            )
+        };
     }
 
     pub fn stage_file(&mut self, path: &str) -> bool {
@@ -651,15 +781,17 @@ impl Workbench {
             1 => "fix: ",
             _ => "refactor: ",
         };
+        let mut body = self.commit_msg.as_str();
         for p in ["feat: ", "fix: ", "refactor: "] {
-            if let Some(rest) = self.commit_msg.strip_prefix(p) {
-                self.commit_msg = format!("{}{}", prefix, rest);
-                self.focus = FocusField::CommitMessage;
-                return;
+            if let Some(rest) = body.strip_prefix(p) {
+                body = rest;
+                break;
             }
         }
-        self.commit_msg = format!("{}{}", prefix, self.commit_msg);
+        let combined: String = format!("{}{}", prefix, body).chars().take(72).collect();
+        self.commit_msg = combined;
         self.focus = FocusField::CommitMessage;
+        self.status_msg = format!("Applied commit prefix '{}'", prefix.trim());
     }
 
     pub fn commit_staged(&mut self) -> Option<String> {
@@ -1089,8 +1221,8 @@ impl Workbench {
         let repo = self.repo();
         let head = self.head_sha();
 
-        // Filter commits if branch-only filter is active.
-        let filtered_indices: Vec<usize> = if self.graph_filter_branch {
+        // Filter commits by active branch and/or search query.
+        let mut filtered_indices: Vec<usize> = if self.graph_filter_branch {
             let mut allowed = Vec::new();
             let mut cur = head.clone();
             let mut guard = 0usize;
@@ -1110,6 +1242,24 @@ impl Workbench {
         } else {
             (0..repo.commits.len()).collect()
         };
+
+        let query = self.graph_search.trim();
+        if !query.is_empty() {
+            filtered_indices.retain(|&idx| {
+                let c = &repo.commits[idx];
+                contains_ascii_ci(&c.sha, query)
+                    || contains_ascii_ci(&c.message, query)
+                    || contains_ascii_ci(&c.author, query)
+                    || repo
+                        .branches
+                        .iter()
+                        .any(|b| b.tip_sha == c.sha && contains_ascii_ci(&b.name, query))
+                    || repo
+                        .tags
+                        .iter()
+                        .any(|t| t.target_sha == c.sha && contains_ascii_ci(&t.name, query))
+            });
+        }
 
         let mut rows = Vec::with_capacity(filtered_indices.len());
         let mut live_lanes: Vec<Option<String>> = Vec::new();
@@ -1207,24 +1357,46 @@ impl Workbench {
             Tab::Changes => {
                 let staged = self.staged_indices();
                 let unstaged = self.unstaged_indices();
-                let mut combined: Vec<(FilePane, String)> = Vec::new();
-                for &i in &staged {
-                    combined.push((FilePane::Staged, self.repo().files[i].path.clone()));
+                let mut combined: Vec<(FilePane, String, usize)> = Vec::new();
+                for (pos, &i) in staged.iter().enumerate() {
+                    combined.push((FilePane::Staged, self.repo().files[i].path.clone(), pos));
                 }
-                for &i in &unstaged {
-                    combined.push((FilePane::Unstaged, self.repo().files[i].path.clone()));
+                for (pos, &i) in unstaged.iter().enumerate() {
+                    combined.push((FilePane::Unstaged, self.repo().files[i].path.clone(), pos));
                 }
                 if combined.is_empty() {
                     return;
                 }
                 let cur = combined
                     .iter()
-                    .position(|(p, path)| *p == self.selected_pane && *path == self.selected_path)
+                    .position(|(p, path, _)| *p == self.selected_pane && *path == self.selected_path)
                     .unwrap_or(0);
                 let next = (cur as i32 + delta).clamp(0, combined.len() as i32 - 1) as usize;
                 self.selected_pane = combined[next].0;
                 self.selected_path = combined[next].1.clone();
+                let pos = combined[next].2;
+                match self.selected_pane {
+                    FilePane::Staged => {
+                        if pos < self.staged_scroll {
+                            self.staged_scroll = pos;
+                        } else if pos >= self.staged_scroll + layout::STAGED_VISIBLE_ROWS {
+                            self.staged_scroll = pos + 1 - layout::STAGED_VISIBLE_ROWS;
+                        }
+                    }
+                    FilePane::Unstaged => {
+                        if pos < self.unstaged_scroll {
+                            self.unstaged_scroll = pos;
+                        } else if pos >= self.unstaged_scroll + layout::UNSTAGED_VISIBLE_ROWS {
+                            self.unstaged_scroll = pos + 1 - layout::UNSTAGED_VISIBLE_ROWS;
+                        }
+                    }
+                }
                 self.diff_scroll = 0;
+                let pane_str = match self.selected_pane {
+                    FilePane::Staged => "staged",
+                    FilePane::Unstaged => "unstaged",
+                };
+                self.status_msg = format!("Selected {} ({})", self.selected_path, pane_str);
             }
             Tab::Graph => {
                 let rows = self.compute_graph_rows();
@@ -1244,8 +1416,76 @@ impl Workbench {
                 } else if next >= self.graph_scroll + layout::GRAPH_VISIBLE_ROWS {
                     self.graph_scroll = next + 1 - layout::GRAPH_VISIBLE_ROWS;
                 }
+                if let Some(c) = self.repo().commits.get(self.selected_commit_idx) {
+                    self.status_msg = format!("Commit {} {}", short_sha(&c.sha), c.message);
+                }
             }
-            Tab::Branches => {}
+            Tab::Branches => {
+                let b_len = self.repo().branches.len();
+                if b_len == 0 {
+                    return;
+                }
+                let next = (self.selected_branch_idx as i32 + delta)
+                    .clamp(0, b_len as i32 - 1) as usize;
+                self.selected_branch_idx = next;
+                let b = &self.repo().branches[next];
+                self.status_msg = format!(
+                    "Selected branch '{}' ({}) — Enter to checkout",
+                    b.name,
+                    short_sha(&b.tip_sha)
+                );
+            }
+        }
+    }
+
+    pub fn switch_pane_horizontal(&mut self, dir: i32) -> bool {
+        match self.tab {
+            Tab::Changes => {
+                let target_pane = if dir < 0 {
+                    FilePane::Staged
+                } else {
+                    FilePane::Unstaged
+                };
+                let list = match target_pane {
+                    FilePane::Staged => self.staged_indices(),
+                    FilePane::Unstaged => self.unstaged_indices(),
+                };
+                if let Some(&fi) = list.first() {
+                    let p = self.repo().files[fi].path.clone();
+                    self.selected_pane = target_pane;
+                    self.selected_path = p.clone();
+                    self.diff_scroll = 0;
+                    self.status_msg = format!(
+                        "Switched to {} pane: {}",
+                        if target_pane == FilePane::Staged { "staged" } else { "unstaged" },
+                        p
+                    );
+                    return true;
+                }
+                false
+            }
+            Tab::Graph => {
+                let (file_count, next_path) = {
+                    let Some(c) = self.repo().commits.get(self.selected_commit_idx) else {
+                        return false;
+                    };
+                    let n = c.files.len();
+                    if n <= 1 {
+                        return false;
+                    }
+                    let next = (self.selected_commit_file as i32 + dir)
+                        .clamp(0, n as i32 - 1) as usize;
+                    (next, c.files[next].path.clone())
+                };
+                if file_count != self.selected_commit_file {
+                    self.selected_commit_file = file_count;
+                    self.commit_diff_scroll = 0;
+                    self.status_msg = format!("Inspecting commit file: {}", next_path);
+                    return true;
+                }
+                false
+            }
+            Tab::Branches => false,
         }
     }
 
@@ -1259,11 +1499,120 @@ impl Workbench {
                     (self.diff_scroll as i32 + delta).clamp(0, max_scroll as i32) as usize;
             }
             Tab::Graph => {
+                let max_scroll = self
+                    .commit_diff_row_count()
+                    .saturating_sub(layout::COMMIT_DIFF_VISIBLE);
                 self.commit_diff_scroll =
-                    (self.commit_diff_scroll as i32 + delta).max(0) as usize;
+                    (self.commit_diff_scroll as i32 + delta).clamp(0, max_scroll as i32) as usize;
             }
             Tab::Branches => {}
         }
+    }
+
+    pub fn scroll_at(&mut self, x: i32, y: i32, delta: i32) {
+        match self.tab {
+            Tab::Changes => {
+                if layout::staged_panel_rect().contains_point(x, y) {
+                    let max_s = self
+                        .staged_indices()
+                        .len()
+                        .saturating_sub(layout::STAGED_VISIBLE_ROWS);
+                    let step = if delta < 0 { -1 } else { 1 };
+                    self.staged_scroll =
+                        (self.staged_scroll as i32 + step).clamp(0, max_s as i32) as usize;
+                } else if layout::unstaged_panel_rect().contains_point(x, y) {
+                    let max_u = self
+                        .unstaged_indices()
+                        .len()
+                        .saturating_sub(layout::UNSTAGED_VISIBLE_ROWS);
+                    let step = if delta < 0 { -1 } else { 1 };
+                    self.unstaged_scroll =
+                        (self.unstaged_scroll as i32 + step).clamp(0, max_u as i32) as usize;
+                } else {
+                    self.scroll_diff(delta);
+                }
+            }
+            Tab::Graph => {
+                if layout::graph_panel_rect().contains_point(x, y) {
+                    let max_g = self
+                        .compute_graph_rows()
+                        .len()
+                        .saturating_sub(layout::GRAPH_VISIBLE_ROWS);
+                    let step = if delta < 0 { -1 } else { 1 };
+                    self.graph_scroll =
+                        (self.graph_scroll as i32 + step).clamp(0, max_g as i32) as usize;
+                } else {
+                    self.scroll_diff(delta);
+                }
+            }
+            Tab::Branches => {}
+        }
+    }
+
+    pub fn handle_escape(&mut self) -> bool {
+        if self.focus != FocusField::None {
+            self.focus = FocusField::None;
+            self.status_msg = String::from("Input unfocused (Esc)");
+            return true;
+        }
+        if self.tab == Tab::Graph && (!self.graph_search.is_empty() || self.graph_filter_branch) {
+            self.graph_search.clear();
+            self.graph_filter_branch = false;
+            self.graph_scroll = 0;
+            self.status_msg = format!(
+                "Cleared graph filters ({} commits)",
+                self.compute_graph_rows().len()
+            );
+            return true;
+        }
+        if self.tab == Tab::Changes && self.amend_mode {
+            self.amend_mode = false;
+            self.status_msg = String::from("Amend mode OFF");
+            return true;
+        }
+        false
+    }
+
+    pub fn handle_tab_key(&mut self, shift: bool, ctrl: bool) -> bool {
+        if ctrl {
+            let next_tab = match (self.tab, shift) {
+                (Tab::Changes, false) | (Tab::Branches, true) => Tab::Graph,
+                (Tab::Graph, false) | (Tab::Changes, true) => Tab::Branches,
+                (Tab::Branches, false) | (Tab::Graph, true) => Tab::Changes,
+            };
+            self.set_tab(next_tab);
+            return true;
+        }
+        match self.tab {
+            Tab::Changes => {
+                if self.focus == FocusField::CommitMessage {
+                    self.focus = FocusField::None;
+                    self.status_msg = String::from("Focus: File list (Tab switches to Commit input)");
+                } else {
+                    self.focus = FocusField::CommitMessage;
+                    self.status_msg = String::from("Focus: Commit message input (Enter to commit, Esc to exit)");
+                }
+            }
+            Tab::Graph => {
+                if self.focus == FocusField::GraphFilter {
+                    self.focus = FocusField::None;
+                    self.status_msg = String::from("Focus: Commit graph list");
+                } else {
+                    self.focus = FocusField::GraphFilter;
+                    self.status_msg = String::from("Focus: Filter commits input (Esc to clear)");
+                }
+            }
+            Tab::Branches => {
+                if self.focus == FocusField::NewBranch {
+                    self.focus = FocusField::None;
+                    self.status_msg = String::from("Focus: Local branches list (Enter to checkout)");
+                } else {
+                    self.focus = FocusField::NewBranch;
+                    self.status_msg = String::from("Focus: New branch name input (Enter to create)");
+                }
+            }
+        }
+        true
     }
 
     pub fn update_home_scan(&mut self, entries: Vec<(String, String)>) {
@@ -1417,6 +1766,14 @@ impl Workbench {
                 if layout::graph_filter_branch_rect().contains_point(x, y) {
                     return Some(HitTarget::GraphFilterBranch);
                 }
+                if layout::graph_search_rect().contains_point(x, y) {
+                    return Some(HitTarget::GraphSearch);
+                }
+                if !self.graph_search.is_empty()
+                    && layout::graph_search_clear_rect().contains_point(x, y)
+                {
+                    return Some(HitTarget::GraphSearchClear);
+                }
                 if layout::graph_scroll_up_rect().contains_point(x, y) {
                     return Some(HitTarget::GraphScrollUp);
                 }
@@ -1467,6 +1824,9 @@ impl Workbench {
                     if layout::branch_merge_rect(vis).contains_point(x, y) {
                         return Some(HitTarget::BranchMerge(vis));
                     }
+                    if layout::branch_row_rect(vis).contains_point(x, y) {
+                        return Some(HitTarget::BranchRow(vis));
+                    }
                 }
                 if layout::stash_create_rect().contains_point(x, y) {
                     return Some(HitTarget::StashCreate);
@@ -1508,20 +1868,16 @@ impl Workbench {
         match target {
             HitTarget::RepoCycle => self.cycle_repo(),
             HitTarget::BranchBadge => {
-                self.tab = Tab::Branches;
-                self.focus = FocusField::None;
+                self.set_tab(Tab::Branches);
             }
             HitTarget::TabChanges => {
-                self.tab = Tab::Changes;
-                self.focus = FocusField::None;
+                self.set_tab(Tab::Changes);
             }
             HitTarget::TabGraph => {
-                self.tab = Tab::Graph;
-                self.focus = FocusField::None;
+                self.set_tab(Tab::Graph);
             }
             HitTarget::TabBranches => {
-                self.tab = Tab::Branches;
-                self.focus = FocusField::None;
+                self.set_tab(Tab::Branches);
             }
             HitTarget::DiffModeToggle | HitTarget::DiffViewToggle => {
                 self.toggle_diff_mode();
@@ -1573,6 +1929,8 @@ impl Workbench {
             }
             HitTarget::CommitInput => {
                 self.focus = FocusField::CommitMessage;
+                self.status_msg =
+                    String::from("Focus: Commit message input (Enter to commit, Esc to exit)");
             }
             HitTarget::CommitSubmit => {
                 self.commit_staged();
@@ -1595,12 +1953,35 @@ impl Workbench {
             HitTarget::GraphFilterAll => {
                 self.graph_filter_branch = false;
                 self.graph_scroll = 0;
-                self.status_msg = String::from("Graph: showing all branches");
+                self.status_msg = format!(
+                    "Graph: showing all branches ({} commits)",
+                    self.compute_graph_rows().len()
+                );
             }
             HitTarget::GraphFilterBranch => {
                 self.graph_filter_branch = true;
                 self.graph_scroll = 0;
-                self.status_msg = format!("Graph: filtered to {}", self.repo().current_branch);
+                let rows = self.compute_graph_rows();
+                if let Some(first) = rows.first() {
+                    if !rows.iter().any(|r| r.commit_idx == self.selected_commit_idx) {
+                        self.selected_commit_idx = first.commit_idx;
+                        self.selected_commit_file = 0;
+                        self.commit_diff_scroll = 0;
+                    }
+                }
+                self.status_msg = format!(
+                    "Graph: filtered to {} ({} commits)",
+                    self.repo().current_branch,
+                    rows.len()
+                );
+            }
+            HitTarget::GraphSearch => {
+                self.focus = FocusField::GraphFilter;
+                self.status_msg = String::from("Filter commits — type SHA, message, author, or branch");
+            }
+            HitTarget::GraphSearchClear => {
+                self.set_graph_search("");
+                self.focus = FocusField::None;
             }
             HitTarget::GraphScrollUp => {
                 self.graph_scroll = self.graph_scroll.saturating_sub(2);
@@ -1618,6 +1999,10 @@ impl Workbench {
                     self.selected_commit_idx = row.commit_idx;
                     self.selected_commit_file = 0;
                     self.commit_diff_scroll = 0;
+                    self.focus = FocusField::None;
+                    if let Some(c) = self.repo().commits.get(row.commit_idx) {
+                        self.status_msg = format!("Commit {} {}", short_sha(&c.sha), c.message);
+                    }
                 }
             }
             HitTarget::CommitCopySha => {
@@ -1640,16 +2025,37 @@ impl Workbench {
             HitTarget::CommitFileRow(vis) => {
                 self.selected_commit_file = vis;
                 self.commit_diff_scroll = 0;
+                if let Some(c) = self.repo().commits.get(self.selected_commit_idx) {
+                    if let Some(cf) = c.files.get(vis) {
+                        self.status_msg = format!("Inspecting commit file: {}", cf.path);
+                    }
+                }
             }
-            HitTarget::CommitDiffViewport => {}
+            HitTarget::CommitDiffViewport => {
+                self.focus = FocusField::None;
+            }
             HitTarget::BranchInput => {
                 self.focus = FocusField::NewBranch;
+                self.status_msg = String::from("Type new branch name and press Enter");
             }
             HitTarget::BranchCreate => {
                 let name = self.new_branch_input.clone();
                 self.create_branch(&name);
             }
+            HitTarget::BranchRow(vis) => {
+                if vis < self.repo().branches.len() {
+                    self.selected_branch_idx = vis;
+                    self.focus = FocusField::None;
+                    let b = &self.repo().branches[vis];
+                    self.status_msg = format!(
+                        "Selected branch '{}' ({}) — Enter to checkout",
+                        b.name,
+                        short_sha(&b.tip_sha)
+                    );
+                }
+            }
             HitTarget::BranchCheckout(vis) => {
+                self.selected_branch_idx = vis;
                 self.checkout_branch(vis);
             }
             HitTarget::BranchMerge(vis) => {
@@ -1692,10 +2098,24 @@ impl Workbench {
             }
             if matches!(ch, b's' | b'S') {
                 self.dirty_persist = true;
-                self.status_msg = String::from("State queued for save");
+                self.status_msg = String::from("Saved state to /home/.appdata/gitdesk/state.gds");
                 return true;
             }
+            if matches!(ch, b'f' | b'F') {
+                self.tab = Tab::Graph;
+                self.focus = FocusField::GraphFilter;
+                self.status_msg =
+                    String::from("Filter commits — type SHA, message, author, or branch (Esc to clear)");
+                return true;
+            }
+            if ch == b'\t' {
+                return self.handle_tab_key(false, true);
+            }
             return false;
+        }
+
+        if ch == b'\t' {
+            return self.handle_tab_key(false, false);
         }
 
         match self.focus {
@@ -1738,17 +2158,45 @@ impl Workbench {
                     _ => return false,
                 }
             }
+            FocusField::GraphFilter => {
+                match ch {
+                    0x7F | 0x08 => {
+                        let mut next = self.graph_search.clone();
+                        next.pop();
+                        self.set_graph_search(&next);
+                        return true;
+                    }
+                    b'\r' | b'\n' => {
+                        self.focus = FocusField::None;
+                        self.status_msg = format!(
+                            "Showing {} commit(s) matching '{}'",
+                            self.compute_graph_rows().len(),
+                            self.graph_search
+                        );
+                        return true;
+                    }
+                    0x20..=0x7E => {
+                        if self.graph_search.len() < 40 {
+                            let mut next = self.graph_search.clone();
+                            next.push(ch as char);
+                            self.set_graph_search(&next);
+                        }
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
             FocusField::None => match ch {
                 b'1' => {
-                    self.tab = Tab::Changes;
+                    self.set_tab(Tab::Changes);
                     true
                 }
                 b'2' => {
-                    self.tab = Tab::Graph;
+                    self.set_tab(Tab::Graph);
                     true
                 }
                 b'3' => {
-                    self.tab = Tab::Branches;
+                    self.set_tab(Tab::Branches);
                     true
                 }
                 b'v' | b'V' => {
@@ -1759,6 +2207,31 @@ impl Workbench {
                     self.toggle_selected_file_stage();
                     true
                 }
+                b'\r' | b'\n' => match self.tab {
+                    Tab::Changes => {
+                        self.toggle_selected_file_stage();
+                        true
+                    }
+                    Tab::Graph => {
+                        if !self.switch_pane_horizontal(1) {
+                            let info = self
+                                .repo()
+                                .commits
+                                .get(self.selected_commit_idx)
+                                .map(|c| (short_sha(&c.sha).to_string(), c.message.clone()));
+                            if let Some((sha, msg)) = info {
+                                self.last_copied_sha = sha.clone();
+                                self.status_msg = format!("Selected commit {} ({})", sha, msg);
+                            }
+                        }
+                        true
+                    }
+                    Tab::Branches => {
+                        let idx = self.selected_branch_idx;
+                        self.checkout_branch(idx);
+                        true
+                    }
+                },
                 b'a' if self.tab == Tab::Changes => {
                     self.stage_all();
                     true
@@ -1769,6 +2242,17 @@ impl Workbench {
                 }
                 b'c' if self.tab == Tab::Changes => {
                     self.focus = FocusField::CommitMessage;
+                    self.status_msg = String::from("Focus: Commit message input (Enter to commit, Esc to exit)");
+                    true
+                }
+                b'/' if self.tab == Tab::Graph => {
+                    self.focus = FocusField::GraphFilter;
+                    self.status_msg = String::from("Filter commits — type to search, Esc to clear");
+                    true
+                }
+                b'n' if self.tab == Tab::Branches => {
+                    self.focus = FocusField::NewBranch;
+                    self.status_msg = String::from("Type new branch name and press Enter");
                     true
                 }
                 b's' => {
@@ -1789,14 +2273,6 @@ impl Workbench {
                 }
                 b'r' => {
                     self.cycle_repo();
-                    true
-                }
-                b'\t' => {
-                    self.tab = match self.tab {
-                        Tab::Changes => Tab::Graph,
-                        Tab::Graph => Tab::Branches,
-                        Tab::Branches => Tab::Changes,
-                    };
                     true
                 }
                 _ => false,
@@ -1928,6 +2404,27 @@ impl Workbench {
         self.ensure_valid_selection();
         true
     }
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    for win in hb.windows(nb.len()) {
+        if win
+            .iter()
+            .zip(nb.iter())
+            .all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn escape_line(s: &str) -> String {

@@ -531,6 +531,10 @@ impl Sheet {
             return None;
         }
         self.push_undo();
+        if !self.filter_query.is_empty() {
+            self.filter_query.clear();
+            self.scroll_row = 0;
+        }
         // Shift rows [insert_at..ROWS-1) down by 1
         for r in (insert_at + 1..ROWS).rev() {
             for c in 0..COLS {
@@ -800,6 +804,21 @@ impl Sheet {
         count
     }
 
+    pub fn last_populated_col(&self, row: usize) -> usize {
+        let target_row = row.min(ROWS - 1);
+        for c in (0..COLS).rev() {
+            if !self.cells[Self::idx(c, target_row)].raw.is_empty() {
+                return c;
+            }
+        }
+        for c in (0..COLS).rev() {
+            if !self.cells[Self::idx(c, 0)].raw.is_empty() {
+                return c;
+            }
+        }
+        5.min(COLS - 1)
+    }
+
     pub fn ensure_cursor_visible(&mut self, vis_cols: usize, vis_rows: usize) {
         if self.cursor_col < self.scroll_col {
             self.scroll_col = self.cursor_col;
@@ -895,6 +914,10 @@ impl Workbook {
     pub fn active_sheet_mut(&mut self) -> &mut Sheet {
         let idx = self.active.min(self.sheets.len().saturating_sub(1));
         &mut self.sheets[idx]
+    }
+
+    pub fn any_dirty(&self) -> bool {
+        self.sheets.iter().any(|s| s.dirty)
     }
 
     pub fn select_sheet(&mut self, idx: usize) -> bool {

@@ -8,6 +8,10 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use app_semantic::{
+    Role, SemanticAction, SemanticOutcome, SemanticTree, ST_ENABLED, ST_FOCUSED, ST_INTERACTIVE,
+    ST_SELECTED, ST_VISIBLE,
+};
 use gui_core::Rect;
 
 pub const WIN_X: i32 = 90;
@@ -217,6 +221,14 @@ impl Tab {
             Tab::Benchmark => Tab::Charts,
             Tab::Charts => Tab::History,
             Tab::History => Tab::Benchmark,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Tab::Benchmark => Tab::History,
+            Tab::Charts => Tab::Benchmark,
+            Tab::History => Tab::Charts,
         }
     }
 }
@@ -500,7 +512,7 @@ impl BenchmarkRun {
     pub fn format_text_report(&self, vol: &VolumeInfo) -> String {
         let mut out = String::new();
         out.push_str("------------------------------------------------------------------\n");
-        out.push_str("  DiskBench 0.1.0 for FreeModOS (CrystalDiskMark-style Benchmark)\n");
+        out.push_str("  DiskBench 0.2.0 for FreeModOS (CrystalDiskMark-style Benchmark)\n");
         out.push_str("------------------------------------------------------------------\n");
         out.push_str(&format!(
             "  Run      : {} ({})\n",
@@ -824,11 +836,13 @@ pub struct AppState {
     pub selected_history: usize,
     pub baseline_idx: usize,
     pub history_scroll: usize,
+    pub history_filter: String,
     pub next_run_id: u32,
     pub volume: VolumeInfo,
     pub progress: RunProgress,
     pub status_msg: String,
     pub hover: Option<Hit>,
+    pub focused_node: Option<u32>,
 }
 
 impl AppState {
@@ -848,6 +862,7 @@ impl AppState {
             selected_history: 0,
             baseline_idx,
             history_scroll: 0,
+            history_filter: String::new(),
             next_run_id,
             volume,
             progress: RunProgress::default(),
@@ -855,6 +870,7 @@ impl AppState {
                 "Ready  •  Click Run All or SEQ1M/RND4K to benchmark /home/.appdata/diskbench",
             ),
             hover: None,
+            focused_node: None,
         }
     }
 
@@ -862,6 +878,90 @@ impl AppState {
         self.history
             .get(self.baseline_idx)
             .unwrap_or(&self.active_run)
+    }
+
+    pub fn filtered_history_indices(&self) -> Vec<usize> {
+        let q = ascii_lower_trim(&self.history_filter);
+        if q.is_empty() {
+            return (0..self.history.len()).collect();
+        }
+        let mut out = Vec::new();
+        for (idx, run) in self.history.iter().enumerate() {
+            let kind_tag = if run.is_real { "real live" } else { "ref reference" };
+            if ascii_contains_ci(&run.label, &q)
+                || ascii_contains_ci(&run.timestamp, &q)
+                || ascii_contains_ci(run.storage_tier(), &q)
+                || ascii_contains_ci(run.pattern.label(), &q)
+                || ascii_contains_ci(kind_tag, &q)
+            {
+                out.push(idx);
+            }
+        }
+        out
+    }
+
+    pub fn filtered_history_len(&self) -> usize {
+        if self.history_filter.trim().is_empty() {
+            self.history.len()
+        } else {
+            self.filtered_history_indices().len()
+        }
+    }
+
+    pub fn can_scroll_history_down(&self) -> bool {
+        let max_s = self.filtered_history_len().saturating_sub(VISIBLE_HISTORY_ROWS);
+        self.history_scroll < max_s
+    }
+
+    pub fn set_history_filter(&mut self, query: &str) {
+        let mut clean = String::new();
+        for ch in query.chars() {
+            if ch.is_ascii() && !ch.is_ascii_control() {
+                if clean.len() >= 40 {
+                    break;
+                }
+                clean.push(ch);
+            }
+        }
+        self.history_filter = clean;
+        self.history_scroll = 0;
+        let filtered = self.filtered_history_indices();
+        if let Some(&first) = filtered.first() {
+            if !filtered.contains(&self.selected_history) {
+                self.selected_history = first;
+            }
+        }
+        self.clamp_history_scroll();
+        if self.history_filter.trim().is_empty() {
+            self.status_msg = format!("History filter cleared ({} saved runs)", self.history.len());
+        } else {
+            self.status_msg = format!(
+                "Filter '{}': {} of {} saved runs",
+                self.history_filter.trim(),
+                filtered.len(),
+                self.history.len()
+            );
+        }
+    }
+
+    pub fn clear_history_filter(&mut self) -> bool {
+        if self.history_filter.is_empty() {
+            return false;
+        }
+        self.set_history_filter("");
+        true
+    }
+
+    pub fn is_filter_focused(&self) -> bool {
+        self.tab == Tab::History && self.focused_node == Some(sem_id::HIST_FILTER)
+    }
+
+    pub fn focus_history_filter(&mut self) {
+        self.tab = Tab::History;
+        self.focused_node = Some(sem_id::HIST_FILTER);
+        self.status_msg = String::from(
+            "Filter history — type label, tier, or 'real'/'ref' (Esc to clear)",
+        );
     }
 
     pub fn record_real_run(&mut self, mut run: BenchmarkRun) {
@@ -889,6 +989,7 @@ impl AppState {
             self.status_msg = format!("Loaded '{}' into Benchmark view", run.label);
             self.active_run = run;
             self.tab = Tab::Benchmark;
+            self.focused_node = Some(sem_id::TAB_BENCH);
             true
         } else {
             false
@@ -914,19 +1015,34 @@ impl AppState {
         }
     }
 
+    pub fn cycle_baseline_rev(&mut self) {
+        if !self.history.is_empty() {
+            self.baseline_idx = (self.baseline_idx + self.history.len() - 1) % self.history.len();
+            let name = self.history[self.baseline_idx].label.clone();
+            self.status_msg = format!("Comparing against '{}'", name);
+        }
+    }
+
     pub fn delete_selected_history(&mut self) -> bool {
         if self.history.len() <= 1 || self.selected_history >= self.history.len() {
             self.status_msg = String::from("Keep at least one entry in history");
             return false;
         }
-        let removed = self.history.remove(self.selected_history);
+        let removed_idx = self.selected_history;
+        let removed = self.history.remove(removed_idx);
+        if removed_idx < self.baseline_idx {
+            self.baseline_idx = self.baseline_idx.saturating_sub(1);
+        } else if self.baseline_idx >= self.history.len() {
+            self.baseline_idx = self.history.len() - 1;
+        }
         if self.selected_history >= self.history.len() {
             self.selected_history = self.history.len() - 1;
         }
-        if self.baseline_idx == self.selected_history && self.baseline_idx >= self.history.len() {
-            self.baseline_idx = self.history.len() - 1;
-        } else if self.baseline_idx >= self.history.len() {
-            self.baseline_idx = self.history.len() - 1;
+        let filtered = self.filtered_history_indices();
+        if let Some(&first) = filtered.first() {
+            if !filtered.contains(&self.selected_history) {
+                self.selected_history = first;
+            }
         }
         self.clamp_history_scroll();
         self.status_msg = format!("Deleted '{}'", removed.label);
@@ -934,24 +1050,89 @@ impl AppState {
     }
 
     pub fn move_history_selection(&mut self, delta: i32) {
-        if self.history.is_empty() {
+        let filtered = self.filtered_history_indices();
+        if filtered.is_empty() {
             return;
         }
-        let max_idx = (self.history.len() - 1) as i32;
-        let next = (self.selected_history as i32 + delta).clamp(0, max_idx) as usize;
-        self.selected_history = next;
-        if self.selected_history < self.history_scroll {
-            self.history_scroll = self.selected_history;
-        } else if self.selected_history >= self.history_scroll + VISIBLE_HISTORY_ROWS {
-            self.history_scroll = self.selected_history + 1 - VISIBLE_HISTORY_ROWS;
+        let cur_pos = filtered
+            .iter()
+            .position(|&orig| orig == self.selected_history)
+            .unwrap_or(0);
+        let max_pos = (filtered.len() - 1) as i32;
+        let next_pos = (cur_pos as i32 + delta).clamp(0, max_pos) as usize;
+        self.selected_history = filtered[next_pos];
+        if next_pos < self.history_scroll {
+            self.history_scroll = next_pos;
+        } else if next_pos >= self.history_scroll + VISIBLE_HISTORY_ROWS {
+            self.history_scroll = next_pos + 1 - VISIBLE_HISTORY_ROWS;
         }
         self.clamp_history_scroll();
+        let vis = next_pos.saturating_sub(self.history_scroll);
+        if !self.is_filter_focused() && vis < VISIBLE_HISTORY_ROWS {
+            self.focused_node = Some(sem_id::HIST_ROW_BASE + vis as u32);
+        }
+        if let Some(run) = self.history.get(self.selected_history) {
+            self.status_msg = format!(
+                "Selected '{}' ({} pts, {})",
+                run.label,
+                format_u64_commas(run.composite_score() as u64),
+                run.storage_tier()
+            );
+        }
     }
 
     pub fn clamp_history_scroll(&mut self) {
-        let max_scroll = self.history.len().saturating_sub(VISIBLE_HISTORY_ROWS);
+        let max_scroll = self.filtered_history_len().saturating_sub(VISIBLE_HISTORY_ROWS);
         if self.history_scroll > max_scroll {
             self.history_scroll = max_scroll;
+        }
+    }
+
+    pub fn switch_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.focused_node = Some(match tab {
+            Tab::Benchmark => sem_id::TAB_BENCH,
+            Tab::Charts => sem_id::TAB_CHARTS,
+            Tab::History => sem_id::TAB_HISTORY,
+        });
+        if !self.progress.running {
+            self.status_msg = match tab {
+                Tab::Benchmark => format!(
+                    "Benchmark view  •  {} ({} pts)",
+                    self.active_run.label,
+                    format_u64_commas(self.active_run.composite_score() as u64)
+                ),
+                Tab::Charts => format!(
+                    "Charts view  •  {} vs {}",
+                    self.active_run.label,
+                    self.baseline_run().label
+                ),
+                Tab::History => format!(
+                    "History view  •  {} saved run(s)  •  [Ctrl+F] Filter",
+                    self.history.len()
+                ),
+            };
+        }
+    }
+
+    pub fn move_benchmark_focus(&mut self, delta: i32) {
+        let cur = match self.focused_node {
+            Some(id) if (sem_id::RUN_SEQ1M..=sem_id::RUN_RND64K).contains(&id) => {
+                (id - sem_id::RUN_SEQ1M) as i32
+            }
+            _ => {
+                if delta > 0 { -1 } else { 4 }
+            }
+        };
+        let next = (cur + delta).clamp(0, 3) as usize;
+        let kind = TestKind::ALL[next];
+        self.focused_node = Some(sem_id::RUN_SEQ1M + next as u32);
+        if !self.progress.running {
+            self.status_msg = format!(
+                "Focused {} ({})  •  Press Enter to run single test",
+                kind.short_name(),
+                kind.sub_label()
+            );
         }
     }
 
@@ -965,8 +1146,24 @@ impl AppState {
         if self.history.len() > MAX_HISTORY {
             self.history.truncate(MAX_HISTORY);
         }
+        self.clamp_history_scroll();
         self.status_msg = String::from("Restored reference baseline presets");
     }
+}
+
+fn ascii_lower_trim(s: &str) -> String {
+    s.trim()
+        .chars()
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn ascii_contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let h: String = haystack.chars().map(|c| c.to_ascii_lowercase()).collect();
+    h.contains(needle_lower)
 }
 
 /// High-level action produced by click/keyboard handlers for the platform layer to execute.
@@ -1188,6 +1385,8 @@ pub enum Hit {
     HistoryDelete,
     HistoryExport,
     HistoryRestorePresets,
+    HistoryFilter,
+    HistoryFilterClear,
     HistoryRow(usize),
     HistoryScrollUp,
     HistoryScrollDown,
@@ -1209,7 +1408,7 @@ pub mod layout {
 
     pub const VOLUME_BADGE: Rect = Rect::from_xywh(456, 37, 330, 26);
 
-    // Benchmark Tab toolbar (y = 76..112)
+    // Benchmark Tab toolbar (y = 76..112, height 36)
     pub const RUN_ALL_BTN: Rect = Rect::from_xywh(14, 76, 114, 36);
     pub const PASSES_BTN: Rect = Rect::from_xywh(136, 76, 98, 36);
     pub const SIZE_BTN: Rect = Rect::from_xywh(242, 76, 108, 36);
@@ -1246,22 +1445,26 @@ pub mod layout {
     pub const BENCH_CHART_CARD: Rect = Rect::from_xywh(14, 370, 462, 154);
     pub const BENCH_HEALTH_CARD: Rect = Rect::from_xywh(484, 370, 302, 154);
 
-    // Charts Tab controls & cards
-    pub const CHARTS_BASELINE_BTN: Rect = Rect::from_xywh(14, 76, 268, 34);
-    pub const CHARTS_RUN_BTN: Rect = Rect::from_xywh(680, 76, 106, 34);
+    // Charts Tab controls & cards (aligned 36px toolbar height)
+    pub const CHARTS_BASELINE_BTN: Rect = Rect::from_xywh(14, 76, 350, 36);
+    pub const CHARTS_EXPORT_BTN: Rect = Rect::from_xywh(372, 76, 112, 36);
+    pub const CHARTS_RUN_BTN: Rect = Rect::from_xywh(680, 76, 106, 36);
     pub const CHARTS_MAIN_CARD: Rect = Rect::from_xywh(14, 118, 772, 200);
     pub const CHARTS_LAT_CARD: Rect = Rect::from_xywh(14, 326, 392, 198);
     pub const CHARTS_TIER_CARD: Rect = Rect::from_xywh(414, 326, 372, 198);
 
-    // History Tab controls & table
-    pub const HIST_LOAD_BTN: Rect = Rect::from_xywh(14, 76, 118, 34);
-    pub const HIST_BASE_BTN: Rect = Rect::from_xywh(140, 76, 118, 34);
-    pub const HIST_DEL_BTN: Rect = Rect::from_xywh(266, 76, 104, 34);
-    pub const HIST_EXPORT_BTN: Rect = Rect::from_xywh(378, 76, 118, 34);
-    pub const HIST_PRESETS_BTN: Rect = Rect::from_xywh(504, 76, 126, 34);
-    pub const HIST_RUN_BTN: Rect = Rect::from_xywh(680, 76, 106, 34);
+    // History Tab controls & table (aligned 36px toolbar height + live filter box)
+    pub const HIST_LOAD_BTN: Rect = Rect::from_xywh(14, 76, 90, 36);
+    pub const HIST_BASE_BTN: Rect = Rect::from_xywh(110, 76, 92, 36);
+    pub const HIST_DEL_BTN: Rect = Rect::from_xywh(208, 76, 74, 36);
+    pub const HIST_EXPORT_BTN: Rect = Rect::from_xywh(288, 76, 80, 36);
+    pub const HIST_PRESETS_BTN: Rect = Rect::from_xywh(374, 76, 104, 36);
+    pub const HIST_FILTER_BOX: Rect = Rect::from_xywh(484, 76, 188, 36);
+    pub const HIST_FILTER_CLEAR: Rect = Rect::from_xywh(646, 82, 22, 24);
+    pub const HIST_RUN_BTN: Rect = Rect::from_xywh(680, 76, 106, 36);
 
     pub const HIST_TABLE_CARD: Rect = Rect::from_xywh(14, 118, 772, 272);
+    pub const HIST_TABLE_HEADER: Rect = Rect::new(20, 122, 748, 144);
     pub const HIST_SCROLL_UP: Rect = Rect::from_xywh(752, 121, 28, 22);
     pub const HIST_SCROLL_DOWN: Rect = Rect::from_xywh(752, 362, 28, 22);
     pub const HIST_DETAIL_CARD: Rect = Rect::from_xywh(14, 398, 772, 126);
@@ -1319,6 +1522,9 @@ pub fn hit_test(
             if layout::CHARTS_BASELINE_BTN.contains_point(x, y) {
                 return Some(Hit::CycleBaseline);
             }
+            if layout::CHARTS_EXPORT_BTN.contains_point(x, y) {
+                return Some(Hit::ExportBtn);
+            }
             for u in [DisplayUnit::Mbps, DisplayUnit::Iops, DisplayUnit::LatencyUs] {
                 if layout::unit_seg_rect(u).contains_point(x, y) {
                     return Some(Hit::UnitSeg(u));
@@ -1343,6 +1549,12 @@ pub fn hit_test(
             }
             if layout::HIST_PRESETS_BTN.contains_point(x, y) {
                 return Some(Hit::HistoryRestorePresets);
+            }
+            if layout::HIST_FILTER_CLEAR.contains_point(x, y) {
+                return Some(Hit::HistoryFilterClear);
+            }
+            if layout::HIST_FILTER_BOX.contains_point(x, y) {
+                return Some(Hit::HistoryFilter);
             }
             if layout::HIST_RUN_BTN.contains_point(x, y) {
                 return Some(Hit::RunAll);
@@ -1369,14 +1581,23 @@ impl AppState {
         match hit {
             Hit::Tab(t) => {
                 if self.tab != t {
-                    self.tab = t;
+                    self.switch_tab(t);
                     Action::Redraw
                 } else {
+                    self.focused_node = Some(match t {
+                        Tab::Benchmark => sem_id::TAB_BENCH,
+                        Tab::Charts => sem_id::TAB_CHARTS,
+                        Tab::History => sem_id::TAB_HISTORY,
+                    });
                     Action::None
                 }
             }
-            Hit::VolumeBadge => Action::RefreshVolume,
+            Hit::VolumeBadge => {
+                self.focused_node = Some(sem_id::VOLUME_BTN);
+                Action::RefreshVolume
+            }
             Hit::RunAll => {
+                self.focused_node = Some(sem_id::RUN_ALL);
                 if self.progress.running {
                     Action::StopBench
                 } else {
@@ -1385,13 +1606,16 @@ impl AppState {
                 }
             }
             Hit::RunSingle(k) => {
+                self.focused_node = Some(sem_id::RUN_SEQ1M + k.index() as u32);
                 if self.progress.running {
                     Action::StopBench
                 } else {
+                    self.tab = Tab::Benchmark;
                     Action::StartSingle(k)
                 }
             }
             Hit::PassesBtn => {
+                self.focused_node = Some(sem_id::PASSES);
                 if !self.progress.running {
                     self.config.cycle_passes();
                     self.status_msg = format!("Pass count set to {}x", self.config.passes);
@@ -1401,6 +1625,7 @@ impl AppState {
                 }
             }
             Hit::SizeBtn => {
+                self.focused_node = Some(sem_id::SIZE);
                 if !self.progress.running {
                     self.config.cycle_size();
                     self.status_msg = format!("Test file size set to {} MiB", self.config.size_mib);
@@ -1410,6 +1635,7 @@ impl AppState {
                 }
             }
             Hit::PatternBtn => {
+                self.focused_node = Some(sem_id::PATTERN);
                 if !self.progress.running {
                     self.config.cycle_pattern();
                     self.status_msg = format!("Test pattern set to {}", self.config.pattern.label());
@@ -1419,6 +1645,11 @@ impl AppState {
                 }
             }
             Hit::UnitSeg(u) => {
+                self.focused_node = Some(match u {
+                    DisplayUnit::Mbps => sem_id::UNIT_MBPS,
+                    DisplayUnit::Iops => sem_id::UNIT_IOPS,
+                    DisplayUnit::LatencyUs => sem_id::UNIT_LAT,
+                });
                 if self.config.unit != u {
                     self.config.unit = u;
                     self.status_msg = format!("Display unit switched to {}", u.label());
@@ -1427,8 +1658,16 @@ impl AppState {
                     Action::None
                 }
             }
-            Hit::ExportBtn | Hit::HistoryExport => Action::ExportReport,
+            Hit::ExportBtn => {
+                self.focused_node = Some(sem_id::EXPORT);
+                Action::ExportReport
+            }
+            Hit::HistoryExport => {
+                self.focused_node = Some(sem_id::HIST_EXPORT);
+                Action::ExportReport
+            }
             Hit::CycleBaseline => {
+                self.focused_node = Some(sem_id::CHARTS_BASELINE);
                 self.cycle_baseline();
                 Action::Redraw
             }
@@ -1440,6 +1679,7 @@ impl AppState {
                 }
             }
             Hit::HistorySetBaseline => {
+                self.focused_node = Some(sem_id::HIST_BASE);
                 if self.set_selected_as_baseline() {
                     Action::Redraw
                 } else {
@@ -1447,6 +1687,7 @@ impl AppState {
                 }
             }
             Hit::HistoryDelete => {
+                self.focused_node = Some(sem_id::HIST_DEL);
                 if self.delete_selected_history() {
                     Action::PersistHistory
                 } else {
@@ -1454,16 +1695,36 @@ impl AppState {
                 }
             }
             Hit::HistoryRestorePresets => {
+                self.focused_node = Some(sem_id::HIST_PRESETS);
                 self.reset_starters();
                 Action::PersistHistory
             }
-            Hit::HistoryRow(idx) => {
-                if idx < self.history.len() {
-                    self.selected_history = idx;
+            Hit::HistoryFilter => {
+                self.focus_history_filter();
+                Action::Redraw
+            }
+            Hit::HistoryFilterClear => {
+                if !self.history_filter.is_empty() {
+                    self.clear_history_filter();
+                    self.focused_node = Some(sem_id::HIST_FILTER);
+                } else {
+                    self.focus_history_filter();
+                }
+                Action::Redraw
+            }
+            Hit::HistoryRow(filtered_pos) => {
+                let filtered = self.filtered_history_indices();
+                if let Some(&orig_idx) = filtered.get(filtered_pos) {
+                    self.selected_history = orig_idx;
+                    let vis = filtered_pos.saturating_sub(self.history_scroll);
+                    if vis < VISIBLE_HISTORY_ROWS {
+                        self.focused_node = Some(sem_id::HIST_ROW_BASE + vis as u32);
+                    }
                     self.status_msg = format!(
-                        "Selected '{}' ({} pts)",
-                        self.history[idx].label,
-                        self.history[idx].composite_score()
+                        "Selected '{}' ({} pts, {})",
+                        self.history[orig_idx].label,
+                        format_u64_commas(self.history[orig_idx].composite_score() as u64),
+                        self.history[orig_idx].storage_tier()
                     );
                     Action::Redraw
                 } else {
@@ -1471,6 +1732,7 @@ impl AppState {
                 }
             }
             Hit::HistoryScrollUp => {
+                self.focused_node = Some(sem_id::HIST_SCROLL_UP);
                 if self.history_scroll > 0 {
                     self.history_scroll -= 1;
                     Action::Redraw
@@ -1479,8 +1741,8 @@ impl AppState {
                 }
             }
             Hit::HistoryScrollDown => {
-                let max_s = self.history.len().saturating_sub(VISIBLE_HISTORY_ROWS);
-                if self.history_scroll < max_s {
+                self.focused_node = Some(sem_id::HIST_SCROLL_DOWN);
+                if self.can_scroll_history_down() {
                     self.history_scroll += 1;
                     Action::Redraw
                 } else {
@@ -1492,8 +1754,74 @@ impl AppState {
 
     /// Handles normalized ASCII key commands (shared between target & host unit tests).
     pub fn apply_ascii_key(&mut self, ch: u8) -> Action {
+        // When typing in the History filter textbox, route printable ASCII and Backspace to it.
+        if self.is_filter_focused() {
+            match ch {
+                0x08 | 0x7F => {
+                    if !self.history_filter.is_empty() {
+                        let mut next = self.history_filter.clone();
+                        next.pop();
+                        self.set_history_filter(&next);
+                        return Action::Redraw;
+                    }
+                    return Action::None;
+                }
+                b'\r' => {
+                    let has_rows = !self.filtered_history_indices().is_empty();
+                    self.focused_node = if has_rows {
+                        Some(sem_id::HIST_ROW_BASE)
+                    } else {
+                        None
+                    };
+                    return Action::Redraw;
+                }
+                b'\t' => {
+                    self.switch_tab(self.tab.next());
+                    return Action::Redraw;
+                }
+                0x20..=0x7E => {
+                    if self.history_filter.len() < 40 {
+                        let mut next = self.history_filter.clone();
+                        next.push(ch as char);
+                        self.set_history_filter(&next);
+                        return Action::Redraw;
+                    }
+                    return Action::None;
+                }
+                _ => return Action::None,
+            }
+        }
+
         match ch {
-            b' ' | b'\r' | b'r' | b'R' => {
+            b'\r' => {
+                if self.tab == Tab::History {
+                    if self.load_selected_history() {
+                        Action::Redraw
+                    } else {
+                        Action::None
+                    }
+                } else if let Some(fid) = self.focused_node {
+                    if !matches!(fid, sem_id::TAB_BENCH | sem_id::TAB_CHARTS | sem_id::TAB_HISTORY) {
+                        let (outcome, act) =
+                            handle_semantic_act_with_action(self, fid, SemanticAction::Invoke);
+                        if outcome == SemanticOutcome::Ok {
+                            return act;
+                        }
+                    }
+                    if self.progress.running {
+                        Action::StopBench
+                    } else {
+                        self.tab = Tab::Benchmark;
+                        Action::StartAll
+                    }
+                } else if self.progress.running {
+                    Action::StopBench
+                } else {
+                    self.tab = Tab::Benchmark;
+                    Action::StartAll
+                }
+            }
+            b' ' | b'r' | b'R' => {
                 if self.progress.running {
                     Action::StopBench
                 } else {
@@ -1514,17 +1842,1116 @@ impl AppState {
                 Action::Redraw
             }
             b'b' | b'B' => {
-                self.cycle_baseline();
+                if self.tab == Tab::History {
+                    self.set_selected_as_baseline();
+                } else {
+                    self.cycle_baseline();
+                }
                 Action::Redraw
             }
             b'c' | b'C' => Action::ExportReport,
+            b'/' if self.tab == Tab::History => {
+                self.focus_history_filter();
+                Action::Redraw
+            }
             b'\t' => {
-                self.tab = self.tab.next();
+                self.switch_tab(self.tab.next());
                 Action::Redraw
             }
             _ => Action::None,
         }
     }
+}
+
+// ============================================================================
+// OS-Native Semantic UI Tree & Direct OP_SEMANTIC_ACT Routing
+// ============================================================================
+
+/// Stable semantic node IDs across all 3 DiskBench views.
+#[allow(dead_code)]
+pub mod sem_id {
+    // 10..29: Top-level navigation & volume header
+    pub const TAB_BENCH: u32 = 10;
+    pub const TAB_CHARTS: u32 = 11;
+    pub const TAB_HISTORY: u32 = 12;
+    pub const VOLUME_BTN: u32 = 20;
+
+    // 30..59: Toolbar, unit switches, profile triggers, history actions
+    pub const RUN_ALL: u32 = 30;
+    pub const PASSES: u32 = 31;
+    pub const SIZE: u32 = 32;
+    pub const PATTERN: u32 = 33;
+    pub const UNIT_MBPS: u32 = 34;
+    pub const UNIT_IOPS: u32 = 35;
+    pub const UNIT_LAT: u32 = 36;
+    pub const EXPORT: u32 = 37;
+
+    pub const RUN_SEQ1M: u32 = 40;
+    pub const RUN_SEQ128K: u32 = 41;
+    pub const RUN_RND4K: u32 = 42;
+    pub const RUN_RND64K: u32 = 43;
+    pub const CHARTS_BASELINE: u32 = 44;
+
+    pub const HIST_LOAD: u32 = 50;
+    pub const HIST_BASE: u32 = 51;
+    pub const HIST_DEL: u32 = 52;
+    pub const HIST_EXPORT: u32 = 53;
+    pub const HIST_PRESETS: u32 = 54;
+    pub const HIST_SCROLL_UP: u32 = 55;
+    pub const HIST_SCROLL_DOWN: u32 = 56;
+
+    // 60..79: Textboxes / inputs
+    pub const HIST_FILTER: u32 = 60;
+
+    // 80..119: Visible list rows (up to VISIBLE_HISTORY_ROWS = 8)
+    pub const HIST_ROW_BASE: u32 = 80;
+
+    // 120..139: Output, metric readout, chart summary, and status nodes
+    pub const STATUS: u32 = 120;
+    pub const READ_BASE: u32 = 121;  // 121..=124 (SEQ1M..RND64K Read)
+    pub const WRITE_BASE: u32 = 125; // 125..=128 (SEQ1M..RND64K Write)
+    pub const WORKLOAD_CHART: u32 = 129;
+    pub const STORAGE_INDEX: u32 = 130;
+    pub const CHARTS_COMPARISON: u32 = 131;
+    pub const CHARTS_LATENCY: u32 = 132;
+    pub const CHARTS_TIERS: u32 = 133;
+    pub const HIST_LIST: u32 = 134;
+    pub const HIST_DETAIL: u32 = 135;
+}
+
+fn push_button_rich(
+    tree: &mut SemanticTree,
+    id: u32,
+    rect: Rect,
+    label: &str,
+    value: &str,
+    enabled: bool,
+    selected: bool,
+    focused: bool,
+) {
+    let mut st = ST_VISIBLE | ST_INTERACTIVE;
+    if enabled {
+        st |= ST_ENABLED;
+    }
+    if selected {
+        st |= ST_SELECTED;
+    }
+    if focused {
+        st |= ST_FOCUSED;
+    }
+    tree.push(id, Role::Button, st, rect, label, value);
+}
+
+fn format_metric_semantic(m: IoMetric, active_phase: bool, phase_pct: u32) -> String {
+    if active_phase {
+        return format!("Testing {phase_pct}%...");
+    }
+    if !m.is_measured() {
+        return String::from("Not run yet");
+    }
+    format!(
+        "{} MB/s | {} IOPS | {}",
+        format_mbps_x100(m.mbps_x100),
+        format_iops(m.iops),
+        format_latency_us(m.avg_lat_us)
+    )
+}
+
+fn unique_run_label(run: &BenchmarkRun, is_base: bool) -> String {
+    let base_prefix = if is_base { "[B] " } else { "" };
+    if run.label.contains('#') {
+        format!("{base_prefix}{}", run.label)
+    } else {
+        format!("{base_prefix}{} (#{})", run.label, run.id)
+    }
+}
+
+/// Builds the complete, deterministic, host-testable OS-Native Semantic Tree for DiskBench.
+pub fn build_semantic_tree(state: &AppState) -> SemanticTree {
+    let mut tree = SemanticTree::new();
+    let focused = state.focused_node;
+
+    // 1. Header Navigation Tabs
+    tree.tab(
+        sem_id::TAB_BENCH,
+        layout::tab_rect(Tab::Benchmark),
+        "Benchmark",
+        state.tab == Tab::Benchmark,
+        focused == Some(sem_id::TAB_BENCH),
+    );
+    tree.tab(
+        sem_id::TAB_CHARTS,
+        layout::tab_rect(Tab::Charts),
+        "Charts",
+        state.tab == Tab::Charts,
+        focused == Some(sem_id::TAB_CHARTS),
+    );
+    tree.tab(
+        sem_id::TAB_HISTORY,
+        layout::tab_rect(Tab::History),
+        "History",
+        state.tab == Tab::History,
+        focused == Some(sem_id::TAB_HISTORY),
+    );
+
+    // 2. Volume Badge Button (clickable to refresh statfs)
+    let vol_val = format!(
+        "{} | {}/{} MiB free ({}% used){}",
+        state.volume.fs_type,
+        state.volume.free_mib(),
+        state.volume.total_mib(),
+        state.volume.used_pct(),
+        if state.volume.read_only { " [RO]" } else { "" }
+    );
+    push_button_rich(
+        &mut tree,
+        sem_id::VOLUME_BTN,
+        layout::VOLUME_BADGE,
+        "Refresh Volume /home",
+        &vol_val,
+        true,
+        false,
+        focused == Some(sem_id::VOLUME_BTN),
+    );
+
+    let run_label = if state.progress.running {
+        "Stop Benchmark"
+    } else {
+        "Run All Benchmarks"
+    };
+    let run_val = if state.progress.running {
+        state.progress.detail.clone()
+    } else {
+        format!(
+            "{} MiB x {}x {}",
+            state.config.size_mib,
+            state.config.passes,
+            state.config.pattern.short()
+        )
+    };
+
+    match state.tab {
+        Tab::Benchmark => {
+            let idle = !state.progress.running;
+            push_button_rich(
+                &mut tree,
+                sem_id::RUN_ALL,
+                layout::RUN_ALL_BTN,
+                run_label,
+                &run_val,
+                true,
+                state.progress.running,
+                focused == Some(sem_id::RUN_ALL),
+            );
+            push_button_rich(
+                &mut tree,
+                sem_id::PASSES,
+                layout::PASSES_BTN,
+                "Passes",
+                &format!("{}x", state.config.passes),
+                idle,
+                false,
+                focused == Some(sem_id::PASSES),
+            );
+            push_button_rich(
+                &mut tree,
+                sem_id::SIZE,
+                layout::SIZE_BTN,
+                "Test Size",
+                &format!("{} MiB", state.config.size_mib),
+                idle,
+                false,
+                focused == Some(sem_id::SIZE),
+            );
+            push_button_rich(
+                &mut tree,
+                sem_id::PATTERN,
+                layout::PATTERN_BTN,
+                "Data Pattern",
+                state.config.pattern.label(),
+                idle,
+                false,
+                focused == Some(sem_id::PATTERN),
+            );
+            push_unit_buttons(&mut tree, state.config.unit, focused);
+            push_button_rich(
+                &mut tree,
+                sem_id::EXPORT,
+                layout::EXPORT_BTN,
+                "Copy Report",
+                "",
+                true,
+                false,
+                focused == Some(sem_id::EXPORT),
+            );
+
+            // 4 Profile trigger buttons + 8 structured Read/Write output readouts
+            for kind in TestKind::ALL {
+                let idx = kind.index();
+                let res = state.active_run.results[idx];
+                let is_active = state.progress.running && state.progress.active_test == Some(kind);
+                let btn_id = sem_id::RUN_SEQ1M + idx as u32;
+                push_button_rich(
+                    &mut tree,
+                    btn_id,
+                    layout::row_btn_rect(kind),
+                    &format!("Run {}", kind.short_name()),
+                    kind.sub_label(),
+                    true,
+                    is_active,
+                    focused == Some(btn_id),
+                );
+
+                let r_val = format_metric_semantic(
+                    res.read,
+                    is_active && !state.progress.is_write,
+                    state.progress.phase_pct,
+                );
+                tree.label_val(
+                    sem_id::READ_BASE + idx as u32,
+                    layout::row_read_rect(kind),
+                    &format!("{} Read", kind.short_name()),
+                    &r_val,
+                );
+
+                let w_val = format_metric_semantic(
+                    res.write,
+                    is_active && state.progress.is_write,
+                    state.progress.phase_pct,
+                );
+                tree.label_val(
+                    sem_id::WRITE_BASE + idx as u32,
+                    layout::row_write_rect(kind),
+                    &format!("{} Write", kind.short_name()),
+                    &w_val,
+                );
+            }
+
+            // Bottom split readouts: Workload Chart & Storage Index
+            let max_v = state.active_run.max_value(state.config.unit);
+            let peak_str = match state.config.unit {
+                DisplayUnit::Mbps => format!("{} MB/s", format_mbps_x100(max_v)),
+                DisplayUnit::Iops => format!("{} IOPS", format_iops(max_v)),
+                DisplayUnit::LatencyUs => format_latency_us(max_v),
+            };
+            let chart_val = format!("Peak {} | Run: {}", peak_str, state.active_run.label);
+            tree.panel(
+                sem_id::WORKLOAD_CHART,
+                layout::BENCH_CHART_CARD,
+                &format!("Workload Chart ({})", state.config.unit.label()),
+                &chart_val,
+            );
+
+            let run_kind = if state.progress.running {
+                "RUNNING"
+            } else if state.active_run.is_real {
+                "REAL"
+            } else {
+                "SAMPLE REF"
+            };
+            let idx_val = if state.progress.running {
+                format!(
+                    "Running {}% | {} | {}",
+                    state.progress.overall_pct, state.progress.detail, state.volume.label
+                )
+            } else {
+                format!(
+                    "{} pts ({}) | {} | {} | {}",
+                    format_u64_commas(state.active_run.composite_score() as u64),
+                    state.active_run.storage_tier(),
+                    run_kind,
+                    state.active_run.label,
+                    if state.active_run.verified {
+                        "Verified"
+                    } else {
+                        "Mismatch"
+                    }
+                )
+            };
+            tree.panel(
+                sem_id::STORAGE_INDEX,
+                layout::BENCH_HEALTH_CARD,
+                "Storage Index",
+                &idx_val,
+            );
+        }
+        Tab::Charts => {
+            let base = state.baseline_run();
+            push_button_rich(
+                &mut tree,
+                sem_id::CHARTS_BASELINE,
+                layout::CHARTS_BASELINE_BTN,
+                "Compare Baseline",
+                &format!("vs {}", base.label),
+                !state.history.is_empty(),
+                false,
+                focused == Some(sem_id::CHARTS_BASELINE),
+            );
+            push_button_rich(
+                &mut tree,
+                sem_id::EXPORT,
+                layout::CHARTS_EXPORT_BTN,
+                "Copy Report",
+                "",
+                true,
+                false,
+                focused == Some(sem_id::EXPORT),
+            );
+            push_unit_buttons(&mut tree, state.config.unit, focused);
+            push_button_rich(
+                &mut tree,
+                sem_id::RUN_ALL,
+                layout::CHARTS_RUN_BTN,
+                run_label,
+                &run_val,
+                true,
+                state.progress.running,
+                focused == Some(sem_id::RUN_ALL),
+            );
+
+            // Comparison deltas summary
+            let u = state.config.unit;
+            let d0 = format_delta_pct(
+                state.active_run.results[0].read.value_for_unit(u),
+                base.results[0].read.value_for_unit(u),
+            );
+            let d1 = format_delta_pct(
+                state.active_run.results[1].read.value_for_unit(u),
+                base.results[1].read.value_for_unit(u),
+            );
+            let d2 = format_delta_pct(
+                state.active_run.results[2].read.value_for_unit(u),
+                base.results[2].read.value_for_unit(u),
+            );
+            let d3 = format_delta_pct(
+                state.active_run.results[3].read.value_for_unit(u),
+                base.results[3].read.value_for_unit(u),
+            );
+            let cmp_val = format!(
+                "vs {} | SEQ1M {} | 128K {} | RND4K {} | 64K {}",
+                base.label, d0, d1, d2, d3
+            );
+            tree.panel(
+                sem_id::CHARTS_COMPARISON,
+                layout::CHARTS_MAIN_CARD,
+                "Active vs Baseline Comparison",
+                &cmp_val,
+            );
+
+            let r0 = state.active_run.results[0];
+            let r2 = state.active_run.results[2];
+            let lat_val = format!(
+                "SEQ1M {}/{} | RND4K {}/{} ({}/{} IOPS)",
+                format_latency_us(r0.read.avg_lat_us),
+                format_latency_us(r0.write.avg_lat_us),
+                format_latency_us(r2.read.avg_lat_us),
+                format_latency_us(r2.write.avg_lat_us),
+                format_iops(r2.read.iops),
+                format_iops(r2.write.iops)
+            );
+            tree.panel(
+                sem_id::CHARTS_LATENCY,
+                layout::CHARTS_LAT_CARD,
+                "Latency & IOPS Breakdown",
+                &lat_val,
+            );
+
+            let show_rnd4k = state.config.unit != DisplayUnit::Mbps;
+            let active_val = if show_rnd4k {
+                state.active_run.results[2].read.mbps_x100
+            } else {
+                state.active_run.results[0].read.mbps_x100
+            };
+            let mut rank = 1usize;
+            for tier in &REFERENCE_TIERS {
+                let tv = if show_rnd4k {
+                    tier.rnd4k_read_x100
+                } else {
+                    tier.seq1m_read_x100
+                };
+                if tv > active_val {
+                    rank += 1;
+                }
+            }
+            let tier_lbl = if show_rnd4k {
+                "RND4K Read vs Storage Tiers"
+            } else {
+                "SEQ1M Read vs Storage Tiers"
+            };
+            let tier_val = format!(
+                "This Run: {} MB/s ({}) | Rank #{} of 5",
+                format_mbps_x100(active_val),
+                state.active_run.storage_tier(),
+                rank
+            );
+            tree.panel(
+                sem_id::CHARTS_TIERS,
+                layout::CHARTS_TIER_CARD,
+                tier_lbl,
+                &tier_val,
+            );
+        }
+        Tab::History => {
+            let has_hist = !state.history.is_empty();
+            let filtered = state.filtered_history_indices();
+            push_button_rich(
+                &mut tree,
+                sem_id::HIST_LOAD,
+                layout::HIST_LOAD_BTN,
+                "Load Selected Run",
+                "",
+                has_hist,
+                false,
+                focused == Some(sem_id::HIST_LOAD),
+            );
+            push_button_rich(
+                &mut tree,
+                sem_id::HIST_BASE,
+                layout::HIST_BASE_BTN,
+                "Set as Baseline",
+                "",
+                has_hist,
+                false,
+                focused == Some(sem_id::HIST_BASE),
+            );
+            push_button_rich(
+                &mut tree,
+                sem_id::HIST_DEL,
+                layout::HIST_DEL_BTN,
+                "Delete Selected Run",
+                "",
+                state.history.len() > 1,
+                false,
+                focused == Some(sem_id::HIST_DEL),
+            );
+            push_button_rich(
+                &mut tree,
+                sem_id::HIST_EXPORT,
+                layout::HIST_EXPORT_BTN,
+                "Export Selected Report",
+                "",
+                has_hist,
+                false,
+                focused == Some(sem_id::HIST_EXPORT),
+            );
+            push_button_rich(
+                &mut tree,
+                sem_id::HIST_PRESETS,
+                layout::HIST_PRESETS_BTN,
+                "Restore Reference Presets",
+                "",
+                true,
+                false,
+                focused == Some(sem_id::HIST_PRESETS),
+            );
+            tree.textbox(
+                sem_id::HIST_FILTER,
+                layout::HIST_FILTER_BOX,
+                "Filter History",
+                &state.history_filter,
+                focused == Some(sem_id::HIST_FILTER),
+            );
+            push_button_rich(
+                &mut tree,
+                sem_id::RUN_ALL,
+                layout::HIST_RUN_BTN,
+                run_label,
+                &run_val,
+                true,
+                state.progress.running,
+                focused == Some(sem_id::RUN_ALL),
+            );
+            push_button_rich(
+                &mut tree,
+                sem_id::HIST_SCROLL_UP,
+                layout::HIST_SCROLL_UP,
+                "Scroll History Up",
+                "",
+                state.history_scroll > 0,
+                false,
+                focused == Some(sem_id::HIST_SCROLL_UP),
+            );
+            push_button_rich(
+                &mut tree,
+                sem_id::HIST_SCROLL_DOWN,
+                layout::HIST_SCROLL_DOWN,
+                "Scroll History Down",
+                "",
+                state.can_scroll_history_down(),
+                false,
+                focused == Some(sem_id::HIST_SCROLL_DOWN),
+            );
+
+            let list_summary = format!(
+                "{} shown / {} total | Selected: {}",
+                filtered.len(),
+                state.history.len(),
+                state
+                    .history
+                    .get(state.selected_history)
+                    .map(|r| r.label.as_str())
+                    .unwrap_or("None")
+            );
+            tree.list(
+                sem_id::HIST_LIST,
+                layout::HIST_TABLE_HEADER,
+                "Saved Benchmark Runs",
+                &list_summary,
+            );
+
+            for vis in 0..VISIBLE_HISTORY_ROWS {
+                let pos = state.history_scroll + vis;
+                let Some(&orig_idx) = filtered.get(pos) else {
+                    break;
+                };
+                let run = &state.history[orig_idx];
+                let row_id = sem_id::HIST_ROW_BASE + vis as u32;
+                let is_base = orig_idx == state.baseline_idx;
+                let is_sel = orig_idx == state.selected_history;
+                let lbl = unique_run_label(run, is_base);
+                let val = format!(
+                    "{} | {} pts | SEQ1M {}/{} | RND4K {}/{}",
+                    if run.is_real { "REAL" } else { "REF" },
+                    format_u64_commas(run.composite_score() as u64),
+                    format_mbps_x100(run.results[0].read.mbps_x100),
+                    format_mbps_x100(run.results[0].write.mbps_x100),
+                    format_mbps_x100(run.results[2].read.mbps_x100),
+                    format_mbps_x100(run.results[2].write.mbps_x100),
+                );
+                let mut st = ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE;
+                if is_sel {
+                    st |= ST_SELECTED;
+                }
+                if focused == Some(row_id) {
+                    st |= ST_FOCUSED;
+                }
+                tree.push(
+                    row_id,
+                    Role::ListItem,
+                    st,
+                    layout::hist_row_rect(vis),
+                    &lbl,
+                    &val,
+                );
+            }
+
+            let detail_val = if let Some(run) = state.history.get(state.selected_history) {
+                format!(
+                    "{} ({}) | {} pts | SEQ1M {}/{} | RND4K {}/{}",
+                    run.label,
+                    run.storage_tier(),
+                    format_u64_commas(run.composite_score() as u64),
+                    format_mbps_x100(run.results[0].read.mbps_x100),
+                    format_mbps_x100(run.results[0].write.mbps_x100),
+                    format_mbps_x100(run.results[2].read.mbps_x100),
+                    format_mbps_x100(run.results[2].write.mbps_x100),
+                )
+            } else {
+                String::from("No saved run selected")
+            };
+            tree.panel(
+                sem_id::HIST_DETAIL,
+                layout::HIST_DETAIL_CARD,
+                "Selected Run Detail",
+                &detail_val,
+            );
+        }
+    }
+
+    // Always publish Status Bar last so LLM can read the latest action result directly
+    tree.label_val(
+        sem_id::STATUS,
+        layout::STATUS_BAR,
+        "Status",
+        &state.status_msg,
+    );
+
+    tree
+}
+
+fn push_unit_buttons(tree: &mut SemanticTree, active_unit: DisplayUnit, focused: Option<u32>) {
+    push_button_rich(
+        tree,
+        sem_id::UNIT_MBPS,
+        layout::unit_seg_rect(DisplayUnit::Mbps),
+        "Unit MB/s",
+        "",
+        true,
+        active_unit == DisplayUnit::Mbps,
+        focused == Some(sem_id::UNIT_MBPS),
+    );
+    push_button_rich(
+        tree,
+        sem_id::UNIT_IOPS,
+        layout::unit_seg_rect(DisplayUnit::Iops),
+        "Unit IOPS",
+        "",
+        true,
+        active_unit == DisplayUnit::Iops,
+        focused == Some(sem_id::UNIT_IOPS),
+    );
+    push_button_rich(
+        tree,
+        sem_id::UNIT_LAT,
+        layout::unit_seg_rect(DisplayUnit::LatencyUs),
+        "Unit Latency",
+        "",
+        true,
+        active_unit == DisplayUnit::LatencyUs,
+        focused == Some(sem_id::UNIT_LAT),
+    );
+}
+
+fn parse_leading_u32(s: &str) -> Option<u32> {
+    let trimmed = s.trim();
+    let mut val: u32 = 0;
+    let mut digits = 0usize;
+    for ch in trimmed.chars() {
+        if let Some(d) = ch.to_digit(10) {
+            val = val.saturating_mul(10).saturating_add(d);
+            digits += 1;
+        } else {
+            break;
+        }
+    }
+    if digits > 0 { Some(val) } else { None }
+}
+
+fn parse_pattern_input(s: &str) -> Option<DataPattern> {
+    let lower = ascii_lower_trim(s);
+    match lower.as_str() {
+        "rand" | "random" => Some(DataPattern::Random),
+        "zero" | "0" | "0x00" | "zero 0x00" | "zerofill" | "zero-fill" => {
+            Some(DataPattern::ZeroFill)
+        }
+        "mix" | "mixed" | "55/aa" | "mixed 55/aa" => Some(DataPattern::Mixed),
+        _ => None,
+    }
+}
+
+fn parse_baseline_input(history: &[BenchmarkRun], raw: &str) -> Option<usize> {
+    let q = ascii_lower_trim(raw);
+    let q = q.strip_prefix("vs ").unwrap_or(&q).trim();
+    if q.is_empty() || history.is_empty() {
+        return None;
+    }
+    if let Ok(n) = q.parse::<usize>() {
+        if n >= 1 && n <= history.len() {
+            return Some(n - 1);
+        }
+    }
+    history
+        .iter()
+        .position(|r| ascii_contains_ci(&r.label, q))
+}
+
+/// Pure host-testable semantic action dispatcher returning `(SemanticOutcome, Action)`
+/// so the bare-metal event loop can run side-effecting I/O actions cleanly.
+pub fn handle_semantic_act_with_action(
+    state: &mut AppState,
+    node_id: u32,
+    action: SemanticAction<'_>,
+) -> (SemanticOutcome, Action) {
+    // 1. Always-present Header & Status nodes
+    match node_id {
+        sem_id::TAB_BENCH => {
+            return match action {
+                SemanticAction::Invoke | SemanticAction::Select => {
+                    state.switch_tab(Tab::Benchmark);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                SemanticAction::Focus => {
+                    state.focused_node = Some(sem_id::TAB_BENCH);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                _ => (SemanticOutcome::Unsupported, Action::None),
+            };
+        }
+        sem_id::TAB_CHARTS => {
+            return match action {
+                SemanticAction::Invoke | SemanticAction::Select => {
+                    state.switch_tab(Tab::Charts);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                SemanticAction::Focus => {
+                    state.focused_node = Some(sem_id::TAB_CHARTS);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                _ => (SemanticOutcome::Unsupported, Action::None),
+            };
+        }
+        sem_id::TAB_HISTORY => {
+            return match action {
+                SemanticAction::Invoke | SemanticAction::Select => {
+                    state.switch_tab(Tab::History);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                SemanticAction::Focus => {
+                    state.focused_node = Some(sem_id::TAB_HISTORY);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                _ => (SemanticOutcome::Unsupported, Action::None),
+            };
+        }
+        sem_id::VOLUME_BTN => {
+            return match action {
+                SemanticAction::Invoke => {
+                    state.focused_node = Some(sem_id::VOLUME_BTN);
+                    (SemanticOutcome::Ok, Action::RefreshVolume)
+                }
+                SemanticAction::Focus => {
+                    state.focused_node = Some(sem_id::VOLUME_BTN);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                _ => (SemanticOutcome::Unsupported, Action::None),
+            };
+        }
+        sem_id::RUN_ALL => {
+            return match action {
+                SemanticAction::Invoke => {
+                    let act = state.apply_click(Hit::RunAll);
+                    (SemanticOutcome::Ok, act)
+                }
+                SemanticAction::Focus => {
+                    state.focused_node = Some(sem_id::RUN_ALL);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                _ => (SemanticOutcome::Unsupported, Action::None),
+            };
+        }
+        sem_id::STATUS => {
+            return (SemanticOutcome::Unsupported, Action::None);
+        }
+        _ => {}
+    }
+
+    // 2. Shared controls on Benchmark & Charts tabs
+    if matches!(state.tab, Tab::Benchmark | Tab::Charts) {
+        match node_id {
+            sem_id::UNIT_MBPS => {
+                return match action {
+                    SemanticAction::Invoke | SemanticAction::Select | SemanticAction::Toggle => {
+                        state.apply_click(Hit::UnitSeg(DisplayUnit::Mbps));
+                        (SemanticOutcome::Ok, Action::Redraw)
+                    }
+                    SemanticAction::Focus => {
+                        state.focused_node = Some(sem_id::UNIT_MBPS);
+                        (SemanticOutcome::Ok, Action::Redraw)
+                    }
+                    _ => (SemanticOutcome::Unsupported, Action::None),
+                };
+            }
+            sem_id::UNIT_IOPS => {
+                return match action {
+                    SemanticAction::Invoke | SemanticAction::Select | SemanticAction::Toggle => {
+                        state.apply_click(Hit::UnitSeg(DisplayUnit::Iops));
+                        (SemanticOutcome::Ok, Action::Redraw)
+                    }
+                    SemanticAction::Focus => {
+                        state.focused_node = Some(sem_id::UNIT_IOPS);
+                        (SemanticOutcome::Ok, Action::Redraw)
+                    }
+                    _ => (SemanticOutcome::Unsupported, Action::None),
+                };
+            }
+            sem_id::UNIT_LAT => {
+                return match action {
+                    SemanticAction::Invoke | SemanticAction::Select | SemanticAction::Toggle => {
+                        state.apply_click(Hit::UnitSeg(DisplayUnit::LatencyUs));
+                        (SemanticOutcome::Ok, Action::Redraw)
+                    }
+                    SemanticAction::Focus => {
+                        state.focused_node = Some(sem_id::UNIT_LAT);
+                        (SemanticOutcome::Ok, Action::Redraw)
+                    }
+                    _ => (SemanticOutcome::Unsupported, Action::None),
+                };
+            }
+            sem_id::EXPORT => {
+                return match action {
+                    SemanticAction::Invoke => {
+                        state.focused_node = Some(sem_id::EXPORT);
+                        (SemanticOutcome::Ok, Action::ExportReport)
+                    }
+                    SemanticAction::Focus => {
+                        state.focused_node = Some(sem_id::EXPORT);
+                        (SemanticOutcome::Ok, Action::Redraw)
+                    }
+                    _ => (SemanticOutcome::Unsupported, Action::None),
+                };
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Per-Tab controls & read-only panels
+    match state.tab {
+        Tab::Benchmark => match node_id {
+            sem_id::PASSES => match action {
+                SemanticAction::Focus => {
+                    state.focused_node = Some(sem_id::PASSES);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                SemanticAction::Invoke | SemanticAction::Toggle if !state.progress.running => {
+                    state.apply_click(Hit::PassesBtn);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                SemanticAction::SetValue(v) if !state.progress.running => {
+                    if let Some(n) = parse_leading_u32(v) {
+                        if (1..=5).contains(&n) {
+                            state.config.passes = n;
+                            state.focused_node = Some(sem_id::PASSES);
+                            state.status_msg = format!("Pass count set to {}x", n);
+                            (SemanticOutcome::Ok, Action::Redraw)
+                        } else {
+                            (SemanticOutcome::Unsupported, Action::None)
+                        }
+                    } else {
+                        (SemanticOutcome::Unsupported, Action::None)
+                    }
+                }
+                _ => (SemanticOutcome::Unsupported, Action::None),
+            },
+            sem_id::SIZE => match action {
+                SemanticAction::Focus => {
+                    state.focused_node = Some(sem_id::SIZE);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                SemanticAction::Invoke | SemanticAction::Toggle if !state.progress.running => {
+                    state.apply_click(Hit::SizeBtn);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                SemanticAction::SetValue(v) if !state.progress.running => {
+                    if let Some(n) = parse_leading_u32(v) {
+                        if (1..=16).contains(&n) {
+                            state.config.size_mib = n;
+                            state.focused_node = Some(sem_id::SIZE);
+                            state.status_msg = format!("Test file size set to {} MiB", n);
+                            (SemanticOutcome::Ok, Action::Redraw)
+                        } else {
+                            (SemanticOutcome::Unsupported, Action::None)
+                        }
+                    } else {
+                        (SemanticOutcome::Unsupported, Action::None)
+                    }
+                }
+                _ => (SemanticOutcome::Unsupported, Action::None),
+            },
+            sem_id::PATTERN => match action {
+                SemanticAction::Focus => {
+                    state.focused_node = Some(sem_id::PATTERN);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                SemanticAction::Invoke | SemanticAction::Toggle if !state.progress.running => {
+                    state.apply_click(Hit::PatternBtn);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                SemanticAction::SetValue(v) if !state.progress.running => {
+                    if let Some(p) = parse_pattern_input(v) {
+                        state.config.pattern = p;
+                        state.focused_node = Some(sem_id::PATTERN);
+                        state.status_msg = format!("Test pattern set to {}", p.label());
+                        (SemanticOutcome::Ok, Action::Redraw)
+                    } else {
+                        (SemanticOutcome::Unsupported, Action::None)
+                    }
+                }
+                _ => (SemanticOutcome::Unsupported, Action::None),
+            },
+            sem_id::RUN_SEQ1M..=sem_id::RUN_RND64K => {
+                let kind = TestKind::ALL[(node_id - sem_id::RUN_SEQ1M) as usize];
+                match action {
+                    SemanticAction::Invoke => {
+                        let act = state.apply_click(Hit::RunSingle(kind));
+                        (SemanticOutcome::Ok, act)
+                    }
+                    SemanticAction::Select | SemanticAction::Focus => {
+                        state.focused_node = Some(node_id);
+                        if !state.progress.running {
+                            state.status_msg = format!(
+                                "Focused {} ({})  •  Press Enter to run single test",
+                                kind.short_name(),
+                                kind.sub_label()
+                            );
+                        }
+                        (SemanticOutcome::Ok, Action::Redraw)
+                    }
+                    _ => (SemanticOutcome::Unsupported, Action::None),
+                }
+            }
+            sem_id::READ_BASE..=sem_id::STORAGE_INDEX => {
+                (SemanticOutcome::Unsupported, Action::None)
+            }
+            _ => (SemanticOutcome::NotFound, Action::None),
+        },
+        Tab::Charts => match node_id {
+            sem_id::CHARTS_BASELINE => match action {
+                SemanticAction::Invoke | SemanticAction::Toggle => {
+                    if state.history.is_empty() {
+                        (SemanticOutcome::Unsupported, Action::None)
+                    } else {
+                        state.apply_click(Hit::CycleBaseline);
+                        (SemanticOutcome::Ok, Action::Redraw)
+                    }
+                }
+                SemanticAction::SetValue(v) => {
+                    if let Some(idx) = parse_baseline_input(&state.history, v) {
+                        state.baseline_idx = idx;
+                        state.focused_node = Some(sem_id::CHARTS_BASELINE);
+                        let name = state.history[idx].label.clone();
+                        state.status_msg = format!("Comparing against '{}'", name);
+                        (SemanticOutcome::Ok, Action::Redraw)
+                    } else {
+                        (SemanticOutcome::Unsupported, Action::None)
+                    }
+                }
+                SemanticAction::Focus => {
+                    state.focused_node = Some(sem_id::CHARTS_BASELINE);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                _ => (SemanticOutcome::Unsupported, Action::None),
+            },
+            sem_id::CHARTS_COMPARISON..=sem_id::CHARTS_TIERS => {
+                (SemanticOutcome::Unsupported, Action::None)
+            }
+            _ => (SemanticOutcome::NotFound, Action::None),
+        },
+        Tab::History => match node_id {
+            sem_id::HIST_LOAD => match action {
+                SemanticAction::Invoke if !state.history.is_empty() => {
+                    state.load_selected_history();
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                SemanticAction::Focus => {
+                    state.focused_node = Some(sem_id::HIST_LOAD);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                _ => (SemanticOutcome::Unsupported, Action::None),
+            },
+            sem_id::HIST_BASE => match action {
+                SemanticAction::Invoke if !state.history.is_empty() => {
+                    state.focused_node = Some(sem_id::HIST_BASE);
+                    state.set_selected_as_baseline();
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                SemanticAction::Focus => {
+                    state.focused_node = Some(sem_id::HIST_BASE);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                _ => (SemanticOutcome::Unsupported, Action::None),
+            },
+            sem_id::HIST_DEL => match action {
+                SemanticAction::Invoke if state.history.len() > 1 => {
+                    state.focused_node = Some(sem_id::HIST_DEL);
+                    state.delete_selected_history();
+                    (SemanticOutcome::Ok, Action::PersistHistory)
+                }
+                SemanticAction::Focus => {
+                    state.focused_node = Some(sem_id::HIST_DEL);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                _ => (SemanticOutcome::Unsupported, Action::None),
+            },
+            sem_id::HIST_EXPORT => match action {
+                SemanticAction::Invoke if !state.history.is_empty() => {
+                    state.focused_node = Some(sem_id::HIST_EXPORT);
+                    (SemanticOutcome::Ok, Action::ExportReport)
+                }
+                SemanticAction::Focus => {
+                    state.focused_node = Some(sem_id::HIST_EXPORT);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                _ => (SemanticOutcome::Unsupported, Action::None),
+            },
+            sem_id::HIST_PRESETS => match action {
+                SemanticAction::Invoke => {
+                    state.focused_node = Some(sem_id::HIST_PRESETS);
+                    state.reset_starters();
+                    (SemanticOutcome::Ok, Action::PersistHistory)
+                }
+                SemanticAction::Focus => {
+                    state.focused_node = Some(sem_id::HIST_PRESETS);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                _ => (SemanticOutcome::Unsupported, Action::None),
+            },
+            sem_id::HIST_FILTER => match action {
+                SemanticAction::Focus | SemanticAction::Invoke => {
+                    state.focus_history_filter();
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                SemanticAction::SetValue(text) => {
+                    state.set_history_filter(text);
+                    state.focused_node = Some(sem_id::HIST_FILTER);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                _ => (SemanticOutcome::Unsupported, Action::None),
+            },
+            sem_id::HIST_SCROLL_UP => match action {
+                SemanticAction::Invoke if state.history_scroll > 0 => {
+                    state.history_scroll -= 1;
+                    state.focused_node = Some(sem_id::HIST_SCROLL_UP);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                SemanticAction::Focus => {
+                    state.focused_node = Some(sem_id::HIST_SCROLL_UP);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                _ => (SemanticOutcome::Unsupported, Action::None),
+            },
+            sem_id::HIST_SCROLL_DOWN => match action {
+                SemanticAction::Invoke if state.can_scroll_history_down() => {
+                    state.history_scroll += 1;
+                    state.focused_node = Some(sem_id::HIST_SCROLL_DOWN);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                SemanticAction::Focus => {
+                    state.focused_node = Some(sem_id::HIST_SCROLL_DOWN);
+                    (SemanticOutcome::Ok, Action::Redraw)
+                }
+                _ => (SemanticOutcome::Unsupported, Action::None),
+            },
+            id if (sem_id::HIST_ROW_BASE..sem_id::HIST_ROW_BASE + VISIBLE_HISTORY_ROWS as u32)
+                .contains(&id) =>
+            {
+                let vis = (id - sem_id::HIST_ROW_BASE) as usize;
+                let filtered = state.filtered_history_indices();
+                let pos = state.history_scroll + vis;
+                if let Some(&orig_idx) = filtered.get(pos) {
+                    match action {
+                        SemanticAction::Select | SemanticAction::Invoke | SemanticAction::Focus => {
+                            state.selected_history = orig_idx;
+                            state.focused_node = Some(id);
+                            state.status_msg = format!(
+                                "Selected '{}' ({} pts, {})",
+                                state.history[orig_idx].label,
+                                format_u64_commas(state.history[orig_idx].composite_score() as u64),
+                                state.history[orig_idx].storage_tier()
+                            );
+                            (SemanticOutcome::Ok, Action::Redraw)
+                        }
+                        _ => (SemanticOutcome::Unsupported, Action::None),
+                    }
+                } else {
+                    (SemanticOutcome::NotFound, Action::None)
+                }
+            }
+            sem_id::HIST_LIST | sem_id::HIST_DETAIL => {
+                (SemanticOutcome::Unsupported, Action::None)
+            }
+            _ => (SemanticOutcome::NotFound, Action::None),
+        },
+    }
+}
+
+/// Convenience wrapper for pure state-level semantic action handling & host tests.
+#[allow(dead_code)]
+pub fn handle_semantic_act(
+    state: &mut AppState,
+    node_id: u32,
+    action: SemanticAction<'_>,
+) -> SemanticOutcome {
+    handle_semantic_act_with_action(state, node_id, action).0
 }
 
 #[cfg(test)]
@@ -1646,7 +3073,7 @@ mod tests {
         let vol = VolumeInfo::fallback();
         let run = &starter_runs()[0];
         let report = run.format_text_report(&vol);
-        assert!(report.contains("DiskBench 0.1.0"));
+        assert!(report.contains("DiskBench 0.2.0"));
         assert!(report.contains("/home"));
         assert!(report.contains("SEQ1M"));
         assert!(report.contains("SEQ128K"));
@@ -1780,5 +3207,237 @@ mod tests {
         }
         assert!(!st.delete_selected_history());
         assert_eq!(st.history.len(), 1);
+    }
+
+    #[test]
+    fn charts_and_history_toolbars_fit_and_never_overlap() {
+        let client = Rect::new(1, TITLEBAR_H, WIN_W as i32 - 1, WIN_H as i32 - 1);
+        let check_disjoint = |rects: &[Rect]| {
+            for (i, &a) in rects.iter().enumerate() {
+                assert!(!a.is_empty());
+                assert_eq!(a.intersect(client), a, "rect {:?} outside client", a);
+                for &b in &rects[i + 1..] {
+                    assert!(a.intersect(b).is_empty(), "overlap {:?} vs {:?}", a, b);
+                }
+            }
+        };
+        check_disjoint(&[
+            layout::CHARTS_BASELINE_BTN,
+            layout::CHARTS_EXPORT_BTN,
+            layout::UNIT_BAR,
+            layout::CHARTS_RUN_BTN,
+        ]);
+        check_disjoint(&[
+            layout::HIST_LOAD_BTN,
+            layout::HIST_BASE_BTN,
+            layout::HIST_DEL_BTN,
+            layout::HIST_EXPORT_BTN,
+            layout::HIST_PRESETS_BTN,
+            layout::HIST_FILTER_BOX,
+            layout::HIST_RUN_BTN,
+        ]);
+    }
+
+    #[test]
+    fn semantic_tree_validates_across_all_tabs_and_running_states() {
+        let mut st = AppState::new(None, VolumeInfo::fallback());
+
+        // 1. Default Benchmark tab
+        let t_bench = build_semantic_tree(&st);
+        t_bench.assert_valid(WIN_W as i32, WIN_H as i32);
+        assert!(t_bench.len() >= 25);
+        assert!(t_bench.find(sem_id::READ_BASE).unwrap().value.contains("248.40 MB/s"));
+        assert!(t_bench.find(sem_id::STORAGE_INDEX).unwrap().value.contains("1,825 pts"));
+        assert!(t_bench.find(sem_id::STATUS).unwrap().value.contains("Ready"));
+
+        // 2. Running state on Benchmark tab
+        st.progress.running = true;
+        st.progress.active_test = Some(TestKind::Rnd4K);
+        st.progress.is_write = true;
+        st.progress.phase_pct = 55;
+        st.progress.overall_pct = 42;
+        st.progress.detail = String::from("RND4K Write (Pass 1/2) — 55%");
+        let t_run = build_semantic_tree(&st);
+        t_run.assert_valid(WIN_W as i32, WIN_H as i32);
+        assert_eq!(t_run.find(sem_id::RUN_ALL).unwrap().label, "Stop Benchmark");
+        assert!(t_run.find(sem_id::WRITE_BASE + 2).unwrap().value.contains("55%"));
+        st.progress = RunProgress::default();
+
+        // 3. Charts tab (MB/s & Latency modes)
+        st.switch_tab(Tab::Charts);
+        let t_charts = build_semantic_tree(&st);
+        t_charts.assert_valid(WIN_W as i32, WIN_H as i32);
+        assert!(t_charts.find(sem_id::CHARTS_COMPARISON).unwrap().value.contains("SEQ1M"));
+        assert!(t_charts.find(sem_id::CHARTS_TIERS).unwrap().value.contains("Rank #"));
+
+        st.config.unit = DisplayUnit::LatencyUs;
+        let t_charts_lat = build_semantic_tree(&st);
+        t_charts_lat.assert_valid(WIN_W as i32, WIN_H as i32);
+        assert!(t_charts_lat.find(sem_id::CHARTS_TIERS).unwrap().label.contains("RND4K"));
+
+        // 4. History tab (unfiltered and filtered)
+        st.switch_tab(Tab::History);
+        let t_hist = build_semantic_tree(&st);
+        t_hist.assert_valid(WIN_W as i32, WIN_H as i32);
+        assert!(t_hist.find(sem_id::HIST_ROW_BASE).is_some());
+        assert!(t_hist.find(sem_id::HIST_DETAIL).unwrap().value.contains("VirtIO Baseline"));
+
+        st.set_history_filter("nvme");
+        let t_hist_filt = build_semantic_tree(&st);
+        t_hist_filt.assert_valid(WIN_W as i32, WIN_H as i32);
+        assert_eq!(t_hist_filt.find(sem_id::HIST_FILTER).unwrap().value, "nvme");
+        assert!(t_hist_filt.find(sem_id::HIST_ROW_BASE).unwrap().label.contains("NVMe"));
+        assert!(t_hist_filt.find(sem_id::HIST_ROW_BASE + 1).is_none());
+    }
+
+    #[test]
+    fn semantic_act_handles_invoke_select_toggle_set_value_focus_and_not_found() {
+        let mut st = AppState::new(None, VolumeInfo::fallback());
+
+        // Unknown ID must return NotFound
+        assert_eq!(
+            handle_semantic_act(&mut st, 999_999, SemanticAction::Invoke),
+            SemanticOutcome::NotFound
+        );
+        // Inactive tab node (History Load while on Benchmark tab) must return NotFound
+        assert_eq!(
+            handle_semantic_act(&mut st, sem_id::HIST_LOAD, SemanticAction::Invoke),
+            SemanticOutcome::NotFound
+        );
+        // Read-only Status label returns Unsupported
+        assert_eq!(
+            handle_semantic_act(&mut st, sem_id::STATUS, SemanticAction::Invoke),
+            SemanticOutcome::Unsupported
+        );
+
+        // Toggle / SetValue on Passes, Size, Pattern
+        assert_eq!(
+            handle_semantic_act(&mut st, sem_id::PASSES, SemanticAction::Toggle),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.config.passes, 3);
+        assert_eq!(
+            handle_semantic_act(&mut st, sem_id::PASSES, SemanticAction::SetValue("5x")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.config.passes, 5);
+        assert_eq!(
+            handle_semantic_act(&mut st, sem_id::SIZE, SemanticAction::SetValue("8 MiB")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.config.size_mib, 8);
+        assert_eq!(
+            handle_semantic_act(&mut st, sem_id::PATTERN, SemanticAction::SetValue("zero")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.config.pattern, DataPattern::ZeroFill);
+
+        // Select Unit IOPS
+        assert_eq!(
+            handle_semantic_act(&mut st, sem_id::UNIT_IOPS, SemanticAction::Select),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.config.unit, DisplayUnit::Iops);
+
+        // Focus a single test row & invoke RunAll -> StartAll action
+        assert_eq!(
+            handle_semantic_act(&mut st, sem_id::RUN_RND4K, SemanticAction::Focus),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.focused_node, Some(sem_id::RUN_RND4K));
+        let (out, act) =
+            handle_semantic_act_with_action(&mut st, sem_id::RUN_ALL, SemanticAction::Invoke);
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(act, Action::StartAll);
+
+        // Invoke tab switch to Charts & set baseline by substring
+        assert_eq!(
+            handle_semantic_act(&mut st, sem_id::TAB_CHARTS, SemanticAction::Invoke),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.tab, Tab::Charts);
+        assert_eq!(
+            handle_semantic_act(&mut st, sem_id::CHARTS_BASELINE, SemanticAction::SetValue("nvme")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.baseline_idx, 2);
+
+        // Invoke tab switch to History, SetValue on Filter textbox, Select row, Invoke Load
+        assert_eq!(
+            handle_semantic_act(&mut st, sem_id::TAB_HISTORY, SemanticAction::Select),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.tab, Tab::History);
+        assert_eq!(
+            handle_semantic_act(&mut st, sem_id::HIST_FILTER, SemanticAction::SetValue("SATA")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.filtered_history_len(), 1);
+        assert_eq!(
+            handle_semantic_act(&mut st, sem_id::HIST_ROW_BASE, SemanticAction::Select),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.history[st.selected_history].label, "SATA III SSD Ref");
+        assert_eq!(
+            handle_semantic_act(&mut st, sem_id::HIST_LOAD, SemanticAction::Invoke),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.tab, Tab::Benchmark);
+        assert_eq!(st.active_run.label, "SATA III SSD Ref");
+    }
+
+    #[test]
+    fn history_filter_typing_and_delete_preserves_baseline() {
+        let mut st = AppState::new(None, VolumeInfo::fallback());
+        st.baseline_idx = 2; // NVMe Gen3 Ref
+        st.selected_history = 0; // VirtIO Baseline
+        assert!(st.delete_selected_history());
+        // Baseline must shift down from index 2 to index 1 (still NVMe Gen3 Ref!)
+        assert_eq!(st.history[st.baseline_idx].label, "NVMe Gen3 Ref");
+
+        // Typing into focused filter box filters live and Enter returns to list
+        st.focus_history_filter();
+        assert!(st.is_filter_focused());
+        assert_eq!(st.apply_ascii_key(b's'), Action::Redraw);
+        assert_eq!(st.apply_ascii_key(b'a'), Action::Redraw);
+        assert_eq!(st.history_filter, "sa");
+        assert_eq!(st.filtered_history_len(), 1);
+        assert_eq!(st.apply_ascii_key(b'\r'), Action::Redraw);
+        assert!(!st.is_filter_focused());
+        // Enter on History list loads selected run into Benchmark view
+        assert_eq!(st.apply_ascii_key(b'\r'), Action::Redraw);
+        assert_eq!(st.tab, Tab::Benchmark);
+        assert_eq!(st.active_run.label, "SATA III SSD Ref");
+    }
+
+    #[test]
+    fn semantic_interactive_labels_are_unique_and_fingerprint_tracks_state() {
+        let mut st = AppState::new(None, VolumeInfo::fallback());
+        for tab in Tab::ALL {
+            st.switch_tab(tab);
+            let tree = build_semantic_tree(&st);
+            tree.assert_valid(WIN_W as i32, WIN_H as i32);
+            let mut seen_labels: Vec<&str> = Vec::new();
+            for n in tree.nodes() {
+                if (n.states & ST_INTERACTIVE) != 0 {
+                    assert!(
+                        !seen_labels.contains(&n.label.as_str()),
+                        "duplicate interactive label '{}' on tab {:?}",
+                        n.label,
+                        tab
+                    );
+                    seen_labels.push(n.label.as_str());
+                }
+            }
+        }
+
+        st.switch_tab(Tab::Benchmark);
+        let fp1 = build_semantic_tree(&st).fingerprint();
+        assert_eq!(
+            handle_semantic_act(&mut st, sem_id::UNIT_IOPS, SemanticAction::Select),
+            SemanticOutcome::Ok
+        );
+        let fp2 = build_semantic_tree(&st).fingerprint();
+        assert_ne!(fp1, fp2);
     }
 }

@@ -32,6 +32,16 @@ impl InputField {
             Self::Suffix => Self::Path,
         }
     }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Path => Self::Suffix,
+            Self::Find => Self::Path,
+            Self::Replace => Self::Find,
+            Self::Prefix => Self::Replace,
+            Self::Suffix => Self::Prefix,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +107,7 @@ pub struct Layout {
     pub right_panel: Rect,
     pub preview_header: Rect,
     pub select_all_box: Rect,
+    pub summary_badge_area: Rect,
     pub filter_all: Rect,
     pub filter_changed: Rect,
     pub sort_btn: Rect,
@@ -184,7 +195,8 @@ impl Layout {
         // Right panel: x = 296..810, y = 80..506 (514 x 426)
         let right_panel = Rect::new(296, 80, w - 10, 506);
         let preview_header = Rect::new(297, 81, w - 11, 113);
-        let select_all_box = Rect::from_xywh(306, 89, 16, 16);
+        let select_all_box = Rect::from_xywh(302, 85, 24, 24);
+        let summary_badge_area = Rect::new(332, 84, 644, 110);
         let filter_all = Rect::from_xywh(648, 86, 42, 22);
         let filter_changed = Rect::from_xywh(694, 86, 68, 22);
         let sort_btn = Rect::from_xywh(766, 86, 36, 22);
@@ -229,6 +241,7 @@ impl Layout {
             right_panel,
             preview_header,
             select_all_box,
+            summary_badge_area,
             filter_all,
             filter_changed,
             sort_btn,
@@ -443,5 +456,23 @@ mod tests {
         let local_cy = (p1.top + p1.bottom) / 2;
         assert_eq!(l.hit_test(local_cx, local_cy, 10), Some(Hit::Preset(PresetKind::Numbered)));
         assert_eq!((WIN_X + local_cx, WIN_Y + local_cy), (302, 167));
+
+        // Verify summary badge area fits cleanly inside preview_header and doesn't overlap controls
+        assert_eq!(l.summary_badge_area.intersect(l.preview_header), l.summary_badge_area);
+        assert!(l.summary_badge_area.intersect(l.select_all_box).is_empty());
+        assert!(l.summary_badge_area.intersect(l.filter_all).is_empty());
+
+        // Verify Tab / Shift+Tab focus ring round-trip
+        let fields = [
+            InputField::Path,
+            InputField::Find,
+            InputField::Replace,
+            InputField::Prefix,
+            InputField::Suffix,
+        ];
+        for f in fields {
+            assert_eq!(f.next().prev(), f);
+            assert_eq!(f.prev().next(), f);
+        }
     }
 }

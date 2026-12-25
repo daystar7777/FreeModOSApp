@@ -6,6 +6,7 @@ extern crate alloc;
 
 mod engine;
 mod layout;
+mod semantic;
 #[cfg(target_os = "none")]
 mod storage;
 #[cfg(target_os = "none")]
@@ -14,28 +15,33 @@ mod ui;
 #[cfg(target_os = "none")]
 mod app {
     use alloc::format;
+    use app_semantic::{SemanticAction, SemanticOutcome};
     use gui_core::Font8x16;
     use uitk::{key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use winproto::{
-        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, POINTER_KIND_DOWN,
-        POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DOWN, VK_ESCAPE,
-        VK_RETURN, VK_SPACE, VK_TAB, VK_UP, WS_VISIBLE,
+        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, MOD_SHIFT,
+        POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK,
+        VK_DELETE, VK_DOWN, VK_ESCAPE, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SPACE, VK_TAB, VK_UP,
+        WS_VISIBLE,
     };
 
-    use crate::engine::{AppState, FocusField, Rating};
+    use crate::engine::{format_count, AppState, FocusField, Rating};
     use crate::layout::{hit_test, Hit, Tab, BROWSE_VISIBLE_ROWS, WIN_H, WIN_W, WIN_X, WIN_Y};
+    use crate::semantic::{
+        build_semantic_tree, handle_semantic_act_with_effect, SemanticEffect,
+    };
     use crate::storage::{
         clipboard_get_text, clipboard_set_text, read_text_file, write_text_file, STATE_PATH,
     };
     use crate::ui::{self, PointerState};
-
-    const VK_F4: u16 = 0x73;
 
     struct CardDeckApp {
         state: AppState,
         pointer: PointerState,
         drag: Option<(i32, i32)>,
         font: Font8x16<'static>,
+        semantic_hash: u64,
+        last_win_pos: (i32, i32),
     }
 
     impl CardDeckApp {
@@ -49,6 +55,8 @@ mod app {
                 pointer: PointerState::default(),
                 drag: None,
                 font: Font8x16::embedded(),
+                semantic_hash: 0,
+                last_win_pos: (i32::MIN, i32::MIN),
             }
         }
 
@@ -68,9 +76,9 @@ mod app {
                 Ok(()) => {
                     self.state.dirty = false;
                     self.state.status_msg = format!(
-                        "Saved {} cards across {} decks to {}",
-                        self.state.total_cards_all_decks(),
-                        self.state.decks.len(),
+                        "Saved {} across {} to {}",
+                        format_count(self.state.total_cards_all_decks(), "card", "cards"),
+                        format_count(self.state.decks.len(), "deck", "decks"),
                         STATE_PATH
                     );
                 }
@@ -81,12 +89,99 @@ mod app {
             }
         }
 
+        fn csv_export_file(&mut self) {
+            let csv = self.state.export_active_deck_csv();
+            let path = self.state.csv_path.trim();
+            if path.is_empty() {
+                self.state.status_msg = "Enter a CSV destination path first".into();
+            } else {
+                match write_text_file(path, &csv) {
+                    Ok(()) => {
+                        let n = self.state.active_deck().map(|d| d.cards.len()).unwrap_or(0);
+                        self.state.status_msg = format!(
+                            "Exported {} to {}",
+                            format_count(n, "card", "cards"),
+                            path
+                        );
+                    }
+                    Err(_) => {
+                        self.state.status_msg =
+                            format!("Export failed for {} (check directory)", path);
+                    }
+                }
+            }
+        }
+
+        fn csv_import_file(&mut self) {
+            let p: alloc::string::String = self.state.csv_path.trim().into();
+            match read_text_file(&p) {
+                Ok(txt) => {
+                    let n = self.state.import_csv_into_active_deck(&txt);
+                    if n > 0 {
+                        self.persist_if_dirty();
+                    }
+                }
+                Err(_) => {
+                    self.state.status_msg =
+                        format!("Could not open {} — try Export first or Load Demo CSV", p);
+                }
+            }
+        }
+
+        fn csv_copy_clip(&mut self) {
+            let csv = self.state.export_active_deck_csv();
+            if clipboard_set_text(&csv) {
+                self.state.status_msg = "Copied active deck CSV to clipboard".into();
+            } else {
+                self.state.status_msg = "Clipboard unavailable".into();
+            }
+        }
+
+        fn csv_paste_clip(&mut self) {
+            if let Some(txt) = clipboard_get_text() {
+                let n = self.state.import_csv_into_active_deck(&txt);
+                if n > 0 {
+                    self.persist_if_dirty();
+                }
+            } else {
+                self.state.status_msg = "Clipboard is empty".into();
+            }
+        }
+
+        fn apply_semantic_effect(&mut self, eff: SemanticEffect) {
+            match eff {
+                SemanticEffect::None => {}
+                SemanticEffect::PersistIfDirty => self.persist_if_dirty(),
+                SemanticEffect::PersistExplicit => self.persist_explicit(),
+                SemanticEffect::CsvExportFile => self.csv_export_file(),
+                SemanticEffect::CsvImportFile => self.csv_import_file(),
+                SemanticEffect::CsvCopyClip => self.csv_copy_clip(),
+                SemanticEffect::CsvPasteClip => self.csv_paste_clip(),
+            }
+        }
+
+        fn handle_semantic_act(
+            &mut self,
+            node_id: u32,
+            action: SemanticAction<'_>,
+        ) -> SemanticOutcome {
+            let (outcome, eff) = handle_semantic_act_with_effect(&mut self.state, node_id, action);
+            if outcome == SemanticOutcome::Ok {
+                self.apply_semantic_effect(eff);
+            }
+            outcome
+        }
+
+        fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
+            let tree = build_semantic_tree(&self.state);
+            let _ = tree.commit_if_changed(client, win, &mut self.semantic_hash);
+            self.last_win_pos = (win.x, win.y);
+        }
+
         fn handle_hit(&mut self, hit: Hit) {
             match hit {
                 Hit::Tab(t) => {
-                    self.state.tab = t;
-                    self.state.focus = FocusField::None;
-                    self.state.status_msg = format!("Switched to {} view", t.label());
+                    self.state.set_tab(t);
                 }
                 Hit::Undo => {
                     self.state.undo_last_review();
@@ -96,13 +191,7 @@ mod app {
                     self.state.start_add_card();
                 }
                 Hit::NewDeckToggle => {
-                    self.state.adding_deck = !self.state.adding_deck;
-                    if self.state.adding_deck {
-                        self.state.new_deck_buf.clear();
-                        self.state.focus = FocusField::NewDeckName;
-                    } else {
-                        self.state.focus = FocusField::None;
-                    }
+                    self.state.toggle_adding_deck();
                 }
                 Hit::NewDeckInput => {
                     self.state.focus = FocusField::NewDeckName;
@@ -196,39 +285,10 @@ mod app {
                     self.state.focus = FocusField::CsvPath;
                 }
                 Hit::CsvExportFile => {
-                    let csv = self.state.export_active_deck_csv();
-                    let path = self.state.csv_path.trim();
-                    if path.is_empty() {
-                        self.state.status_msg = "Enter a CSV destination path first".into();
-                    } else {
-                        match write_text_file(path, &csv) {
-                            Ok(()) => {
-                                let n = self.state.active_deck().map(|d| d.cards.len()).unwrap_or(0);
-                                self.state.status_msg =
-                                    format!("Exported {} cards to {}", n, path);
-                            }
-                            Err(_) => {
-                                self.state.status_msg =
-                                    format!("Export failed for {} (check directory)", path);
-                            }
-                        }
-                    }
+                    self.csv_export_file();
                 }
                 Hit::CsvImportFile => {
-                    let path = self.state.csv_path.trim().into();
-                    let p: alloc::string::String = path;
-                    match read_text_file(&p) {
-                        Ok(txt) => {
-                            let n = self.state.import_csv_into_active_deck(&txt);
-                            if n > 0 {
-                                self.persist_if_dirty();
-                            }
-                        }
-                        Err(_) => {
-                            self.state.status_msg =
-                                format!("Could not open {} — try Export first or Load Demo CSV", p);
-                        }
-                    }
+                    self.csv_import_file();
                 }
                 Hit::CsvLoadDemo => {
                     let n = self.state.import_demo_csv();
@@ -240,22 +300,10 @@ mod app {
                     self.persist_explicit();
                 }
                 Hit::CsvCopyClip => {
-                    let csv = self.state.export_active_deck_csv();
-                    if clipboard_set_text(&csv) {
-                        self.state.status_msg = "Copied active deck CSV to clipboard".into();
-                    } else {
-                        self.state.status_msg = "Clipboard unavailable".into();
-                    }
+                    self.csv_copy_clip();
                 }
                 Hit::CsvPasteClip => {
-                    if let Some(txt) = clipboard_get_text() {
-                        let n = self.state.import_csv_into_active_deck(&txt);
-                        if n > 0 {
-                            self.persist_if_dirty();
-                        }
-                    } else {
-                        self.state.status_msg = "Clipboard is empty".into();
-                    }
+                    self.csv_paste_clip();
                 }
             }
         }
@@ -271,21 +319,39 @@ mod app {
                     _ => None,
                 };
                 if let Some(t) = next {
-                    self.state.tab = t;
-                    self.state.focus = FocusField::None;
+                    self.state.set_tab(t);
                     return true;
                 }
             }
 
-            // Ctrl+Z: undo last review (when not typing)
+            // Ctrl shortcuts
             if mods & MOD_CTRL != 0 {
+                if vk == 0x46 {
+                    // Ctrl+F: switch to Browse and focus search filter
+                    self.state.tab = Tab::Browse;
+                    self.state.editor.active = false;
+                    self.state.focus = FocusField::BrowseSearch;
+                    self.state.status_msg = "Search cards · Type to filter, Esc to clear".into();
+                    return true;
+                }
+                if vk == 0x4E {
+                    // Ctrl+N: start adding a new card
+                    self.state.start_add_card();
+                    return true;
+                }
                 if vk == 0x5A && self.state.focus == FocusField::None {
                     let ok = self.state.undo_last_review();
                     self.persist_if_dirty();
                     return ok;
                 }
                 if vk == 0x53 {
-                    // Ctrl+S saves state immediately
+                    // Ctrl+S: save active card editor (if valid) and persist state immediately
+                    if self.state.editor.active
+                        && !self.state.editor.front.trim().is_empty()
+                        && !self.state.editor.back.trim().is_empty()
+                    {
+                        self.state.save_editor_card();
+                    }
                     self.persist_explicit();
                     return true;
                 }
@@ -311,24 +377,56 @@ mod app {
             if self.state.focus != FocusField::None {
                 match vk {
                     VK_ESCAPE => {
-                        if matches!(
-                            self.state.focus,
-                            FocusField::EditorFront | FocusField::EditorBack | FocusField::EditorHint
-                        ) {
-                            self.state.editor.active = false;
-                        }
-                        if self.state.focus == FocusField::NewDeckName {
-                            self.state.adding_deck = false;
+                        match self.state.focus {
+                            FocusField::EditorFront
+                            | FocusField::EditorBack
+                            | FocusField::EditorHint => {
+                                self.state.editor.active = false;
+                                self.state.status_msg = "Cancelled card editing".into();
+                            }
+                            FocusField::NewDeckName => {
+                                self.state.adding_deck = false;
+                                self.state.clamp_deck_scroll();
+                                self.state.status_msg = "Cancelled new deck".into();
+                            }
+                            FocusField::BrowseSearch => {
+                                if !self.state.clear_search() {
+                                    self.state.status_msg = "Closed search input".into();
+                                }
+                            }
+                            FocusField::CsvPath => {
+                                self.state.status_msg = "Unfocused CSV path".into();
+                            }
+                            FocusField::None => {}
                         }
                         self.state.focus = FocusField::None;
                         return true;
                     }
                     VK_BACK => return self.state.backspace_char(),
                     VK_TAB => {
+                        let shift = mods & MOD_SHIFT != 0;
                         self.state.focus = match self.state.focus {
-                            FocusField::EditorFront => FocusField::EditorBack,
-                            FocusField::EditorBack => FocusField::EditorHint,
-                            FocusField::EditorHint => FocusField::EditorFront,
+                            FocusField::EditorFront => {
+                                if shift {
+                                    FocusField::EditorHint
+                                } else {
+                                    FocusField::EditorBack
+                                }
+                            }
+                            FocusField::EditorBack => {
+                                if shift {
+                                    FocusField::EditorFront
+                                } else {
+                                    FocusField::EditorHint
+                                }
+                            }
+                            FocusField::EditorHint => {
+                                if shift {
+                                    FocusField::EditorBack
+                                } else {
+                                    FocusField::EditorFront
+                                }
+                            }
                             _ => FocusField::None,
                         };
                         return true;
@@ -369,8 +467,35 @@ mod app {
 
             // Global shortcuts (when no text input is focused)
             match vk {
+                VK_ESCAPE => {
+                    if self.state.editor.active {
+                        self.state.editor.active = false;
+                        self.state.status_msg = "Cancelled card editing".into();
+                        return true;
+                    }
+                    if self.state.adding_deck {
+                        self.state.adding_deck = false;
+                        self.state.clamp_deck_scroll();
+                        self.state.status_msg = "Cancelled new deck".into();
+                        return true;
+                    }
+                    if self.state.tab == Tab::Browse && self.state.clear_search() {
+                        return true;
+                    }
+                    if self.state.tab == Tab::Study && self.state.showing_hint {
+                        self.state.showing_hint = false;
+                        self.state.status_msg = "Hint hidden".into();
+                        return true;
+                    }
+                    return false;
+                }
                 VK_TAB => {
-                    self.state.tab = self.state.tab.next();
+                    let next = if mods & MOD_SHIFT != 0 {
+                        self.state.tab.prev()
+                    } else {
+                        self.state.tab.next()
+                    };
+                    self.state.set_tab(next);
                     return true;
                 }
                 VK_UP => {
@@ -401,9 +526,40 @@ mod app {
                     }
                     return false;
                 }
+                VK_PRIOR if self.state.tab == Tab::Browse => {
+                    if self.state.browse_selected > 0 {
+                        self.state.browse_selected =
+                            self.state.browse_selected.saturating_sub(BROWSE_VISIBLE_ROWS);
+                        let total = self.state.filtered_card_indices().len();
+                        self.state.clamp_browse_scroll(total);
+                        return true;
+                    }
+                    return false;
+                }
+                VK_NEXT if self.state.tab == Tab::Browse => {
+                    let total = self.state.filtered_card_indices().len();
+                    if total > 0 && self.state.browse_selected + 1 < total {
+                        self.state.browse_selected =
+                            (self.state.browse_selected + BROWSE_VISIBLE_ROWS).min(total - 1);
+                        self.state.clamp_browse_scroll(total);
+                        return true;
+                    }
+                    return false;
+                }
                 VK_SPACE | VK_RETURN if self.state.tab == Tab::Study => {
                     if self.state.current_study_card_index().is_some() {
                         self.state.flip_card();
+                        return true;
+                    }
+                    return false;
+                }
+                VK_RETURN if self.state.tab == Tab::Browse => {
+                    self.state.start_edit_selected_card();
+                    return true;
+                }
+                VK_DELETE if self.state.tab == Tab::Browse => {
+                    if self.state.delete_selected_browse_card() {
+                        self.persist_if_dirty();
                         return true;
                     }
                     return false;
@@ -529,6 +685,7 @@ mod app {
         };
 
         app.draw(&mut client, &mut win);
+        app.publish_semantic(&mut client, &win);
 
         loop {
             let mut redraw = false;
@@ -555,8 +712,19 @@ mod app {
                         }
                         redraw = true;
                     }
+                    UiEvent::SemanticAct(act) => {
+                        let mutated = app_semantic::dispatch_semantic_act(
+                            act,
+                            &win,
+                            &mut client,
+                            |nid, action| app.handle_semantic_act(nid, action),
+                        );
+                        if mutated {
+                            redraw = true;
+                        }
+                    }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
-                        if k.modifiers & MOD_ALT != 0 && k.vk == VK_F4 {
+                        if app_semantic::is_alt_f4(k.vk, k.modifiers) {
                             app.persist_if_dirty();
                             let _ = client.destroy_window(win.wid);
                             return 0;
@@ -615,6 +783,9 @@ mod app {
             }
             if redraw {
                 app.draw(&mut client, &mut win);
+                app.publish_semantic(&mut client, &win);
+            } else if (win.x, win.y) != app.last_win_pos {
+                app.publish_semantic(&mut client, &win);
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {

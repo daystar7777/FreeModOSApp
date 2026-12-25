@@ -84,11 +84,11 @@ impl ProviderKind {
         }
     }
 
-    pub fn auth_header_label(self) -> &'static str {
+    pub fn auth_header_short(self) -> &'static str {
         match self {
-            Self::LlamaCpp => "Authorization: Bearer (optional)",
-            Self::OpenAi => "Authorization: Bearer <key>",
-            Self::Gemini => "x-goog-api-key: <key>",
+            Self::LlamaCpp => "Bearer (opt)",
+            Self::OpenAi => "Bearer <key>",
+            Self::Gemini => "x-goog-api-key",
         }
     }
 
@@ -336,6 +336,7 @@ pub struct AppState {
     pub inspector_sub: InspectorSubTab,
     pub active_ep_field: Option<EndpointField>,
     pub composer_focused: bool,
+    pub sidebar_focused: bool,
 
     pub composer: String,
     pub composer_cursor: usize, // char index
@@ -379,6 +380,7 @@ impl AppState {
             inspector_sub: InspectorSubTab::Request,
             active_ep_field: None,
             composer_focused: true,
+            sidebar_focused: false,
             composer: String::new(),
             composer_cursor: 0,
             ep_cursor: 0,
@@ -491,6 +493,38 @@ impl AppState {
         self.push_trace("PRESET", format!("System prompt -> {}", preset.name));
     }
 
+    pub fn switch_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.sidebar_focused = false;
+        match tab {
+            Tab::Chat => {
+                self.composer_focused = true;
+                self.active_ep_field = None;
+                self.set_status(String::from("Switched to Chat view"), false);
+            }
+            Tab::Endpoints => {
+                self.composer_focused = false;
+                self.set_status(String::from("Switched to Endpoints & provider settings"), false);
+            }
+            Tab::Inspector => {
+                self.composer_focused = false;
+                self.active_ep_field = None;
+                self.set_status(String::from("Switched to HTTP/JSON Wire Inspector"), false);
+            }
+        }
+    }
+
+    pub fn select_inspector_sub(&mut self, sub: InspectorSubTab) {
+        self.inspector_sub = sub;
+        self.inspector_scroll_lines = 0;
+        let label = match sub {
+            InspectorSubTab::Request => "Inspector: Request JSON",
+            InspectorSubTab::Response => "Inspector: Last Response",
+            InspectorSubTab::Trace => "Inspector: HTTP Trace",
+        };
+        self.set_status(String::from(label), false);
+    }
+
     pub fn new_conversation(&mut self) {
         let id = self.next_conv_id;
         self.next_conv_id = self.next_conv_id.saturating_add(1);
@@ -509,6 +543,7 @@ impl AppState {
         self.thread_page_offset = 0;
         self.tab = Tab::Chat;
         self.composer_focused = true;
+        self.sidebar_focused = false;
         self.chat_scroll_px = 0;
         self.chat_stick_bottom = true;
         self.set_status(format!("Created conversation #{id}"), false);
@@ -518,12 +553,30 @@ impl AppState {
     pub fn select_conversation(&mut self, abs_idx: usize) {
         if abs_idx < self.conversations.len() {
             self.active_conv = abs_idx;
+            if abs_idx < self.thread_page_offset {
+                self.thread_page_offset = abs_idx;
+            } else if abs_idx >= self.thread_page_offset + MAX_VISIBLE_THREADS {
+                self.thread_page_offset = abs_idx + 1 - MAX_VISIBLE_THREADS;
+            }
             self.sync_provider_from_active_conv();
             self.chat_stick_bottom = true;
             self.inspector_scroll_lines = 0;
             let title = self.conversations[abs_idx].title.clone();
             self.set_status(format!("Opened thread: {title}"), false);
         }
+    }
+
+    pub fn step_conversation(&mut self, delta: i32) -> bool {
+        if self.conversations.is_empty() {
+            return false;
+        }
+        let max_idx = self.conversations.len() - 1;
+        let next = (self.active_conv as i32 + delta).clamp(0, max_idx as i32) as usize;
+        if next == self.active_conv {
+            return false;
+        }
+        self.select_conversation(next);
+        true
     }
 
     pub fn delete_conversation(&mut self, abs_idx: usize) {
@@ -795,7 +848,38 @@ impl AppState {
     pub fn focus_endpoint_field(&mut self, field: EndpointField) {
         self.active_ep_field = Some(field);
         self.composer_focused = false;
+        self.sidebar_focused = false;
         self.ep_cursor = self.endpoint_field_text(field).chars().count();
+    }
+
+    pub fn set_composer_text(&mut self, text: &str) {
+        self.composer = sanitize_single_line(text, 1024);
+        self.composer_cursor = self.composer.chars().count();
+        self.composer_focused = true;
+        self.sidebar_focused = false;
+        let tok = estimate_tokens(&self.composer);
+        if self.composer.is_empty() {
+            self.set_status(String::from("Cleared message composer"), false);
+        } else {
+            self.set_status(format!("Drafted prompt (~{tok} tok)"), false);
+        }
+    }
+
+    pub fn set_endpoint_field_text(&mut self, field: EndpointField, text: &str) {
+        let clean = sanitize_single_line(text, 512);
+        let len = clean.chars().count();
+        *self.endpoint_field_text_mut(field) = clean;
+        self.active_ep_field = Some(field);
+        self.composer_focused = false;
+        self.sidebar_focused = false;
+        self.ep_cursor = len;
+        let msg = match field {
+            EndpointField::Url => "Updated Endpoint URL",
+            EndpointField::Model => "Updated Model ID",
+            EndpointField::ApiKey => "Updated API Key (redacted)",
+            EndpointField::SystemPrompt => "Updated System Prompt",
+        };
+        self.set_status(String::from(msg), false);
     }
 
     pub fn insert_char_active(&mut self, ch: char) -> bool {
@@ -1012,14 +1096,33 @@ pub fn make_thread_title(prompt: &str) -> String {
     }
 }
 
+fn sanitize_single_line(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for ch in text.chars() {
+        let mapped = match ch {
+            '\r' => continue,
+            '\n' | '\t' => ' ',
+            c if c.is_control() => continue,
+            c => c,
+        };
+        if count >= max_chars {
+            break;
+        }
+        out.push(mapped);
+        count += 1;
+    }
+    out
+}
+
 pub fn mask_secret(secret: &str) -> String {
     let trimmed = secret.trim();
     if trimmed.is_empty() {
         return String::from("(none)");
     }
     let chars: Vec<char> = trimmed.chars().collect();
-    if chars.len() <= 4 {
-        return String::from("****");
+    if chars.len() < 12 {
+        return String::from("********");
     }
     let tail: String = chars[chars.len() - 4..].iter().collect();
     format!("sk-••••{tail}")
@@ -1180,7 +1283,7 @@ pub fn build_http_wire_request(
     req.push_str(&parsed.path);
     req.push_str(" HTTP/1.1\r\nHost: ");
     req.push_str(&host_header);
-    req.push_str("\r\nUser-Agent: ModChatAI/0.1 (FreeModOS)\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nContent-Type: application/json\r\n");
+    req.push_str("\r\nUser-Agent: ModChatAI/0.2 (FreeModOS)\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nContent-Type: application/json\r\n");
 
     let key = profile.api_key.trim();
     if !key.is_empty() {
@@ -1224,7 +1327,7 @@ pub fn build_http_probe_request(
         format!("{}:{}", parsed.host, parsed.port)
     };
     let mut req = format!(
-        "GET {} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: ModChatAI/0.1 (FreeModOS)\r\nAccept: application/json\r\nAccept-Encoding: identity\r\n",
+        "GET {} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: ModChatAI/0.2 (FreeModOS)\r\nAccept: application/json\r\nAccept-Encoding: identity\r\n",
         parsed.path
     );
     let key = profile.api_key.trim();

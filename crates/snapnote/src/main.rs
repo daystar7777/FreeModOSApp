@@ -7,6 +7,7 @@ extern crate alloc;
 
 mod engine;
 mod layout;
+mod semantic;
 #[cfg(target_os = "none")]
 mod storage;
 
@@ -17,21 +18,20 @@ mod app {
     use uitk::{fonts, vk_to_ascii, widgets, GuiClient, ShmWindow, UiEvent};
     use winproto::{
         CLIENT_FLAG_NONE, CURSOR_ARROW, CURSOR_CROSS, CURSOR_HAND, CURSOR_IBEAM, CURSOR_SIZEALL,
-        KEY_FLAG_DOWN, MK_LBUTTON, MK_RBUTTON, MOD_ALT, MOD_CTRL, MOD_SHIFT, POINTER_KIND_DOWN,
+        KEY_FLAG_DOWN, MK_LBUTTON, MK_RBUTTON, MOD_CTRL, MOD_SHIFT, POINTER_KIND_DOWN,
         POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN,
         VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP, WS_VISIBLE,
     };
 
-    const VK_F4: u16 = 0x73;
-
     use crate::{
         engine::{
-            format_file_size, format_save_path, CanvasImage, SnapNoteEngine, PALETTE,
+            format_file_size, format_save_path, rgb_unpack, CanvasImage, SnapNoteEngine, PALETTE,
         },
         layout::{
             self, BrowseDir, HitTarget, SidebarTab, StrokeWidth, TemplateKind, ToolKind,
             SIDEBAR_VISIBLE_ROWS, WIN_H, WIN_W, WIN_X, WIN_Y,
         },
+        semantic::{self, SemanticEffect},
         storage,
     };
 
@@ -50,8 +50,9 @@ mod app {
     const DIVIDER: Color = Color::rgb(33, 46, 70);
 
     const TEXT_MAIN: Color = Color::rgb(241, 246, 252);
-    const TEXT_SUB: Color = Color::rgb(152, 172, 202);
-    const TEXT_DIM: Color = Color::rgb(96, 116, 146);
+    const TEXT_SUB: Color = Color::rgb(164, 184, 212);
+    const TEXT_DIM: Color = Color::rgb(124, 146, 178);
+    const TEXT_DISABLED: Color = Color::rgb(78, 96, 124);
 
     const ROSE_BG: Color = Color::rgb(68, 20, 38);
     const ROSE_PRIMARY: Color = Color::rgb(214, 30, 74);
@@ -140,6 +141,17 @@ mod app {
                     self.eng.status_msg = format!("Open {}: {msg}", entry.name);
                     self.eng.status_ok = false;
                 }
+            }
+        }
+
+        fn apply_semantic_effect(&mut self, effect: SemanticEffect) {
+            match effect {
+                SemanticEffect::None => {}
+                SemanticEffect::PersistSession => self.persist_session(),
+                SemanticEffect::SaveBmp => self.save_output(false),
+                SemanticEffect::SavePpm => self.save_output(true),
+                SemanticEffect::RefreshFiles => self.refresh_files(),
+                SemanticEffect::OpenFile(row) => self.open_file_row(row),
             }
         }
 
@@ -260,6 +272,11 @@ mod app {
             let shift = (mods & MOD_SHIFT) != 0;
 
             if self.eng.filename_focused {
+                if ctrl && vk == 0x41 {
+                    // Ctrl+A clears filename for quick replacement
+                    self.eng.clear_save_name();
+                    return true;
+                }
                 match vk {
                     VK_ESCAPE => {
                         self.eng.filename_focused = false;
@@ -267,10 +284,22 @@ mod app {
                         self.eng.status_ok = true;
                         return true;
                     }
+                    VK_TAB => {
+                        self.eng.filename_focused = false;
+                        self.eng.sidebar_tab = SidebarTab::Layers;
+                        self.eng.status_msg =
+                            format!("Layers panel ({} annotation(s))", self.eng.annotations.len());
+                        self.eng.status_ok = true;
+                        return true;
+                    }
                     VK_RETURN => {
                         self.eng.filename_focused = false;
                         let is_ppm = self.eng.save_name.to_ascii_lowercase().ends_with(".ppm");
                         self.save_output(is_ppm);
+                        return true;
+                    }
+                    VK_DELETE => {
+                        self.eng.clear_save_name();
                         return true;
                     }
                     VK_BACK => {
@@ -294,6 +323,16 @@ mod app {
                     0x59 => { self.eng.redo(); return true; }          // Ctrl+Y
                     0x53 => { self.save_output(false); return true; }  // Ctrl+S
                     0x45 => { self.save_output(true); return true; }   // Ctrl+E
+                    0x46 => {
+                        // Ctrl+F: switch to Files tab and focus filename box
+                        self.eng.sidebar_tab = SidebarTab::Files;
+                        self.refresh_files();
+                        self.eng.filename_focused = true;
+                        self.eng.status_msg =
+                            String::from("Filename focused — type name, Enter to save");
+                        self.eng.status_ok = true;
+                        return true;
+                    }
                     _ => return false,
                 }
             }
@@ -311,21 +350,83 @@ mod app {
                     return false;
                 }
                 VK_TAB => {
-                    let next = if self.eng.sidebar_tab == SidebarTab::Layers {
-                        SidebarTab::Files
-                    } else {
-                        SidebarTab::Layers
-                    };
-                    self.eng.sidebar_tab = next;
-                    if next == SidebarTab::Files {
+                    if self.eng.sidebar_tab == SidebarTab::Layers {
+                        self.eng.sidebar_tab = SidebarTab::Files;
                         self.refresh_files();
+                    } else {
+                        self.eng.filename_focused = true;
+                        self.eng.status_msg =
+                            String::from("Editing filename — Enter to save, Tab for Layers");
+                        self.eng.status_ok = true;
                     }
                     return true;
                 }
-                VK_LEFT => { self.eng.pan_by(24, 0); return true; }
-                VK_RIGHT => { self.eng.pan_by(-24, 0); return true; }
-                VK_UP => { self.eng.pan_by(0, 24); return true; }
-                VK_DOWN => { self.eng.pan_by(0, -24); return true; }
+                VK_RETURN => {
+                    match self.eng.sidebar_tab {
+                        SidebarTab::Files => {
+                            if let Some(row) = self.eng.selected_file {
+                                self.open_file_row(row);
+                            } else {
+                                self.eng.filename_focused = true;
+                                self.eng.status_msg =
+                                    String::from("Editing filename — Enter to save, Esc done");
+                                self.eng.status_ok = true;
+                            }
+                        }
+                        SidebarTab::Layers => {
+                            if let Some(idx) = self.eng.selected_layer {
+                                if let Some(ann) = self.eng.annotations.get(idx) {
+                                    self.eng.status_msg = format!(
+                                        "Layer #{} {} ({})",
+                                        idx + 1,
+                                        ann.summary(),
+                                        self.eng.layer_semantic_value(idx)
+                                    );
+                                    self.eng.status_ok = true;
+                                }
+                            } else if !self.eng.annotations.is_empty() {
+                                self.eng.select_visible_layer(0);
+                            }
+                        }
+                    }
+                    return true;
+                }
+                VK_UP => {
+                    if self.eng.zoom_pct() > 100 || shift {
+                        self.eng.pan_by(0, 24);
+                    } else if self.eng.sidebar_tab == SidebarTab::Layers {
+                        let _ = self.eng.select_prev_layer();
+                    } else {
+                        let _ = self.eng.select_prev_file();
+                    }
+                    return true;
+                }
+                VK_DOWN => {
+                    if self.eng.zoom_pct() > 100 || shift {
+                        self.eng.pan_by(0, -24);
+                    } else if self.eng.sidebar_tab == SidebarTab::Layers {
+                        let _ = self.eng.select_next_layer();
+                    } else {
+                        let _ = self.eng.select_next_file();
+                    }
+                    return true;
+                }
+                VK_LEFT => {
+                    if self.eng.zoom_pct() > 100 || shift {
+                        self.eng.pan_by(24, 0);
+                    } else {
+                        self.eng.set_tool(self.eng.tool.prev());
+                    }
+                    return true;
+                }
+                VK_RIGHT => {
+                    if self.eng.zoom_pct() > 100 || shift {
+                        self.eng.pan_by(-24, 0);
+                    } else {
+                        self.eng.set_tool(self.eng.tool.next());
+                    }
+                    return true;
+                }
                 _ => {}
             }
 
@@ -484,7 +585,10 @@ mod app {
                     surf.draw_rounded_outline(ring, 5, BORDER_BRIGHT);
                 }
                 surf.fill_rounded_rect(r, 4, Color::from_xrgb_u32(swatch.rgb));
-                surf.draw_rounded_outline(r, 4, BORDER_SUBTLE);
+                let (sr, sg, sb) = rgb_unpack(swatch.rgb);
+                let luma = (sr as u32 * 299 + sg as u32 * 587 + sb as u32 * 114) / 1000;
+                let swatch_border = if luma < 64 { BORDER_BRIGHT } else { BORDER_SUBTLE };
+                surf.draw_rounded_outline(r, 4, swatch_border);
             }
 
             surf.fill_rect(Rect::from_xywh(255, 80, 1, 22), DIVIDER);
@@ -639,7 +743,7 @@ mod app {
             }
 
             // Bottom Studio Info Card
-            let info = Rect::new(14, 412, 190, 520);
+            let info = layout::studio_info_rect();
             surf.fill_rounded_rect(info, 6, BG_INPUT);
             surf.draw_rounded_outline(info, 6, BORDER_SUBTLE);
             let inner = Rect::new(info.left + 8, info.top + 6, info.right - 6, info.bottom - 4);
@@ -647,7 +751,7 @@ mod app {
             fonts::draw_text(surf, font, fonts::Weight::Regular, 12, inner.left, info.top + 25, &self.eng.source_label, TEXT_MAIN, inner);
             let dim = format!("{} x {} px ({}%)", self.eng.base.width, self.eng.base.height, self.eng.zoom_pct());
             fonts::draw_text(surf, font, fonts::Weight::Regular, 12, inner.left, info.top + 43, &dim, TEXT_SUB, inner);
-            fonts::draw_text(surf, font, fonts::Weight::Regular, 12, inner.left, info.top + 63, "1-7 Tools  C Color", TEXT_DIM, inner);
+            fonts::draw_text(surf, font, fonts::Weight::Regular, 12, inner.left, info.top + 63, "1-7 Tools  Tab Panel", TEXT_DIM, inner);
             fonts::draw_text(surf, font, fonts::Weight::Regular, 12, inner.left, info.top + 81, "Z/Y Undo  ^S Save", TEXT_DIM, inner);
         }
 
@@ -674,7 +778,7 @@ mod app {
                 surf,
                 font,
                 layout::refresh_files_rect(),
-                "Ref",
+                "Reload",
                 false,
                 true,
                 self.hover == Some(HitTarget::RefreshFiles),
@@ -730,12 +834,26 @@ mod app {
             fonts::draw_text(surf, font, fonts::Weight::Bold, 12, 16, 431, "SAVE TO /HOME/", TEXT_DIM, lbl_clip);
 
             let input_r = layout::filename_input_rect();
-            surf.fill_rounded_rect(input_r, 5, BG_INPUT);
+            let input_bg = if self.eng.filename_focused {
+                Color::rgb(15, 27, 46)
+            } else {
+                BG_INPUT
+            };
+            surf.fill_rounded_rect(input_r, 5, input_bg);
             surf.draw_rounded_outline(
                 input_r,
                 5,
                 if self.eng.filename_focused { CYAN_ACCENT } else { BORDER_SUBTLE },
             );
+            if self.eng.filename_focused {
+                let outer_ring = Rect::new(
+                    input_r.left - 1,
+                    input_r.top - 1,
+                    input_r.right + 1,
+                    input_r.bottom + 1,
+                );
+                surf.draw_rounded_outline(outer_ring, 6, CYAN_ACCENT);
+            }
             let display_name = if self.eng.filename_focused {
                 format!("{}|", self.eng.save_name)
             } else {
@@ -833,7 +951,7 @@ mod app {
             let dot_col = if self.eng.status_ok { EMERALD } else { ROSE_ACCENT };
             surf.fill_circle(14, bar.top + bar.height() / 2, 4, dot_col, bar);
 
-            let left_clip = Rect::new(24, bar.top + 2, 396, bar.bottom - 1);
+            let left_clip = layout::status_msg_rect();
             fonts::draw_text(
                 surf,
                 font,
@@ -846,16 +964,18 @@ mod app {
                 left_clip,
             );
 
+            let dirty_mark = if self.eng.dirty { "*" } else { "" };
             let mid = format!(
-                "{}x{}  |  {}%  |  {} layers  |  U:{} R:{}",
+                "{}x{}  |  {}%  |  {} layers{}  |  U:{} R:{}",
                 self.eng.base.width,
                 self.eng.base.height,
                 self.eng.zoom_pct(),
                 self.eng.annotations.len(),
+                dirty_mark,
                 self.eng.undo_stack.len(),
                 self.eng.redo_stack.len(),
             );
-            let mid_clip = Rect::new(402, bar.top + 2, 672, bar.bottom - 1);
+            let mid_clip = layout::status_metrics_rect();
             fonts::draw_text(surf, font, fonts::Weight::Regular, 12, 404, bar.top + (bar.height() - FONT_H) / 2, &mid, TEXT_SUB, mid_clip);
 
             let right = if let Some((cx, cy)) = self.eng.cursor_canvas {
@@ -863,7 +983,7 @@ mod app {
             } else {
                 format!("{}  [{}]", self.eng.tool.label(), self.eng.active_color_name())
             };
-            let right_clip = Rect::new(676, bar.top + 2, bar.right - 8, bar.bottom - 1);
+            let right_clip = layout::status_tool_rect();
             let rw = fonts::text_width(fonts::Weight::Regular, 12, &right);
             fonts::draw_text(
                 surf,
@@ -907,7 +1027,7 @@ mod app {
             BORDER_SUBTLE
         };
         let ink = if !enabled {
-            TEXT_DIM
+            TEXT_DISABLED
         } else if active {
             TEXT_MAIN
         } else {
@@ -1068,7 +1188,14 @@ mod app {
             return 2;
         };
 
+        let mut semantic_hash: u64 = 0;
+        let mut last_win_pos = (win.x, win.y);
         app.draw(&mut client, &mut win, &font);
+        semantic::build_semantic_tree(&app.eng).commit_if_changed(
+            &mut client,
+            &win,
+            &mut semantic_hash,
+        );
 
         loop {
             let mut redraw = false;
@@ -1091,8 +1218,39 @@ mod app {
                         }
                         redraw = true;
                     }
+                    UiEvent::SemanticAct(act) => {
+                        let mut effect = SemanticEffect::None;
+                        let handled = app_semantic::dispatch_semantic_act(
+                            act,
+                            &win,
+                            &mut client,
+                            |nid, action| {
+                                let (outcome, eff) = semantic::handle_semantic_act_with_effect(
+                                    &mut app.eng,
+                                    nid,
+                                    action,
+                                );
+                                effect = eff;
+                                outcome
+                            },
+                        );
+                        if handled {
+                            app.apply_semantic_effect(effect);
+                            if app.eng.dirty
+                                && !matches!(
+                                    effect,
+                                    SemanticEffect::PersistSession
+                                        | SemanticEffect::SaveBmp
+                                        | SemanticEffect::SavePpm
+                                )
+                            {
+                                app.persist_session();
+                            }
+                            redraw = true;
+                        }
+                    }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
-                        if k.vk == VK_F4 && (k.modifiers & MOD_ALT) != 0 {
+                        if app_semantic::is_alt_f4(k.vk, k.modifiers) {
                             app.persist_session();
                             let _ = client.destroy_window(win.wid);
                             return 0;
@@ -1208,6 +1366,19 @@ mod app {
 
             if redraw {
                 app.draw(&mut client, &mut win, &font);
+                semantic::build_semantic_tree(&app.eng).commit_if_changed(
+                    &mut client,
+                    &win,
+                    &mut semantic_hash,
+                );
+                last_win_pos = (win.x, win.y);
+            } else if (win.x, win.y) != last_win_pos {
+                semantic::build_semantic_tree(&app.eng).commit_if_changed(
+                    &mut client,
+                    &win,
+                    &mut semantic_hash,
+                );
+                last_win_pos = (win.x, win.y);
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {

@@ -462,6 +462,35 @@ pub enum HistoryFilter {
     Probes,
 }
 
+impl HistoryFilter {
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Sent,
+            Self::Sent => Self::Received,
+            Self::Received => Self::Probes,
+            Self::Probes => Self::All,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::All => Self::Probes,
+            Self::Sent => Self::All,
+            Self::Received => Self::Sent,
+            Self::Probes => Self::Received,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Sent => "Sent",
+            Self::Received => "Received",
+            Self::Probes => "Probes",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Send,
@@ -631,14 +660,16 @@ pub fn build_manifest_preview_lines(id: &DeviceIdentity, files: &[QueuedFile]) -
     let file_line = if let Some(first) = files.first() {
         let h = if first.sha256.is_empty() {
             String::from("pending")
+        } else if first.sha256.len() > 10 {
+            format!("{}..", &first.sha256[..10])
         } else {
-            short_hash(&first.sha256)
+            first.sha256.clone()
         };
         format!(
             "\"f1\":\"{}\" ({}) sha={}",
             truncate_end(&first.name, 14),
             format_bytes(first.size),
-            truncate_end(&h, 12)
+            h
         )
     } else {
         String::from("\"files\": {}  // click files on left to queue")
@@ -1594,6 +1625,7 @@ pub struct AppState {
     pub current_dir: String,
     pub browser_entries: Vec<BrowserEntry>,
     pub browser_scroll: usize,
+    pub selected_browser: usize,
 
     // Send queue state
     pub queue: Vec<QueuedFile>,
@@ -1679,6 +1711,7 @@ impl AppState {
             current_dir: String::from("/home"),
             browser_entries: Vec::new(),
             browser_scroll: 0,
+            selected_browser: 0,
             queue,
             queue_scroll: 0,
             next_file_id: 4,
@@ -1736,6 +1769,7 @@ impl AppState {
             return;
         }
         self.selected_peer = idx;
+        self.ensure_peer_visible();
         let p = &self.peers[idx];
         self.send_host = p.host.clone();
         self.send_port = p.port.to_string();
@@ -1751,6 +1785,30 @@ impl AppState {
             StatusTone::Info,
             format!("Active peer: {} ({})", p.alias, p.endpoint_url()),
         );
+    }
+
+    pub fn ensure_peer_visible(&mut self) {
+        if self.selected_peer < self.peer_scroll {
+            self.peer_scroll = self.selected_peer;
+        } else if self.selected_peer >= self.peer_scroll + PEER_ROWS {
+            self.peer_scroll = self.selected_peer + 1 - PEER_ROWS;
+        }
+    }
+
+    pub fn ensure_browser_visible(&mut self) {
+        if self.selected_browser < self.browser_scroll {
+            self.browser_scroll = self.selected_browser;
+        } else if self.selected_browser >= self.browser_scroll + BROWSER_ROWS {
+            self.browser_scroll = self.selected_browser + 1 - BROWSER_ROWS;
+        }
+    }
+
+    pub fn ensure_history_visible(&mut self) {
+        if self.selected_history < self.history_scroll {
+            self.history_scroll = self.selected_history;
+        } else if self.selected_history >= self.history_scroll + HISTORY_ROWS {
+            self.history_scroll = self.selected_history + 1 - HISTORY_ROWS;
+        }
     }
 
     pub fn active_send_target(&self) -> (Protocol, String, u16) {
@@ -1772,6 +1830,7 @@ impl AppState {
 
     pub fn toggle_queue_browser_entry(&mut self, entry_idx: usize) -> Option<String> {
         let entry = self.browser_entries.get(entry_idx)?.clone();
+        self.selected_browser = entry_idx;
         if entry.is_dir {
             return None;
         }
@@ -2061,9 +2120,8 @@ impl AppState {
         );
     }
 
-    pub fn focused_text_mut(&mut self) -> Option<(&mut String, usize, bool)> {
-        let f = self.focused_input?;
-        Some(match f {
+    pub fn text_field_mut(&mut self, f: InputField) -> (&mut String, usize, bool) {
+        match f {
             InputField::SendHost => (&mut self.send_host, 48, false),
             InputField::SendPort => (&mut self.send_port, 5, true),
             InputField::SendPin => (&mut self.send_pin, 12, false),
@@ -2077,7 +2135,41 @@ impl AppState {
             InputField::CfgModel => (&mut self.cfg_model, 40, false),
             InputField::CfgPort => (&mut self.cfg_port, 5, true),
             InputField::CfgPin => (&mut self.cfg_pin, 12, false),
-        })
+        }
+    }
+
+    pub fn set_input_value(&mut self, f: InputField, value: &str) {
+        let (buf, max_len, digits_only) = self.text_field_mut(f);
+        buf.clear();
+        for ch in value.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            if digits_only && !ch.is_ascii_digit() {
+                continue;
+            }
+            if buf.chars().count() >= max_len {
+                break;
+            }
+            buf.push(ch);
+        }
+        self.focused_input = Some(f);
+    }
+
+    pub fn focused_text_mut(&mut self) -> Option<(&mut String, usize, bool)> {
+        let f = self.focused_input?;
+        Some(self.text_field_mut(f))
+    }
+
+    pub fn clear_focused_input(&mut self) -> bool {
+        let Some((buf, _, _)) = self.focused_text_mut() else {
+            return false;
+        };
+        if buf.is_empty() {
+            return false;
+        }
+        buf.clear();
+        true
     }
 
     pub fn type_char(&mut self, ch: char) -> bool {
@@ -2101,8 +2193,8 @@ impl AppState {
         buf.pop().is_some()
     }
 
-    pub fn cycle_focus(&mut self) {
-        let list: &[InputField] = match self.tab {
+    fn tab_focus_fields(tab: Tab) -> &'static [InputField] {
+        match tab {
             Tab::Send => &[InputField::SendHost, InputField::SendPort, InputField::SendPin],
             Tab::Peers => &[
                 InputField::PeerAlias,
@@ -2118,7 +2210,11 @@ impl AppState {
                 InputField::CfgPin,
             ],
             Tab::History => &[],
-        };
+        }
+    }
+
+    pub fn cycle_focus(&mut self) {
+        let list = Self::tab_focus_fields(self.tab);
         if list.is_empty() {
             self.focused_input = None;
             return;
@@ -2130,10 +2226,28 @@ impl AppState {
         self.focused_input = Some(next);
     }
 
+    pub fn cycle_focus_reverse(&mut self) {
+        let list = Self::tab_focus_fields(self.tab);
+        if list.is_empty() {
+            self.focused_input = None;
+            return;
+        }
+        let next = match self.focused_input.and_then(|f| list.iter().position(|&x| x == f)) {
+            Some(i) => list[(i + list.len() - 1) % list.len()],
+            None => list[list.len() - 1],
+        };
+        self.focused_input = Some(next);
+    }
+
     pub fn clamp_scrolls(&mut self) {
         let max_b = self.browser_entries.len().saturating_sub(BROWSER_ROWS);
         if self.browser_scroll > max_b {
             self.browser_scroll = max_b;
+        }
+        if self.browser_entries.is_empty() {
+            self.selected_browser = 0;
+        } else if self.selected_browser >= self.browser_entries.len() {
+            self.selected_browser = self.browser_entries.len() - 1;
         }
         let max_q = self.queue.len().saturating_sub(QUEUE_ROWS);
         if self.queue_scroll > max_q {
@@ -2142,6 +2256,9 @@ impl AppState {
         let max_p = self.peers.len().saturating_sub(PEER_ROWS);
         if self.peer_scroll > max_p {
             self.peer_scroll = max_p;
+        }
+        if !self.peers.is_empty() && self.selected_peer >= self.peers.len() {
+            self.selected_peer = self.peers.len() - 1;
         }
         let f_len = self.filtered_history_indices().len();
         let max_h = f_len.saturating_sub(HISTORY_ROWS);
@@ -2199,6 +2316,8 @@ pub enum Hit {
     // Peers view
     PeersProbeSelected,
     PeersAddNew,
+    PeersPrev,
+    PeersNext,
     PeerRow(usize),
     PeerProtoToggle,
     PeerTypeToggle,
@@ -2345,7 +2464,7 @@ impl Layout {
     }
 
     pub fn copy_manifest_btn() -> Rect {
-        Rect::from_xywh(732, 340, 68, 20)
+        Rect::from_xywh(726, 340, 74, 20)
     }
 
     pub fn target_strip_card() -> Rect {
@@ -2387,6 +2506,14 @@ impl Layout {
 
     pub fn peers_list_card() -> Rect {
         Rect::from_xywh(200, 84, 610, 230)
+    }
+
+    pub fn peers_prev_btn() -> Rect {
+        Rect::from_xywh(752, 87, 22, 18)
+    }
+
+    pub fn peers_next_btn() -> Rect {
+        Rect::from_xywh(778, 87, 22, 18)
     }
 
     pub fn peer_row_rect(i: usize) -> Rect {
@@ -2579,11 +2706,11 @@ impl Layout {
     }
 
     pub fn cfg_regen_fp_btn() -> Rect {
-        Rect::from_xywh(556, 274, 118, 26)
+        Rect::from_xywh(550, 272, 116, 26)
     }
 
     pub fn cfg_copy_fp_btn() -> Rect {
-        Rect::from_xywh(682, 274, 112, 26)
+        Rect::from_xywh(672, 272, 114, 26)
     }
 
     pub fn cfg_network_card() -> Rect {
@@ -2683,6 +2810,12 @@ impl Layout {
                 }
                 if Self::peers_add_btn().contains_point(x, y) {
                     return Some(Hit::PeersAddNew);
+                }
+                if Self::peers_prev_btn().contains_point(x, y) {
+                    return Some(Hit::PeersPrev);
+                }
+                if Self::peers_next_btn().contains_point(x, y) {
+                    return Some(Hit::PeersNext);
                 }
                 for i in 0..PEER_ROWS {
                     let idx = state.peer_scroll + i;
@@ -3015,6 +3148,23 @@ mod tests {
         assert_eq!(st.send_port, before);
         assert!(st.backspace());
         assert!(st.type_char('9'));
+
+        // Direct set_input_value enforces digits_only and max_len, and reverse focus cycling works
+        st.set_input_value(InputField::SendPort, "53x31999");
+        assert_eq!(st.send_port, "53319");
+        st.cycle_focus_reverse();
+        assert_eq!(st.focused_input, Some(InputField::SendHost));
+        assert!(st.clear_focused_input());
+        assert!(st.send_host.is_empty());
+
+        // Manifest preview must not produce quadruple dots ("....")
+        let preview = build_manifest_preview_lines(&st.identity, &st.queue);
+        assert_eq!(preview.len(), 4);
+        assert!(!preview[2].contains("...."), "unexpected quadruple dots in {}", preview[2]);
+
+        // History filter cycling wraps cleanly
+        assert_eq!(HistoryFilter::All.next(), HistoryFilter::Sent);
+        assert_eq!(HistoryFilter::All.prev(), HistoryFilter::Probes);
     }
 
     #[test]

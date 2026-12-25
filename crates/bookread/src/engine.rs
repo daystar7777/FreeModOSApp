@@ -188,6 +188,20 @@ pub enum SidebarTab {
     Library,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusZone {
+    ReadingPane,
+    SearchBox,
+    SidebarList,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingOsAction {
+    PickFile,
+    ScanLocalFiles,
+    OpenLocalFile(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bookmark {
     pub id: u32,
@@ -366,6 +380,95 @@ impl Layout {
             status_bar: Rect::new(1, h - 29, w - 1, h - 1),
         }
     }
+
+    pub fn page_nav_mid(&self) -> Rect {
+        Rect::new(
+            self.btn_prev_pg.right + 6,
+            self.btn_prev_ch.top,
+            self.btn_next_pg.left - 6,
+            self.btn_prev_ch.bottom,
+        )
+    }
+
+    pub fn status_left(&self) -> Rect {
+        Rect::new(
+            self.status_bar.left + 12,
+            self.status_bar.top,
+            280,
+            self.status_bar.bottom,
+        )
+    }
+
+    pub fn status_mid(&self) -> Rect {
+        Rect::new(286, self.status_bar.top, 560, self.status_bar.bottom)
+    }
+
+    #[cfg_attr(not(target_os = "none"), allow(dead_code))]
+    pub fn status_right(&self) -> Rect {
+        Rect::new(
+            564,
+            self.status_bar.top,
+            self.status_bar.right - 8,
+            self.status_bar.bottom,
+        )
+    }
+
+    pub fn chapter_row_rect(&self, idx: usize, sidebar_scroll: i32) -> Rect {
+        let row_y = self.chapter_list.top + (idx as i32) * CHAPTER_ROW_H - sidebar_scroll;
+        Rect::new(
+            self.chapter_list.left + 2,
+            row_y + 2,
+            self.chapter_list.right - 2,
+            row_y + CHAPTER_ROW_H - 2,
+        )
+    }
+
+    pub fn bookmark_row_rect(&self, idx: usize, sidebar_scroll: i32) -> Rect {
+        let row_y = self.bm_list.top + (idx as i32) * BOOKMARK_ROW_H - sidebar_scroll;
+        Rect::new(
+            self.bm_list.left + 2,
+            row_y + 2,
+            self.bm_list.right - 2,
+            row_y + BOOKMARK_ROW_H - 3,
+        )
+    }
+
+    pub fn bookmark_delete_rect(&self, idx: usize, sidebar_scroll: i32) -> Rect {
+        let row = self.bookmark_row_rect(idx, sidebar_scroll);
+        Rect::new(row.right - 24, row.top + 5, row.right - 4, row.top + 25)
+    }
+
+    pub fn library_book_row_rect(&self, idx: usize, sidebar_scroll: i32) -> Rect {
+        let y = self.lib_list.top - sidebar_scroll
+            + LIBRARY_SECTION_H
+            + (idx as i32) * LIBRARY_BOOK_ROW_H;
+        Rect::new(
+            self.lib_list.left + 2,
+            y + 2,
+            self.lib_list.right - 2,
+            y + LIBRARY_BOOK_ROW_H - 2,
+        )
+    }
+
+    pub fn library_file_row_rect(
+        &self,
+        book_count: usize,
+        file_idx: usize,
+        sidebar_scroll: i32,
+    ) -> Rect {
+        let y = self.lib_list.top - sidebar_scroll
+            + LIBRARY_SECTION_H
+            + (book_count as i32) * LIBRARY_BOOK_ROW_H
+            + 8
+            + LIBRARY_SECTION_H
+            + (file_idx as i32) * LIBRARY_FILE_ROW_H;
+        Rect::new(
+            self.lib_list.left + 2,
+            y + 2,
+            self.lib_list.right - 2,
+            y + LIBRARY_FILE_ROW_H - 2,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -418,14 +521,15 @@ pub struct ReaderState {
     pub positions: Vec<SavedPosition>,
 
     pub search_query: String,
-    #[cfg_attr(not(target_os = "none"), allow(dead_code))]
-    pub search_focused: bool,
+    pub focus: FocusZone,
+    pub sidebar_cursor: usize,
     pub search_hits: Vec<SearchHit>,
     pub search_cursor: usize,
     pub highlight_block: Option<usize>,
 
     pub status_msg: String,
     pub dirty_persist: bool,
+    pub pending_os_action: Option<PendingOsAction>,
 }
 
 impl ReaderState {
@@ -449,15 +553,219 @@ impl ReaderState {
             next_bookmark_id: 1,
             positions: Vec::new(),
             search_query: String::new(),
-            search_focused: false,
+            focus: FocusZone::ReadingPane,
+            sidebar_cursor: 0,
             search_hits: Vec::new(),
             search_cursor: 0,
             highlight_block: None,
             status_msg: String::from("Ready — 4 starter books loaded"),
             dirty_persist: false,
+            pending_os_action: None,
         };
         st.seed_default_bookmarks();
         st
+    }
+
+    pub fn search_focused(&self) -> bool {
+        self.sidebar_open
+            && self.sidebar_tab == SidebarTab::Chapters
+            && self.focus == FocusZone::SearchBox
+    }
+
+    pub fn can_page_up(&self) -> bool {
+        self.scroll_y > 0 || self.chapter_idx > 0
+    }
+
+    pub fn can_page_down(&self) -> bool {
+        self.scroll_y < self.max_scroll()
+            || self.chapter_idx + 1 < self.current_book().chapters.len()
+    }
+
+    pub fn sidebar_item_count(&self) -> usize {
+        match self.sidebar_tab {
+            SidebarTab::Chapters => self.current_book().chapters.len(),
+            SidebarTab::Bookmarks => self.bookmarks.len(),
+            SidebarTab::Library => self.books.len() + self.local_files.len(),
+        }
+    }
+
+    pub fn clamp_sidebar_cursor(&mut self) {
+        let n = self.sidebar_item_count();
+        if n == 0 {
+            self.sidebar_cursor = 0;
+        } else if self.sidebar_cursor >= n {
+            self.sidebar_cursor = n - 1;
+        }
+    }
+
+    pub fn ensure_sidebar_cursor_visible(&mut self) {
+        let l = self.layout();
+        let (row, clip) = match self.sidebar_tab {
+            SidebarTab::Chapters => (
+                l.chapter_row_rect(self.sidebar_cursor, self.sidebar_scroll),
+                l.chapter_list,
+            ),
+            SidebarTab::Bookmarks => (
+                l.bookmark_row_rect(self.sidebar_cursor, self.sidebar_scroll),
+                l.bm_list,
+            ),
+            SidebarTab::Library => {
+                let r = if self.sidebar_cursor < self.books.len() {
+                    l.library_book_row_rect(self.sidebar_cursor, self.sidebar_scroll)
+                } else {
+                    l.library_file_row_rect(
+                        self.books.len(),
+                        self.sidebar_cursor - self.books.len(),
+                        self.sidebar_scroll,
+                    )
+                };
+                (r, l.lib_list)
+            }
+        };
+        if row.top < clip.top {
+            self.scroll_sidebar_by(row.top - clip.top - 4);
+        } else if row.bottom > clip.bottom {
+            self.scroll_sidebar_by(row.bottom - clip.bottom + 4);
+        }
+    }
+
+    pub fn move_sidebar_cursor(&mut self, delta: i32) {
+        let n = self.sidebar_item_count();
+        if n == 0 {
+            self.sidebar_cursor = 0;
+            return;
+        }
+        let next = (self.sidebar_cursor as i32 + delta).clamp(0, (n - 1) as i32) as usize;
+        self.sidebar_cursor = next;
+        self.ensure_sidebar_cursor_visible();
+        match self.sidebar_tab {
+            SidebarTab::Chapters => {
+                if let Some(ch) = self.current_book().chapters.get(next) {
+                    self.status_msg = format!("Selected Ch {}: {}", next + 1, ch.title);
+                }
+            }
+            SidebarTab::Bookmarks => {
+                if let Some(bm) = self.bookmarks.get(next) {
+                    self.status_msg = format!("Selected bookmark: {}", bm.chapter_title);
+                }
+            }
+            SidebarTab::Library => {
+                if let Some(book) = self.books.get(next) {
+                    self.status_msg = format!("Selected book: {}", book.title);
+                } else if let Some(f) = self.local_files.get(next.saturating_sub(self.books.len())) {
+                    self.status_msg = format!("Selected file: {}", f.name);
+                }
+            }
+        }
+    }
+
+    pub fn activate_sidebar_cursor(&mut self) {
+        self.clamp_sidebar_cursor();
+        let idx = self.sidebar_cursor;
+        match self.sidebar_tab {
+            SidebarTab::Chapters => {
+                if idx < self.current_book().chapters.len() {
+                    self.select_chapter(idx);
+                    self.focus = FocusZone::ReadingPane;
+                }
+            }
+            SidebarTab::Bookmarks => {
+                if idx < self.bookmarks.len() {
+                    self.jump_to_bookmark(idx);
+                    self.focus = FocusZone::ReadingPane;
+                }
+            }
+            SidebarTab::Library => {
+                if idx < self.books.len() {
+                    self.open_book_index(idx);
+                    self.set_tab(SidebarTab::Chapters);
+                    self.focus = FocusZone::ReadingPane;
+                } else {
+                    let fidx = idx - self.books.len();
+                    if let Some(f) = self.local_files.get(fidx) {
+                        let path = f.path.clone();
+                        let name = f.name.clone();
+                        self.pending_os_action = Some(PendingOsAction::OpenLocalFile(path));
+                        self.status_msg = format!("Opening {name}...");
+                        self.focus = FocusZone::ReadingPane;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn cycle_focus(&mut self, reverse: bool) {
+        if !self.sidebar_open {
+            self.sidebar_open = true;
+            self.layout_dirty = true;
+            self.focus = FocusZone::SidebarList;
+            self.clamp_sidebar_cursor();
+            self.status_msg = String::from("Focus: Sidebar list (Up/Down + Enter)");
+            return;
+        }
+        let next = match (self.focus, self.sidebar_tab, reverse) {
+            (FocusZone::ReadingPane, SidebarTab::Chapters, false) => FocusZone::SearchBox,
+            (FocusZone::ReadingPane, _, false) => FocusZone::SidebarList,
+            (FocusZone::SearchBox, _, false) => FocusZone::SidebarList,
+            (FocusZone::SidebarList, _, false) => FocusZone::ReadingPane,
+
+            (FocusZone::ReadingPane, _, true) => FocusZone::SidebarList,
+            (FocusZone::SidebarList, SidebarTab::Chapters, true) => FocusZone::SearchBox,
+            (FocusZone::SidebarList, _, true) => FocusZone::ReadingPane,
+            (FocusZone::SearchBox, _, true) => FocusZone::ReadingPane,
+        };
+        self.focus = next;
+        if next == FocusZone::SidebarList {
+            self.clamp_sidebar_cursor();
+        }
+        self.status_msg = match next {
+            FocusZone::ReadingPane => String::from("Focus: Reading pane"),
+            FocusZone::SearchBox => String::from("Focus: Search in book"),
+            FocusZone::SidebarList => String::from("Focus: Sidebar list (Up/Down + Enter)"),
+        };
+    }
+
+    /// Plain-text snippet of the currently visible reading content for Semantic UI.
+    pub fn visible_page_preview(&self) -> String {
+        let vh = self.viewport_height();
+        let mut out = String::new();
+        for line in &self.lines {
+            if line.y + line.height <= self.scroll_y {
+                continue;
+            }
+            if line.y >= self.scroll_y + vh {
+                break;
+            }
+            if matches!(
+                line.style,
+                LineStyle::ChapterKicker | LineStyle::ChapterRule | LineStyle::Spacer | LineStyle::Rule
+            ) {
+                continue;
+            }
+            let t = line.text.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(t);
+            if out.len() >= 96 {
+                break;
+            }
+        }
+        if out.is_empty() {
+            let ch = self.current_chapter();
+            out.push_str(&ch.title);
+            if let Some(first) = ch.blocks.first() {
+                let t = first.text.trim();
+                if !t.is_empty() {
+                    out.push_str(": ");
+                    out.push_str(t);
+                }
+            }
+        }
+        out
     }
 
     pub fn seed_default_bookmarks(&mut self) {
@@ -572,6 +880,9 @@ impl ReaderState {
             return;
         }
         self.chapter_idx = idx;
+        if self.sidebar_tab == SidebarTab::Chapters {
+            self.sidebar_cursor = idx;
+        }
         self.scroll_y = 0;
         self.highlight_block = None;
         self.layout_dirty = true;
@@ -613,9 +924,13 @@ impl ReaderState {
     pub fn page_down(&mut self) {
         let step = (self.viewport_height() - 40).max(80);
         if self.scroll_y >= self.max_scroll() {
-            let _ = self.next_chapter();
+            if !self.next_chapter() {
+                self.status_msg = String::from("End of book reached");
+            }
         } else {
             self.scroll_by(step);
+            let (cur, tot) = self.page_numbers();
+            self.status_msg = format!("Page {cur} of {tot} (Ch {})", self.chapter_idx + 1);
         }
     }
 
@@ -624,9 +939,13 @@ impl ReaderState {
         if self.scroll_y <= 0 {
             if self.chapter_idx > 0 {
                 self.select_chapter(self.chapter_idx - 1);
+            } else {
+                self.status_msg = String::from("Already at start of book");
             }
         } else {
             self.scroll_by(-step);
+            let (cur, tot) = self.page_numbers();
+            self.status_msg = format!("Page {cur} of {tot} (Ch {})", self.chapter_idx + 1);
         }
     }
 
@@ -646,6 +965,8 @@ impl ReaderState {
             self.layout_dirty = true;
             self.status_msg = format!("Font size: {}px", self.font_px());
             self.dirty_persist = true;
+        } else {
+            self.status_msg = format!("Font size already at maximum ({}px)", self.font_px());
         }
     }
 
@@ -655,11 +976,16 @@ impl ReaderState {
             self.layout_dirty = true;
             self.status_msg = format!("Font size: {}px", self.font_px());
             self.dirty_persist = true;
+        } else {
+            self.status_msg = format!("Font size already at minimum ({}px)", self.font_px());
         }
     }
 
     pub fn toggle_sidebar(&mut self) {
         self.sidebar_open = !self.sidebar_open;
+        if !self.sidebar_open {
+            self.focus = FocusZone::ReadingPane;
+        }
         self.layout_dirty = true;
         self.status_msg = if self.sidebar_open {
             String::from("Sidebar shown")
@@ -673,7 +999,27 @@ impl ReaderState {
         self.sidebar_open = true;
         self.sidebar_tab = tab;
         self.sidebar_scroll = 0;
+        if self.focus == FocusZone::SearchBox && tab != SidebarTab::Chapters {
+            self.focus = FocusZone::ReadingPane;
+        }
+        self.sidebar_cursor = match tab {
+            SidebarTab::Chapters => self.chapter_idx,
+            SidebarTab::Bookmarks => 0,
+            SidebarTab::Library => self.active_book,
+        };
+        self.clamp_sidebar_cursor();
         self.layout_dirty = true;
+        self.status_msg = match tab {
+            SidebarTab::Chapters => {
+                format!("Chapters ({} in book)", self.current_book().chapters.len())
+            }
+            SidebarTab::Bookmarks => format!("Bookmarks ({} saved)", self.bookmarks.len()),
+            SidebarTab::Library => format!(
+                "Library ({} books, {} local files)",
+                self.books.len(),
+                self.local_files.len()
+            ),
+        };
     }
 
     /// Returns index in `self.bookmarks` if current book + chapter + near current scroll is bookmarked.
@@ -730,6 +1076,7 @@ impl ReaderState {
     pub fn delete_bookmark(&mut self, index: usize) {
         if index < self.bookmarks.len() {
             self.bookmarks.remove(index);
+            self.clamp_sidebar_cursor();
             self.status_msg = String::from("Bookmark deleted");
             self.dirty_persist = true;
         }
@@ -835,6 +1182,7 @@ impl ReaderState {
     // ========================================================================
 
     pub fn set_search_query(&mut self, query: String) {
+        let was_non_empty = !self.search_query.trim().is_empty();
         self.search_query = query;
         self.recompute_search();
         if !self.search_hits.is_empty() {
@@ -845,6 +1193,9 @@ impl ReaderState {
             self.status_msg = format!("No matches for \"{}\"", self.search_query.trim());
         } else {
             self.highlight_block = None;
+            if was_non_empty {
+                self.status_msg = String::from("Search cleared");
+            }
         }
     }
 
@@ -873,6 +1224,11 @@ impl ReaderState {
 
     pub fn search_next(&mut self) {
         if self.search_hits.is_empty() {
+            self.status_msg = if self.search_query.trim().is_empty() {
+                String::from("Enter text in Search box first")
+            } else {
+                format!("No matches for \"{}\"", self.search_query.trim())
+            };
             return;
         }
         let next = (self.search_cursor + 1) % self.search_hits.len();
@@ -881,6 +1237,11 @@ impl ReaderState {
 
     pub fn search_prev(&mut self) {
         if self.search_hits.is_empty() {
+            self.status_msg = if self.search_query.trim().is_empty() {
+                String::from("Enter text in Search box first")
+            } else {
+                format!("No matches for \"{}\"", self.search_query.trim())
+            };
             return;
         }
         let prev = if self.search_cursor == 0 {
@@ -902,6 +1263,12 @@ impl ReaderState {
             self.layout_dirty = true;
         }
         self.highlight_block = Some(hit.block_idx);
+        if !self.layout_dirty {
+            if let Some(first_line) = self.lines.iter().find(|l| l.block_idx == Some(hit.block_idx)) {
+                self.scroll_y = (first_line.y - 48).clamp(0, self.max_scroll());
+                self.save_current_position();
+            }
+        }
         self.status_msg = format!(
             "Match {}/{} in Ch {}",
             hit_idx + 1,
@@ -1168,10 +1535,11 @@ impl ReaderState {
                         return Some(HitTarget::SearchNext);
                     }
                     if l.chapter_list.contains_point(x, y) {
-                        let rel_y = y - l.chapter_list.top + self.sidebar_scroll;
-                        if rel_y >= 0 {
-                            let idx = (rel_y / CHAPTER_ROW_H) as usize;
-                            if idx < self.current_book().chapters.len() {
+                        for idx in 0..self.current_book().chapters.len() {
+                            let row = l
+                                .chapter_row_rect(idx, self.sidebar_scroll)
+                                .intersect(l.chapter_list);
+                            if row.contains_point(x, y) {
                                 return Some(HitTarget::ChapterRow(idx));
                             }
                         }
@@ -1182,18 +1550,11 @@ impl ReaderState {
                         return Some(HitTarget::AddBookmarkBtn);
                     }
                     if l.bm_list.contains_point(x, y) {
-                        let rel_y = y - l.bm_list.top + self.sidebar_scroll;
-                        if rel_y >= 0 {
-                            let idx = (rel_y / BOOKMARK_ROW_H) as usize;
-                            if idx < self.bookmarks.len() {
-                                let row_top = l.bm_list.top + (idx as i32) * BOOKMARK_ROW_H - self.sidebar_scroll;
-                                let del_rect = Rect::new(
-                                    l.bm_list.right - 26,
-                                    row_top + 6,
-                                    l.bm_list.right - 4,
-                                    row_top + 28,
-                                );
-                                if del_rect.contains_point(x, y) {
+                        for idx in 0..self.bookmarks.len() {
+                            let row = l.bookmark_row_rect(idx, self.sidebar_scroll).intersect(l.bm_list);
+                            if row.contains_point(x, y) {
+                                let del = l.bookmark_delete_rect(idx, self.sidebar_scroll).intersect(l.bm_list);
+                                if del.contains_point(x, y) {
                                     return Some(HitTarget::BookmarkDelete(idx));
                                 }
                                 return Some(HitTarget::BookmarkJump(idx));
@@ -1209,21 +1570,20 @@ impl ReaderState {
                         return Some(HitTarget::RescanBtn);
                     }
                     if l.lib_list.contains_point(x, y) {
-                        let rel_y = y - l.lib_list.top + self.sidebar_scroll;
-                        if rel_y >= 0 {
-                            let mut cur = LIBRARY_SECTION_H;
-                            for i in 0..self.books.len() {
-                                if rel_y >= cur && rel_y < cur + LIBRARY_BOOK_ROW_H {
-                                    return Some(HitTarget::LibraryBook(i));
-                                }
-                                cur += LIBRARY_BOOK_ROW_H;
+                        for i in 0..self.books.len() {
+                            let row = l
+                                .library_book_row_rect(i, self.sidebar_scroll)
+                                .intersect(l.lib_list);
+                            if row.contains_point(x, y) {
+                                return Some(HitTarget::LibraryBook(i));
                             }
-                            cur += 8 + LIBRARY_SECTION_H;
-                            for i in 0..self.local_files.len() {
-                                if rel_y >= cur && rel_y < cur + LIBRARY_FILE_ROW_H {
-                                    return Some(HitTarget::LibraryLocalFile(i));
-                                }
-                                cur += LIBRARY_FILE_ROW_H;
+                        }
+                        for i in 0..self.local_files.len() {
+                            let row = l
+                                .library_file_row_rect(self.books.len(), i, self.sidebar_scroll)
+                                .intersect(l.lib_list);
+                            if row.contains_point(x, y) {
+                                return Some(HitTarget::LibraryLocalFile(i));
                             }
                         }
                     }
@@ -1514,19 +1874,46 @@ fn wrap_monospace(line: &str, max_chars: usize) -> Vec<String> {
     if line.is_empty() {
         return vec![String::new()];
     }
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut n = 0usize;
-    for ch in line.chars() {
-        if n >= max_chars {
-            out.push(core::mem::take(&mut cur));
-            n = 0;
-        }
-        cur.push(ch);
-        n += 1;
+    let limit = max_chars.max(8);
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= limit {
+        return vec![String::from(line)];
     }
-    if !cur.is_empty() {
-        out.push(cur);
+
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < chars.len() {
+        let remaining = chars.len() - start;
+        if remaining <= limit {
+            let s: String = chars[start..].iter().collect();
+            out.push(s);
+            break;
+        }
+        // Prefer breaking at the last whitespace within the window to avoid slicing words.
+        let end = start + limit;
+        let min_break = start + limit / 3;
+        let mut split_at = None;
+        for i in (min_break..=end).rev() {
+            if chars[i - 1].is_whitespace() {
+                split_at = Some(i);
+                break;
+            }
+        }
+        if let Some(pos) = split_at {
+            let chunk: String = chars[start..pos].iter().collect();
+            out.push(String::from(chunk.trim_end()));
+            start = pos;
+            while start < chars.len() && chars[start].is_whitespace() {
+                start += 1;
+            }
+        } else {
+            let chunk: String = chars[start..end].iter().collect();
+            out.push(chunk);
+            start = end;
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
     }
     out
 }
@@ -1778,6 +2165,15 @@ mod tests {
         st.decrease_font();
         st.decrease_font(); // clamped at 12px
         assert_eq!(st.font_px(), 12);
+
+        // Monospace wrapping avoids splitting identifiers mid-word when spaces exist.
+        let wrapped = wrap_monospace(
+            "fn read_bounded(len: usize, limit: usize) -> Result<usize, Error> {",
+            60,
+        );
+        assert_eq!(wrapped.len(), 2);
+        assert_eq!(wrapped[0], "fn read_bounded(len: usize, limit: usize) -> Result<usize,");
+        assert_eq!(wrapped[1], "Error> {");
     }
 
     #[test]

@@ -17,6 +17,8 @@ pub enum ImageFormat {
 }
 
 impl ImageFormat {
+    pub const ALL: [Self; 3] = [Self::Png, Self::Bmp, Self::Ppm];
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Png => "PNG",

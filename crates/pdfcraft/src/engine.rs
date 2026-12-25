@@ -102,6 +102,8 @@ pub enum HitTarget {
     BtnSelectInvert,
     BtnExtractSelected,
     BtnSplitExport,
+    BtnLibUp,
+    BtnLibDown,
     BtnRefreshLib,
     LibRow(usize),
     BtnLibLoad,
@@ -178,6 +180,8 @@ pub struct Layout {
     pub btn_sel_inv: Rect,
     pub btn_extract: Rect,
     pub btn_split_export: Rect,
+    pub btn_lib_up: Rect,
+    pub btn_lib_dn: Rect,
     pub btn_refresh_lib: Rect,
     pub lib_rows: [Rect; LIB_VISIBLE_ROWS],
     pub btn_lib_load: Rect,
@@ -242,7 +246,9 @@ impl Layout {
         let btn_extract = Rect::from_xywh(10, 211, 81, 24);
         let btn_split_export = Rect::from_xywh(97, 211, 81, 24);
 
-        let btn_refresh_lib = Rect::from_xywh(132, 244, 46, 20);
+        let btn_lib_up = Rect::from_xywh(92, 244, 19, 20);
+        let btn_lib_dn = Rect::from_xywh(113, 244, 19, 20);
+        let btn_refresh_lib = Rect::from_xywh(135, 244, 43, 20);
         let mut lib_rows = [Rect::EMPTY; LIB_VISIBLE_ROWS];
         let mut ri = 0;
         while ri < LIB_VISIBLE_ROWS {
@@ -316,6 +322,8 @@ impl Layout {
             btn_sel_inv,
             btn_extract,
             btn_split_export,
+            btn_lib_up,
+            btn_lib_dn,
             btn_refresh_lib,
             lib_rows,
             btn_lib_load,
@@ -346,9 +354,10 @@ impl Layout {
         y: i32,
         scroll_row: usize,
         page_count: usize,
+        lib_scroll: usize,
         lib_count: usize,
     ) -> Option<HitTarget> {
-        let btns: [(Rect, HitTarget); 29] = [
+        let btns: [(Rect, HitTarget); 31] = [
             (self.btn_new_page, HitTarget::BtnNewPage),
             (self.btn_merge, HitTarget::BtnMerge),
             (self.btn_rot_l, HitTarget::BtnRotL),
@@ -368,6 +377,8 @@ impl Layout {
             (self.btn_sel_inv, HitTarget::BtnSelectInvert),
             (self.btn_extract, HitTarget::BtnExtractSelected),
             (self.btn_split_export, HitTarget::BtnSplitExport),
+            (self.btn_lib_up, HitTarget::BtnLibUp),
+            (self.btn_lib_dn, HitTarget::BtnLibDown),
             (self.btn_refresh_lib, HitTarget::BtnRefreshLib),
             (self.btn_lib_load, HitTarget::BtnLibLoad),
             (self.btn_lib_merge, HitTarget::BtnLibMerge),
@@ -397,9 +408,10 @@ impl Layout {
             }
         }
 
-        for (i, r) in self.lib_rows.iter().enumerate() {
-            if i < lib_count && r.contains_point(x, y) {
-                return Some(HitTarget::LibRow(i));
+        for (slot, r) in self.lib_rows.iter().enumerate() {
+            let idx = lib_scroll + slot;
+            if idx < lib_count && r.contains_point(x, y) {
+                return Some(HitTarget::LibRow(idx));
             }
         }
 
@@ -640,6 +652,7 @@ pub struct Workbench {
     pub scroll_row: usize,
     pub library: Vec<LibraryEntry>,
     pub selected_lib: usize,
+    pub lib_scroll: usize,
     pub focus_field: FocusField,
     pub status_text: String,
     pub status_kind: StatusKind,
@@ -663,6 +676,7 @@ impl Workbench {
             scroll_row: 0,
             library: Vec::new(),
             selected_lib: 0,
+            lib_scroll: 0,
             focus_field: FocusField::None,
             status_text: String::new(),
             status_kind: StatusKind::Info,
@@ -739,11 +753,68 @@ impl Workbench {
         if let Some(prev) = prev_name {
             if let Some(pos) = self.library.iter().position(|e| e.filename == prev) {
                 self.selected_lib = pos;
+                self.ensure_lib_visible();
                 return;
             }
         }
         if self.selected_lib >= self.library.len() {
             self.selected_lib = 0;
+        }
+        self.clamp_lib_scroll();
+    }
+
+    pub fn max_lib_scroll(&self) -> usize {
+        self.library.len().saturating_sub(LIB_VISIBLE_ROWS)
+    }
+
+    pub fn clamp_lib_scroll(&mut self) {
+        self.lib_scroll = self.lib_scroll.min(self.max_lib_scroll());
+    }
+
+    pub fn ensure_lib_visible(&mut self) {
+        if self.library.is_empty() {
+            self.lib_scroll = 0;
+            return;
+        }
+        if self.selected_lib < self.lib_scroll {
+            self.lib_scroll = self.selected_lib;
+        } else if self.selected_lib >= self.lib_scroll + LIB_VISIBLE_ROWS {
+            self.lib_scroll = self.selected_lib + 1 - LIB_VISIBLE_ROWS;
+        }
+        self.clamp_lib_scroll();
+    }
+
+    pub fn scroll_lib_by(&mut self, delta: i32) {
+        let prev = self.lib_scroll;
+        if delta < 0 {
+            self.lib_scroll = self.lib_scroll.saturating_sub(delta.unsigned_abs() as usize);
+        } else {
+            self.lib_scroll = self.lib_scroll.saturating_add(delta as usize);
+        }
+        self.clamp_lib_scroll();
+        if self.lib_scroll != prev {
+            let end = (self.lib_scroll + LIB_VISIBLE_ROWS).min(self.library.len());
+            self.set_status(
+                StatusKind::Info,
+                format!(
+                    "Documents {}-{} of {}",
+                    self.lib_scroll + 1,
+                    end,
+                    self.library.len()
+                ),
+            );
+        }
+    }
+
+    pub fn select_library(&mut self, idx: usize) {
+        if idx < self.library.len() {
+            self.selected_lib = idx;
+            self.ensure_lib_visible();
+            let label = self.library[idx].label.clone();
+            self.set_status(
+                StatusKind::Info,
+                format!("Library selected: {} (Open or +Merge)", label),
+            );
         }
     }
 
@@ -856,12 +927,115 @@ impl Workbench {
     }
 
     pub fn scroll_by(&mut self, delta_rows: i32) {
+        let prev = self.scroll_row;
         if delta_rows < 0 {
             self.scroll_row = self.scroll_row.saturating_sub(delta_rows.unsigned_abs() as usize);
         } else {
             self.scroll_row = self.scroll_row.saturating_add(delta_rows as usize);
         }
         self.clamp_scroll();
+        if self.scroll_row != prev {
+            self.set_status(
+                StatusKind::Info,
+                format!(
+                    "Viewing page row {}/{}",
+                    self.scroll_row + 1,
+                    self.max_scroll_row() + 1
+                ),
+            );
+        }
+    }
+
+    pub fn set_doc_name(&mut self, value: &str) {
+        let mut clean = String::new();
+        let trimmed = value
+            .trim()
+            .strip_suffix(".pdf")
+            .or_else(|| value.trim().strip_suffix(".PDF"))
+            .unwrap_or(value.trim());
+        for ch in trimmed.chars() {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | ' ') {
+                clean.push(ch);
+            }
+            if clean.len() >= 24 {
+                break;
+            }
+        }
+        self.doc_name = clean;
+        self.focus_field = FocusField::DocName;
+        self.dirty = true;
+        self.set_status(
+            StatusKind::Info,
+            format!("Output file set to {}", self.output_filename()),
+        );
+    }
+
+    pub fn set_focused_page_title(&mut self, value: &str) -> bool {
+        if self.focused_page >= self.pages.len() {
+            return false;
+        }
+        let mut clean = String::new();
+        for ch in value.trim().chars() {
+            if ch.is_ascii() && (0x20..=0x7E).contains(&(ch as u8)) {
+                clean.push(ch);
+            }
+            if clean.len() >= 28 {
+                break;
+            }
+        }
+        self.push_undo("rename page");
+        self.pages[self.focused_page].spec.title = clean;
+        self.focus_field = FocusField::PageTitle;
+        let title_now = self.pages[self.focused_page].spec.title.clone();
+        self.set_status(
+            StatusKind::Success,
+            format!("Renamed page #{} to '{}'", self.focused_page + 1, title_now),
+        );
+        true
+    }
+
+    pub fn focus_doc_name(&mut self) {
+        self.focus_field = FocusField::DocName;
+        self.set_status(
+            StatusKind::Info,
+            String::from("Editing output PDF filename (Tab: next, Enter/Esc: done)"),
+        );
+    }
+
+    pub fn focus_page_title(&mut self) {
+        self.focus_field = FocusField::PageTitle;
+        self.set_status(
+            StatusKind::Info,
+            format!(
+                "Editing page #{} title (Tab: next, Enter/Esc: done)",
+                self.focused_page + 1
+            ),
+        );
+    }
+
+    pub fn cycle_focus_field(&mut self, reverse: bool) {
+        self.focus_field = match (self.focus_field, reverse) {
+            (FocusField::None, false) => FocusField::DocName,
+            (FocusField::DocName, false) => FocusField::PageTitle,
+            (FocusField::PageTitle, false) => FocusField::None,
+            (FocusField::None, true) => FocusField::PageTitle,
+            (FocusField::PageTitle, true) => FocusField::DocName,
+            (FocusField::DocName, true) => FocusField::None,
+        };
+        match self.focus_field {
+            FocusField::DocName => self.focus_doc_name(),
+            FocusField::PageTitle => self.focus_page_title(),
+            FocusField::None => {
+                self.set_status(
+                    StatusKind::Info,
+                    format!(
+                        "Page grid focused (Page #{} of {} | Arrows/R/D/S/Ctrl+S)",
+                        self.focused_page + 1,
+                        self.pages.len()
+                    ),
+                );
+            }
+        }
     }
 
     pub fn estimate_output(&self) -> (usize, usize) {
@@ -952,11 +1126,19 @@ impl Workbench {
     }
 
     pub fn select_even(&mut self) {
+        if self.pages.len() < 2 {
+            self.set_status(
+                StatusKind::Warning,
+                String::from("No even pages (only 1 page in document)"),
+            );
+            return;
+        }
         for (i, p) in self.pages.iter_mut().enumerate() {
             p.selected = i % 2 == 1; // 1-based even pages
         }
         if let Some(first) = self.pages.iter().position(|p| p.selected) {
             self.focused_page = first;
+            self.ensure_focused_visible();
         }
         self.set_status(
             StatusKind::Info,
@@ -1032,10 +1214,13 @@ impl Workbench {
             return;
         }
         self.push_undo("move earlier");
+        let focused_moved = targets.contains(&self.focused_page);
         for &i in &targets {
             self.pages.swap(i - 1, i);
         }
-        self.focused_page = self.focused_page.saturating_sub(1);
+        if focused_moved {
+            self.focused_page = self.focused_page.saturating_sub(1);
+        }
         self.ensure_focused_visible();
         self.set_status(
             StatusKind::Success,
@@ -1050,10 +1235,13 @@ impl Workbench {
             return;
         }
         self.push_undo("move later");
+        let focused_moved = targets.contains(&self.focused_page);
         for &i in targets.iter().rev() {
             self.pages.swap(i, i + 1);
         }
-        self.focused_page = (self.focused_page + 1).min(self.pages.len() - 1);
+        if focused_moved {
+            self.focused_page = (self.focused_page + 1).min(self.pages.len() - 1);
+        }
         self.ensure_focused_visible();
         self.set_status(
             StatusKind::Success,
@@ -1620,13 +1808,11 @@ impl Workbench {
         // Clicking anything other than a text input unfocuses text inputs.
         match target {
             HitTarget::InputDocName => {
-                self.focus_field = FocusField::DocName;
-                self.set_status(StatusKind::Info, String::from("Editing output PDF filename (Enter to confirm)"));
+                self.focus_doc_name();
                 return None;
             }
             HitTarget::InputPageTitle => {
-                self.focus_field = FocusField::PageTitle;
-                self.set_status(StatusKind::Info, String::from("Editing focused page title (Enter to confirm)"));
+                self.focus_page_title();
                 return None;
             }
             _ => {
@@ -1659,20 +1845,13 @@ impl Workbench {
             HitTarget::BtnSelectInvert => self.select_invert(),
             HitTarget::BtnExtractSelected => return self.build_extract_export(),
             HitTarget::BtnSplitExport => return self.build_split_export(),
+            HitTarget::BtnLibUp => self.scroll_lib_by(-1),
+            HitTarget::BtnLibDown => self.scroll_lib_by(1),
             HitTarget::BtnRefreshLib => {
                 self.set_status(StatusKind::Info, String::from("Refreshed /home/.appdata/pdfcraft"));
                 return Some(PendingFsOp::RefreshDiskFiles);
             }
-            HitTarget::LibRow(i) => {
-                if i < self.library.len() {
-                    self.selected_lib = i;
-                    let label = self.library[i].label.clone();
-                    self.set_status(
-                        StatusKind::Info,
-                        format!("Library selected: {} (click Open or +Merge)", label),
-                    );
-                }
-            }
+            HitTarget::LibRow(i) => self.select_library(i),
             HitTarget::BtnLibLoad => return self.load_or_merge_selected_library(false),
             HitTarget::BtnLibMerge => return self.load_or_merge_selected_library(true),
             HitTarget::BtnScrollUp => self.scroll_by(-1),
@@ -1763,6 +1942,10 @@ impl Workbench {
                 b's' => return (true, self.build_full_export()),
                 b'd' => {
                     self.duplicate_selected();
+                    return (true, None);
+                }
+                b'l' => {
+                    self.focus_doc_name();
                     return (true, None);
                 }
                 _ => return (false, None),
@@ -2023,19 +2206,36 @@ mod tests {
         // Verify exact hit-test on Rot R, Export, Page 1 card, Page 1 checkbox
         let rot_cx = (layout.btn_rot_r.left + layout.btn_rot_r.right) / 2;
         let rot_cy = (layout.btn_rot_r.top + layout.btn_rot_r.bottom) / 2;
-        assert_eq!(layout.hit_test(rot_cx, rot_cy, 0, 6, 4), Some(HitTarget::BtnRotR));
+        assert_eq!(layout.hit_test(rot_cx, rot_cy, 0, 6, 0, 4), Some(HitTarget::BtnRotR));
 
         let exp_cx = (layout.btn_export.left + layout.btn_export.right) / 2;
         let exp_cy = (layout.btn_export.top + layout.btn_export.bottom) / 2;
-        assert_eq!(layout.hit_test(exp_cx, exp_cy, 0, 6, 4), Some(HitTarget::BtnExport));
+        assert_eq!(layout.hit_test(exp_cx, exp_cy, 0, 6, 0, 4), Some(HitTarget::BtnExport));
 
         let card0_cx = (layout.card_slots[0].left + layout.card_slots[0].right) / 2;
         let card0_cy = (layout.card_slots[0].top + layout.card_slots[0].bottom) / 2;
-        assert_eq!(layout.hit_test(card0_cx, card0_cy, 0, 6, 4), Some(HitTarget::PageCard(0)));
+        assert_eq!(layout.hit_test(card0_cx, card0_cy, 0, 6, 0, 4), Some(HitTarget::PageCard(0)));
 
         let chk0_cx = (layout.check_slots[0].left + layout.check_slots[0].right) / 2;
         let chk0_cy = (layout.check_slots[0].top + layout.check_slots[0].bottom) / 2;
-        assert_eq!(layout.hit_test(chk0_cx, chk0_cy, 0, 6, 4), Some(HitTarget::PageCheck(0)));
+        assert_eq!(layout.hit_test(chk0_cx, chk0_cy, 0, 6, 0, 4), Some(HitTarget::PageCheck(0)));
+
+        // Verify left sidebar header buttons don't overlap and scrolled library rows hit-test properly
+        let lib_hdr = [layout.btn_lib_up, layout.btn_lib_dn, layout.btn_refresh_lib];
+        for i in 0..lib_hdr.len() {
+            assert!(lib_hdr[i].right <= layout.left_panel.right);
+            for j in (i + 1)..lib_hdr.len() {
+                assert!(
+                    lib_hdr[i].intersect(lib_hdr[j]).is_empty(),
+                    "library header buttons {} and {} overlap",
+                    i,
+                    j
+                );
+            }
+        }
+        let row0_cx = (layout.lib_rows[0].left + layout.lib_rows[0].right) / 2;
+        let row0_cy = (layout.lib_rows[0].top + layout.lib_rows[0].bottom) / 2;
+        assert_eq!(layout.hit_test(row0_cx, row0_cy, 0, 6, 2, 7), Some(HitTarget::LibRow(2)));
     }
 
     #[test]

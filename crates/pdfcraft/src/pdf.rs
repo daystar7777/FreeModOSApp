@@ -629,7 +629,7 @@ pub fn write_pdf(meta: &PdfDocumentMeta, pages: &[PdfPageSpec]) -> Result<(Vec<u
     // Info dictionary
     offsets[info_obj] = out.len();
     let info_str = format!(
-        "{} 0 obj\n<< /Title ({}) /Author ({}) /Creator (PDFCraft 0.1.0 for FreeModOS) /Producer (PDFCraft Native PDF 1.4 Engine) >>\nendobj\n",
+        "{} 0 obj\n<< /Title ({}) /Author ({}) /Creator (PDFCraft 0.2.0 for FreeModOS) /Producer (PDFCraft Native PDF 1.4 Engine) >>\nendobj\n",
         info_obj,
         escape_pdf_literal(&meta.title),
         escape_pdf_literal(&meta.author),

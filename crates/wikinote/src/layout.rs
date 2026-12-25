@@ -20,8 +20,8 @@ pub const STATUS_BOT: i32 = (WIN_H as i32) - 1;
 
 pub const SIDEBAR_VISIBLE_NOTES: usize = 8;
 pub const SIDEBAR_VISIBLE_TAGS: usize = 8;
-pub const INSPECTOR_VISIBLE_BACKLINKS: usize = 4;
-pub const INSPECTOR_VISIBLE_OUTGOING: usize = 4;
+pub const INSPECTOR_VISIBLE_BACKLINKS: usize = 5;
+pub const INSPECTOR_VISIBLE_OUTGOING: usize = 5;
 pub const INSPECTOR_VISIBLE_OUTLINE: usize = 4;
 
 pub const EDITOR_LINE_H: i32 = 18;
@@ -185,6 +185,10 @@ pub const fn search_clear_rect() -> Rect {
     Rect::from_xywh(162, 86, 18, 22)
 }
 
+pub const fn notes_header_rect() -> Rect {
+    Rect::new(14, 114, 182, 132)
+}
+
 pub const fn note_row_rect(row: usize) -> Rect {
     Rect::from_xywh(14, 134 + (row as i32) * 30, 168, 27)
 }
@@ -218,15 +222,19 @@ pub const fn note_header_rect() -> Rect {
 }
 
 pub const fn title_input_rect() -> Rect {
-    Rect::from_xywh(202, 84, 266, 24)
+    Rect::from_xywh(202, 84, 254, 24)
+}
+
+pub const fn active_file_rect() -> Rect {
+    Rect::new(462, 84, 558, 108)
 }
 
 pub const fn undo_rect() -> Rect {
-    Rect::from_xywh(598, 84, 26, 24)
+    Rect::from_xywh(562, 84, 44, 24)
 }
 
 pub const fn redo_rect() -> Rect {
-    Rect::from_xywh(628, 84, 26, 24)
+    Rect::from_xywh(610, 84, 44, 24)
 }
 
 pub const fn editor_pane_rect(mode: ViewMode) -> Rect {
@@ -259,7 +267,7 @@ pub const fn preview_body_rect(mode: ViewMode) -> Rect {
     if pane.is_empty() {
         Rect::EMPTY
     } else {
-        Rect::new(pane.left + 4, pane.top + 20, pane.right - 4, pane.bottom - 4)
+        Rect::new(pane.left + 4, pane.top + 20, pane.right - 4, pane.bottom - 6)
     }
 }
 
@@ -276,6 +284,10 @@ pub const fn graph_footer_rect() -> Rect {
     Rect::new(202, 472, 652, 532)
 }
 
+pub const fn graph_footer_info_rect() -> Rect {
+    Rect::new(202, 472, 532, 532)
+}
+
 pub const fn graph_open_selected_rect() -> Rect {
     Rect::from_xywh(536, 488, 108, 28)
 }
@@ -289,19 +301,19 @@ pub const fn inspector_rect() -> Rect {
 }
 
 pub const fn backlink_row_rect(row: usize) -> Rect {
-    Rect::from_xywh(672, 104 + (row as i32) * 31, 154, 28)
+    Rect::from_xywh(672, 101 + (row as i32) * 24, 154, 22)
 }
 
 pub const fn outgoing_row_rect(row: usize) -> Rect {
-    Rect::from_xywh(672, 264 + (row as i32) * 28, 154, 25)
+    Rect::from_xywh(672, 247 + (row as i32) * 24, 154, 22)
 }
 
 pub const fn outline_row_rect(row: usize) -> Rect {
-    Rect::from_xywh(672, 410 + (row as i32) * 20, 154, 18)
+    Rect::from_xywh(672, 393 + (row as i32) * 21, 154, 19)
 }
 
 pub const fn inspector_stats_rect() -> Rect {
-    Rect::new(672, 494, 826, 532)
+    Rect::new(672, 488, 826, 532)
 }
 
 // ============================================================================

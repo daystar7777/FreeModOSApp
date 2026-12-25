@@ -45,8 +45,11 @@ pub enum UiTarget {
     DelBtn,
     FrontBtn,
     BackBtn,
+    LayerScrollUp,
+    LayerScrollDown,
     ClearBtn,
     ZoomOut,
+    ZoomReset,
     ZoomIn,
     LayerRow(usize),
     Canvas,
@@ -130,24 +133,48 @@ pub fn back_btn_rect() -> Rect {
     Rect::from_xywh(144, WORK_TOP + 234, 41, 23)
 }
 
+pub fn layers_header_rect() -> Rect {
+    Rect::from_xywh(12, WORK_TOP + 266, 81, 20)
+}
+
+pub fn layer_scroll_up_rect() -> Rect {
+    Rect::from_xywh(95, WORK_TOP + 266, 19, 20)
+}
+
+pub fn layer_scroll_down_rect() -> Rect {
+    Rect::from_xywh(116, WORK_TOP + 266, 19, 20)
+}
+
 pub fn clear_btn_rect() -> Rect {
-    Rect::from_xywh(140, WORK_TOP + 266, 45, 20)
+    Rect::from_xywh(138, WORK_TOP + 266, 47, 20)
 }
 
 pub fn layer_row_rect(row: usize) -> Rect {
-    Rect::from_xywh(10, WORK_TOP + 291 + (row as i32) * 23, 177, 21)
+    Rect::from_xywh(10, WORK_TOP + 291 + (row as i32) * 23, 175, 21)
+}
+
+pub fn layer_scrollbar_rect() -> Rect {
+    Rect::from_xywh(188, WORK_TOP + 291, 4, (MAX_VISIBLE_LAYERS as i32) * 23 - 2)
 }
 
 pub fn zoom_out_rect() -> Rect {
-    Rect::from_xywh(CANVAS_RECT.right - 92, CANVAS_RECT.bottom - 30, 26, 22)
+    Rect::from_xywh(CANVAS_RECT.right - 92, CANVAS_RECT.bottom - 30, 22, 22)
 }
 
 pub fn zoom_label_rect() -> Rect {
-    Rect::from_xywh(CANVAS_RECT.right - 64, CANVAS_RECT.bottom - 30, 34, 22)
+    Rect::from_xywh(CANVAS_RECT.right - 68, CANVAS_RECT.bottom - 30, 38, 22)
 }
 
 pub fn zoom_in_rect() -> Rect {
     Rect::from_xywh(CANVAS_RECT.right - 28, CANVAS_RECT.bottom - 30, 22, 22)
+}
+
+pub fn status_left_rect() -> Rect {
+    Rect::new(STATUS_RECT.left + 8, STATUS_RECT.top + 2, STATUS_RECT.right - 290, STATUS_RECT.bottom - 2)
+}
+
+pub fn status_right_rect() -> Rect {
+    Rect::new(STATUS_RECT.right - 288, STATUS_RECT.top + 2, STATUS_RECT.right - 8, STATUS_RECT.bottom - 2)
 }
 
 pub fn hit_ui(x: i32, y: i32, visible_layers: usize) -> Option<UiTarget> {
@@ -218,6 +245,12 @@ pub fn hit_ui(x: i32, y: i32, visible_layers: usize) -> Option<UiTarget> {
         if back_btn_rect().contains_point(x, y) {
             return Some(UiTarget::BackBtn);
         }
+        if layer_scroll_up_rect().contains_point(x, y) {
+            return Some(UiTarget::LayerScrollUp);
+        }
+        if layer_scroll_down_rect().contains_point(x, y) {
+            return Some(UiTarget::LayerScrollDown);
+        }
         if clear_btn_rect().contains_point(x, y) {
             return Some(UiTarget::ClearBtn);
         }
@@ -233,6 +266,9 @@ pub fn hit_ui(x: i32, y: i32, visible_layers: usize) -> Option<UiTarget> {
     // Canvas floating zoom pills take priority over canvas drag
     if zoom_out_rect().contains_point(x, y) {
         return Some(UiTarget::ZoomOut);
+    }
+    if zoom_label_rect().contains_point(x, y) {
+        return Some(UiTarget::ZoomReset);
     }
     if zoom_in_rect().contains_point(x, y) {
         return Some(UiTarget::ZoomIn);

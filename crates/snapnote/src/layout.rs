@@ -87,6 +87,30 @@ impl ToolKind {
             _ => None,
         }
     }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Arrow => Self::Rect,
+            Self::Rect => Self::Highlight,
+            Self::Highlight => Self::Pen,
+            Self::Pen => Self::Redact,
+            Self::Redact => Self::Step,
+            Self::Step => Self::Line,
+            Self::Line => Self::Arrow,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Arrow => Self::Line,
+            Self::Rect => Self::Arrow,
+            Self::Highlight => Self::Rect,
+            Self::Pen => Self::Highlight,
+            Self::Redact => Self::Pen,
+            Self::Step => Self::Redact,
+            Self::Line => Self::Step,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,6 +277,10 @@ pub enum HitTarget {
 
 pub const COLOR_COUNT: usize = 8;
 
+pub const fn title_heading_rect() -> Rect {
+    Rect::from_xywh(10, 4, 360, 24)
+}
+
 pub const fn toolbar_rect() -> Rect {
     Rect::from_xywh(1, TOOLBAR_Y, WIN_W as i32 - 2, TOOLBAR_H)
 }
@@ -271,6 +299,18 @@ pub const fn viewport_rect() -> Rect {
 
 pub const fn status_rect() -> Rect {
     Rect::from_xywh(1, STATUS_Y, WIN_W as i32 - 2, STATUS_H - 1)
+}
+
+pub const fn status_msg_rect() -> Rect {
+    Rect::new(24, STATUS_Y + 2, 396, STATUS_Y + STATUS_H - 2)
+}
+
+pub const fn status_metrics_rect() -> Rect {
+    Rect::new(402, STATUS_Y + 2, 672, STATUS_Y + STATUS_H - 2)
+}
+
+pub const fn status_tool_rect() -> Rect {
+    Rect::new(676, STATUS_Y + 2, WIN_W as i32 - 8, STATUS_Y + STATUS_H - 2)
 }
 
 pub const fn tool_rect(tool: ToolKind) -> Rect {
@@ -352,8 +392,25 @@ pub const fn sidebar_tab_rect(tab: SidebarTab) -> Rect {
     }
 }
 
+pub const fn sidebar_layers_list_rect() -> Rect {
+    Rect::new(14, 152, 190, 406)
+}
+
+pub const fn sidebar_files_list_rect() -> Rect {
+    Rect::new(14, 182, 190, 420)
+}
+
+pub const fn studio_info_rect() -> Rect {
+    Rect::new(14, 412, 190, 520)
+}
+
 pub const fn layer_row_rect(row: usize) -> Rect {
     Rect::from_xywh(14, 174 + (row as i32) * 29, 176, 25)
+}
+
+pub const fn layer_row_label_rect(row: usize) -> Rect {
+    let r = layer_row_rect(row);
+    Rect::new(r.left, r.top, 167, r.bottom)
 }
 
 pub const fn layer_delete_rect(row: usize) -> Rect {
@@ -362,13 +419,13 @@ pub const fn layer_delete_rect(row: usize) -> Rect {
 
 pub const fn browse_dir_rect(dir: BrowseDir) -> Rect {
     match dir {
-        BrowseDir::Home => Rect::from_xywh(14, 154, 62, 24),
-        BrowseDir::AppData => Rect::from_xywh(80, 154, 68, 24),
+        BrowseDir::Home => Rect::from_xywh(14, 154, 54, 24),
+        BrowseDir::AppData => Rect::from_xywh(72, 154, 62, 24),
     }
 }
 
 pub const fn refresh_files_rect() -> Rect {
-    Rect::from_xywh(152, 154, 38, 24)
+    Rect::from_xywh(138, 154, 52, 24)
 }
 
 pub const fn file_row_rect(row: usize) -> Rect {

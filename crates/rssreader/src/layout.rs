@@ -80,6 +80,7 @@ pub struct Layout {
 
     pub sidebar: Rect,
     pub smart_rows: [Rect; 3],
+    pub sidebar_feeds_header: Rect,
     pub feeds_viewport: Rect,
     pub sidebar_footer: Rect,
     pub sidebar_action_btn: Rect,
@@ -91,6 +92,8 @@ pub struct Layout {
 
     pub reader_pane: Rect,
     pub reader_header: Rect,
+    pub reader_title_area: Rect,
+    pub reader_meta_area: Rect,
     pub reader_star_btn: Rect,
     pub reader_read_btn: Rect,
     pub reader_copy_btn: Rect,
@@ -99,6 +102,8 @@ pub struct Layout {
     pub reader_body: Rect,
 
     pub status_bar: Rect,
+    pub status_msg_area: Rect,
+    pub status_badge_area: Rect,
 }
 
 impl Layout {
@@ -110,13 +115,13 @@ impl Layout {
         let bh = 26;
 
         let brand_badge = Rect::from_xywh(10, TITLEBAR_H + 7, 24, 24);
-        let btn_refresh = Rect::from_xywh(42, ty, 72, bh);
-        let btn_add_feed = Rect::from_xywh(120, ty, 92, bh);
-        let btn_mark_read = Rect::from_xywh(218, ty, 86, bh);
-        let btn_export_opml = Rect::from_xywh(310, ty, 100, bh);
-        let btn_import_opml = Rect::from_xywh(416, ty, 100, bh);
-        let search_input = Rect::from_xywh(528, ty, 254, bh);
-        let search_clear = Rect::from_xywh(786, ty, 24, bh);
+        let btn_refresh = Rect::from_xywh(40, ty, 68, bh);
+        let btn_add_feed = Rect::from_xywh(114, ty, 90, bh);
+        let btn_mark_read = Rect::from_xywh(210, ty, 102, bh);
+        let btn_export_opml = Rect::from_xywh(318, ty, 96, bh);
+        let btn_import_opml = Rect::from_xywh(420, ty, 96, bh);
+        let search_input = Rect::from_xywh(524, ty, 260, bh);
+        let search_clear = Rect::from_xywh(788, ty, 24, bh);
 
         let add_top = toolbar.bottom;
         let add_bar = if show_add_bar {
@@ -147,6 +152,8 @@ impl Layout {
             Rect::from_xywh(8, ws_top + 8 + SMART_ROW_STEP * 2, SIDEBAR_W - 16, SMART_ROW_H),
         ];
         let feeds_top = ws_top + 8 + SMART_ROW_STEP * 3 + 24;
+        let sidebar_feeds_header =
+            Rect::new(sidebar.left + 10, feeds_top - 20, sidebar.right - 10, feeds_top - 2);
         let sidebar_footer = Rect::new(sidebar.left, ws_bottom - 32, sidebar.right, ws_bottom);
         let sidebar_action_btn = Rect::from_xywh(8, ws_bottom - 28, SIDEBAR_W - 16, 22);
         let feeds_viewport = Rect::new(sidebar.left, feeds_top, sidebar.right, sidebar_footer.top - 2);
@@ -165,6 +172,10 @@ impl Layout {
         let reader_left = list_pane.right + 1;
         let reader_pane = Rect::new(reader_left, ws_top, w - 1, ws_bottom);
         let reader_header = Rect::new(reader_pane.left, ws_top, reader_pane.right, ws_top + READER_HEADER_H);
+        let reader_title_area =
+            Rect::from_xywh(reader_pane.left + 14, ws_top + 8, reader_pane.width() - 28, 60);
+        let reader_meta_area =
+            Rect::from_xywh(reader_pane.left + 14, ws_top + 70, reader_pane.width() - 28, 18);
         let act_y = ws_top + 90;
         let reader_star_btn = Rect::from_xywh(reader_pane.left + 14, act_y, 78, 24);
         let reader_read_btn = Rect::from_xywh(reader_pane.left + 98, act_y, 92, 24);
@@ -174,6 +185,10 @@ impl Layout {
         let reader_body = Rect::new(reader_pane.left, reader_header.bottom + 4, reader_pane.right, ws_bottom - 2);
 
         let status_bar = Rect::new(1, ws_bottom + 1, w - 1, h - 1);
+        let status_msg_area =
+            Rect::new(status_bar.left + 4, status_bar.top + 2, status_bar.left + 540, status_bar.bottom - 2);
+        let status_badge_area =
+            Rect::new(status_bar.right - 124, status_bar.top + 2, status_bar.right - 4, status_bar.bottom - 2);
 
         Self {
             toolbar,
@@ -193,6 +208,7 @@ impl Layout {
             add_presets,
             sidebar,
             smart_rows,
+            sidebar_feeds_header,
             feeds_viewport,
             sidebar_footer,
             sidebar_action_btn,
@@ -202,6 +218,8 @@ impl Layout {
             cards_viewport,
             reader_pane,
             reader_header,
+            reader_title_area,
+            reader_meta_area,
             reader_star_btn,
             reader_read_btn,
             reader_copy_btn,
@@ -209,6 +227,8 @@ impl Layout {
             reader_next_btn,
             reader_body,
             status_bar,
+            status_msg_area,
+            status_badge_area,
         }
     }
 

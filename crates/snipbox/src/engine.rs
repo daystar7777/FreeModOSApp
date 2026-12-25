@@ -822,14 +822,72 @@ impl AppState {
         self.select_snippet(ids[next_idx], true);
     }
 
-    pub fn scroll_list(&mut self, delta: i32, page_size: usize) {
+    pub fn scroll_list(&mut self, delta: i32, page_size: usize) -> bool {
         let total = self.filtered_ids().len();
         let max_scroll = total.saturating_sub(page_size);
+        let prev = self.list_scroll;
         if delta < 0 {
             self.list_scroll = self.list_scroll.saturating_sub(delta.unsigned_abs() as usize);
         } else {
             self.list_scroll = (self.list_scroll + delta as usize).min(max_scroll);
         }
+        if self.list_scroll != prev {
+            let start = self.list_scroll + 1;
+            let end = (self.list_scroll + page_size).min(total);
+            self.set_status(
+                StatusKind::Info,
+                format!("Showing snippets {}-{} of {}", start, end, total),
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_search(&mut self, query: &str) {
+        let clean: String = query
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(48)
+            .collect();
+        self.search = clean;
+        self.list_scroll = 0;
+        self.ensure_valid_selection();
+        self.focus = FocusTarget::Search;
+        if self.search.is_empty() {
+            self.set_status(StatusKind::Info, String::from("Cleared search filter"));
+        } else {
+            let hits = self.filtered_ids().len();
+            self.set_status(
+                StatusKind::Info,
+                format!("Search '{}' -> {} match(es)", self.search, hits),
+            );
+        }
+    }
+
+    pub fn set_var_value(&mut self, idx: usize, value: &str) -> bool {
+        if idx >= self.var_values.len() {
+            return false;
+        }
+        let clean: String = value
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+            .filter(|c| !c.is_control())
+            .take(96)
+            .collect();
+        self.var_values[idx] = clean.clone();
+        if let Some(p) = self.var_pristine.get_mut(idx) {
+            *p = false;
+        }
+        self.focus = FocusTarget::VarInput(idx);
+        if let Some(spec) = self.var_specs.get(idx) {
+            let name = spec.name.clone();
+            self.set_status(
+                StatusKind::Info,
+                format!("Live preview updated: {{{{{}}}}} = \"{}\"", name, clean),
+            );
+        }
+        true
     }
 
     pub fn toggle_favorite_selected(&mut self) {
@@ -1053,10 +1111,12 @@ impl AppState {
                 FocusTarget::EditTags => FocusTarget::EditBody,
                 _ => FocusTarget::EditTitle,
             };
+            self.describe_focus_status();
             return;
         }
         if self.var_specs.is_empty() {
             self.focus = FocusTarget::Search;
+            self.describe_focus_status();
             return;
         }
         let next = match self.focus {
@@ -1064,6 +1124,65 @@ impl AppState {
             _ => 0,
         };
         self.focus = FocusTarget::VarInput(next);
+        self.describe_focus_status();
+    }
+
+    pub fn focus_prev_var(&mut self) {
+        if self.editor.is_some() {
+            self.focus = match self.focus {
+                FocusTarget::EditBody => FocusTarget::EditTags,
+                FocusTarget::EditTags => FocusTarget::EditTrigger,
+                FocusTarget::EditTrigger => FocusTarget::EditTitle,
+                _ => FocusTarget::EditBody,
+            };
+            self.describe_focus_status();
+            return;
+        }
+        if self.var_specs.is_empty() {
+            self.focus = FocusTarget::Search;
+            self.describe_focus_status();
+            return;
+        }
+        let len = self.var_specs.len();
+        let prev = match self.focus {
+            FocusTarget::VarInput(i) => (i + len - 1) % len,
+            _ => len - 1,
+        };
+        self.focus = FocusTarget::VarInput(prev);
+        self.describe_focus_status();
+    }
+
+    fn describe_focus_status(&mut self) {
+        match self.focus {
+            FocusTarget::Search => {
+                self.set_status(
+                    StatusKind::Info,
+                    String::from("Search focused · Type :trigger, title, or #tag (Esc to clear)"),
+                );
+            }
+            FocusTarget::VarInput(idx) => {
+                if let Some(spec) = self.var_specs.get(idx) {
+                    let name = spec.name.clone();
+                    self.set_status(
+                        StatusKind::Info,
+                        format!("Editing variable {{{{{}}}}} · Type to live-update preview", name),
+                    );
+                }
+            }
+            FocusTarget::EditTitle => {
+                self.set_status(StatusKind::Info, String::from("Editing snippet title"));
+            }
+            FocusTarget::EditTrigger => {
+                self.set_status(StatusKind::Info, String::from("Editing trigger keyword (e.g. :deploy)"));
+            }
+            FocusTarget::EditTags => {
+                self.set_status(StatusKind::Info, String::from("Editing comma-separated tags"));
+            }
+            FocusTarget::EditBody => {
+                self.set_status(StatusKind::Info, String::from("Editing template body · Use {{name=default}}"));
+            }
+            FocusTarget::None => {}
+        }
     }
 
     pub fn paste_into_focused(&mut self, text: &str) -> bool {
@@ -1082,12 +1201,12 @@ impl AppState {
         }
         match self.focus {
             FocusTarget::Search => {
-                self.search.push_str(trimmed);
-                self.list_scroll = 0;
-                self.ensure_valid_selection();
+                let mut combined = self.search.clone();
+                combined.push_str(trimmed);
+                self.set_search(&combined);
             }
             FocusTarget::VarInput(idx) if idx < self.var_values.len() => {
-                self.var_values[idx] = trimmed.to_string();
+                self.var_values[idx] = trimmed.chars().take(96).collect();
                 if let Some(p) = self.var_pristine.get_mut(idx) {
                     *p = false;
                 }
@@ -1097,14 +1216,36 @@ impl AppState {
                     format!("Pasted clipboard into {{{{{}}}}}", name),
                 );
             }
+            FocusTarget::EditTitle => {
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.title = format!("{}{}", ed.title, trimmed).chars().take(48).collect();
+                    self.set_status(StatusKind::Success, String::from("Pasted clipboard into title"));
+                }
+            }
+            FocusTarget::EditTrigger => {
+                if let Some(ed) = self.editor.as_mut() {
+                    let clean: String = trimmed.chars().filter(|c| *c != ' ').collect();
+                    ed.trigger = format!("{}{}", ed.trigger, clean).chars().take(20).collect();
+                    self.set_status(StatusKind::Success, String::from("Pasted clipboard into trigger"));
+                }
+            }
+            FocusTarget::EditTags => {
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.tags_text = format!("{}{}", ed.tags_text, trimmed).chars().take(64).collect();
+                    self.set_status(StatusKind::Success, String::from("Pasted clipboard into tags"));
+                }
+            }
             FocusTarget::EditBody => {
                 if let Some(ed) = self.editor.as_mut() {
-                    ed.body.push_str(text);
+                    let remain = 1200usize.saturating_sub(ed.body.len());
+                    let add: String = text.chars().take(remain).collect();
+                    ed.body.push_str(&add);
+                    self.set_status(StatusKind::Success, String::from("Pasted clipboard into template body"));
                 }
             }
             _ => {
                 if !self.var_values.is_empty() {
-                    self.var_values[0] = trimmed.to_string();
+                    self.var_values[0] = trimmed.chars().take(96).collect();
                     self.var_pristine[0] = false;
                     self.focus = FocusTarget::VarInput(0);
                     let name = self.var_specs[0].name.clone();

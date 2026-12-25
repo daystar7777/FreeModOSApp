@@ -26,6 +26,9 @@ pub const WIN_H: u32 = 560;
 pub const TITLEBAR_H: i32 = 32;
 pub const SIDEBAR_W: i32 = 172;
 pub const STATUSBAR_H: i32 = 26;
+pub const GUTTER_W: i32 = 34;
+pub const GUTTER_TEXT_OFFSET: i32 = 4 + GUTTER_W + 4;
+pub const REGEX_VISIBLE_MATCH_ROWS: usize = 7;
 pub const MAX_INPUT_BYTES: usize = 16_384;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,14 +117,14 @@ impl Tool {
 
     pub fn header_sub(self) -> &'static str {
         match self {
-            Tool::Json => "RFC 8259 parser with syntax coloring, key sorting, and diagnostics",
-            Tool::Base64 => "RFC 4648 Standard (+/=) and URL-safe (-_) live conversion",
-            Tool::UrlHex => "Percent encoding, query breakdown, and 16-byte Hex/ASCII dump",
-            Tool::Hash => "Simultaneous SHA-256, SHA-1, CRC32, FNV-1a, and Adler-32 digests",
-            Tool::Uuid => "RFC 4122 v4 random identifiers backed by kernel entropy",
-            Tool::Regex => "Live pattern matching with capture groups and ReDoS guard",
-            Tool::Jwt => "Offline 3-segment JWS decoder with human-readable UTC claims",
-            Tool::Time => "Bidirectional Unix sec/ms, ISO-8601, RFC 2822 & Windows FILETIME",
+            Tool::Json => "RFC 8259 parser, syntax coloring, key sort & diagnostics",
+            Tool::Base64 => "RFC 4648 Standard (+/=) and URL-safe (-_) live codec",
+            Tool::UrlHex => "Percent codec, query parser & 16-byte Hex/ASCII dump",
+            Tool::Hash => "Live SHA-256, SHA-1, CRC32, FNV-1a & Adler-32 digests",
+            Tool::Uuid => "RFC 4122 v4 random UUIDs backed by kernel entropy",
+            Tool::Regex => "Live regex matcher with capture groups & ReDoS guard",
+            Tool::Jwt => "Offline 3-segment JWS decoder with UTC claim dates",
+            Tool::Time => "Unix sec/ms, ISO-8601, RFC 2822 & FILETIME converter",
         }
     }
 
@@ -222,6 +225,7 @@ pub enum HitTarget {
     HashRow(usize),
     UuidRow(usize),
     TimeCard(usize),
+    RegexMatchRow(usize),
 }
 
 // ---------------------------------------------------------------------------
@@ -531,6 +535,9 @@ impl Layout {
     pub fn regex_pattern_rect() -> Rect { Rect::new(184, 122, 807, 156) }
     pub fn regex_text_rect() -> Rect { Rect::new(184, 162, 807, 326) }
     pub fn regex_matches_rect() -> Rect { Rect::new(184, 332, 807, 526) }
+    pub fn regex_match_row_rect(row: usize) -> Rect {
+        Rect::new(188, 378 + (row as i32) * 19, 797, 396 + (row as i32) * 19)
+    }
 
     pub fn jwt_input_rect() -> Rect { Rect::new(184, 122, 807, 214) }
     pub fn jwt_claims_rect() -> Rect { Rect::new(184, 220, 807, 274) }
@@ -560,7 +567,7 @@ fn make_sample_jwt(header: &str, payload: &str, secret_seed: &str) -> String {
     format!("{h}.{p}.{s}")
 }
 
-pub const JSON_PRESET_0: &str = "{\"app\":\"DevKit Toolbox\",\"platform\":\"FreeModOS\",\"version\":\"0.1.0\",\n\"offline\":true,\n\"tools\":[\"json\",\"base64\",\"url\",\"hex\",\"sha256\",\"uuid\",\"regex\",\"jwt\"],\n\"metrics\":{\"startup_ms\":12,\"memory_kb\":640,\"zero_float\":true}}";
+pub const JSON_PRESET_0: &str = "{\"app\":\"DevKit Toolbox\",\"platform\":\"FreeModOS\",\"version\":\"0.2.0\",\n\"offline\":true,\n\"tools\":[\"json\",\"base64\",\"url\",\"hex\",\"sha256\",\"uuid\",\"regex\",\"jwt\"],\n\"metrics\":{\"startup_ms\":12,\"memory_kb\":640,\"zero_float\":true}}";
 pub const JSON_PRESET_1: &str = "{\"service\":\"pkgd\",\"tls\":true,\n\"endpoints\":[{\"host\":\"repo.freemodos.local\",\"port\":443},\n{\"host\":\"mirror.local\",\"port\":8080}],\n\"retry\":{\"max\":3,\"backoff_ms\":250},\"tag\":null}";
 pub const JSON_PRESET_2: &str = "{\n  \"name\": \"broken-config\",\n  \"port\": 8080,\n  \"features\": [\"json\", \"jwt\",],\n  \"debug\": tru\n}";
 
@@ -680,7 +687,7 @@ impl DevKitState {
         let mut st = Self {
             tool: Tool::Json,
             focus: FocusField::PrimaryInput,
-            status_msg: String::from("Ready — DevKit Toolbox v0.1.0 (Alt+1..8 switch tools)"),
+            status_msg: String::from("Ready — DevKit Toolbox v0.2.0 (Alt+1..8 tools)"),
             status_is_error: false,
             dirty_persist: false,
             saved_once: false,
@@ -946,13 +953,68 @@ impl DevKitState {
         }
     }
 
+    pub fn primary_or_active_textbox_mut(&mut self) -> Option<&mut TextBox> {
+        if self.focus == FocusField::None && self.tool != Tool::Uuid {
+            self.focus = FocusField::PrimaryInput;
+        }
+        self.active_textbox_mut()
+    }
+
+    pub fn focus_search_or_primary(&mut self) -> bool {
+        match self.tool {
+            Tool::Hash => {
+                self.focus = FocusField::SecondaryInput;
+                self.set_status("Focused checksum verify box (Ctrl+F)", false);
+                true
+            }
+            Tool::Regex => {
+                self.focus = FocusField::PrimaryInput;
+                self.set_status("Focused regex pattern (Ctrl+F)", false);
+                true
+            }
+            Tool::Uuid => false,
+            _ => {
+                self.focus = FocusField::PrimaryInput;
+                self.set_status(format!("Focused {} input (Ctrl+F)", self.tool.nav_title()), false);
+                true
+            }
+        }
+    }
+
     pub fn cycle_focus(&mut self) {
         self.focus = match (self.tool, self.focus) {
-            (Tool::Hash | Tool::Regex, FocusField::PrimaryInput) => FocusField::SecondaryInput,
-            (Tool::Hash | Tool::Regex, _) => FocusField::PrimaryInput,
+            (Tool::Hash, FocusField::PrimaryInput) => {
+                self.set_status("Focused: Verify Expected Digest", false);
+                FocusField::SecondaryInput
+            }
+            (Tool::Hash, _) => {
+                self.set_status("Focused: Message to Hash", false);
+                FocusField::PrimaryInput
+            }
+            (Tool::Regex, FocusField::PrimaryInput) => {
+                self.set_status("Focused: Regex Test String", false);
+                FocusField::SecondaryInput
+            }
+            (Tool::Regex, _) => {
+                self.set_status("Focused: Regex Pattern", false);
+                FocusField::PrimaryInput
+            }
             (Tool::Uuid, _) => FocusField::None,
-            _ => FocusField::PrimaryInput,
+            _ => {
+                self.set_status(format!("Focused: {} input", self.tool.nav_title()), false);
+                FocusField::PrimaryInput
+            }
         };
+    }
+
+    pub fn status_right_info(&self) -> String {
+        let save_tag = if self.dirty_persist { "Modified" } else { "Saved" };
+        if let Some(tb) = self.active_textbox() {
+            let (ln, c) = tb.cursor_line_col();
+            format!("Ln {}, Col {}  |  {} B  |  {save_tag}", ln + 1, c + 1, tb.text.len())
+        } else {
+            format!("{} items  |  {save_tag}", self.uuids.len())
+        }
     }
 
     pub fn toolbar_buttons(&self) -> Vec<ToolbarButton> {
@@ -1130,6 +1192,18 @@ impl DevKitState {
                 }
                 if Layout::regex_text_rect().contains_point(x, y) {
                     return Some(HitTarget::SecondaryBox);
+                }
+                if self.regex_error.is_none() && !self.regex_matches.is_empty() {
+                    let vis = self
+                        .regex_matches
+                        .len()
+                        .saturating_sub(self.regex_out_scroll)
+                        .min(REGEX_VISIBLE_MATCH_ROWS);
+                    for row in 0..vis {
+                        if Layout::regex_match_row_rect(row).contains_point(x, y) {
+                            return Some(HitTarget::RegexMatchRow(row));
+                        }
+                    }
                 }
                 if Layout::regex_matches_rect().contains_point(x, y) {
                     return Some(HitTarget::OutputPane);
@@ -1449,20 +1523,33 @@ impl DevKitState {
             ToolbarAction::UuidToggleHyphens => {
                 self.uuid_hyphens = !self.uuid_hyphens;
                 self.dirty_persist = true;
+                self.set_status(
+                    if self.uuid_hyphens { "UUID hyphens: ON" } else { "UUID hyphens: OFF" },
+                    false,
+                );
             }
             ToolbarAction::UuidToggleUpper => {
                 self.uuid_uppercase = !self.uuid_uppercase;
                 self.dirty_persist = true;
+                self.set_status(
+                    if self.uuid_uppercase { "UUID case: UPPERCASE" } else { "UUID case: lowercase" },
+                    false,
+                );
             }
             ToolbarAction::UuidToggleBraces => {
                 self.uuid_braces = !self.uuid_braces;
                 self.dirty_persist = true;
+                self.set_status(
+                    if self.uuid_braces { "UUID braces: {ON}" } else { "UUID braces: OFF" },
+                    false,
+                );
             }
             ToolbarAction::UuidCopySelected => {
                 if let Some(u) = self.formatted_uuid(self.uuid_selected) {
                     self.set_status(format!("Copied UUID {u}"), false);
                     return Some(u);
                 }
+                self.set_status("No UUID selected to copy", true);
             }
             ToolbarAction::UuidCopyAll => {
                 let lines: Vec<String> = (0..self.uuids.len())
@@ -1472,21 +1559,46 @@ impl DevKitState {
                     self.set_status(format!("Copied {} UUIDs to clipboard", lines.len()), false);
                     return Some(lines.join("\n"));
                 }
+                self.set_status("No UUIDs available to copy", true);
             }
             ToolbarAction::RegexToggleI => {
                 self.regex_flags.ignore_case = !self.regex_flags.ignore_case;
                 self.recompute_regex();
                 self.dirty_persist = true;
+                self.set_status(
+                    if self.regex_flags.ignore_case {
+                        "Regex /i (ignore case): ON"
+                    } else {
+                        "Regex /i (ignore case): OFF"
+                    },
+                    false,
+                );
             }
             ToolbarAction::RegexToggleM => {
                 self.regex_flags.multiline = !self.regex_flags.multiline;
                 self.recompute_regex();
                 self.dirty_persist = true;
+                self.set_status(
+                    if self.regex_flags.multiline {
+                        "Regex /m (multiline ^/$): ON"
+                    } else {
+                        "Regex /m (multiline ^/$): OFF"
+                    },
+                    false,
+                );
             }
             ToolbarAction::RegexToggleG => {
                 self.regex_flags.global = !self.regex_flags.global;
                 self.recompute_regex();
                 self.dirty_persist = true;
+                self.set_status(
+                    if self.regex_flags.global {
+                        "Regex /g (all matches): ON"
+                    } else {
+                        "Regex /g (first match only): OFF"
+                    },
+                    false,
+                );
             }
             ToolbarAction::RegexCopyMatches => {
                 if let Some(text) = self.primary_copy_text() {
@@ -1557,6 +1669,7 @@ impl DevKitState {
                     self.set_status(format!("Copied {s}"), false);
                     return Some(s);
                 }
+                self.set_status("No valid timestamp to copy", true);
             }
             ToolbarAction::TimeCopyUnix => {
                 if let Ok(ref r) = self.time_report {
@@ -1564,6 +1677,7 @@ impl DevKitState {
                     self.set_status(format!("Copied Unix epoch {s}"), false);
                     return Some(s);
                 }
+                self.set_status("No valid timestamp to copy", true);
             }
             ToolbarAction::SwapIO => match self.tool {
                 Tool::Json if !self.json_output.is_empty() => {
@@ -1595,7 +1709,7 @@ impl DevKitState {
             },
             ToolbarAction::Paste => {
                 if let Some(txt) = paste_text {
-                    if let Some(tb) = self.active_textbox_mut() {
+                    if let Some(tb) = self.primary_or_active_textbox_mut() {
                         tb.set_text(txt);
                         self.recompute_active();
                         self.dirty_persist = true;
@@ -1613,7 +1727,7 @@ impl DevKitState {
                 self.set_status("No output available to copy", true);
             }
             ToolbarAction::Clear => {
-                if let Some(tb) = self.active_textbox_mut() {
+                if let Some(tb) = self.primary_or_active_textbox_mut() {
                     tb.clear();
                     self.recompute_active();
                     self.dirty_persist = true;
@@ -1649,7 +1763,7 @@ impl DevKitState {
                 self.regex_text.scroll(delta_lines, 7);
                 true
             }
-            Some(HitTarget::OutputPane) => {
+            Some(HitTarget::OutputPane | HitTarget::RegexMatchRow(_)) => {
                 let scroll_ref = match self.tool {
                     Tool::Json => &mut self.json_out_scroll,
                     Tool::Base64 => &mut self.b64_out_scroll,

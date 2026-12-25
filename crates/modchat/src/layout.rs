@@ -95,6 +95,7 @@ pub struct Layout {
     pub transport_toggle: Rect,
 
     pub sidebar: Rect,
+    pub thread_list_box: Rect,
     pub new_chat: Rect,
     pub thread_prev: Rect,
     pub thread_next: Rect,
@@ -161,6 +162,7 @@ impl Layout {
         let transport_toggle = Rect::from_xywh(696, 38, 114, 24);
 
         let sidebar = Rect::from_xywh(1, BODY_TOP, SIDEBAR_W - 1, BODY_BOT - BODY_TOP);
+        let thread_list_box = Rect::from_xywh(4, 104, 208, 262);
         let thread_prev = Rect::from_xywh(88, 76, 22, 24);
         let thread_next = Rect::from_xywh(114, 76, 22, 24);
         let new_chat = Rect::from_xywh(142, 76, 66, 24);
@@ -255,6 +257,7 @@ impl Layout {
             quick_provider,
             transport_toggle,
             sidebar,
+            thread_list_box,
             new_chat,
             thread_prev,
             thread_next,
@@ -598,6 +601,69 @@ pub fn wrap_hard(line: &str, max_chars: usize) -> Vec<String> {
         out.push(buf);
     }
     out
+}
+
+/// Wraps interactive composer text preserving spaces and returning
+/// `(lines, caret_line, caret_col)` for exact cursor rendering.
+pub fn wrap_composer_with_caret(
+    text: &str,
+    max_chars: usize,
+    cursor_char: usize,
+) -> (Vec<String>, usize, usize) {
+    let cap = max_chars.max(8);
+    let chars: Vec<char> = text.chars().collect();
+    let cursor = cursor_char.min(chars.len());
+    if chars.is_empty() {
+        return (alloc::vec![String::new()], 0, 0);
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut line_starts: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let start = i;
+        let remaining = chars.len() - i;
+        let end = if remaining <= cap {
+            chars.len()
+        } else {
+            let limit = i + cap;
+            // Prefer breaking right after the last space within [start..limit].
+            let mut break_at = None;
+            let mut k = limit;
+            while k > start {
+                k -= 1;
+                if chars[k] == ' ' {
+                    break_at = Some(k + 1);
+                    break;
+                }
+            }
+            match break_at {
+                Some(pos) if pos > start => pos,
+                _ => limit,
+            }
+        };
+        let piece: String = chars[start..end].iter().collect();
+        lines.push(piece);
+        line_starts.push(start);
+        i = end;
+    }
+
+    // Locate caret line and column.
+    let mut caret_line = lines.len().saturating_sub(1);
+    let mut caret_col = lines[caret_line].chars().count();
+    for (idx, &start) in line_starts.iter().enumerate() {
+        let len = lines[idx].chars().count();
+        let end = start + len;
+        let is_last = idx + 1 == lines.len();
+        if cursor >= start && (cursor < end || (is_last && cursor <= end)) {
+            caret_line = idx;
+            caret_col = cursor - start;
+            break;
+        }
+    }
+
+    (lines, caret_line, caret_col)
 }
 
 /// Truncates a string to at most `max_chars` characters, appending `...` if shortened.

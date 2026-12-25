@@ -34,6 +34,7 @@ struct StudioPalette {
     amber_ink: Color,
     cyan: Color,
     emerald: Color,
+    emerald_bg: Color,
     rose: Color,
     rose_bg: Color,
     violet: Color,
@@ -64,6 +65,7 @@ impl StudioPalette {
                 amber_ink: Color::rgb(255, 252, 246),
                 cyan: Color::rgb(14, 116, 168),
                 emerald: Color::rgb(16, 136, 94),
+                emerald_bg: Color::rgb(214, 245, 232),
                 rose: Color::rgb(196, 44, 72),
                 rose_bg: Color::rgb(250, 218, 224),
                 violet: Color::rgb(112, 76, 186),
@@ -87,6 +89,7 @@ impl StudioPalette {
                 amber_ink: Color::rgb(20, 24, 34),
                 cyan: Color::rgb(56, 189, 248),
                 emerald: Color::rgb(52, 211, 153),
+                emerald_bg: Color::rgb(20, 62, 52),
                 rose: Color::rgb(251, 113, 133),
                 rose_bg: Color::rgb(68, 26, 39),
                 violet: Color::rgb(167, 139, 250),
@@ -187,13 +190,13 @@ fn draw_header(
     }
 
     // Compact PB & run count chips on the right
-    let pb_chip = Rect::from_xywh(546, 42, 92, 24);
+    let pb_chip = layout::header_pb_chip_rect();
     surf.fill_rounded_rect(pb_chip, 6, pal.inset);
     surf.draw_rounded_outline(pb_chip, 6, pal.border);
     let pb_label = format!("PB {} wpm", eng.overall_best_wpm());
     draw_text_centered(surf, font, Weight::Bold, 12, pb_chip, &pb_label, pal.amber);
 
-    let runs_chip = Rect::from_xywh(644, 42, 76, 24);
+    let runs_chip = layout::header_runs_chip_rect();
     surf.fill_rounded_rect(runs_chip, 6, pal.inset);
     surf.draw_rounded_outline(runs_chip, 6, pal.border);
     let runs_label = format!("{} runs", eng.history.len());
@@ -239,10 +242,10 @@ fn draw_practice_view(
     // Divider 2
     surf.fill_rect(Rect::from_xywh(496, 91, 1, 20), pal.border);
 
-    // Punctuation / strict toggle
+    // Punctuation / auto-indent toggle
     let punct_r = layout::punct_toggle_rect();
     let punct_label = if eng.category.is_code() { "Indent" } else { "Punct" };
-    let punct_on = if eng.category.is_code() { true } else { eng.punct_enabled };
+    let punct_on = if eng.category.is_code() { eng.auto_indent } else { eng.punct_enabled };
     draw_pill_btn(
         surf,
         font,
@@ -1326,7 +1329,7 @@ fn draw_analytics_view(
         Weight::Bold,
         12,
         runs_card.left + 12,
-        runs_card.top + 8,
+        runs_card.top + 6,
         "RECENT SESSIONS",
         pal.text,
         runs_card,
@@ -1334,8 +1337,12 @@ fn draw_analytics_view(
     let rcols = [12, 86, 140, 206, 276, 336];
     let rhdrs = ["Category", "Mode", "WPM", "Accuracy", "Err", "Con"];
     for (c, &h) in rhdrs.iter().enumerate() {
-        draw_text_left(surf, font, Weight::Bold, 12, runs_card.left + rcols[c], runs_card.top + 28, h, pal.muted, runs_card);
+        draw_text_left(surf, font, Weight::Bold, 12, runs_card.left + rcols[c], runs_card.top + 24, h, pal.muted, runs_card);
     }
+    surf.fill_rect(
+        Rect::new(runs_card.left + 10, runs_card.top + 39, runs_card.right - 10, runs_card.top + 40),
+        pal.grid,
+    );
     if eng.history.is_empty() {
         draw_text_centered(surf, font, Weight::Regular, 12, runs_card, "No recorded runs yet", pal.muted);
     } else {
@@ -1406,7 +1413,7 @@ fn draw_analytics_view(
             let kr = Rect::from_xywh(kx, ky, 28, 32);
             let (bg, border, ink) = match eng.key_accuracy_x10(ch) {
                 None => (pal.key_idle, pal.border, pal.muted),
-                Some(acc) if acc >= 960 => (Color::rgb(20, 62, 52), pal.emerald, pal.text),
+                Some(acc) if acc >= 960 => (pal.emerald_bg, pal.emerald, pal.text),
                 Some(acc) if acc >= 880 => (pal.amber_dim, pal.amber, pal.text),
                 Some(_) => (pal.rose_bg, pal.rose, pal.text),
             };
@@ -1604,10 +1611,34 @@ fn draw_drills_view(
     }
 
     let drills = eng.filtered_drills();
-    for (row, (cat, _, title, sub, chars)) in drills.iter().take(DRILL_VISIBLE_ROWS).enumerate() {
-        let rr = layout::drill_row_rect(row);
-        let sel = eng.selected_drill_row == row;
-        let hov = hover == Some(Hit::DrillRow(row));
+    if !drills.is_empty() {
+        let start = eng.drill_scroll + 1;
+        let end = (eng.drill_scroll + DRILL_VISIBLE_ROWS).min(drills.len());
+        let range_lbl = format!("{}-{} / {}", start, end, drills.len());
+        let rw = fonts::text_width(Weight::Regular, 12, &range_lbl);
+        draw_text_left(
+            surf,
+            font,
+            Weight::Regular,
+            12,
+            list_panel.right - 12 - rw,
+            list_panel.top + 11,
+            &range_lbl,
+            pal.muted,
+            list_panel,
+        );
+    }
+
+    for (vis_row, (cat, _, title, sub, chars)) in drills
+        .iter()
+        .skip(eng.drill_scroll)
+        .take(DRILL_VISIBLE_ROWS)
+        .enumerate()
+    {
+        let abs_row = eng.drill_scroll + vis_row;
+        let rr = layout::drill_row_rect(vis_row);
+        let sel = eng.selected_drill_row == abs_row;
+        let hov = hover == Some(Hit::DrillRow(vis_row));
         surf.fill_rounded_rect(rr, 6, if sel { pal.card_hi } else if hov { pal.inset } else { pal.bg });
         surf.draw_rounded_outline(rr, 6, if sel { pal.amber } else { pal.border });
 
@@ -1630,6 +1661,17 @@ fn draw_drills_view(
         let cs = format!("{}c", chars);
         let cw = fonts::text_width(Weight::Regular, 12, &cs);
         draw_text_left(surf, font, Weight::Regular, 12, rr.right - cw - 8, rr.top + 10, &cs, pal.muted, rr);
+    }
+
+    // Subtle scroll indicator when list has more drills than fit on screen
+    if drills.len() > DRILL_VISIBLE_ROWS {
+        let track = Rect::from_xywh(list_panel.right - 7, 150, 3, 355);
+        surf.fill_rounded_rect(track, 1, pal.inset);
+        let thumb_h = ((track.height() as usize * DRILL_VISIBLE_ROWS) / drills.len()).max(24) as i32;
+        let max_scroll = drills.len().saturating_sub(DRILL_VISIBLE_ROWS).max(1);
+        let thumb_y = track.top
+            + (((track.height() - thumb_h) as usize * eng.drill_scroll) / max_scroll) as i32;
+        surf.fill_rounded_rect(Rect::from_xywh(track.left, thumb_y, 3, thumb_h), 1, pal.amber);
     }
 
     // Right Panel: Custom Drill Editor & Launcher
@@ -1660,11 +1702,28 @@ fn draw_drills_view(
     );
 
     // Title field
-    draw_text_left(surf, font, Weight::Bold, 12, 392, 126, "DRILL TITLE", pal.muted, ed_panel);
-    let title_box = layout::editor_title_rect();
     let title_focused = eng.editor_focus == EditorFocus::Title;
+    draw_text_left(
+        surf,
+        font,
+        Weight::Bold,
+        12,
+        392,
+        126,
+        if title_focused { "DRILL TITLE  [EDITING]" } else { "DRILL TITLE" },
+        if title_focused { pal.amber } else { pal.muted },
+        ed_panel,
+    );
+    let title_box = layout::editor_title_rect();
     surf.fill_rounded_rect(title_box, 6, pal.inset);
     surf.draw_rounded_outline(title_box, 6, if title_focused { pal.amber } else { pal.border });
+    if title_focused {
+        surf.draw_rounded_outline(
+            Rect::new(title_box.left + 1, title_box.top + 1, title_box.right - 1, title_box.bottom - 1),
+            5,
+            pal.amber,
+        );
+    }
     let title_disp = if title_focused {
         format!("{}|", eng.editor_title)
     } else {
@@ -1683,15 +1742,36 @@ fn draw_drills_view(
     );
 
     // Body editor field
-    draw_text_left(surf, font, Weight::Bold, 12, 392, 182, "PRACTICE TEXT (ASCII / CODE)", pal.muted, ed_panel);
+    let body_focused = eng.editor_focus == EditorFocus::Body;
+    draw_text_left(
+        surf,
+        font,
+        Weight::Bold,
+        12,
+        392,
+        182,
+        if body_focused {
+            "PRACTICE TEXT (ASCII / CODE)  [EDITING]"
+        } else {
+            "PRACTICE TEXT (ASCII / CODE)"
+        },
+        if body_focused { pal.amber } else { pal.muted },
+        ed_panel,
+    );
     let len_lbl = format!("{}/420 chars", eng.editor_body.len());
     let lw = fonts::text_width(Weight::Regular, 12, &len_lbl);
     draw_text_left(surf, font, Weight::Regular, 12, 786 - lw, 182, &len_lbl, pal.cyan, ed_panel);
 
     let body_box = layout::editor_body_rect();
-    let body_focused = eng.editor_focus == EditorFocus::Body;
     surf.fill_rounded_rect(body_box, 6, pal.inset);
     surf.draw_rounded_outline(body_box, 6, if body_focused { pal.amber } else { pal.border });
+    if body_focused {
+        surf.draw_rounded_outline(
+            Rect::new(body_box.left + 1, body_box.top + 1, body_box.right - 1, body_box.bottom - 1),
+            5,
+            pal.amber,
+        );
+    }
 
     // Multi-line wrapped preview inside body box
     let body_inner = Rect::new(body_box.left + 10, body_box.top + 8, body_box.right - 10, body_box.bottom - 8);
@@ -1758,20 +1838,30 @@ fn draw_wrapped_plain_text(
 ) {
     let chars_per_line = ((area.width() / FONT_W).max(16)) as usize;
     let mut y = area.top;
+    let mut seg = String::with_capacity(chars_per_line);
     for raw_line in text.split('\n') {
         if raw_line.is_empty() {
             y += 18;
             continue;
         }
-        let mut idx = 0usize;
-        let bytes = raw_line.as_bytes();
-        while idx < bytes.len() && y + 16 <= area.bottom {
-            let end = (idx + chars_per_line).min(bytes.len());
-            if let Ok(seg) = core::str::from_utf8(&bytes[idx..end]) {
-                surf.draw_text_8x16(font, area.left, y, seg, col, None, area);
+        seg.clear();
+        let mut count = 0usize;
+        for ch in raw_line.chars() {
+            if y + 16 > area.bottom {
+                return;
             }
+            seg.push(if ch.is_ascii() { ch } else { '?' });
+            count += 1;
+            if count >= chars_per_line {
+                surf.draw_text_8x16(font, area.left, y, &seg, col, None, area);
+                seg.clear();
+                count = 0;
+                y += 18;
+            }
+        }
+        if !seg.is_empty() && y + 16 <= area.bottom {
+            surf.draw_text_8x16(font, area.left, y, &seg, col, None, area);
             y += 18;
-            idx = end;
         }
     }
 }
@@ -1791,7 +1881,11 @@ fn draw_status_bar(
     let left_clip = Rect::new(sb.left + 12, sb.top + 2, sb.left + 440, sb.bottom);
     draw_text_left(surf, font, Weight::Regular, 12, sb.left + 12, sb.top + 4, &eng.status_msg, pal.muted, left_clip);
 
-    let keys_hint = "Tab: Restart | Ctrl+N: Next | F1-F3: Views | Esc: Reset";
+    let keys_hint = match eng.tab {
+        ActiveTab::Practice => "Tab: Restart | Ctrl+N: Next | F1-F3: Views | Esc: Reset",
+        ActiveTab::Analytics => "Up/Down: Runs | F1-F3: Views | Esc: Cancel | Alt+F4: Close",
+        ActiveTab::Drills => "Up/Down: Browse | Tab: Field | Ctrl+S: Save | Enter: Play",
+    };
     let hw = fonts::text_width(Weight::Regular, 12, keys_hint);
     let right_clip = Rect::new(sb.left + 446, sb.top + 2, sb.right - 12, sb.bottom);
     draw_text_left(

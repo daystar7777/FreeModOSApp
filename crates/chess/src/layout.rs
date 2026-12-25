@@ -13,7 +13,7 @@ pub const TITLEBAR_H: i32 = 32;
 
 // Left side: Evaluation bar + 8x8 Chessboard (50px squares = 400x400 + dedicated coordinate rails)
 pub const SQ_SIZE: i32 = 50;
-pub const EVAL_LABEL_RECT: Rect = Rect::from_xywh(2, 42, 33, 18);
+pub const EVAL_LABEL_RECT: Rect = Rect::from_xywh(1, 42, 35, 18);
 pub const EVAL_BAR_RECT: Rect = Rect::from_xywh(12, 66, 14, 440);
 
 pub const TOP_PLAYER_RECT: Rect = Rect::from_xywh(36, 38, 440, 24);
@@ -25,8 +25,14 @@ pub const BOT_PLAYER_RECT: Rect = Rect::from_xywh(36, 510, 440, 24);
 
 // Right side cards (x = 486..808, w = 322)
 pub const STATUS_CARD: Rect = Rect::from_xywh(486, 38, 322, 62);
+pub const STATUS_HEADLINE_RECT: Rect = Rect::from_xywh(496, 42, 302, 18);
+pub const STATUS_OPENING_RECT: Rect = Rect::from_xywh(496, 62, 302, 16);
+pub const STATUS_META_RECT: Rect = Rect::from_xywh(496, 80, 302, 16);
+
 pub const SETTINGS_CARD: Rect = Rect::from_xywh(486, 106, 322, 92);
-pub const INSPECTOR_CARD: Rect = Rect::from_xywh(486, 204, 322, 242);
+pub const INSPECTOR_CARD: Rect = Rect::from_xywh(486, 204, 322, 210);
+pub const INPUT_MOVE_RECT: Rect = Rect::from_xywh(486, 419, 258, 28);
+pub const BTN_PLAY_MOVE: Rect = Rect::from_xywh(750, 419, 58, 28);
 pub const ACTIONS_CARD: Rect = Rect::from_xywh(486, 452, 322, 82);
 
 // Bottom status bar
@@ -45,12 +51,17 @@ pub const BTN_DEPTH_3: Rect = Rect::from_xywh(702, 162, 98, 26);
 pub const TAB_MOVES: Rect = Rect::from_xywh(494, 210, 100, 26);
 pub const TAB_OPENINGS: Rect = Rect::from_xywh(598, 210, 100, 26);
 pub const TAB_PGN: Rect = Rect::from_xywh(702, 210, 98, 26);
-pub const INSPECTOR_BODY: Rect = Rect::from_xywh(494, 242, 306, 196);
+pub const INSPECTOR_BODY: Rect = Rect::from_xywh(494, 240, 306, 170);
 
 // Move list scroll controls inside Moves tab
-pub const BTN_SCROLL_UP: Rect = Rect::from_xywh(752, 244, 22, 18);
-pub const BTN_SCROLL_DOWN: Rect = Rect::from_xywh(777, 244, 22, 18);
-pub const MOVE_ROWS_VISIBLE: usize = 8;
+pub const BTN_SCROLL_UP: Rect = Rect::from_xywh(752, 241, 22, 18);
+pub const BTN_SCROLL_DOWN: Rect = Rect::from_xywh(777, 241, 22, 18);
+pub const MOVE_ROWS_VISIBLE: usize = 7;
+
+// PGN / FEN tab subregions inside INSPECTOR_BODY
+pub const PGN_BOX_RECT: Rect = Rect::from_xywh(496, 242, 302, 88);
+pub const FEN_BOX_RECT: Rect = Rect::from_xywh(496, 333, 302, 52);
+pub const SEARCH_STATS_RECT: Rect = Rect::from_xywh(496, 388, 302, 18);
 
 // Action Buttons Card (Row 1 & Row 2)
 pub const BTN_NEW: Rect = Rect::from_xywh(494, 458, 72, 32);
@@ -86,6 +97,8 @@ pub enum Hit {
     ScrollUp,
     ScrollDown,
     Preset(PresetKind),
+    MoveInput,
+    BtnPlayMove,
     BtnNew,
     BtnUndo,
     BtnHint,
@@ -97,11 +110,11 @@ pub enum Hit {
 }
 
 pub fn preset_row_rect(index: usize) -> Rect {
-    Rect::from_xywh(498, 248 + (index as i32) * 37, 298, 33)
+    Rect::from_xywh(498, 243 + (index as i32) * 33, 298, 31)
 }
 
 pub fn move_row_rect(row: usize) -> Rect {
-    Rect::from_xywh(496, 266 + (row as i32) * 21, 302, 20)
+    Rect::from_xywh(496, 263 + (row as i32) * 21, 302, 20)
 }
 
 pub fn promo_choice_rect(index: usize) -> Rect {
@@ -199,6 +212,12 @@ pub fn hit_test(x: i32, y: i32, flipped: bool, tab: InspectorTab, promo_open: bo
         InspectorTab::Pgn => {}
     }
 
+    if INPUT_MOVE_RECT.contains_point(x, y) {
+        return Some(Hit::MoveInput);
+    }
+    if BTN_PLAY_MOVE.contains_point(x, y) {
+        return Some(Hit::BtnPlayMove);
+    }
     if BTN_NEW.contains_point(x, y) {
         return Some(Hit::BtnNew);
     }
@@ -257,6 +276,8 @@ mod tests {
             (TAB_MOVES, Hit::Tab(InspectorTab::Moves)),
             (TAB_OPENINGS, Hit::Tab(InspectorTab::Openings)),
             (TAB_PGN, Hit::Tab(InspectorTab::Pgn)),
+            (INPUT_MOVE_RECT, Hit::MoveInput),
+            (BTN_PLAY_MOVE, Hit::BtnPlayMove),
             (BTN_NEW, Hit::BtnNew),
             (BTN_UNDO, Hit::BtnUndo),
             (BTN_HINT, Hit::BtnHint),
@@ -281,6 +302,19 @@ mod tests {
                 Some(Hit::Preset(preset))
             );
         }
+        // Move rows and PGN subregions strictly inside INSPECTOR_BODY
+        for row in 0..MOVE_ROWS_VISIBLE {
+            let r = move_row_rect(row);
+            assert_eq!(r.intersect(INSPECTOR_BODY), r);
+        }
+        for sub in [PGN_BOX_RECT, FEN_BOX_RECT, SEARCH_STATS_RECT] {
+            assert_eq!(sub.intersect(INSPECTOR_BODY), sub);
+        }
+        assert!(PGN_BOX_RECT.bottom <= FEN_BOX_RECT.top);
+        assert!(FEN_BOX_RECT.bottom <= SEARCH_STATS_RECT.top);
+        assert!(INSPECTOR_CARD.bottom < INPUT_MOVE_RECT.top);
+        assert!(INPUT_MOVE_RECT.bottom < ACTIONS_CARD.top);
+        assert!(INPUT_MOVE_RECT.right < BTN_PLAY_MOVE.left);
         // Promotion modal blocks clicks outside and selects pieces inside
         for (i, &kind) in PROMO_CHOICES.iter().enumerate() {
             let r = promo_choice_rect(i);

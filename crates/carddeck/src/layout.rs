@@ -53,6 +53,15 @@ impl Tab {
             Tab::Csv => Tab::Study,
         }
     }
+
+    pub fn prev(self) -> Tab {
+        match self {
+            Tab::Study => Tab::Csv,
+            Tab::Browse => Tab::Study,
+            Tab::Stats => Tab::Browse,
+            Tab::Csv => Tab::Stats,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,10 +151,42 @@ pub fn deck_summary_rect() -> Rect {
     Rect::new(10, 402, 208, 524)
 }
 
+pub fn status_bar_rect() -> Rect {
+    Rect::new(10, STATUS_TOP + 2, WIN_W as i32 - 10, STATUS_BOT - 1)
+}
+
 // --- Study View Rects ---
+
+pub fn study_header_rect() -> Rect {
+    Rect::new(235, 82, 803, 110)
+}
 
 pub fn study_card_rect() -> Rect {
     Rect::new(235, 132, 803, 416)
+}
+
+pub fn study_card_meta_rect() -> Rect {
+    Rect::new(253, 148, 785, 174)
+}
+
+pub fn study_question_unflipped_rect() -> Rect {
+    Rect::new(259, 194, 779, 360)
+}
+
+pub fn study_hint_unflipped_rect() -> Rect {
+    Rect::new(259, 364, 779, 398)
+}
+
+pub fn study_question_flipped_rect() -> Rect {
+    Rect::new(259, 188, 779, 254)
+}
+
+pub fn study_answer_flipped_rect() -> Rect {
+    Rect::new(255, 258, 783, 400)
+}
+
+pub fn study_hint_flipped_rect() -> Rect {
+    Rect::new(267, 376, 771, 398)
 }
 
 pub fn study_hint_btn_rect() -> Rect {
@@ -203,6 +244,10 @@ pub fn browse_table_header_rect() -> Rect {
     Rect::new(235, 120, 803, 144)
 }
 
+pub fn browse_list_rect() -> Rect {
+    Rect::new(235, 146, 803, 356)
+}
+
 pub fn browse_row_rect(visible_idx: usize) -> Rect {
     let y = 146 + (visible_idx as i32) * BROWSE_ROW_H;
     Rect::from_xywh(235, y, 568, BROWSE_ROW_H - 2)
@@ -210,6 +255,22 @@ pub fn browse_row_rect(visible_idx: usize) -> Rect {
 
 pub fn browse_detail_rect() -> Rect {
     Rect::new(235, 364, 803, 524)
+}
+
+pub fn browse_inspector_meta_rect() -> Rect {
+    Rect::new(249, 372, 789, 394)
+}
+
+pub fn browse_inspector_q_rect() -> Rect {
+    Rect::new(249, 396, 789, 420)
+}
+
+pub fn browse_inspector_a_rect() -> Rect {
+    Rect::new(249, 422, 789, 496)
+}
+
+pub fn browse_inspector_hint_rect() -> Rect {
+    Rect::new(249, 498, 789, 518)
 }
 
 pub fn editor_front_rect() -> Rect {

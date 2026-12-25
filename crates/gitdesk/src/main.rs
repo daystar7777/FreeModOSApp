@@ -11,6 +11,7 @@ extern crate alloc;
 mod diff;
 mod engine;
 mod layout;
+mod semantic;
 mod sha1;
 #[cfg(target_os = "none")]
 mod ui;
@@ -24,13 +25,14 @@ mod app {
     use uitk::{clipboard, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use userlib::syscall;
     use winproto::{
-        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_CTRL, POINTER_KIND_DOWN,
-        POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_DOWN, VK_ESCAPE, VK_NEXT,
-        VK_PRIOR, VK_UP, WS_VISIBLE,
+        CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_CTRL, MOD_SHIFT, POINTER_KIND_DOWN,
+        POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_DOWN, VK_ESCAPE, VK_LEFT,
+        VK_NEXT, VK_PRIOR, VK_RIGHT, VK_TAB, VK_UP, WS_VISIBLE,
     };
 
     use crate::engine::{FocusField, Workbench};
     use crate::layout::{HitTarget, HEIGHT, WIDTH, WIN_X, WIN_Y};
+    use crate::semantic;
     use crate::ui;
 
     const APPDATA_ROOT: &str = "/home/.appdata";
@@ -160,8 +162,13 @@ mod app {
         let mut hover: Option<HitTarget> = None;
         let mut pressed: Option<HitTarget> = None;
         let mut drag: Option<(i32, i32)> = None;
+        let mut semantic_hash: u64 = 0;
+        let mut last_win_pos = (win.x, win.y);
+        let mut last_title = wb.window_title();
+        let _ = client.set_title(win.wid, &last_title);
 
         draw_frame(&mut client, &mut win, &font, &wb, hover);
+        semantic::build_semantic_tree(&wb).commit_if_changed(&mut client, &win, &mut semantic_hash);
 
         loop {
             let mut redraw = false;
@@ -193,12 +200,54 @@ mod app {
                         }
                         redraw = true;
                     }
+                    UiEvent::SemanticAct(act) => {
+                        let mut do_scan = false;
+                        let mut do_save = false;
+                        let mut copy_sha: Option<String> = None;
+                        let mutated =
+                            app_semantic::dispatch_semantic_act(act, &win, &mut client, |nid, a| {
+                                let eff = semantic::handle_semantic_act(&mut wb, nid, a);
+                                do_scan |= eff.scan_home;
+                                do_save |= eff.save_now;
+                                if let Some(sha) = eff.copied_sha {
+                                    copy_sha = Some(sha);
+                                }
+                                eff.outcome
+                            });
+                        if mutated {
+                            if do_scan {
+                                let entries = scan_home_dir();
+                                wb.update_home_scan(entries);
+                            }
+                            if let Some(sha) = copy_sha {
+                                let _ = clipboard::fs_set_text(&sha);
+                            }
+                            if do_save || wb.dirty_persist {
+                                save_state(&mut wb);
+                            }
+                            redraw = true;
+                        }
+                    }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
+                        if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            if wb.dirty_persist {
+                                save_state(&mut wb);
+                            }
+                            let _ = client.destroy_window(win.wid);
+                            return 0;
+                        }
                         let ctrl = (k.modifiers & MOD_CTRL) != 0;
+                        let shift = (k.modifiers & MOD_SHIFT) != 0;
                         match k.vk {
                             VK_ESCAPE => {
-                                wb.focus = FocusField::None;
-                                redraw = true;
+                                if wb.handle_escape() {
+                                    redraw = true;
+                                }
+                            }
+                            VK_TAB => {
+                                if wb.handle_tab_key(shift, ctrl) {
+                                    redraw = true;
+                                }
                             }
                             VK_UP => {
                                 wb.move_selection(-1);
@@ -207,6 +256,16 @@ mod app {
                             VK_DOWN => {
                                 wb.move_selection(1);
                                 redraw = true;
+                            }
+                            VK_LEFT if wb.focus == FocusField::None => {
+                                if wb.switch_pane_horizontal(-1) {
+                                    redraw = true;
+                                }
+                            }
+                            VK_RIGHT if wb.focus == FocusField::None => {
+                                if wb.switch_pane_horizontal(1) {
+                                    redraw = true;
+                                }
                             }
                             VK_PRIOR => {
                                 wb.scroll_diff(-6);
@@ -291,7 +350,7 @@ mod app {
                         }
                         POINTER_KIND_WHEEL => {
                             let step = if p.wheel > 0 { -3 } else { 3 };
-                            wb.scroll_diff(step);
+                            wb.scroll_at(p.x, p.y, step);
                             redraw = true;
                         }
                         _ => {}
@@ -301,7 +360,25 @@ mod app {
             }
 
             if redraw {
+                let next_title = wb.window_title();
+                if next_title != last_title {
+                    let _ = client.set_title(win.wid, &next_title);
+                    last_title = next_title;
+                }
                 draw_frame(&mut client, &mut win, &font, &wb, hover);
+                semantic::build_semantic_tree(&wb).commit_if_changed(
+                    &mut client,
+                    &win,
+                    &mut semantic_hash,
+                );
+                last_win_pos = (win.x, win.y);
+            } else if (win.x, win.y) != last_win_pos {
+                semantic::build_semantic_tree(&wb).commit_if_changed(
+                    &mut client,
+                    &win,
+                    &mut semantic_hash,
+                );
+                last_win_pos = (win.x, win.y);
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {

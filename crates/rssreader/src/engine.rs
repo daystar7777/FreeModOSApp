@@ -71,6 +71,23 @@ pub enum InputFocus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusPane {
+    Sidebar,
+    ArticleList,
+    Reader,
+}
+
+impl FocusPane {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sidebar => "Sidebar",
+            Self::ArticleList => "Article List",
+            Self::Reader => "Reader",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncBadge {
     Cached,
     Syncing,
@@ -118,6 +135,7 @@ pub struct ReaderState {
     pub show_add_bar: bool,
     pub add_url_input: String,
     pub input_focus: InputFocus,
+    pub focus_pane: FocusPane,
 
     pub sidebar_scroll: i32,
     pub list_scroll: i32,
@@ -141,6 +159,7 @@ impl ReaderState {
             show_add_bar: false,
             add_url_input: String::new(),
             input_focus: InputFocus::None,
+            focus_pane: FocusPane::ArticleList,
             sidebar_scroll: 0,
             list_scroll: 0,
             reader_scroll: 0,
@@ -313,12 +332,132 @@ impl ReaderState {
         self.list_scroll = 0;
         self.reader_scroll = 0;
         self.ensure_valid_selection();
+        let vis_count = self.visible_article_ids().len();
+        self.status_msg = format!(
+            "Viewing {} ({} item{})",
+            self.active_view_title(),
+            vis_count,
+            if vis_count == 1 { "" } else { "s" }
+        );
     }
 
     pub fn select_filter(&mut self, filter: FilterMode) {
         self.filter = filter;
         self.list_scroll = 0;
         self.ensure_valid_selection();
+        let label = match filter {
+            FilterMode::All => "All",
+            FilterMode::Unread => "Unread",
+            FilterMode::Starred => "Starred",
+        };
+        let vis_count = self.visible_article_ids().len();
+        self.status_msg = format!(
+            "Filter: {} ({} item{})",
+            label,
+            vis_count,
+            if vis_count == 1 { "" } else { "s" }
+        );
+    }
+
+    pub fn set_search_query(&mut self, query: &str) {
+        let clean: String = query
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(80)
+            .collect();
+        self.search_query = clean;
+        self.list_scroll = 0;
+        self.ensure_valid_selection();
+        if self.search_query.trim().is_empty() {
+            self.status_msg = String::from("Cleared search filter");
+        } else {
+            let count = self.visible_article_ids().len();
+            self.status_msg = format!(
+                "Search '{}': {} matching article{}",
+                self.search_query.trim(),
+                count,
+                if count == 1 { "" } else { "s" }
+            );
+        }
+    }
+
+    pub fn set_add_url_input(&mut self, url: &str) {
+        let clean: String = url
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(240)
+            .collect();
+        self.add_url_input = clean;
+        if self.add_url_input.trim().is_empty() {
+            self.status_msg = String::from("Enter RSS 2.0 or Atom feed URL, or pick a quick preset");
+        } else {
+            self.status_msg = format!("Feed URL ready: {} (press Enter or Subscribe)", self.add_url_input.trim());
+        }
+    }
+
+    /// Cycles keyboard focus cleanly across toolbar search, optional add-URL input,
+    /// sidebar, article list, and reader pane (`Tab` / `Shift+Tab`).
+    pub fn cycle_focus(&mut self, reverse: bool) {
+        if !reverse {
+            match (self.input_focus, self.focus_pane) {
+                (InputFocus::Search, _) => {
+                    if self.show_add_bar {
+                        self.input_focus = InputFocus::AddUrl;
+                        self.status_msg = String::from("Focus: Feed URL input");
+                    } else {
+                        self.input_focus = InputFocus::None;
+                        self.focus_pane = FocusPane::Sidebar;
+                        self.status_msg = String::from("Focus: Sidebar (Up/Down switches feeds, Enter enters list)");
+                    }
+                }
+                (InputFocus::AddUrl, _) => {
+                    self.input_focus = InputFocus::None;
+                    self.focus_pane = FocusPane::Sidebar;
+                    self.status_msg = String::from("Focus: Sidebar (Up/Down switches feeds, Enter enters list)");
+                }
+                (InputFocus::None, FocusPane::Sidebar) => {
+                    self.focus_pane = FocusPane::ArticleList;
+                    self.status_msg = String::from("Focus: Article List (Up/Down selects, Enter reads)");
+                }
+                (InputFocus::None, FocusPane::ArticleList) => {
+                    self.focus_pane = FocusPane::Reader;
+                    self.status_msg = String::from("Focus: Reader (Up/Down or Space scrolls article)");
+                }
+                (InputFocus::None, FocusPane::Reader) => {
+                    self.input_focus = InputFocus::Search;
+                    self.status_msg = String::from("Focus: Search filter (type to filter, Esc to exit)");
+                }
+            }
+        } else {
+            match (self.input_focus, self.focus_pane) {
+                (InputFocus::Search, _) => {
+                    self.input_focus = InputFocus::None;
+                    self.focus_pane = FocusPane::Reader;
+                    self.status_msg = String::from("Focus: Reader (Up/Down or Space scrolls article)");
+                }
+                (InputFocus::AddUrl, _) => {
+                    self.input_focus = InputFocus::Search;
+                    self.status_msg = String::from("Focus: Search filter (type to filter, Esc to exit)");
+                }
+                (InputFocus::None, FocusPane::Sidebar) => {
+                    if self.show_add_bar {
+                        self.input_focus = InputFocus::AddUrl;
+                        self.status_msg = String::from("Focus: Feed URL input");
+                    } else {
+                        self.input_focus = InputFocus::Search;
+                        self.status_msg = String::from("Focus: Search filter (type to filter, Esc to exit)");
+                    }
+                }
+                (InputFocus::None, FocusPane::ArticleList) => {
+                    self.focus_pane = FocusPane::Sidebar;
+                    self.status_msg = String::from("Focus: Sidebar (Up/Down switches feeds, Enter enters list)");
+                }
+                (InputFocus::None, FocusPane::Reader) => {
+                    self.focus_pane = FocusPane::ArticleList;
+                    self.status_msg = String::from("Focus: Article List (Up/Down selects, Enter reads)");
+                }
+            }
+        }
     }
 
     pub fn select_article(&mut self, article_id: u64, mark_read: bool) -> bool {
@@ -326,39 +465,56 @@ impl ReaderState {
             if mark_read {
                 art.read = true;
             }
+            let title = art.title.clone();
             self.selected_article_id = Some(article_id);
             self.reader_scroll = 0;
+            self.status_msg = format!("Reading: {}", title);
             true
         } else {
             false
         }
     }
 
+    pub fn select_article_by_visible_index(&mut self, vis_idx: usize, mark_read: bool) -> bool {
+        let vis = self.visible_article_ids();
+        let Some(&aid) = vis.get(vis_idx) else {
+            return false;
+        };
+        let changed = self.selected_article_id != Some(aid);
+        self.select_article(aid, mark_read);
+        let card_top = (vis_idx as i32) * crate::layout::CARD_STEP;
+        let view_h = crate::layout::Layout::compute(self.show_add_bar)
+            .cards_viewport
+            .height()
+            .max(crate::layout::CARD_H);
+        if card_top < self.list_scroll {
+            self.list_scroll = card_top;
+        } else if card_top + crate::layout::CARD_H + 8 > self.list_scroll + view_h {
+            self.list_scroll = (card_top + crate::layout::CARD_H + 8 - view_h).max(0);
+        }
+        changed
+    }
+
     pub fn step_article(&mut self, delta: isize) -> bool {
         let vis = self.visible_article_ids();
         if vis.is_empty() {
+            self.status_msg = String::from("No articles in current view");
             return false;
         }
         let next_idx = match self
             .selected_article_id
             .and_then(|id| vis.iter().position(|&v| v == id))
         {
-            Some(cur) => {
-                let target = (cur as isize + delta).clamp(0, (vis.len() - 1) as isize) as usize;
-                target
-            }
+            Some(cur) => (cur as isize + delta).clamp(0, (vis.len() - 1) as isize) as usize,
             None => 0,
         };
-        let next_id = vis[next_idx];
-        let changed = self.selected_article_id != Some(next_id);
-        self.select_article(next_id, true);
-        // Ensure card stays visible in viewport
-        let card_top = (next_idx as i32) * crate::layout::CARD_STEP;
-        let view_h = 340;
-        if card_top < self.list_scroll {
-            self.list_scroll = card_top;
-        } else if card_top + crate::layout::CARD_H > self.list_scroll + view_h {
-            self.list_scroll = (card_top + crate::layout::CARD_H - view_h).max(0);
+        let changed = self.select_article_by_visible_index(next_idx, true);
+        if !changed {
+            self.status_msg = if delta < 0 {
+                String::from("Already at first article")
+            } else {
+                String::from("Already at last article")
+            };
         }
         changed
     }
@@ -382,7 +538,20 @@ impl ReaderState {
             0 => SidebarView::All,
             1 => SidebarView::Unread,
             2 => SidebarView::Starred,
-            i => SidebarView::Feed(self.feeds[i - 3].id),
+            i => {
+                let feed_idx = i - 3;
+                let row_top = (feed_idx as i32) * crate::layout::FEED_ROW_STEP;
+                let vp_h = crate::layout::Layout::compute(self.show_add_bar)
+                    .feeds_viewport
+                    .height()
+                    .max(crate::layout::FEED_ROW_H);
+                if row_top < self.sidebar_scroll {
+                    self.sidebar_scroll = row_top;
+                } else if row_top + crate::layout::FEED_ROW_H > self.sidebar_scroll + vp_h {
+                    self.sidebar_scroll = (row_top + crate::layout::FEED_ROW_H - vp_h).max(0);
+                }
+                SidebarView::Feed(self.feeds[feed_idx].id)
+            }
         };
         self.select_view(next_view);
     }
@@ -698,6 +867,7 @@ impl ReaderState {
             show_add_bar: false,
             add_url_input: String::new(),
             input_focus: InputFocus::None,
+            focus_pane: FocusPane::ArticleList,
             sidebar_scroll: 0,
             list_scroll: 0,
             reader_scroll: 0,

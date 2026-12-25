@@ -63,6 +63,14 @@ impl GameTab {
             Self::Gomoku => Self::Tetris,
         }
     }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Tetris => Self::Gomoku,
+            Self::Game2048 => Self::Tetris,
+            Self::Gomoku => Self::Game2048,
+        }
+    }
 }
 
 // ============================================================================
@@ -94,6 +102,18 @@ impl PieceKind {
 
     pub fn id(self) -> u8 {
         self as u8
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::I => "I",
+            Self::O => "O",
+            Self::T => "T",
+            Self::S => "S",
+            Self::Z => "Z",
+            Self::J => "J",
+            Self::L => "L",
+        }
     }
 
     /// 4 cells `(dx, dy)` in a 4x4 local grid for rotation `rot & 3`.
@@ -256,6 +276,20 @@ impl TetrisGame {
         850u64.saturating_sub(lvl.saturating_mul(70)).max(120)
     }
 
+    /// Height (0..=20) of locked blocks in each column (used for semantic board summary).
+    pub fn column_heights(&self) -> [u8; TETRIS_W] {
+        let mut h = [0u8; TETRIS_W];
+        for c in 0..TETRIS_W {
+            for r in 0..TETRIS_H {
+                if self.board[r][c] != 0 {
+                    h[c] = (TETRIS_H - r) as u8;
+                    break;
+                }
+            }
+        }
+        h
+    }
+
     pub fn fits(&self, piece: ActivePiece) -> bool {
         for (dx, dy) in piece.kind.cells(piece.rot) {
             let nx = piece.x + dx;
@@ -335,6 +369,7 @@ impl TetrisGame {
             };
             if self.fits(cand) {
                 self.active = cand;
+                self.last_event = if cw { "Rotated CW" } else { "Rotated CCW" };
                 return true;
             }
         }
@@ -416,7 +451,11 @@ impl TetrisGame {
         let dist = (gy - self.active.y).max(0) as u32;
         self.active.y = gy;
         self.score = self.score.saturating_add(dist.saturating_mul(2));
+        let lines_before = self.lines;
         self.lock_and_spawn();
+        if !self.game_over && self.lines == lines_before {
+            self.last_event = "Hard Drop";
+        }
         true
     }
 
@@ -893,6 +932,86 @@ impl GomokuGame {
         let nr = (self.cursor.0 as i32 + dr).clamp(0, (GOMOKU_N - 1) as i32) as usize;
         let nc = (self.cursor.1 as i32 + dc).clamp(0, (GOMOKU_N - 1) as i32) as usize;
         self.cursor = (nr, nc);
+    }
+
+    /// Formats `(row, col)` as algebraic Gomoku coordinate `"A1"`..`"O15"`.
+    pub fn coord_label(r: usize, c: usize) -> String {
+        let col_ch = (b'A' + (c.min(GOMOKU_N - 1) as u8)) as char;
+        format!("{}{}", col_ch, r + 1)
+    }
+
+    /// Parses algebraic `"A1"`..`"O15"` (case-insensitive) or 0-indexed `"row,col"` into `(row, col)`.
+    pub fn parse_coord(raw: &str) -> Option<(usize, usize)> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        // Try "row,col" (0-indexed)
+        if let Some((a, b)) = s.split_once(',') {
+            let r = a.trim().parse::<usize>().ok()?;
+            let c = b.trim().parse::<usize>().ok()?;
+            if r < GOMOKU_N && c < GOMOKU_N {
+                return Some((r, c));
+            }
+            return None;
+        }
+        // Try algebraic "A1".."O15"
+        let bytes = s.as_bytes();
+        let first = bytes[0].to_ascii_uppercase();
+        if !(b'A'..=(b'A' + GOMOKU_N as u8 - 1)).contains(&first) {
+            return None;
+        }
+        let col = (first - b'A') as usize;
+        let row_1based = core::str::from_utf8(&bytes[1..]).ok()?.trim().parse::<usize>().ok()?;
+        if row_1based >= 1 && row_1based <= GOMOKU_N {
+            Some((row_1based - 1, col))
+        } else {
+            None
+        }
+    }
+
+    pub fn clear_hint(&mut self) -> bool {
+        if self.hint.take().is_some() {
+            self.last_event = "Hint Cleared";
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Deterministic top empty candidate cells (Hint first, then Cursor, then best heuristic cells).
+    pub fn top_candidates(&self, limit: usize) -> Vec<(usize, usize)> {
+        if self.outcome != GomokuOutcome::Ongoing || limit == 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<(usize, usize)> = Vec::with_capacity(limit);
+        if let Some((hr, hc)) = self.hint {
+            if hr < GOMOKU_N && hc < GOMOKU_N && self.board[hr][hc] == Stone::Empty {
+                out.push((hr, hc));
+            }
+        }
+        let (cr, cc) = self.cursor;
+        if out.len() < limit
+            && cr < GOMOKU_N
+            && cc < GOMOKU_N
+            && self.board[cr][cc] == Stone::Empty
+            && !out.contains(&(cr, cc))
+        {
+            out.push((cr, cc));
+        }
+        let mut scored: Vec<((usize, usize), i32)> = Self::candidate_cells(&self.board)
+            .into_iter()
+            .filter(|pt| !out.contains(pt))
+            .map(|(r, c)| ((r, c), Self::score_move(&self.board, r, c, self.turn)))
+            .collect();
+        scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (pt, _) in scored {
+            if out.len() >= limit {
+                break;
+            }
+            out.push(pt);
+        }
+        out
     }
 
     /// Places stone at `(r, c)`. In `vs_ai` mode, if the game continues and it becomes
@@ -1462,6 +1581,10 @@ impl Layout {
 
     pub const STAGE_CARD: Rect = Rect::from_xywh(14, 88, 530, 444);
     pub const CARD_SCORE: Rect = Rect::from_xywh(556, 88, 250, 124);
+    pub const METRIC_1: Rect = Rect::from_xywh(566, 98, 112, 48);
+    pub const METRIC_2: Rect = Rect::from_xywh(684, 98, 112, 48);
+    pub const METRIC_3: Rect = Rect::from_xywh(566, 154, 112, 48);
+    pub const METRIC_4: Rect = Rect::from_xywh(684, 154, 112, 48);
     pub const CARD_CONTROLS: Rect = Rect::from_xywh(556, 222, 250, 152);
     pub const CARD_SCORES: Rect = Rect::from_xywh(556, 384, 250, 148);
     pub const STATUS_BAR: Rect = Rect::from_xywh(1, 536, 818, 23);
@@ -1484,6 +1607,7 @@ impl Layout {
     pub const BTN_T_DOWN: Rect = Rect::from_xywh(568, 296, 72, 34);
     pub const BTN_T_DROP: Rect = Rect::from_xywh(645, 296, 72, 34);
     pub const BTN_T_HOLD: Rect = Rect::from_xywh(722, 296, 72, 34);
+    pub const TETRIS_EVENT_BAR: Rect = Rect::from_xywh(568, 338, 226, 24);
 
     // 2048 board & buttons
     pub const BOARD_2048: Rect = Rect::from_xywh(87, 118, 384, 384);
@@ -1495,6 +1619,7 @@ impl Layout {
     pub const BTN_2048_LEFT: Rect = Rect::from_xywh(568, 290, 72, 32);
     pub const BTN_2048_DOWN: Rect = Rect::from_xywh(645, 290, 72, 32);
     pub const BTN_2048_RIGHT: Rect = Rect::from_xywh(722, 290, 72, 32);
+    pub const GOAL_2048_BAR: Rect = Rect::from_xywh(568, 330, 226, 36);
 
     // Gomoku board & buttons
     pub const BOARD_GOMOKU: Rect = Rect::from_xywh(71, 102, 416, 416);
@@ -1502,13 +1627,14 @@ impl Layout {
     pub const GOMOKU_ORIGIN_Y: i32 = 128;
     pub const GOMOKU_STEP: i32 = 26;
 
-    pub const BTN_G_AI: Rect = Rect::from_xywh(568, 250, 110, 28);
-    pub const BTN_G_2P: Rect = Rect::from_xywh(684, 250, 110, 28);
-    pub const BTN_G_EASY: Rect = Rect::from_xywh(568, 286, 72, 28);
-    pub const BTN_G_NORM: Rect = Rect::from_xywh(645, 286, 72, 28);
-    pub const BTN_G_HARD: Rect = Rect::from_xywh(722, 286, 72, 28);
-    pub const BTN_G_HINT: Rect = Rect::from_xywh(568, 324, 110, 34);
-    pub const BTN_G_UNDO: Rect = Rect::from_xywh(684, 324, 110, 34);
+    pub const BTN_G_AI: Rect = Rect::from_xywh(568, 248, 110, 26);
+    pub const BTN_G_2P: Rect = Rect::from_xywh(684, 248, 110, 26);
+    pub const BTN_G_EASY: Rect = Rect::from_xywh(568, 280, 72, 26);
+    pub const BTN_G_NORM: Rect = Rect::from_xywh(645, 280, 72, 26);
+    pub const BTN_G_HARD: Rect = Rect::from_xywh(722, 280, 72, 26);
+    pub const BTN_G_HINT: Rect = Rect::from_xywh(568, 312, 110, 28);
+    pub const BTN_G_UNDO: Rect = Rect::from_xywh(684, 312, 110, 28);
+    pub const GOMOKU_STATUS_BAR: Rect = Rect::from_xywh(568, 345, 226, 22);
 
     pub fn tile_2048_rect(r: usize, c: usize) -> Rect {
         let x = Self::BOARD_2048.left
@@ -1578,7 +1704,7 @@ impl Layout {
                 if Self::BTN_T_DROP.contains_point(x, y) {
                     return Some(HitTarget::TetrisHardDrop);
                 }
-                if Self::BTN_T_HOLD.contains_point(x, y) {
+                if Self::BTN_T_HOLD.contains_point(x, y) || Self::TETRIS_HOLD_BOX.contains_point(x, y) {
                     return Some(HitTarget::TetrisHold);
                 }
             }
@@ -1639,10 +1765,20 @@ pub struct ArcadeState {
     pub scores: HighScores,
     pub scores_dirty: bool,
     pub saved_ok: bool,
+    pub focused_node: u32,
+    pub status_override: Option<&'static str>,
     seed: u64,
 }
 
 impl ArcadeState {
+    pub fn default_board_node(tab: GameTab) -> u32 {
+        match tab {
+            GameTab::Tetris => 60,
+            GameTab::Game2048 => 61,
+            GameTab::Gomoku => 62,
+        }
+    }
+
     pub fn new(seed: u64, scores: HighScores) -> Self {
         Self {
             tab: GameTab::Tetris,
@@ -1652,7 +1788,20 @@ impl ArcadeState {
             scores,
             scores_dirty: false,
             saved_ok: true,
+            focused_node: 60,
+            status_override: None,
             seed,
+        }
+    }
+
+    pub fn status_text(&self) -> &'static str {
+        if let Some(msg) = self.status_override {
+            return msg;
+        }
+        match self.tab {
+            GameTab::Tetris => self.tetris.last_event,
+            GameTab::Game2048 => self.g2048.last_event,
+            GameTab::Gomoku => self.gomoku.last_event,
         }
     }
 
@@ -1669,11 +1818,15 @@ impl ArcadeState {
             return false;
         }
         self.tab = tab;
+        self.focused_node = Self::default_board_node(tab);
+        self.status_override = None;
         true
     }
 
     pub fn new_game(&mut self) -> bool {
         let s = self.next_seed();
+        self.status_override = None;
+        self.focused_node = Self::default_board_node(self.tab);
         match self.tab {
             GameTab::Tetris => {
                 if self.scores.record_tetris(self.tetris.score, self.tetris.lines) {
@@ -1714,6 +1867,7 @@ impl ArcadeState {
     }
 
     pub fn apply_hit(&mut self, hit: HitTarget) -> bool {
+        self.status_override = None;
         match hit {
             HitTarget::TabTetris => self.switch_tab(GameTab::Tetris),
             HitTarget::Tab2048 => self.switch_tab(GameTab::Game2048),
@@ -1744,8 +1898,18 @@ impl ArcadeState {
                 let c = self.g2048.slide(dir);
                 if c {
                     self.sync_2048_scores();
+                    true
+                } else if !self.g2048.game_over {
+                    self.g2048.last_event = match dir {
+                        Dir2048::Up => "Can't Slide Up",
+                        Dir2048::Down => "Can't Slide Down",
+                        Dir2048::Left => "Can't Slide Left",
+                        Dir2048::Right => "Can't Slide Right",
+                    };
+                    true
+                } else {
+                    false
                 }
-                c
             }
 
             HitTarget::GomokuModeAi => {
@@ -1753,6 +1917,7 @@ impl ArcadeState {
                     let s = self.next_seed();
                     let d = self.gomoku.difficulty;
                     self.gomoku = GomokuGame::new_fresh(s, true, d);
+                    self.gomoku.last_event = "Mode: vs AI (Black First)";
                     true
                 } else {
                     false
@@ -1763,12 +1928,16 @@ impl ArcadeState {
                     let s = self.next_seed();
                     let d = self.gomoku.difficulty;
                     self.gomoku = GomokuGame::new_fresh(s, false, d);
+                    self.gomoku.last_event = "Mode: 2-Player Local";
                     true
                 } else {
                     false
                 }
             }
             HitTarget::GomokuDiff(diff) => {
+                if !self.gomoku.vs_ai {
+                    return false;
+                }
                 if self.gomoku.difficulty != diff {
                     self.gomoku.difficulty = diff;
                     self.gomoku.last_event = match diff {
@@ -1784,6 +1953,14 @@ impl ArcadeState {
             HitTarget::GomokuHint => self.gomoku.compute_hint().is_some(),
             HitTarget::GomokuUndo => self.gomoku.undo(),
             HitTarget::GomokuCell(r, c) => {
+                if self.gomoku.outcome != GomokuOutcome::Ongoing {
+                    return false;
+                }
+                if r < GOMOKU_N && c < GOMOKU_N && self.gomoku.board[r][c] != Stone::Empty {
+                    self.gomoku.cursor = (r, c);
+                    self.gomoku.last_event = "Cell Occupied - Pick Empty";
+                    return true;
+                }
                 let before = self.gomoku.history.len();
                 if let Some(outcome) = self.gomoku.play_at(r, c) {
                     if self.scores.record_gomoku(outcome, self.gomoku.vs_ai) {

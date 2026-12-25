@@ -442,6 +442,33 @@ pub fn join_path(dir: &str, name: &str) -> String {
     }
 }
 
+/// UTF-8 char-boundary-safe prefix truncation (at most `max_chars` Unicode scalar values).
+pub fn truncate_prefix_chars(s: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return "";
+    }
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+/// UTF-8 char-boundary-safe suffix truncation (keeps the last `max_chars` Unicode scalar values).
+pub fn truncate_suffix_chars(s: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return "";
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s;
+    }
+    let skip = count - max_chars;
+    match s.char_indices().nth(skip) {
+        Some((idx, _)) => &s[idx..],
+        None => s,
+    }
+}
+
 /// Complete HexView application state (pure logic, fully testable on host).
 pub struct HexViewState {
     pub data: Vec<u8>,
@@ -717,6 +744,48 @@ impl HexViewState {
         self.ensure_cursor_visible();
     }
 
+    pub fn select_all(&mut self) -> bool {
+        if self.data.is_empty() {
+            self.set_status(StatusTone::Info, "Buffer is empty.");
+            return false;
+        }
+        let len = self.data.len();
+        self.cursor = 0;
+        self.sel_anchor = if len > 1 { Some(len - 1) } else { None };
+        self.low_nibble = false;
+        self.set_status(
+            StatusTone::Info,
+            format!("Selected all {} bytes (0x0..0x{:X})", len, len - 1),
+        );
+        true
+    }
+
+    /// Patches `bytes` starting at `self.cursor` (clamped to buffer end) as a single undoable edit.
+    pub fn patch_bytes_at_cursor(&mut self, bytes: &[u8]) -> bool {
+        if self.data.is_empty() || bytes.is_empty() || self.cursor >= self.data.len() {
+            return false;
+        }
+        let off = self.cursor;
+        let avail = self.data.len() - off;
+        let len = bytes.len().min(avail);
+        let before = self.data[off..off + len].to_vec();
+        let after = bytes[..len].to_vec();
+        if before != after {
+            self.data[off..off + len].copy_from_slice(&after);
+            self.push_edit(EditOp::Patch {
+                offset: off,
+                before,
+                after,
+            });
+        }
+        self.select_span(off, len);
+        self.set_status(
+            StatusTone::Ok,
+            format!("Patched {len} byte(s) at 0x{off:04X}"),
+        );
+        true
+    }
+
     pub fn move_cursor_delta(&mut self, delta: isize, extend_sel: bool) {
         if self.data.is_empty() {
             return;
@@ -839,12 +908,17 @@ impl HexViewState {
     /// Zero-fills the current selection (or current byte).
     pub fn zero_selection(&mut self) -> bool {
         if self.data.is_empty() {
+            self.set_status(StatusTone::Info, "Buffer is empty.");
             return false;
         }
         let (s, e) = self.selection_range();
         let len = e - s + 1;
         let before = self.data[s..=e].to_vec();
         if before.iter().all(|&b| b == 0) {
+            self.set_status(
+                StatusTone::Info,
+                format!("Selection at 0x{s:04X} ({len} B) is already zero."),
+            );
             return false;
         }
         let after = vec![0u8; len];
@@ -1414,9 +1488,9 @@ impl Layout {
     pub const ZERO_SEL_BTN: Rect = Rect::from_xywh(710, 507, 108, 21);
 
     // Struct tab rects
-    pub const STRUCT_LIST: Rect = Rect::from_xywh(594, 122, 228, 242);
+    pub const STRUCT_LIST: Rect = Rect::from_xywh(594, 122, 228, 244);
     pub fn struct_row(vis: usize) -> Rect {
-        Rect::from_xywh(595, 122 + (vis as i32) * 22, 226, 21)
+        Rect::from_xywh(595, 123 + (vis as i32) * 22, 226, 21)
     }
     pub const BMK_ADD_BTN: Rect = Rect::from_xywh(732, 372, 42, 20);
     pub const BMK_DEL_BTN: Rect = Rect::from_xywh(778, 372, 42, 20);

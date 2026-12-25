@@ -374,6 +374,14 @@ impl ViewTab {
             Self::Export => Self::Planner,
         }
     }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Planner => Self::Export,
+            Self::Focus => Self::Planner,
+            Self::Export => Self::Focus,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -474,6 +482,22 @@ impl PomodoroPhase {
             Self::Focus => "FOCUS",
             Self::ShortBreak => "SHORT",
             Self::LongBreak => "LONG",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Focus => Self::ShortBreak,
+            Self::ShortBreak => Self::LongBreak,
+            Self::LongBreak => Self::Focus,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Focus => Self::LongBreak,
+            Self::ShortBreak => Self::Focus,
+            Self::LongBreak => Self::ShortBreak,
         }
     }
 }
@@ -811,7 +835,7 @@ pub fn generate_ics(
     let mut out = String::with_capacity(1024);
     push_ics_folded(&mut out, "BEGIN:VCALENDAR");
     push_ics_folded(&mut out, "VERSION:2.0");
-    push_ics_folded(&mut out, "PRODID:-//FreeModOS//DayPlan 0.1.0//EN");
+    push_ics_folded(&mut out, "PRODID:-//FreeModOS//DayPlan 0.2.0//EN");
     push_ics_folded(&mut out, "CALSCALE:GREGORIAN");
     push_ics_folded(&mut out, "METHOD:PUBLISH");
     push_ics_folded(&mut out, "X-WR-CALNAME:DayPlan Schedule");
@@ -1177,11 +1201,13 @@ impl PlannerState {
         let (y, m) = add_months(self.view_year, self.view_month, delta);
         self.view_year = y;
         self.view_month = m;
+        self.status = format!("Viewing {} {}", month_name(m), y);
     }
 
     pub fn step_day(&mut self, delta: i64) {
         let next = self.selected_date.add_days(delta);
         self.select_date(next);
+        self.status = format!("Selected {}", self.selected_date.format_header());
     }
 
     /// Returns filtered & sorted task indices for `selected_date`.
@@ -1301,6 +1327,10 @@ impl PlannerState {
 
     pub fn ensure_valid_selection(&mut self) {
         let vis = self.visible_task_indices();
+        let max_scroll = vis.len().saturating_sub(crate::layout::TASK_VISIBLE_ROWS);
+        if self.task_scroll > max_scroll {
+            self.task_scroll = max_scroll;
+        }
         if let Some(sel) = self.selected_task_id {
             if vis.iter().any(|&i| self.tasks[i].id == sel) {
                 return;
@@ -1308,6 +1338,23 @@ impl PlannerState {
         }
         self.selected_task_id = vis.first().map(|&i| self.tasks[i].id);
         self.task_scroll = 0;
+    }
+
+    pub fn ensure_selection_visible(&mut self, visible_rows: usize) {
+        let vis = self.visible_task_indices();
+        if let Some(sel) = self.selected_task_id {
+            if let Some(pos) = vis.iter().position(|&i| self.tasks[i].id == sel) {
+                if pos < self.task_scroll {
+                    self.task_scroll = pos;
+                } else if visible_rows > 0 && pos >= self.task_scroll + visible_rows {
+                    self.task_scroll = pos + 1 - visible_rows;
+                }
+            }
+        }
+        let max_scroll = vis.len().saturating_sub(visible_rows);
+        if self.task_scroll > max_scroll {
+            self.task_scroll = max_scroll;
+        }
     }
 
     pub fn selected_task(&self) -> Option<&Task> {
@@ -1351,9 +1398,18 @@ impl PlannerState {
             pomodoros_est: 2,
             title: title.clone(),
         };
+        let need_reset_filter = match self.filter {
+            TaskFilter::Done => true,
+            TaskFilter::High => task.priority != Priority::High,
+            _ => false,
+        };
         self.tasks.push(task);
+        if need_reset_filter {
+            self.filter = TaskFilter::All;
+        }
         self.draft_title.clear();
         self.selected_task_id = Some(id);
+        self.ensure_selection_visible(crate::layout::TASK_VISIBLE_ROWS);
         if self.pomodoro.active_task_id.is_none() {
             self.pomodoro.active_task_id = Some(id);
         }
@@ -1370,6 +1426,8 @@ impl PlannerState {
         let done = t.done;
         let title = truncate_chars(&t.title, 36);
         self.dirty = true;
+        self.ensure_valid_selection();
+        self.ensure_selection_visible(crate::layout::TASK_VISIBLE_ROWS);
         self.status = if done {
             format!("Completed: {title}")
         } else {
@@ -1383,8 +1441,11 @@ impl PlannerState {
             return false;
         };
         t.priority = t.priority.next();
+        let label = t.priority.label();
         self.dirty = true;
-        self.status = format!("Priority set to {}", t.priority.label());
+        self.ensure_valid_selection();
+        self.ensure_selection_visible(crate::layout::TASK_VISIBLE_ROWS);
+        self.status = format!("Priority set to {label}");
         true
     }
 
@@ -1515,12 +1576,33 @@ impl PlannerState {
             .and_then(|id| vis.iter().position(|&i| self.tasks[i].id == id))
             .unwrap_or(0);
         let next = (cur as isize + delta).clamp(0, (vis.len() - 1) as isize) as usize;
-        self.selected_task_id = Some(self.tasks[vis[next]].id);
+        let task = &self.tasks[vis[next]];
+        let id = task.id;
+        let title = truncate_chars(&task.title, 40);
+        self.selected_task_id = Some(id);
         if next < self.task_scroll {
             self.task_scroll = next;
         } else if visible_rows > 0 && next >= self.task_scroll + visible_rows {
             self.task_scroll = next + 1 - visible_rows;
         }
+        self.status = format!("Selected: {title}");
+    }
+
+    pub fn select_focus_picker_offset(&mut self, delta: isize) -> bool {
+        let picker = self.focus_picker_indices();
+        let count = picker.len().min(crate::layout::FOCUS_PICKER_ROWS);
+        if count == 0 {
+            return false;
+        }
+        let cur = self
+            .pomodoro
+            .active_task_id
+            .and_then(|id| picker[..count].iter().position(|&i| self.tasks[i].id == id))
+            .unwrap_or(0);
+        let next = (cur as isize + delta).clamp(0, (count - 1) as isize) as usize;
+        let id = self.tasks[picker[next]].id;
+        self.focus_task(id, false);
+        true
     }
 
     pub fn scroll_tasks(&mut self, delta: isize, visible_rows: usize) {
@@ -1528,6 +1610,11 @@ impl PlannerState {
         let max_scroll = total.saturating_sub(visible_rows);
         let next = (self.task_scroll as isize + delta).clamp(0, max_scroll as isize) as usize;
         self.task_scroll = next;
+    }
+
+    pub fn ics_line_count(&self) -> usize {
+        let (ics, _) = self.build_ics();
+        ics.split("\r\n").filter(|l| !l.is_empty()).count()
     }
 
     pub fn build_ics(&self) -> (String, IcsStats) {

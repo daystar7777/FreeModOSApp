@@ -10,14 +10,14 @@ use uitk::{
 
 use crate::{
     engine::{
-        format_attrs, format_dos_datetime, format_size, truncate_left, truncate_right,
-        CommanderEngine, FileEntry, FileKind, ModalState, PaneState, PreviewMode, SortDir,
-        StatusKind,
+        format_attrs, format_dos_datetime, format_size, pane_summary_text, plural, truncate_left,
+        truncate_right, CommanderEngine, FileEntry, FileKind, ModalState, PaneState, PreviewMode,
+        SortDir, StatusKind,
     },
     layout::{
         dialog_modal_layout, editor_modal_layout, viewer_modal_layout, AppLayout, FKeyAction,
-        HitTarget, PaneLayout, PaneSide, PreviewAction, PreviewLayout, SortColumn, ToolbarAction,
-        ROW_H,
+        HitTarget, ModalHit, PaneLayout, PaneSide, PreviewAction, PreviewLayout, SortColumn,
+        ToolbarAction, ROW_H,
     },
 };
 
@@ -66,6 +66,7 @@ pub fn paint(
     layout: &AppLayout,
     active_win: bool,
     hover: Option<HitTarget>,
+    modal_hover: Option<ModalHit>,
 ) {
     widgets::draw_window_frame(surf, font, "DualPane Commander", active_win, true);
     let client = Rect::new(1, crate::layout::TITLEBAR_H, surf.width as i32 - 1, surf.height as i32 - 1);
@@ -85,10 +86,10 @@ pub fn paint(
     // Draw modal overlay on top if active
     match &engine.modal {
         ModalState::None => {}
-        ModalState::Viewer { .. } => draw_viewer_modal(surf, font, engine),
-        ModalState::Editor { .. } => draw_editor_modal(surf, font, engine),
-        ModalState::Input { .. } => draw_input_modal(surf, font, engine),
-        ModalState::ConfirmDelete { .. } => draw_delete_modal(surf, font, engine),
+        ModalState::Viewer { .. } => draw_viewer_modal(surf, font, engine, modal_hover),
+        ModalState::Editor { .. } => draw_editor_modal(surf, font, engine, modal_hover),
+        ModalState::Input { .. } => draw_input_modal(surf, font, engine, modal_hover),
+        ModalState::ConfirmDelete { .. } => draw_delete_modal(surf, font, engine, modal_hover),
     }
 }
 
@@ -404,8 +405,8 @@ fn draw_pane(
     // File rows
     for row_i in 0..pl.visible_rows {
         let entry_idx = pane.scroll + row_i;
-        let row_y = pl.list_rect.top + (row_i as i32) * ROW_H;
-        let row_rect = Rect::new(pl.list_rect.left, row_y, pl.list_rect.right, row_y + ROW_H);
+        let row_rect = pl.row_rect(row_i);
+        let row_y = row_rect.top;
         let Some(entry) = pane.entries.get(entry_idx) else {
             // Empty zebra backdrop
             let bg = if row_i % 2 == 1 { BG_PANE_ALT } else { BG_PANE };
@@ -534,12 +535,8 @@ fn draw_pane(
         Rect::new(pl.footer.left, pl.footer.top, pl.footer.right, pl.footer.top + 1),
         BORDER_SUBTLE,
     );
-    let (dirs, files, total_sz, marked_n, marked_sz) = pane.summary_counts();
-    let left_summary = if marked_n > 0 {
-        format!("{marked_n} marked ({}) / {} items", format_size(marked_sz), dirs + files)
-    } else {
-        format!("{dirs} dir, {files} file • {}", format_size(total_sz))
-    };
+    let (_, _, _, marked_n, _) = pane.summary_counts();
+    let left_summary = pane_summary_text(pane);
     let fy = pl.footer.top + (pl.footer.height() - FONT_H) / 2;
     fonts::draw_text(
         surf,
@@ -730,7 +727,12 @@ fn draw_preview_panel(
 
     let kv_clip = Rect::new(pl.meta_card.left + 10, pl.meta_header.bottom + 2, pl.meta_card.right - 8, pl.inspect_btn.top - 2);
     let info_val = if p.is_dir {
-        format!("{} item(s)  [{}]", p.item_count, format_attrs(p.attr, true))
+        format!(
+            "{} {}  [{}]",
+            p.item_count,
+            plural(p.item_count, "item", "items"),
+            format_attrs(p.attr, true)
+        )
     } else {
         format!(
             "{}  ({} ln)  [{}]",
@@ -978,7 +980,12 @@ fn draw_modal_backdrop(surf: &mut SurfaceMut<'_>, card: Rect) {
     surf.draw_drop_shadow(card, 8, 12, client);
 }
 
-fn draw_viewer_modal(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, engine: &CommanderEngine) {
+fn draw_viewer_modal(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    engine: &CommanderEngine,
+    modal_hover: Option<ModalHit>,
+) {
     let ModalState::Viewer {
         path,
         title,
@@ -1011,10 +1018,38 @@ fn draw_viewer_modal(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, engine: &Co
         TXT_PRIMARY,
         Rect::new(vl.header.left + 10, vl.header.top, vl.btn_text.left - 8, vl.header.bottom),
     );
-    draw_pill(surf, font, vl.btn_text, "Text", *mode == PreviewMode::Text, false);
-    draw_pill(surf, font, vl.btn_hex, "Hex", *mode == PreviewMode::Hex, false);
-    draw_pill(surf, font, vl.btn_copy, "Copy", false, false);
-    draw_pill(surf, font, vl.btn_close, "Close", false, false);
+    draw_pill(
+        surf,
+        font,
+        vl.btn_text,
+        "Text",
+        *mode == PreviewMode::Text,
+        modal_hover == Some(ModalHit::ViewerModeText),
+    );
+    draw_pill(
+        surf,
+        font,
+        vl.btn_hex,
+        "Hex",
+        *mode == PreviewMode::Hex,
+        modal_hover == Some(ModalHit::ViewerModeHex),
+    );
+    draw_pill(
+        surf,
+        font,
+        vl.btn_copy,
+        "Copy",
+        false,
+        modal_hover == Some(ModalHit::ViewerCopy),
+    );
+    draw_pill(
+        surf,
+        font,
+        vl.btn_close,
+        "Close",
+        false,
+        modal_hover == Some(ModalHit::ViewerClose),
+    );
 
     surf.fill_rounded_rect(vl.body, 4, BG_INSET);
     surf.draw_rounded_outline(vl.body, 4, BORDER_SUBTLE);
@@ -1068,7 +1103,12 @@ fn draw_viewer_modal(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, engine: &Co
     surf.draw_rounded_outline(vl.card, 8, ACCENT_CYAN);
 }
 
-fn draw_editor_modal(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, engine: &CommanderEngine) {
+fn draw_editor_modal(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    engine: &CommanderEngine,
+    modal_hover: Option<ModalHit>,
+) {
     let ModalState::Editor {
         title,
         lines,
@@ -1145,12 +1185,31 @@ fn draw_editor_modal(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, engine: &Co
         TXT_MUTED,
         Rect::new(el.footer.left + 10, el.footer.top, el.btn_save.left - 8, el.footer.bottom),
     );
-    draw_modal_btn(surf, font, el.btn_save, "Save", ACCENT_BLUE, ACCENT_CYAN);
-    draw_modal_btn(surf, font, el.btn_cancel, "Cancel", BG_BTN, BORDER_BRIGHT);
+    draw_modal_btn(
+        surf,
+        font,
+        el.btn_save,
+        "Save",
+        if modal_hover == Some(ModalHit::EditorSave) { Color::rgb(52, 118, 246) } else { ACCENT_BLUE },
+        ACCENT_CYAN,
+    );
+    draw_modal_btn(
+        surf,
+        font,
+        el.btn_cancel,
+        "Cancel",
+        if modal_hover == Some(ModalHit::EditorCancel) { BG_BTN_HOVER } else { BG_BTN },
+        if modal_hover == Some(ModalHit::EditorCancel) { ACCENT_CYAN } else { BORDER_BRIGHT },
+    );
     surf.draw_rounded_outline(el.card, 8, ACCENT_CYAN);
 }
 
-fn draw_input_modal(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, engine: &CommanderEngine) {
+fn draw_input_modal(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    engine: &CommanderEngine,
+    modal_hover: Option<ModalHit>,
+) {
     let ModalState::Input {
         title,
         prompt,
@@ -1181,6 +1240,7 @@ fn draw_input_modal(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, engine: &Com
         dl.header,
     );
 
+    let prompt_shown = truncate_right(prompt, 56);
     fonts::draw_text(
         surf,
         font,
@@ -1188,7 +1248,7 @@ fn draw_input_modal(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, engine: &Com
         14,
         dl.card.left + 18,
         dl.card.top + 52,
-        prompt,
+        &prompt_shown,
         TXT_SOFT,
         Rect::new(dl.card.left + 16, dl.card.top + 46, dl.card.right - 16, dl.input.top - 4),
     );
@@ -1200,7 +1260,7 @@ fn draw_input_modal(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, engine: &Com
     let shown = truncate_left(value, 52);
     let ty = dl.input.top + (dl.input.height() - FONT_H) / 2;
     surf.draw_text_8x16(font, text_clip.left, ty, &shown, TXT_PRIMARY, None, text_clip);
-    let caret_x = (text_clip.left + (shown.len() as i32) * 8 + 1).min(text_clip.right - 3);
+    let caret_x = (text_clip.left + (shown.chars().count() as i32) * 8 + 1).min(text_clip.right - 3);
     surf.fill_rect(Rect::from_xywh(caret_x, dl.input.top + 6, 2, dl.input.height() - 12), ACCENT_CYAN);
 
     if !error.is_empty() {
@@ -1217,12 +1277,31 @@ fn draw_input_modal(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, engine: &Com
         );
     }
 
-    draw_modal_btn(surf, font, dl.btn_ok, "Confirm", ACCENT_BLUE, ACCENT_CYAN);
-    draw_modal_btn(surf, font, dl.btn_cancel, "Cancel", BG_BTN, BORDER_BRIGHT);
+    draw_modal_btn(
+        surf,
+        font,
+        dl.btn_ok,
+        "Confirm",
+        if modal_hover == Some(ModalHit::ConfirmOk) { Color::rgb(52, 118, 246) } else { ACCENT_BLUE },
+        ACCENT_CYAN,
+    );
+    draw_modal_btn(
+        surf,
+        font,
+        dl.btn_cancel,
+        "Cancel",
+        if modal_hover == Some(ModalHit::ConfirmCancel) { BG_BTN_HOVER } else { BG_BTN },
+        if modal_hover == Some(ModalHit::ConfirmCancel) { ACCENT_CYAN } else { BORDER_BRIGHT },
+    );
     surf.draw_rounded_outline(dl.card, 8, ACCENT_CYAN);
 }
 
-fn draw_delete_modal(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, engine: &CommanderEngine) {
+fn draw_delete_modal(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    engine: &CommanderEngine,
+    modal_hover: Option<ModalHit>,
+) {
     let ModalState::ConfirmDelete { targets, summary } = &engine.modal else {
         return;
     };
@@ -1283,8 +1362,22 @@ fn draw_delete_modal(surf: &mut SurfaceMut<'_>, font: &Font8x16<'_>, engine: &Co
         clip,
     );
 
-    draw_modal_btn(surf, font, dl.btn_ok, "Delete", COL_DANGER_BG, COL_DANGER);
-    draw_modal_btn(surf, font, dl.btn_cancel, "Cancel", BG_BTN, BORDER_BRIGHT);
+    draw_modal_btn(
+        surf,
+        font,
+        dl.btn_ok,
+        "Delete",
+        if modal_hover == Some(ModalHit::ConfirmOk) { Color::rgb(156, 30, 64) } else { COL_DANGER_BG },
+        COL_DANGER,
+    );
+    draw_modal_btn(
+        surf,
+        font,
+        dl.btn_cancel,
+        "Cancel",
+        if modal_hover == Some(ModalHit::ConfirmCancel) { BG_BTN_HOVER } else { BG_BTN },
+        if modal_hover == Some(ModalHit::ConfirmCancel) { ACCENT_CYAN } else { BORDER_BRIGHT },
+    );
     surf.draw_rounded_outline(dl.card, 8, COL_DANGER);
 }
 

@@ -1,8 +1,11 @@
 //! FreeModOS VFS adapter using `userlib::syscall`. Never panics on missing directories or errors.
 
-use crate::engine::{
-    default_sample_files, is_protected_entry, join_path, sort_items, FileItem, FileSystemOps,
-    APPDATA_DIR, SAMPLES_DIR, STATE_PATH,
+use crate::{
+    engine::{
+        default_sample_files, execute_two_phase_rename, is_protected_entry, join_path, sort_items,
+        FileItem, FileSystemOps, APPDATA_DIR, SAMPLES_DIR, STATE_PATH,
+    },
+    state::RenamerBackend,
 };
 use abi::{DirEntryEx, Errno, O_CREAT, O_DIRECTORY, O_RDONLY, O_TRUNC, O_WRONLY};
 use alloc::{format, string::String, vec::Vec};
@@ -130,5 +133,27 @@ impl FileSystemOps for OsFs {
     fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), String> {
         syscall::rename(old_path.as_bytes(), new_path.as_bytes())
             .map_err(|e| String::from(io::errno_name(e)))
+    }
+}
+
+pub struct OsBackend;
+
+impl RenamerBackend for OsBackend {
+    fn list_dir(&mut self, dir: &str, ascending: bool) -> Result<Vec<FileItem>, String> {
+        list_directory(dir, ascending)
+    }
+
+    fn seed_samples(&mut self, reset: bool) -> bool {
+        seed_samples(reset)
+    }
+
+    fn rename_batch(
+        &mut self,
+        dir: &str,
+        ops: &[(String, String)],
+        nonce: u64,
+    ) -> Result<usize, String> {
+        let mut fs = OsFs;
+        execute_two_phase_rename(&mut fs, dir, ops, nonce)
     }
 }

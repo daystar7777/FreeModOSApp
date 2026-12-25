@@ -137,7 +137,7 @@ pub fn fetch_url_bounded(raw_url: &str, filename: &str) -> HttpFetchOutcome {
             host_str.clone()
         };
         let req_str = format!(
-            "GET {path_str} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: GetFlow/0.1 (FreeModOS)\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+            "GET {path_str} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: GetFlow/0.2 (FreeModOS)\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
         );
         if let Err(e) = cli.send_all(sock, req_str.as_bytes()) {
             cli.close_sock(sock);

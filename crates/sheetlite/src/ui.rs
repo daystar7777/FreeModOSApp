@@ -3,24 +3,17 @@
 use crate::{
     csv_io::format_bytes,
     engine::{
-        ColumnStats, NumberFormat, QuickFormula, SavedFileEntry, Sheet, Workbook, COLS, ROWS,
+        ColumnStats, NumberFormat, QuickFormula, SavedFileEntry, Sheet, Workbook, COLS,
     },
     formula::{col_to_letters, CellAddr, CellValue},
     layout::{
         FocusTarget, Hit, Layout, SideTab, VISIBLE_COLS, VISIBLE_FILES, VISIBLE_ROWS,
     },
+    state::StatusTone,
 };
 use alloc::{format, string::String};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use uitk::{desktop_theme, fonts, fonts::Weight, widgets};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum StatusTone {
-    Ok,
-    Info,
-    Warn,
-    Error,
-}
 
 pub struct UiSnapshot<'a> {
     pub layout: &'a Layout,
@@ -167,7 +160,7 @@ fn draw_toolbar(
         c,
         lay.btn_save,
         "Save",
-        sheet.dirty,
+        ui.workbook.any_dirty(),
         ui.hover == Some(Hit::BtnSave),
         ui.pressed == Some(Hit::BtnSave),
         true,
@@ -303,6 +296,18 @@ fn draw_toolbar(
             c.line
         },
     );
+    if filter_focused {
+        surf.draw_rounded_outline(
+            Rect::new(
+                lay.filter_box.left + 1,
+                lay.filter_box.top + 1,
+                lay.filter_box.right - 1,
+                lay.filter_box.bottom - 1,
+            ),
+            4,
+            c.brand,
+        );
+    }
     let inner_right = if sheet.filter_query.is_empty() {
         lay.filter_box.right - 6
     } else {
@@ -400,6 +405,18 @@ fn draw_formula_bar(
         5,
         if editing { c.brand } else { c.line },
     );
+    if editing {
+        surf.draw_rounded_outline(
+            Rect::new(
+                lay.formula_input.left + 1,
+                lay.formula_input.top + 1,
+                lay.formula_input.right - 1,
+                lay.formula_input.bottom - 1,
+            ),
+            4,
+            c.brand,
+        );
+    }
     let inner = Rect::new(
         lay.formula_input.left + 8,
         lay.formula_input.top + 2,
@@ -737,11 +754,15 @@ fn draw_grid(
 
             // Active cell focus outline + bottom-right fill handle
             if is_selected {
-                surf.draw_rect_outline(cell_rect, c.brand, 2);
-                surf.fill_rect(
-                    Rect::from_xywh(cell_rect.right - 4, cell_rect.bottom - 4, 4, 4),
-                    c.brand,
-                );
+                if ui.focus == FocusTarget::Grid {
+                    surf.draw_rect_outline(cell_rect, c.brand, 2);
+                    surf.fill_rect(
+                        Rect::from_xywh(cell_rect.right - 4, cell_rect.bottom - 4, 4, 4),
+                        c.brand,
+                    );
+                } else {
+                    surf.draw_rect_outline(cell_rect, c.cyan, 1);
+                }
             }
         }
     }
@@ -960,15 +981,18 @@ fn draw_inspector_cards(
         c.text,
         st_hdr,
     );
-    let cnt_rect = Rect::new(lay.card_stats.right - 38, lay.card_stats.top + 5, lay.card_stats.right - 6, lay.card_stats.top + 21);
+    let cnt_rect = Rect::new(lay.card_stats.right - 44, lay.card_stats.top + 5, lay.card_stats.right - 8, lay.card_stats.top + 21);
+    let cnt_str = format!("n={}", stats.count);
+    let cnt_w = fonts::text_width(Weight::Bold, 12, &cnt_str);
+    let cnt_x = (cnt_rect.right - cnt_w).max(cnt_rect.left);
     fonts::draw_text(
         surf,
         font,
         Weight::Bold,
         12,
-        cnt_rect.left,
+        cnt_x,
         lay.card_stats.top + 5,
-        &format!("n={}", stats.count),
+        &cnt_str,
         c.cyan,
         cnt_rect,
     );
@@ -1243,7 +1267,7 @@ fn draw_sheet_tabs(
 
     // Right hint pill
     let hint = if sheet.filter_query.is_empty() {
-        format!("F2 Edit · Ctrl+S Save · {COLS}x{ROWS}")
+        String::from("F2 Edit · Ctrl+F · Ctrl+S")
     } else {
         format!(
             "Filter: \"{}\" ({} rows)",
@@ -1320,7 +1344,11 @@ fn draw_status_bar(
             sheet.populated_row_count()
         )
     } else {
-        format!("{} populated rows | SheetLite 0.1.0", sheet.populated_row_count())
+        format!(
+            "{} populated rows | SheetLite {}",
+            sheet.populated_row_count(),
+            env!("CARGO_PKG_VERSION")
+        )
     };
     let sum_clip = Rect::new(520, lay.status_bar.top + 2, lay.status_bar.right - 8, lay.status_bar.bottom - 2);
     let tw = fonts::text_width(Weight::Regular, 12, &summary);

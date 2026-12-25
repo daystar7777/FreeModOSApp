@@ -268,6 +268,80 @@ def extract_diagnostics(com2_text: str) -> dict:
     }
 
 
+def parse_json_from_serial(txt: str) -> dict | None:
+    m = re.search(r"^\{.*\}\s*$", txt, re.M)
+    if m:
+        try:
+            return json.loads(m.group(0))
+        except Exception:
+            pass
+    m2 = re.search(r"\{.*\}", txt, re.S)
+    if m2:
+        try:
+            return json.loads(m2.group(0))
+        except Exception:
+            pass
+    return None
+
+
+def pick_safe_semantic_target(children: list[dict], explicit_hint: str = "") -> tuple[dict | None, str]:
+    """Choose a safe, non-destructive interactive semantic node and matching action."""
+    dangerous = (
+        "close", "exit", "quit", "delete", "remove", "clear", "reset",
+        "shutdown", "restart", "format", "wipe", "cancel", "닫기", "종료", "삭제", "초기화",
+    )
+    interactive = [
+        n for n in children
+        if "int" in (n.get("s") or [])
+        and "en" in (n.get("s") or [])
+        and "vis" in (n.get("s") or [])
+        and isinstance(n.get("b"), list) and len(n["b"]) == 4
+        and n["b"][2] > 0 and n["b"][3] > 0
+    ]
+    if explicit_hint:
+        low_h = explicit_hint.lower()
+        for n in interactive:
+            if low_h in (n.get("l") or "").lower() or low_h == str(n.get("id", "")).lower():
+                r = n.get("r", "")
+                act = "select" if r in ("tab", "list_item") else "toggle" if r == "checkbox" else "focus" if r in ("textbox", "document") else "invoke"
+                return n, act
+
+    safe = [
+        n for n in interactive
+        if not any(d in (n.get("l") or "").lower() for d in dangerous)
+    ]
+    pool = safe or interactive
+    # Prefer actionable leaf controls (button, checkbox, leaf menu_item with '>', unselected tab, list_item, textbox)
+    role_pref = [
+        ("button", "invoke"),
+        ("checkbox", "toggle"),
+        ("tab", "select"),
+        ("menu_item", "invoke"),
+        ("list_item", "select"),
+        ("textbox", "focus"),
+        ("document", "focus"),
+        ("panel", "focus"),
+        ("list", "focus"),
+    ]
+    for role, act in role_pref:
+        cands = [n for n in pool if n.get("r") == role and (n.get("l") or "").strip()]
+        if role == "tab":
+            unselected = [n for n in cands if "sel" not in (n.get("s") or [])]
+            if unselected:
+                return unselected[0], act
+        if role == "menu_item":
+            leaves = [n for n in cands if ">" in (n.get("l") or "")]
+            if leaves:
+                return leaves[0], act
+        if cands:
+            return cands[0], act
+    if pool:
+        r = pool[0].get("r", "")
+        act = "select" if r in ("tab", "list_item") else "toggle" if r == "checkbox" else "focus" if r in ("textbox", "document") else "invoke"
+        return pool[0], act
+    return None, "invoke"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--app", required=True, help="App ID (must have dist/<id>/package.json)")
@@ -275,8 +349,13 @@ def main() -> int:
     ap.add_argument("--sys-img", type=Path, default=ROOT / "build/sys-gui-store.img")
     ap.add_argument("--mem", default="1536M")
     ap.add_argument("--launch-wait", type=float, default=22.0, help="Max seconds to wait for app window paint")
-    ap.add_argument("--interact-click", default="512,340", help="x,y coordinate to click after app opens")
+    ap.add_argument("--interact-click", default="", help="Optional x,y override; defaults to safe semantic node center")
     ap.add_argument("--interact-keys", default="", help="Optional keys to type after click")
+    ap.add_argument("--require-semantic", action=argparse.BooleanOptionalAction, default=True,
+                    help="Enforce OS-native semantic tree + semantic action QA checks")
+    ap.add_argument("--min-semantic-nodes", type=int, default=3,
+                    help="Minimum semantic child nodes required per app window")
+    ap.add_argument("--semantic-act-hint", default="", help="Optional label/id substring for ui-act target")
     ap.add_argument("--keep-tmp", action="store_true", help="Keep temporary workdir / data.img for debugging")
     args = ap.parse_args()
 
@@ -454,13 +533,155 @@ def main() -> int:
                     raise RuntimeError(f"App window did not paint within {args.launch_wait:.0f}s{detail}")
                 report["steps"]["gui_launch"] = "ok"
 
-                # Interactive test (click inside window + optional keys)
-                ix, iy = (int(v) for v in args.interact_click.split(","))
+                # Live OS-Native Semantic Tree Audit (`fmos-bus ui-tree --force-full`)
+                sem_txt, pos, sem_tree, sem_rc = serial_run(
+                    serial, pos, "run /bin/fmos-bus.elf ui-tree --force-full", timeout_s=30.0
+                )
+                if sem_tree is None:
+                    sem_tree = parse_json_from_serial(sem_txt)
+                sem_summary = {
+                    "ok": False,
+                    "rev": 0,
+                    "app_windows": [],
+                    "child_count": 0,
+                    "interactive_count": 0,
+                    "labeled_interactive_count": 0,
+                    "sources": [],
+                    "roles": {},
+                    "secret_leaks": 0,
+                    "ui_act": None,
+                    "window_color_buckets": 0,
+                }
+                chosen_node = None
+                chosen_act = "invoke"
+                if sem_tree and isinstance(sem_tree.get("nodes"), list):
+                    nodes = sem_tree["nodes"]
+                    sem_summary["rev"] = int(sem_tree.get("rev") or 0)
+                    wins = [n for n in nodes if n.get("r") == "window"]
+                    app_wins = [
+                        w for w in wins
+                        if (w.get("l") or "") not in ("Taskbar", "")
+                        and "터미널" not in (w.get("l") or "")
+                        and "Terminal" not in (w.get("l") or "")
+                    ]
+                    app_wids = {w.get("wid") for w in app_wins if w.get("wid") is not None}
+                    sem_summary["app_windows"] = [
+                        {"wid": w.get("wid"), "l": w.get("l"), "b": w.get("b"), "s": w.get("s")}
+                        for w in app_wins
+                    ]
+                    children = [n for n in nodes if n.get("wid") in app_wids and n.get("r") != "window"]
+                    sem_summary["child_count"] = len(children)
+                    roles_map: dict[str, int] = {}
+                    srcs = set()
+                    inter_cnt = 0
+                    labeled_inter = 0
+                    leaks = 0
+                    for ch in children:
+                        r = ch.get("r", "unknown")
+                        roles_map[r] = roles_map.get(r, 0) + 1
+                        if ch.get("src"):
+                            srcs.add(ch["src"])
+                        st = ch.get("s") or []
+                        b = ch.get("b") or [0, 0, 0, 0]
+                        if "int" in st and len(b) == 4 and b[2] > 0 and b[3] > 0:
+                            inter_cnt += 1
+                            if (ch.get("l") or "").strip():
+                                labeled_inter += 1
+                        if (r == "password" or "sec" in st) and (ch.get("v") or ""):
+                            leaks += 1
+                    sem_summary["interactive_count"] = inter_cnt
+                    sem_summary["labeled_interactive_count"] = labeled_inter
+                    sem_summary["sources"] = sorted(srcs)
+                    sem_summary["roles"] = roles_map
+                    sem_summary["secret_leaks"] = leaks
+                    # Measure interior color diversity inside primary app window bounding box
+                    if app_wins:
+                        pw = next((w for w in app_wins if "foc" in (w.get("s") or [])), app_wins[-1])
+                        wb = pw.get("b") or [0, 0, 0, 0]
+                        if len(wb) == 4 and wb[2] > 40 and wb[3] > 60:
+                            x0 = max(0, min(w_cur - 1, int(wb[0]) + 8))
+                            y0 = max(0, min(h_cur - 1, int(wb[1]) + 36))
+                            x1 = max(x0 + 1, min(w_cur, int(wb[0]) + int(wb[2]) - 8))
+                            y1 = max(y0 + 1, min(h_cur, int(wb[1]) + int(wb[3]) - 8))
+                            sem_summary["window_color_buckets"] = color_diversity(w_cur, rgb_open, x0, y0, x1, y1)
+                    # Save full semantic snapshot for QA inspection
+                    (dist_dir / "semantic_tree.json").write_text(
+                        json.dumps(
+                            {
+                                "summary": sem_summary,
+                                "app_windows": app_wins,
+                                "children": children,
+                            },
+                            indent=2,
+                            ensure_ascii=False,
+                        ) + "\n",
+                        encoding="utf-8",
+                    )
+                    chosen_node, chosen_act = pick_safe_semantic_target(children, args.semantic_act_hint)
+                    # Direct OS-Native Semantic Action test (`fmos-bus ui-act`)
+                    if chosen_node is not None:
+                        nid_parts = str(chosen_node.get("id", "")).split(":")
+                        if len(nid_parts) == 3 and nid_parts[0] == "n":
+                            t_wid = int(nid_parts[1])
+                            t_nid = int(nid_parts[2])
+                            act_cmd = f"run /bin/fmos-bus.elf ui-act --wid {t_wid} --node {t_nid} --action {chosen_act}"
+                            act_txt, pos, act_json, act_rc = serial_run(serial, pos, act_cmd, timeout_s=20.0)
+                            if act_json is None:
+                                act_json = parse_json_from_serial(act_txt)
+                            sem_summary["ui_act"] = {
+                                "node_id": chosen_node.get("id"),
+                                "label": chosen_node.get("l", ""),
+                                "role": chosen_node.get("r", ""),
+                                "src": chosen_node.get("src", ""),
+                                "action": chosen_act,
+                                "rc": act_rc,
+                                "response": act_json,
+                                "ok": bool(act_json and act_json.get("ok") is True),
+                            }
+                            time.sleep(0.5)
+                    sem_summary["ok"] = (
+                        sem_summary["child_count"] >= args.min_semantic_nodes
+                        and sem_summary["interactive_count"] >= 1
+                        and sem_summary["secret_leaks"] == 0
+                    )
+                    if meta.get("track") == "B":
+                        sem_summary["ok"] = sem_summary["ok"] and bool(
+                            sem_summary["ui_act"] and sem_summary["ui_act"].get("ok")
+                        )
+                report["semantic"] = sem_summary
+                if args.require_semantic:
+                    assert sem_summary["secret_leaks"] == 0, "Semantic tree leaked password/secret value!"
+                    assert sem_summary["child_count"] >= args.min_semantic_nodes, (
+                        f"Semantic tree too sparse: {sem_summary['child_count']} < {args.min_semantic_nodes} "
+                        f"(windows={sem_summary['app_windows']})"
+                    )
+                    assert sem_summary["interactive_count"] >= 1, "Semantic tree has 0 interactive controls"
+                    if meta.get("track") == "B":
+                        assert sem_summary["ui_act"] and sem_summary["ui_act"].get("ok"), (
+                            f"Direct OP_SEMANTIC_ACT failed on Track B app: {sem_summary['ui_act']}"
+                        )
+                report["steps"]["semantic_qa"] = "ok"
+
+                # Interactive test (semantic node bounds center OR explicit coordinate override + optional keys)
+                if args.interact_click:
+                    ix, iy = (int(v) for v in args.interact_click.split(","))
+                elif chosen_node is not None and isinstance(chosen_node.get("b"), list) and len(chosen_node["b"]) == 4:
+                    bx, by, bw, bh = chosen_node["b"]
+                    ix = max(20, min(1000, int(bx) + int(bw) // 2))
+                    iy = max(20, min(700, int(by) + int(bh) // 2))
+                else:
+                    ix, iy = (512, 340)
                 click_at(cli, ix, iy)
                 time.sleep(0.7)
                 if args.interact_keys:
-                    type_text(cli, args.interact_keys)
-                    time.sleep(0.7)
+                    # Only type characters guaranteed to exist in QMP keymap (`verify_g5_e2e.type_text`)
+                    safe_keys = "".join(
+                        ch for ch in args.interact_keys
+                        if ch.isalnum() or ch in " \n.-/"
+                    )[:48]
+                    if safe_keys:
+                        type_text(cli, safe_keys)
+                        time.sleep(0.7)
                 w_int, h_int, rgb_int = snap(cli, shots_dir, "03_app_interacted")
                 int_diff = diff_pixels(w_int, rgb_open, rgb_int, 20, 20, 1004, 710)
                 report["steps"]["interact_diff_px"] = int_diff
@@ -469,6 +690,15 @@ def main() -> int:
                 # Verify app stayed alive (still substantially different from desktop + clean COM2)
                 alive_diff = diff_pixels(w_int, rgb_desk, rgb_int, 20, 20, 1004, 710)
                 assert alive_diff >= 3000, f"App window disappeared after interaction (diff={alive_diff})"
+
+                # Re-query semantic tree after interaction to confirm app remains responsive
+                post_txt, pos, post_tree, _ = serial_run(
+                    serial, pos, "run /bin/fmos-bus.elf ui-tree --force-full", timeout_s=25.0
+                )
+                if post_tree is None:
+                    post_tree = parse_json_from_serial(post_txt)
+                if post_tree:
+                    report["semantic"]["post_rev"] = int(post_tree.get("rev") or 0)
 
                 # Close app cleanly (Alt+F4, then fallback Escape/Ctrl+C in terminal)
                 cli.send_qcode_key("alt", True)

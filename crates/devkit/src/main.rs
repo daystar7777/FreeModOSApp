@@ -9,6 +9,7 @@ mod crypto;
 mod engine;
 mod json;
 mod regex_eng;
+mod semantic;
 mod time_jwt;
 #[cfg(target_os = "none")]
 mod ui;
@@ -28,8 +29,9 @@ mod app {
 
     use crate::engine::{
         civil_to_epoch_opt, startup_self_check, DevKitState, FocusField, HitTarget, Layout, Tool,
-        ToolbarAction, WIN_H, WIN_W, WIN_X, WIN_Y,
+        ToolbarAction, GUTTER_TEXT_OFFSET, WIN_H, WIN_W, WIN_X, WIN_Y,
     };
+    use crate::semantic::{self, SemanticEffects, SemanticEnv};
     use crate::ui::{self, PointerUi};
 
     const APP_DIR_PARENT: &str = "/home/.appdata";
@@ -112,14 +114,38 @@ mod app {
     }
 
     fn place_cursor_from_click(state: &mut DevKitState, x: i32, y: i32, target: HitTarget) {
+        if state.tool == Tool::Jwt && target == HitTarget::PrimaryBox {
+            let r = Layout::jwt_input_rect();
+            let body_left = r.left + 12;
+            let body_top = r.top + 26;
+            let body_w = (r.width() - 8) - 16;
+            let max_cols = (body_w / FONT_W).max(16) as usize;
+            let row = ((y - body_top).max(0) / 16) as usize;
+            let col = (((x - body_left).max(0) / FONT_W) as usize).min(max_cols);
+            let target_vis = row.saturating_mul(max_cols).saturating_add(col);
+            let mut seen = 0usize;
+            let mut new_cur = state.jwt_input.text.len();
+            for (bi, ch) in state.jwt_input.text.char_indices() {
+                if ch == '\n' || ch == '\r' {
+                    continue;
+                }
+                if seen == target_vis {
+                    new_cur = bi;
+                    break;
+                }
+                seen += 1;
+            }
+            state.jwt_input.cursor = new_cur;
+            return;
+        }
         let (body_x, body_y, is_single) = match (state.tool, target) {
-            (Tool::Json, HitTarget::PrimaryBox) => (Layout::json_input_rect().left + 38, Layout::json_input_rect().top + 26, false),
-            (Tool::Base64, HitTarget::PrimaryBox) => (Layout::b64_input_rect().left + 38, Layout::b64_input_rect().top + 26, false),
-            (Tool::UrlHex, HitTarget::PrimaryBox) => (Layout::url_input_rect().left + 38, Layout::url_input_rect().top + 26, false),
+            (Tool::Json, HitTarget::PrimaryBox) => (Layout::json_input_rect().left + GUTTER_TEXT_OFFSET, Layout::json_input_rect().top + 26, false),
+            (Tool::Base64, HitTarget::PrimaryBox) => (Layout::b64_input_rect().left + GUTTER_TEXT_OFFSET, Layout::b64_input_rect().top + 26, false),
+            (Tool::UrlHex, HitTarget::PrimaryBox) => (Layout::url_input_rect().left + GUTTER_TEXT_OFFSET, Layout::url_input_rect().top + 26, false),
             (Tool::Hash, HitTarget::PrimaryBox) => (Layout::hash_input_rect().left + 12, Layout::hash_input_rect().top + 26, false),
             (Tool::Hash, HitTarget::SecondaryBox) => (Layout::hash_verify_input_rect().left + 8, Layout::hash_verify_input_rect().top + 8, true),
             (Tool::Regex, HitTarget::PrimaryBox) => (Layout::regex_pattern_rect().left + 20, Layout::regex_pattern_rect().top + 9, true),
-            (Tool::Regex, HitTarget::SecondaryBox) => (Layout::regex_text_rect().left + 38, Layout::regex_text_rect().top + 26, false),
+            (Tool::Regex, HitTarget::SecondaryBox) => (Layout::regex_text_rect().left + GUTTER_TEXT_OFFSET, Layout::regex_text_rect().top + 26, false),
             (Tool::Time, HitTarget::PrimaryBox) => (Layout::time_input_rect().left + 8, Layout::time_input_rect().top + 10, true),
             _ => return,
         };
@@ -201,6 +227,14 @@ mod app {
                     state.set_status(format!("Copied {label}: {val}"), false);
                 }
             }
+            HitTarget::RegexMatchRow(row) => {
+                let mi = state.regex_out_scroll + row;
+                if let Some(m) = state.regex_matches.get(mi) {
+                    let txt = m.text.clone();
+                    copy_to_clipboard(client, &txt);
+                    state.set_status(format!("Copied match #{}: {txt}", mi + 1), false);
+                }
+            }
         }
     }
 
@@ -228,11 +262,15 @@ mod app {
                     }
                     return false;
                 }
+                0x46 => {
+                    // Ctrl+F: Focus search / regex pattern / checksum verify / primary input
+                    return state.focus_search_or_primary();
+                }
                 0x56 => {
-                    // Ctrl+V: Paste into active input box
+                    // Ctrl+V: Paste into active (or primary) input box
                     let paste = paste_from_clipboard(client);
                     if let Some(txt) = paste {
-                        if let Some(tb) = state.active_textbox_mut() {
+                        if let Some(tb) = state.primary_or_active_textbox_mut() {
                             tb.insert_str(&txt);
                             tb.ensure_cursor_visible(6);
                             state.recompute_active();
@@ -256,8 +294,8 @@ mod app {
                     return true;
                 }
                 0x4C | 0x4B => {
-                    // Ctrl+L / Ctrl+K: Clear active input
-                    if let Some(tb) = state.active_textbox_mut() {
+                    // Ctrl+L / Ctrl+K: Clear active (or primary) input
+                    if let Some(tb) = state.primary_or_active_textbox_mut() {
                         tb.clear();
                         state.recompute_active();
                         state.dirty_persist = true;
@@ -298,8 +336,20 @@ mod app {
                 return true;
             }
             VK_ESCAPE => {
-                state.focus = FocusField::None;
-                return true;
+                if state.tool == Tool::Hash
+                    && state.focus == FocusField::SecondaryInput
+                    && !state.hash_verify.text.is_empty()
+                {
+                    state.hash_verify.clear();
+                    state.set_status("Cleared checksum verify input", false);
+                    return true;
+                }
+                if state.focus != FocusField::None {
+                    state.focus = FocusField::None;
+                    state.set_status("Focus cleared (Tab to refocus)", false);
+                    return true;
+                }
+                return false;
             }
             VK_PRIOR => {
                 if let Some(tb) = state.active_textbox_mut() {
@@ -357,6 +407,7 @@ mod app {
                 if state.tool == Tool::Uuid {
                     if state.uuid_selected > 0 {
                         state.uuid_selected -= 1;
+                        state.set_status(format!("Selected UUID #{:02}", state.uuid_selected + 1), false);
                         return true;
                     }
                     return false;
@@ -372,6 +423,7 @@ mod app {
                 if state.tool == Tool::Uuid {
                     if state.uuid_selected + 1 < state.uuids.len().min(10) {
                         state.uuid_selected += 1;
+                        state.set_status(format!("Selected UUID #{:02}", state.uuid_selected + 1), false);
                         return true;
                     }
                     return false;
@@ -477,7 +529,7 @@ mod app {
                 state.set_status("Restored saved DevKit workspace", false);
             }
         } else if self_ok {
-            state.set_status("Ready — DevKit Toolbox v0.1.0 (Self-check OK, Alt+1..8 tools)", false);
+            state.set_status("Ready — DevKit Toolbox v0.2.0 (Self-check OK, Alt+1..8 tools)", false);
         }
 
         // Allow desktop shell / terminal launch transition and initial theme events to settle
@@ -512,8 +564,11 @@ mod app {
         let font = Font8x16::embedded();
         let mut ptr = PointerUi::default();
         let mut drag: Option<(i32, i32)> = None;
+        let mut semantic_hash: u64 = 0;
+        let mut last_win_pos = (win.x, win.y);
 
         draw_frame(&mut client, &mut win, &font, &state, ptr);
+        semantic::build_semantic_tree(&state).commit_if_changed(&mut client, &win, &mut semantic_hash);
 
         loop {
             let mut redraw = false;
@@ -536,6 +591,52 @@ mod app {
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
+                    UiEvent::SemanticAct(act) => {
+                        let paste_clip = if act.node_id == semantic::ID_BTN_PASTE {
+                            paste_from_clipboard(&mut client)
+                        } else {
+                            None
+                        };
+                        let rtc_epoch = if act.node_id == semantic::ID_BTN_TIME_NOW {
+                            read_rtc_epoch()
+                        } else {
+                            None
+                        };
+                        let extra_entropy = if semantic::needs_entropy(state.tool, act.node_id) {
+                            Some(gather_entropy().0)
+                        } else {
+                            None
+                        };
+                        let env = SemanticEnv {
+                            clipboard_text: paste_clip.as_deref(),
+                            rtc_epoch,
+                            extra_entropy,
+                        };
+                        let mut effects = SemanticEffects::default();
+                        let mutated = app_semantic::dispatch_semantic_act(
+                            act,
+                            &win,
+                            &mut client,
+                            |nid, action| {
+                                semantic::handle_semantic_act(
+                                    &mut state,
+                                    nid,
+                                    action,
+                                    &env,
+                                    &mut effects,
+                                )
+                            },
+                        );
+                        if let Some(copy_txt) = effects.copy_text {
+                            copy_to_clipboard(&mut client, &copy_txt);
+                        }
+                        if mutated {
+                            if state.dirty_persist {
+                                let _ = save_state_to_disk(&mut state);
+                            }
+                            redraw = true;
+                        }
+                    }
                     UiEvent::ThemeChanged(_) => redraw = true,
                     UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
                         if !win.focused {
@@ -545,8 +646,8 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
-                        // Alt+F4 (VK_F4 = 0x73): save state and close window cleanly
-                        if (k.modifiers & MOD_ALT) != 0 && k.vk == 0x73 {
+                        // Alt+F4: save state and close window cleanly
+                        if app_semantic::is_alt_f4(k.vk, k.modifiers) {
                             if state.dirty_persist {
                                 let _ = save_state_to_disk(&mut state);
                             }
@@ -606,6 +707,14 @@ mod app {
             }
             if redraw {
                 draw_frame(&mut client, &mut win, &font, &state, ptr);
+            }
+            if redraw || (win.x, win.y) != last_win_pos {
+                last_win_pos = (win.x, win.y);
+                semantic::build_semantic_tree(&state).commit_if_changed(
+                    &mut client,
+                    &win,
+                    &mut semantic_hash,
+                );
             }
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
