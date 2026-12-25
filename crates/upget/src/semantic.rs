@@ -131,7 +131,7 @@ pub fn build_semantic_tree(state: &UpgetState) -> SemanticTree {
 
     // 5. Scrollable Recipe List + up to 9 visible list items (1 list + up to 9 interactive)
     let vis = state.filtered_indices();
-    let list_val = format!("{} matching of 23 recipes", vis.len());
+    let list_val = format!("{} matching of {} recipes", vis.len(), RECIPES.len());
     tree.list(NID_LIST_CONTAINER, layout::LIST_AREA, "Upstream App Recipes", &list_val);
 
     let start = state.list_scroll.min(vis.len());

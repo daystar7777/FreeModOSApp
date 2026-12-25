@@ -28,8 +28,8 @@ use winproto::{GUI_CONNECTOR_FD, LAUNCH_CONNECTOR_FD};
 use winshell_common::args::quote_windows_arg;
 
 use crate::archive::{
-    digest_to_hex, extract_targz_streaming, extract_zip_streaming, validate_magic, ExtractLimits,
-    ExtractReport, ExtractSink, ReadSeek,
+    digest_to_hex, extract_crx3_streaming, extract_targz_streaming, extract_zip_streaming,
+    validate_magic, ExtractLimits, ExtractReport, ExtractSink, ReadSeek,
 };
 use crate::catalog::{find_recipe, find_recipe_index, PackageKind, Recipe, RunnerKind, RECIPES};
 use crate::engine::{
@@ -758,6 +758,23 @@ fn install_single_archive_or_file(
                 },
             )
         }
+        PackageKind::Crx3 => {
+            let mut reader = DiskReadSeek::open(src_file)?;
+            let mut sink = DiskExtractSink::new(String::from(install_dir))?;
+            extract_crx3_streaming(
+                &mut reader,
+                &mut sink,
+                ExtractLimits::default(),
+                |name, idx, total| {
+                    let pct = 72 + (calc_pct(idx as u64, total.max(1) as u64) as u32 * 25 / 100) as u8;
+                    let lbl = format!("Unpacking CRX3 ({idx}/{total}): {name}");
+                    on_progress(ProgressUpdate {
+                        pct: pct.min(97),
+                        label: &lbl,
+                    });
+                },
+            )
+        }
         PackageKind::Exe | PackageKind::Msi | PackageKind::LocalOrPortal => {
             on_progress(ProgressUpdate {
                 pct: 80,
@@ -824,11 +841,11 @@ pub fn install_recipe_on_disk(
         &mut on_progress,
     )?;
 
-    // Optional secondary official archive (e.g. `uv` alongside `python` for `up-runtime-python`)
+    // Optional secondary official archive (e.g. `uv` for `up-runtime-python`, `ego-browser` skill for `up-egolite`)
     if local_override.is_none() && !recipe.secondary_url.is_empty() {
         on_progress(ProgressUpdate {
             pct: 82,
-            label: "Downloading secondary runtime tool (uv)...",
+            label: "Downloading secondary official package...",
         });
         let sec_cache = format!("{CACHE_DIR}/{}", recipe.secondary_filename);
         let sec_dl = download_url_to_file(
@@ -1102,8 +1119,11 @@ pub fn launch_recipe_on_disk(
             ("/bin/peldr.elf", cmd, install_dir.clone())
         }
         RunnerKind::Peldr => {
-            // Special convenience: if user passes `uv ...` as extra_args for up-runtime-python,
-            // allow invoking `uv.exe` directly too!
+            // Special conveniences:
+            // - `up-runtime-python uv ...` -> invoke bundled `uv.exe`
+            // - `up-aside` -> prefer installed `/home/AppData/Local/Aside/Application/Aside.exe` if present
+            // - `up-egolite ego-browser ...` -> invoke extracted MIT `index.js` via `up-runtime-node`
+            // - `up-egolite` -> prefer installed `/home/AppData/Local/Citro Labs/ego lite/Application/ego.exe` if present
             let target = if recipe.id == "up-runtime-python"
                 && extra_args.first().map(|s| s.as_str()) == Some("uv")
             {
@@ -1118,6 +1138,40 @@ pub fn launch_recipe_on_disk(
                     return Ok((format!("Launched /bin/peldr.elf {cmd} (exit={code})"), code));
                 }
                 primary_target.clone()
+            } else if recipe.id == "up-egolite"
+                && extra_args.first().map(|s| s.as_str()) == Some("ego-browser")
+            {
+                let node_exe = format!("{UPSTREAM_ROOT}/up-runtime-node/node-v22.14.0-win-x64/node.exe");
+                let cli_js = format!("{install_dir}/index.js");
+                if file_size_on_disk(&node_exe).is_none() {
+                    return Err(String::from(
+                        "missing up-runtime-node — install up-runtime-node to run ego-browser CLI",
+                    ));
+                }
+                if file_size_on_disk(&cli_js).is_none() {
+                    return Err(format!("missing ego-browser CLI at {cli_js}"));
+                }
+                let mut cmd = format!(
+                    "{} {}",
+                    quote_windows_arg(&node_exe),
+                    quote_windows_arg(&cli_js)
+                );
+                for a in &extra_args[1..] {
+                    cmd.push(' ');
+                    cmd.push_str(&quote_windows_arg(a));
+                }
+                let code = spawn_with_handles("/bin/peldr.elf", &cmd, &install_dir, wait_exit)?;
+                return Ok((format!("Launched /bin/peldr.elf {cmd} (exit={code})"), code));
+            } else if recipe.id == "up-aside"
+                && extra_args.is_empty()
+                && file_size_on_disk("/home/AppData/Local/Aside/Application/Aside.exe").is_some()
+            {
+                String::from("/home/AppData/Local/Aside/Application/Aside.exe")
+            } else if recipe.id == "up-egolite"
+                && extra_args.is_empty()
+                && file_size_on_disk("/home/AppData/Local/Citro Labs/ego lite/Application/ego.exe").is_some()
+            {
+                String::from("/home/AppData/Local/Citro Labs/ego lite/Application/ego.exe")
             } else if file_size_on_disk(&primary_target).is_some() {
                 primary_target.clone()
             } else if file_size_on_disk(&fallback_target).is_some() {
@@ -1176,11 +1230,11 @@ pub fn run_cli(cmd: CliCommand) -> i32 {
     match cmd {
         CliCommand::Help => {
             stdout_str(
-                "UpGet 0.1.0 — FreeModOS Official Upstream App Installer & Runtime Manager\n\
+                "UpGet 0.2.0 — FreeModOS Official Upstream App Installer & Runtime Manager\n\
                  Zero-rehosting policy: downloads directly from official vendor HTTPS URLs.\n\n\
                  Usage:\n\
                    upget                                             Launch GUI studio\n\
-                   upget list                                        List all 23 recipes & installed status\n\
+                   upget list                                        List all 25 recipes & installed status\n\
                    upget info <id>                                   Show JSON recipe details\n\
                    upget install <id> --accept-license [--local F]   Download, verify & install\n\
                    upget verify <id>                                 Verify installed files & manifest\n\

@@ -1308,6 +1308,71 @@ pub fn extract_targz_streaming<R: ReadSeek, S: ExtractSink>(
     tar.finish()
 }
 
+/// Sub-slice `ReadSeek` view starting at a fixed byte offset (used for CRX3 -> embedded ZIP).
+pub struct OffsetReader<'a, R: ReadSeek> {
+    inner: &'a mut R,
+    base: u64,
+    len: u64,
+}
+
+impl<'a, R: ReadSeek> OffsetReader<'a, R> {
+    pub fn new(inner: &'a mut R, base: u64) -> Result<Self, String> {
+        let total = inner.file_len();
+        if base >= total {
+            return Err(String::from("CRX3 header exceeds archive length"));
+        }
+        Ok(Self {
+            inner,
+            base,
+            len: total - base,
+        })
+    }
+}
+
+impl<'a, R: ReadSeek> ReadSeek for OffsetReader<'a, R> {
+    fn file_len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, String> {
+        if offset >= self.len {
+            return Ok(0);
+        }
+        let avail = (self.len - offset).min(buf.len() as u64) as usize;
+        self.inner.read_at(self.base + offset, &mut buf[..avail])
+    }
+}
+
+/// Constant-RAM streaming CRX3 extractor (validates `Cr24` v3 header, then streams embedded ZIP).
+pub fn extract_crx3_streaming<R, S, F>(
+    reader: &mut R,
+    sink: &mut S,
+    limits: ExtractLimits,
+    on_entry: F,
+) -> Result<ExtractReport, String>
+where
+    R: ReadSeek,
+    S: ExtractSink,
+    F: FnMut(&str, u32, u32),
+{
+    let mut hdr = [0u8; 12];
+    reader.read_exact_at(0, &mut hdr)?;
+    if &hdr[0..4] != b"Cr24" {
+        return Err(String::from("invalid CRX3 magic (expected Cr24)"));
+    }
+    let ver = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if ver != 3 {
+        return Err(format!("unsupported CRX version {ver} (expected 3)"));
+    }
+    let hdr_len = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    if hdr_len == 0 || hdr_len > 16 * 1024 * 1024 {
+        return Err(format!("invalid CRX3 header length {hdr_len}"));
+    }
+    let zip_base = 12u64 + hdr_len as u64;
+    let mut sub = OffsetReader::new(reader, zip_base)?;
+    extract_zip_streaming(&mut sub, sink, limits, on_entry)
+}
+
 /// Validates file magic bytes when a rolling vendor release has no pinned SHA-256.
 pub fn validate_magic(kind: crate::catalog::PackageKind, header: &[u8]) -> Result<(), String> {
     use crate::catalog::PackageKind;
@@ -1324,6 +1389,16 @@ pub fn validate_magic(kind: crate::catalog::PackageKind, header: &[u8]) -> Resul
                 Ok(())
             } else {
                 Err(String::from("downloaded file is not a valid GZIP (.tar.gz)"))
+            }
+        }
+        PackageKind::Crx3 => {
+            if header.len() >= 8
+                && &header[0..4] == b"Cr24"
+                && u32::from_le_bytes([header[4], header[5], header[6], header[7]]) == 3
+            {
+                Ok(())
+            } else {
+                Err(String::from("downloaded file is not a valid CRX3 archive (missing Cr24 v3 header)"))
             }
         }
         PackageKind::Exe | PackageKind::LocalOrPortal => {
@@ -1352,6 +1427,18 @@ pub fn validate_magic(kind: crate::catalog::PackageKind, header: &[u8]) -> Resul
 pub mod test_builders {
     use super::*;
     use miniz_oxide::deflate::compress_to_vec;
+
+    pub fn build_crx3(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        let zip = build_zip(entries);
+        let dummy_proto = b"CRX3-UPGET-TEST-HEADER-PROTOBUF";
+        let mut out = Vec::with_capacity(12 + dummy_proto.len() + zip.len());
+        out.extend_from_slice(b"Cr24");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(dummy_proto.len() as u32).to_le_bytes());
+        out.extend_from_slice(dummy_proto);
+        out.extend_from_slice(&zip);
+        out
+    }
 
     pub fn build_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
         let mut out = Vec::new();

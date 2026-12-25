@@ -1,4 +1,4 @@
-//! Complete catalog of 23 official upstream vendor recipes for UpGet.
+//! Complete catalog of 25 official upstream vendor recipes for UpGet.
 //!
 //! Legal & Architectural Invariant:
 //! UpGet NEVER hosts or redistributes third-party copyrighted binaries. Every recipe
@@ -12,7 +12,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-pub const RECIPE_COUNT: usize = 23;
+pub const RECIPE_COUNT: usize = 25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Category {
@@ -132,6 +132,7 @@ impl CompatTier {
 pub enum PackageKind {
     Zip,
     TarGz,
+    Crx3,
     Exe,
     Msi,
     LocalOrPortal,
@@ -142,6 +143,7 @@ impl PackageKind {
         match self {
             Self::Zip => "ZIP Archive",
             Self::TarGz => "TAR.GZ Archive",
+            Self::Crx3 => "CRX3 Offline Package",
             Self::Exe => "Win64 EXE",
             Self::Msi => "Windows MSI",
             Self::LocalOrPortal => "Vendor Portal / Local",
@@ -152,6 +154,7 @@ impl PackageKind {
         match self {
             Self::Zip => "zip",
             Self::TarGz => "targz",
+            Self::Crx3 => "crx3",
             Self::Exe => "exe",
             Self::Msi => "msi",
             Self::LocalOrPortal => "local-or-portal",
@@ -770,6 +773,54 @@ pub static RECIPES: [Recipe; RECIPE_COUNT] = [
         notes: "Official DXVK v3.2.1 Win64 D3D9/10/11/DXGI-over-Vulkan runtime DLLs (SHA-256 verified). Supports Blender & 3D apps.",
         local_hint: "dxvk-3.2.1.tar.gz",
     },
+    // 24. Aside AI Browser
+    Recipe {
+        id: "up-aside",
+        title: "Aside AI Browser",
+        publisher: "AT YOUR SIDE INC",
+        license: "Aside Software License",
+        category: Category::Browsers,
+        tier: CompatTier::RuntimeReady,
+        version: "2.0.2650.118",
+        size_hint_mb: 232,
+        url: "https://releases.aside.com/dev-updater/windows/2.0.2650.118/Aside-2.0.2650.118-win-x64.crx3",
+        sha256: "0d4a108bec54b821ca9f597a1cd9cf1d780725dcd7f08bd8c19bfc0b43e89bbb",
+        cache_filename: "Aside-2.0.2650.118-win-x64.crx3",
+        secondary_url: "",
+        secondary_sha256: "",
+        secondary_filename: "",
+        pkg_kind: PackageKind::Crx3,
+        entry: "mini_installer.exe",
+        default_args: "--do-not-launch-chrome --verbose-logging",
+        runner: RunnerKind::Peldr,
+        deps: &[],
+        notes: "Official Aside 2.0.2650.118 Win64 CRX3 offline package (SHA-256 verified, matching FreeModOS aside.rs). Extracts mini_installer.exe and launches Aside.exe via /bin/peldr.elf.",
+        local_hint: "Aside-2.0.2650.118-win-x64.crx3",
+    },
+    // 25. Ego Lite AI Browser
+    Recipe {
+        id: "up-egolite",
+        title: "Ego Lite AI Browser",
+        publisher: "Citro Labs Pte. Limited",
+        license: "Ego Lite Terms / MIT (ego-browser)",
+        category: Category::Browsers,
+        tier: CompatTier::Experimental,
+        version: "2.3.0",
+        size_hint_mb: 18,
+        url: "https://cdn.ego.app/setup/windows/x64/egoliteSetup.exe",
+        sha256: "",
+        cache_filename: "egoliteSetup.exe",
+        secondary_url: "https://github.com/citrolabs/ego-lite/releases/download/v2.3.0/ego-browser-v2.3.0.zip",
+        secondary_sha256: "0f4ad8bade2472d3141d9e580ebfeda617644628ca7a4bc516351f2b27f7747a",
+        secondary_filename: "ego-browser-v2.3.0.zip",
+        pkg_kind: PackageKind::Exe,
+        entry: "egoliteSetup.exe",
+        default_args: "",
+        runner: RunnerKind::Peldr,
+        deps: &[],
+        notes: "Official Citro Labs Ego Lite Win64 installer + MIT ego-browser v2.3.0 AI agent skill bundle (SHA-256 verified). Experimental browser mode via /bin/peldr.elf.",
+        local_hint: "egoliteSetup.exe",
+    },
 ];
 
 pub fn find_recipe_index(id: &str) -> Option<usize> {
@@ -841,7 +892,7 @@ pub fn catalog_to_json() -> String {
         items.push(recipe_to_json(r));
     }
     format!(
-        "{{\n  \"schema\": \"freemodos.upget.catalog.v1\",\n  \"installer\": \"upget\",\n  \"version\": \"0.1.0\",\n  \"policy\": \"Zero third-party binary hosting; direct official HTTPS downloads with explicit user consent\",\n  \"recipe_count\": {},\n  \"recipes\": [\n{}\n  ]\n}}\n",
+        "{{\n  \"schema\": \"freemodos.upget.catalog.v1\",\n  \"installer\": \"upget\",\n  \"version\": \"0.2.0\",\n  \"policy\": \"Zero third-party binary hosting; direct official HTTPS downloads with explicit user consent\",\n  \"recipe_count\": {},\n  \"recipes\": [\n{}\n  ]\n}}\n",
         RECIPE_COUNT,
         items.join(",\n")
     )

@@ -34,6 +34,7 @@ BUILD_FMP = ROOT / "tools" / "build_fmp.py"
 SLOT_PREFIX = b"UPGET_DEFAULT_ID:"
 SLOT_LEN = 64
 DEFAULT_SLOT = b"UPGET_DEFAULT_ID:upget" + b"\x00" * (SLOT_LEN - len(b"UPGET_DEFAULT_ID:upget"))
+UPGET_VERSION = "0.2.0"
 PKG_VERSION = "0.1.0"
 
 sys.path.insert(0, str(SDK / "tools"))
@@ -227,6 +228,22 @@ RECIPE_COPY: dict[str, dict[str, str]] = {
         "ko_extra": "공식 GitHub `.tar.gz`의 고정 SHA-256을 검증·추출해 `dxgi.dll` 등 그래픽 DLL을 제공하며 `up-blender`와 3D 앱 호환성을 뒷받침합니다.",
         "en_extra": "Verifies the pinned `.tar.gz` SHA-256 and extracts Win64 `dxgi.dll` + Direct3D DLLs for `up-blender` and 3D apps.",
     },
+    "up-aside": {
+        "ko_name": "Aside AI 브라우저 (공식 설치기)",
+        "en_name": "Aside AI Browser (Official Installer)",
+        "ko_role": "AT YOUR SIDE INC 공식 에이전트 AI 데스크톱 브라우저(Win64 CRX3 오프라인 패키지)",
+        "en_role": "AT YOUR SIDE INC's official agentic AI desktop browser (Win64 CRX3 offline package)",
+        "ko_extra": "FreeModOS `aside.rs`와 동일한 고정 SHA-256으로 CRX3 내부 `mini_installer.exe`를 스트리밍 추출해 `/bin/peldr.elf`로 설치·실행합니다.",
+        "en_extra": "Verifies the pinned CRX3 SHA-256 matching FreeModOS `aside.rs`, extracts `mini_installer.exe`, and installs/launches `Aside.exe` via `/bin/peldr.elf`.",
+    },
+    "up-egolite": {
+        "ko_name": "Ego Lite AI 브라우저 (공식 설치기)",
+        "en_name": "Ego Lite AI Browser (Official Installer)",
+        "ko_role": "Citro Labs의 AI 에이전트 전용 병렬 Space 브라우저 및 MIT `ego-browser` 브리지",
+        "en_role": "Citro Labs' parallel-Space AI agent browser with MIT `ego-browser` bridge",
+        "ko_extra": "공식 `egoliteSetup.exe`와 고정 SHA-256 검증 MIT `ego-browser-v2.3.0.zip`을 함께 배치해 `/bin/peldr.elf` 실험적 티어로 실행합니다.",
+        "en_extra": "Installs official `egoliteSetup.exe` alongside the SHA-256-verified MIT `ego-browser-v2.3.0.zip` skill bundle via `/bin/peldr.elf` (Experimental tier).",
+    },
 }
 
 
@@ -344,6 +361,7 @@ def run_build_fmp(
     elf_path: Path,
     extra_files: list[tuple[str, Path]],
     notes: str,
+    version: str = PKG_VERSION,
 ) -> dict:
     cmd = [
         sys.executable,
@@ -351,7 +369,7 @@ def run_build_fmp(
         "--id",
         pkg_id,
         "--version",
-        PKG_VERSION,
+        version,
         "--elf",
         str(elf_path),
         "--notes",
@@ -405,16 +423,16 @@ def build_wave_v06_metadata(recipes: list[dict]) -> list[Path]:
         "target_scope": "common",
         "languages": "common,ko,en",
         "featured": bool(upget_m.get("featured", True)),
-        "notes_ko": "v0.1.0 — 23종 공식 업스트림 Win64 앱·AI CLI·런타임 직접 다운로드 설치기, 상수 메모리 스트리밍 ZIP/TAR.GZ 압축 해제, SHA-256 검증, CLI/GUI 듀얼 모드, OS 시멘틱 UI 최초 릴리스",
+        "notes_ko": "v0.2.0 — 25종 공식 업스트림 Win64 앱·AI 브라우저(Aside/Ego Lite)·LLM CLI·런타임 직접 다운로드 설치기, 상수 메모리 스트리밍 ZIP/CRX3/TAR.GZ 압축 해제, SHA-256 검증, CLI/GUI 듀얼 모드",
         "ko": {
             "name": "UpGet 업스트림 설치기",
-            "summary": "23종 공식 업스트림 Win64 앱·LLM CLI·런타임을 벤더 공식 HTTPS에서 직접 검증·설치하는 FreeModOS 네이티브 관리자",
+            "summary": "25종 공식 업스트림 Win64 앱·AI 브라우저·LLM CLI·런타임을 벤더 공식 HTTPS에서 직접 검증·설치하는 FreeModOS 네이티브 관리자",
             "description": (
                 "UpGet은 FreeModOS `uitk` 네이티브 Rust(`no_std + alloc`, 제로 플로트)로 제작된 100% 오리지널 MIT 라이선스 공식 업스트림 앱 설치기 및 런타임 관리자입니다. "
                 "제3자 바이너리를 재배포·호스팅하지 않으며, 사용자가 명시적으로 동의할 때만 각 벤더 공식 HTTPS 서버에서 직접 스트리밍 다운로드·무결성 검증·압축 해제 후 실행합니다.\n\n"
                 "## 주요 기능\n"
-                "- **23종 공식 업스트림 레시피 카탈로그**: `LLM/AI`(10), `Dev/3D`(6), `Browsers`(4), `Runtimes`(3) 카테고리 필터, 호환 티어 필터(`Verified`/`Ready`/`Exp`), 실시간 검색, 원클릭 의존성(`Node.js`/`Python+uv`/`Mesa+DXVK`) 설치를 지원합니다.\n"
-                "- **상수 메모리 스트리밍 다운로드 & 압축 해제**: `fetch` 네이티브 TLS 클라이언트와 `write_file_bulk`로 수백 MiB 설치 파일도 약 256 KiB RAM으로 `/home/apps-upstream/.cache`에 저장하며, SHA-256 검증과 `..` 경로 탈출·ZIP 폭탄 방어를 갖춘 ZIP·TAR.GZ 스트리밍 추출을 수행합니다.\n"
+                "- **25종 공식 업스트림 레시피 카탈로그**: `LLM/AI`(10), `Dev/3D`(6), `Browsers`(6: Aside·Ego Lite·Chrome·Edge·Firefox·Tailscale), `Runtimes`(3) 필터와 원클릭 의존성(`Node.js`/`Python+uv`/`Mesa+DXVK`) 설치를 지원합니다.\n"
+                "- **상수 메모리 스트리밍 다운로드 & 압축 해제**: `fetch` 네이티브 TLS 클라이언트와 `write_file_bulk`로 수백 MiB 설치 파일도 약 256 KiB RAM으로 `/home/apps-upstream/.cache`에 저장하며, SHA-256 검증과 `..` 경로 탈출·ZIP 폭탄 방어를 갖춘 ZIP·CRX3·TAR.GZ 스트리밍 추출을 수행합니다.\n"
                 "- **CLI · GUI 듀얼 모드**: 터미널에서 `list`·`info`·`install --accept-license`·`verify`·`launch`·`remove`를 헤드리스로 실행하거나 다크글래스 GUI(`900x600`)로 대화형 관리가 가능합니다.\n\n"
                 "## 제로 리호스팅 정책 및 실행 연동\n"
                 "- **공식 출처 고지**: 모든 레시피는 공식 퍼블리셔·라이선스·HTTPS URL·비제휴 고지를 명시하고 동의 체크박스 확인 후에만 다운로드를 시작합니다.\n"
@@ -429,13 +447,13 @@ def build_wave_v06_metadata(recipes: list[dict]) -> list[Path]:
         },
         "en": {
             "name": "UpGet Upstream Installer",
-            "summary": "Native FreeModOS installer and runtime manager for 23 official upstream Win64 apps, AI CLIs, and runtimes via direct vendor HTTPS",
+            "summary": "Native FreeModOS installer and runtime manager for 25 official upstream Win64 apps, AI browsers, AI CLIs, and runtimes via direct vendor HTTPS",
             "description": (
                 "UpGet is an original MIT-licensed native FreeModOS `uitk` Rust (`no_std + alloc`, zero-float) upstream app installer and runtime manager. "
                 "It never hosts or redistributes third-party binaries; after explicit user consent, it streams official releases straight from each vendor's HTTPS URL into `/home/apps-upstream/`.\n\n"
                 "## Key Features\n"
-                "- **23 Official Recipes**: Filter by `LLM/AI` (10), `Dev/3D` (6), `Browsers` (4), and `Runtimes` (3), check compatibility tiers (`Verified`, `Ready`, `Exp`), search live, and install `Node.js`/`Python+uv`/`Mesa+DXVK` dependencies in one click.\n"
-                "- **Constant-RAM Streaming**: Downloads 10–400+ MiB packages via native TLS and `write_file_bulk` in ~256 KiB RAM, verifies SHA-256 or file magic, and extracts ZIP/TAR.GZ with `..` and zip-bomb guards.\n"
+                "- **25 Official Recipes**: Filter by `LLM/AI` (10), `Dev/3D` (6), `Browsers` (6, including Aside & Ego Lite), and `Runtimes` (3), check compatibility tiers (`Verified`, `Ready`, `Exp`), and install `Node.js`/`Python+uv`/`Mesa+DXVK` in one click.\n"
+                "- **Constant-RAM Streaming**: Downloads 10–400+ MiB packages via native TLS and `write_file_bulk` in ~256 KiB RAM, verifies SHA-256 or file magic, and extracts ZIP/CRX3/TAR.GZ with `..` and zip-bomb guards.\n"
                 "- **CLI & GUI Dual Mode**: Run `list`, `info`, `install --accept-license`, `verify`, `launch`, and `remove` headless or via the `900x600` GUI.\n\n"
                 "## Zero-Rehosting & Execution\n"
                 "- **Vendor Provenance**: Displays publisher, license, HTTPS URL, and non-affiliation notice before consent; launches via `/bin/peldr.elf` or `/bin/msiexec.elf`.\n\n"
@@ -548,41 +566,46 @@ def build_wave_v06_metadata(recipes: list[dict]) -> list[Path]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--skip-build", action="store_true", help="Reuse existing release ELF")
+    ap.add_argument("--only", nargs="+", default=None, help="Build only the specified package IDs")
     args = ap.parse_args()
+    only_set = set(args.only) if args.only else None
 
     base_elf = build_upget_elf(args.skip_build)
     if not INTEROP_CATALOG.is_file():
         raise SystemExit(f"Missing interop catalog JSON (run cargo test first): {INTEROP_CATALOG}")
     catalog = json.loads(INTEROP_CATALOG.read_text(encoding="utf-8"))
     recipes: list[dict] = catalog["recipes"]
-    assert len(recipes) == 23, f"Expected 23 recipes, got {len(recipes)}"
+    assert len(recipes) == 25, f"Expected 25 recipes, got {len(recipes)}"
 
-    print("\n==> Packaging all 24 hybrid-signed .fmp packages (upget + 23 up-*)...")
+    print("\n==> Packaging hybrid-signed .fmp packages...")
     built_metas: list[dict] = []
 
     with tempfile.TemporaryDirectory(prefix="upget_pack_") as td:
         tdir = Path(td)
 
-        # 1. Master upget-0.1.0.fmp
-        master_notice = tdir / "upget-notice.txt"
-        master_notice.write_text(make_upstream_notice(None), encoding="utf-8")
-        meta = run_build_fmp(
-            "upget",
-            RELEASE_ELF,
-            [("upstream-notice.txt", master_notice)],
-            "v0.1.0 — UpGet Official Upstream App Installer & Runtime Manager (23 official recipes)",
-        )
-        built_metas.append(meta)
+        # 1. Master upget-0.2.0.fmp
+        if only_set is None or "upget" in only_set:
+            master_notice = tdir / "upget-notice.txt"
+            master_notice.write_text(make_upstream_notice(None), encoding="utf-8")
+            meta = run_build_fmp(
+                "upget",
+                RELEASE_ELF,
+                [("upstream-notice.txt", master_notice)],
+                "v0.2.0 — UpGet Official Upstream App Installer & Runtime Manager (25 official recipes + CRX3)",
+                version=UPGET_VERSION,
+            )
+            built_metas.append(meta)
 
-        # 2. All 23 up-* recipe packages
+        # 2. All up-* recipe packages (or filtered subset)
         for r in recipes:
             rid = r["id"]
+            if only_set is not None and rid not in only_set:
+                continue
             patched_bytes = patch_elf_sentinel(base_elf, rid)
             patched_elf = tdir / f"{rid}.elf"
             patched_elf.write_bytes(patched_bytes)
             validate_elfs(SDK, [patched_elf])
 
-            # Confirm patched sentinel exists uniquely
             expected_slot = SLOT_PREFIX + rid.encode("ascii") + b"\x00"
             assert patched_bytes.count(expected_slot) == 1, f"Patch verify failed for {rid}"
 
@@ -599,17 +622,18 @@ def main() -> int:
                     ("upstream-notice.txt", notice_file),
                 ],
                 f"v0.1.0 — Official upstream installer recipe for {r['title']} ({r['publisher']}, {r['license']})",
+                version=PKG_VERSION,
             )
             built_metas.append(meta)
 
-    print(f"\n==> Writing & validating all 24 catalog_rich/wave_v06/*.json files...")
+    print(f"\n==> Writing & validating all 26 catalog_rich/wave_v06/*.json files...")
     wave_files = build_wave_v06_metadata(recipes)
 
     total_fmp_bytes = sum(m["size"] for m in built_metas)
     total_meta_bytes = sum(p.stat().st_size for p in wave_files)
     print(
         f"\nALL DONE: {len(built_metas)} hybrid-signed .fmp packages "
-        f"(each ~{built_metas[0]['size'] / 1024:.1f} KiB, total {total_fmp_bytes / 1024:.1f} KiB) + "
+        f"(total {total_fmp_bytes / 1024:.1f} KiB) + "
         f"{len(wave_files)} wave_v06 JSON files ({total_meta_bytes / 1024:.1f} KiB total)!"
     )
     return 0

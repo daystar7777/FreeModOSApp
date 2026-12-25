@@ -72,7 +72,7 @@ impl GuiApp {
         scan_installed_state(&mut state);
         if state.installed_count() > 0 {
             let n = state.installed_count();
-            state.push_log(format!("[scan] Found {n}/23 upstream apps installed in {UPSTREAM_ROOT}"));
+            state.push_log(format!("[scan] Found {n}/25 upstream apps installed in {UPSTREAM_ROOT}"));
         }
 
         Self {
@@ -225,7 +225,7 @@ impl GuiApp {
             if search_focused { COL_SKY_FG } else { c(p.line) },
         );
         let search_txt = if self.state.search.is_empty() {
-            "Search 23 upstream apps..."
+            "Search 25 upstream apps..."
         } else {
             self.state.search.as_str()
         };
@@ -832,7 +832,7 @@ impl GuiApp {
             c(p.line),
         );
         let status = format!(
-            "UpGet ({}/23 installed)  |  {}  |  Up/Dn: Select  Space: Consent  Enter: Install  Alt+F4: Quit",
+            "UpGet ({}/25 installed)  |  {}  |  Up/Dn: Select  Space: Consent  Enter: Install  Alt+F4: Quit",
             self.state.installed_count(),
             self.state.status_line
         );
@@ -920,8 +920,8 @@ impl GuiApp {
             SemanticEffect::RefreshInstalled => {
                 scan_installed_state(&mut self.state);
                 let n = self.state.installed_count();
-                self.state.status_line = format!("Scanned {UPSTREAM_ROOT}: {n}/23 installed");
-                self.state.push_log(format!("[scan] Refreshed installed apps ({n}/23)"));
+                self.state.status_line = format!("Scanned {UPSTREAM_ROOT}: {n}/25 installed");
+                self.state.push_log(format!("[scan] Refreshed installed apps ({n}/25)"));
             }
             SemanticEffect::InstallOfficial { id } => {
                 self.run_install(&id, None, client, win);

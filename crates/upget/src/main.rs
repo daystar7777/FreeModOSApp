@@ -37,10 +37,10 @@ fn main() {}
 
 #[cfg(test)]
 mod tests {
-    use crate::archive::test_builders::{build_targz, build_zip};
+    use crate::archive::test_builders::{build_crx3, build_targz, build_zip};
     use crate::archive::{
-        extract_targz_streaming, extract_zip_streaming, sanitize_archive_path, validate_magic,
-        ExtractLimits, MemorySink, Sha256, SliceReader,
+        extract_crx3_streaming, extract_targz_streaming, extract_zip_streaming,
+        sanitize_archive_path, validate_magic, ExtractLimits, MemorySink, Sha256, SliceReader,
     };
     use crate::catalog::{
         catalog_to_json, find_recipe, Category, PackageKind, TierFilter, RECIPES, RECIPE_COUNT,
@@ -61,9 +61,9 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn catalog_has_exact_23_valid_https_recipes_and_valid_sha256_pins() {
-        assert_eq!(RECIPES.len(), 23);
-        assert_eq!(RECIPE_COUNT, 23);
+    fn catalog_has_exact_25_valid_https_recipes_and_valid_sha256_pins() {
+        assert_eq!(RECIPES.len(), 25);
+        assert_eq!(RECIPE_COUNT, 25);
         let mut seen = std::collections::HashSet::new();
         for r in &RECIPES {
             assert!(seen.insert(r.id), "duplicate recipe id {}", r.id);
@@ -97,7 +97,10 @@ mod tests {
         assert!(find_recipe("up-vscode").is_some());
         assert!(find_recipe("up-runtime-python").is_some());
         assert!(find_recipe("up-runtime-mesa").is_some());
+        assert!(find_recipe("up-aside").is_some());
+        assert!(find_recipe("up-egolite").is_some());
         assert!(!find_recipe("up-runtime-python").unwrap().secondary_url.is_empty());
+        assert!(!find_recipe("up-egolite").unwrap().secondary_url.is_empty());
     }
 
     #[test]
@@ -338,12 +341,12 @@ mod tests {
         let dir = Path::new("/tmp/fmos_interop_v06/upget");
         fs::create_dir_all(dir).expect("create interop dir");
 
-        // 1. Write full 23-recipe official catalog JSON
+        // 1. Write full 25-recipe official catalog JSON
         let catalog_json = catalog_to_json();
         fs::write(dir.join("recipes_catalog.json"), catalog_json.as_bytes())
             .expect("write recipes_catalog.json");
 
-        // 2. Run live ZIP + TAR.GZ streaming extraction + SHA-256 verification and record proof
+        // 2. Run live ZIP + CRX3 + TAR.GZ streaming extraction + SHA-256 verification and record proof
         let zip_blob = build_zip(&[
             ("runtime/python.txt", b"Python 3.12.9 embeddable test payload\n", true),
             ("runtime/uv.txt", b"uv 0.14.0 test payload\n", false),
@@ -355,6 +358,21 @@ mod tests {
         let mut zsink = MemorySink::new();
         let zrep = extract_zip_streaming(&mut zr, &mut zsink, ExtractLimits::default(), |_, _, _| {})
             .expect("interop zip");
+
+        let crx_blob = build_crx3(&[("mini_installer.exe", b"MZ\x90\x00Aside CRX3 streaming payload\n", true)]);
+        assert!(validate_magic(PackageKind::Crx3, &crx_blob).is_ok());
+        assert!(validate_magic(PackageKind::Crx3, b"PK\x03\x04bad").is_err());
+        let mut csha = Sha256::new();
+        csha.update(&crx_blob);
+        let chex = csha.finalize_hex();
+        let mut cr = SliceReader::new(&crx_blob);
+        let mut csink = MemorySink::new();
+        let crep = extract_crx3_streaming(&mut cr, &mut csink, ExtractLimits::default(), |_, _, _| {})
+            .expect("interop crx3");
+        assert_eq!(
+            csink.get_file("mini_installer.exe").unwrap(),
+            b"MZ\x90\x00Aside CRX3 streaming payload\n"
+        );
 
         let tgz_blob = build_targz(&[
             ("dxvk-3.2.1/x64/dxgi.dll.txt", b"DXVK 3.2.1 streaming tar.gz proof\n"),
@@ -369,21 +387,28 @@ mod tests {
             .expect("interop targz");
 
         let proof = format!(
-            "UpGet v0.1.0 Streaming Extraction & SHA-256 Interop Proof\n\
-             recipes_count=23\n\
+            "UpGet v0.2.0 Streaming Extraction & SHA-256 Interop Proof\n\
+             recipes_count=25\n\
              zip_sha256={zhex}\n\
              zip_files={} zip_bytes={}\n\
+             crx3_sha256={chex}\n\
+             crx3_files={} crx3_bytes={}\n\
              targz_sha256={thex}\n\
              targz_files={} targz_bytes={}\n\
              zip_slip_blocked=true\n\
              zip_bomb_blocked=true\n",
-            zrep.files_extracted, zrep.total_bytes, trep.files_extracted, trep.total_bytes
+            zrep.files_extracted,
+            zrep.total_bytes,
+            crep.files_extracted,
+            crep.total_bytes,
+            trep.files_extracted,
+            trep.total_bytes
         );
         fs::write(dir.join("extract_test.txt"), proof.as_bytes()).expect("write extract_test.txt");
     }
 
     #[test]
-    fn all_23_recipes_serialize_valid_info_json_and_pax_long_tar_extracts() {
+    fn all_25_recipes_serialize_valid_info_json_and_pax_long_tar_extracts() {
         for r in &RECIPES {
             let js = UpgetState::format_cli_info(r.id).expect("info json");
             assert!(js.contains(r.id));

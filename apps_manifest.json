@@ -2350,8 +2350,8 @@
       "id": "upget",
       "track": "B",
       "name": "UpGet 업스트림 설치기",
-      "summary": "23종 공식 업스트림 Win64 앱·LLM CLI·런타임을 벤더 공식 HTTPS에서 직접 검증·설치하는 FreeModOS 네이티브 관리자",
-      "description": "UpGet은 FreeModOS `uitk` 네이티브 Rust(`no_std + alloc`, 제로 플로트)로 제작된 100% 오리지널 MIT 라이선스 공식 업스트림 앱 설치기 및 런타임 관리자입니다. 제3자 바이너리를 재배포·호스팅하지 않으며, 사용자가 명시적으로 동의할 때만 각 벤더 공식 HTTPS 서버에서 직접 스트리밍 다운로드·무결성 검증·압축 해제 후 실행합니다.\n\n## 주요 기능\n- **23종 공식 업스트림 레시피 카탈로그**: `LLM/AI`(10), `Dev/3D`(6), `Browsers`(4), `Runtimes`(3) 카테고리 필터, 호환 티어 필터(`Verified`/`Ready`/`Exp`), 실시간 검색, 원클릭 의존성(`Node.js`/`Python+uv`/`Mesa+DXVK`) 설치를 지원합니다.\n- **상수 메모리 스트리밍 다운로드 & 압축 해제**: `fetch` 네이티브 TLS 클라이언트와 `write_file_bulk`로 수백 MiB 설치 파일도 약 256 KiB RAM으로 `/home/apps-upstream/.cache`에 저장하며, SHA-256 검증과 `..` 경로 탈출·ZIP 폭탄 방어를 갖춘 ZIP·TAR.GZ 스트리밍 추출을 수행합니다.\n- **CLI · GUI 듀얼 모드**: 터미널에서 `list`·`info`·`install --accept-license`·`verify`·`launch`·`remove`를 헤드리스로 실행하거나 다크글래스 GUI(`900x600`)로 대화형 관리가 가능합니다.\n\n## 제로 리호스팅 정책 및 실행 연동\n- **공식 출처 고지**: 모든 레시피는 공식 퍼블리셔·라이선스·HTTPS URL·비제휴 고지를 명시하고 동의 체크박스 확인 후에만 다운로드를 시작합니다.\n- **Win64 런처 연동**: 설치된 앱을 `/bin/peldr.elf`·`/bin/msiexec.elf`로 직접 실행하며 오프라인 `/home/Downloads` 로컬 설치도 지원합니다.\n\n## 단축키 · AI 시멘틱 지원\n- **단축키**: `↑`/`↓` 선택, `Space` 라이선스 동의 토글, `Enter` 설치, `L` 실행, `V` 검증, `Ctrl+F` 검색, `Ctrl+R` 새로고침, `Alt+F4` 종료.\n- **시멘틱 UI**: `fmos-bus ui-tree`/`ui-act`로 50여 개 라벨링된 컨트롤을 좌표 없이 자동 제어할 수 있습니다.\n\n## 설치 및 실행\n- **설치**: 터미널에서 `pkg install upget`으로 설치합니다.\n- **실행**: 런처에서 **UpGet 업스트림 설치기**(`bin/upget.elf`)를 실행하거나 터미널에서 `upget list`를 입력합니다.",
+      "summary": "25종 공식 업스트림 Win64 앱·AI 브라우저·LLM CLI·런타임을 벤더 공식 HTTPS에서 직접 검증·설치하는 FreeModOS 네이티브 관리자",
+      "description": "UpGet은 FreeModOS `uitk` 네이티브 Rust(`no_std + alloc`, 제로 플로트)로 제작된 100% 오리지널 MIT 라이선스 공식 업스트림 앱 설치기 및 런타임 관리자입니다. 제3자 바이너리를 재배포·호스팅하지 않으며, 사용자가 명시적으로 동의할 때만 각 벤더 공식 HTTPS 서버에서 직접 스트리밍 다운로드·무결성 검증·압축 해제 후 실행합니다.\n\n## 주요 기능\n- **25종 공식 업스트림 레시피 카탈로그**: `LLM/AI`(10), `Dev/3D`(6), `Browsers`(6: Aside·Ego Lite·Chrome·Edge·Firefox·Tailscale), `Runtimes`(3) 필터와 원클릭 의존성(`Node.js`/`Python+uv`/`Mesa+DXVK`) 설치를 지원합니다.\n- **상수 메모리 스트리밍 다운로드 & 압축 해제**: `fetch` 네이티브 TLS 클라이언트와 `write_file_bulk`로 수백 MiB 설치 파일도 약 256 KiB RAM으로 `/home/apps-upstream/.cache`에 저장하며, SHA-256 검증과 `..` 경로 탈출·ZIP 폭탄 방어를 갖춘 ZIP·CRX3·TAR.GZ 스트리밍 추출을 수행합니다.\n- **CLI · GUI 듀얼 모드**: 터미널에서 `list`·`info`·`install --accept-license`·`verify`·`launch`·`remove`를 헤드리스로 실행하거나 다크글래스 GUI(`900x600`)로 대화형 관리가 가능합니다.\n\n## 제로 리호스팅 정책 및 실행 연동\n- **공식 출처 고지**: 모든 레시피는 공식 퍼블리셔·라이선스·HTTPS URL·비제휴 고지를 명시하고 동의 체크박스 확인 후에만 다운로드를 시작합니다.\n- **Win64 런처 연동**: 설치된 앱을 `/bin/peldr.elf`·`/bin/msiexec.elf`로 직접 실행하며 오프라인 `/home/Downloads` 로컬 설치도 지원합니다.\n\n## 단축키 · AI 시멘틱 지원\n- **단축키**: `↑`/`↓` 선택, `Space` 라이선스 동의 토글, `Enter` 설치, `L` 실행, `V` 검증, `Ctrl+F` 검색, `Ctrl+R` 새로고침, `Alt+F4` 종료.\n- **시멘틱 UI**: `fmos-bus ui-tree`/`ui-act`로 50여 개 라벨링된 컨트롤을 좌표 없이 자동 제어할 수 있습니다.\n\n## 설치 및 실행\n- **설치**: 터미널에서 `pkg install upget`으로 설치합니다.\n- **실행**: 런처에서 **UpGet 업스트림 설치기**(`bin/upget.elf`)를 실행하거나 터미널에서 `upget list`를 입력합니다.",
       "category": "system",
       "target_scope": "common",
       "languages": "common,ko,en",
@@ -2363,17 +2363,17 @@
       ],
       "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
       "license": "MIT",
-      "notes": "v0.1.0 — 23종 공식 업스트림 Win64 앱·AI CLI·런타임 직접 다운로드 설치기, 상수 메모리 스트리밍 ZIP/TAR.GZ 압축 해제, SHA-256 검증, CLI/GUI 듀얼 모드, OS 시멘틱 UI 최초 릴리스",
+      "notes": "v0.2.0 — 25종 공식 업스트림 Win64 앱·AI 브라우저(Aside/Ego Lite)·LLM CLI·런타임 직접 다운로드 설치기, 상수 메모리 스트리밍 ZIP/CRX3/TAR.GZ 압축 해제, SHA-256 검증, CLI/GUI 듀얼 모드",
       "translations": {
         "ko": {
           "name": "UpGet 업스트림 설치기",
-          "summary": "23종 공식 업스트림 Win64 앱·LLM CLI·런타임을 벤더 공식 HTTPS에서 직접 검증·설치하는 FreeModOS 네이티브 관리자",
-          "description": "UpGet은 FreeModOS `uitk` 네이티브 Rust(`no_std + alloc`, 제로 플로트)로 제작된 100% 오리지널 MIT 라이선스 공식 업스트림 앱 설치기 및 런타임 관리자입니다. 제3자 바이너리를 재배포·호스팅하지 않으며, 사용자가 명시적으로 동의할 때만 각 벤더 공식 HTTPS 서버에서 직접 스트리밍 다운로드·무결성 검증·압축 해제 후 실행합니다.\n\n## 주요 기능\n- **23종 공식 업스트림 레시피 카탈로그**: `LLM/AI`(10), `Dev/3D`(6), `Browsers`(4), `Runtimes`(3) 카테고리 필터, 호환 티어 필터(`Verified`/`Ready`/`Exp`), 실시간 검색, 원클릭 의존성(`Node.js`/`Python+uv`/`Mesa+DXVK`) 설치를 지원합니다.\n- **상수 메모리 스트리밍 다운로드 & 압축 해제**: `fetch` 네이티브 TLS 클라이언트와 `write_file_bulk`로 수백 MiB 설치 파일도 약 256 KiB RAM으로 `/home/apps-upstream/.cache`에 저장하며, SHA-256 검증과 `..` 경로 탈출·ZIP 폭탄 방어를 갖춘 ZIP·TAR.GZ 스트리밍 추출을 수행합니다.\n- **CLI · GUI 듀얼 모드**: 터미널에서 `list`·`info`·`install --accept-license`·`verify`·`launch`·`remove`를 헤드리스로 실행하거나 다크글래스 GUI(`900x600`)로 대화형 관리가 가능합니다.\n\n## 제로 리호스팅 정책 및 실행 연동\n- **공식 출처 고지**: 모든 레시피는 공식 퍼블리셔·라이선스·HTTPS URL·비제휴 고지를 명시하고 동의 체크박스 확인 후에만 다운로드를 시작합니다.\n- **Win64 런처 연동**: 설치된 앱을 `/bin/peldr.elf`·`/bin/msiexec.elf`로 직접 실행하며 오프라인 `/home/Downloads` 로컬 설치도 지원합니다.\n\n## 단축키 · AI 시멘틱 지원\n- **단축키**: `↑`/`↓` 선택, `Space` 라이선스 동의 토글, `Enter` 설치, `L` 실행, `V` 검증, `Ctrl+F` 검색, `Ctrl+R` 새로고침, `Alt+F4` 종료.\n- **시멘틱 UI**: `fmos-bus ui-tree`/`ui-act`로 50여 개 라벨링된 컨트롤을 좌표 없이 자동 제어할 수 있습니다.\n\n## 설치 및 실행\n- **설치**: 터미널에서 `pkg install upget`으로 설치합니다.\n- **실행**: 런처에서 **UpGet 업스트림 설치기**(`bin/upget.elf`)를 실행하거나 터미널에서 `upget list`를 입력합니다."
+          "summary": "25종 공식 업스트림 Win64 앱·AI 브라우저·LLM CLI·런타임을 벤더 공식 HTTPS에서 직접 검증·설치하는 FreeModOS 네이티브 관리자",
+          "description": "UpGet은 FreeModOS `uitk` 네이티브 Rust(`no_std + alloc`, 제로 플로트)로 제작된 100% 오리지널 MIT 라이선스 공식 업스트림 앱 설치기 및 런타임 관리자입니다. 제3자 바이너리를 재배포·호스팅하지 않으며, 사용자가 명시적으로 동의할 때만 각 벤더 공식 HTTPS 서버에서 직접 스트리밍 다운로드·무결성 검증·압축 해제 후 실행합니다.\n\n## 주요 기능\n- **25종 공식 업스트림 레시피 카탈로그**: `LLM/AI`(10), `Dev/3D`(6), `Browsers`(6: Aside·Ego Lite·Chrome·Edge·Firefox·Tailscale), `Runtimes`(3) 필터와 원클릭 의존성(`Node.js`/`Python+uv`/`Mesa+DXVK`) 설치를 지원합니다.\n- **상수 메모리 스트리밍 다운로드 & 압축 해제**: `fetch` 네이티브 TLS 클라이언트와 `write_file_bulk`로 수백 MiB 설치 파일도 약 256 KiB RAM으로 `/home/apps-upstream/.cache`에 저장하며, SHA-256 검증과 `..` 경로 탈출·ZIP 폭탄 방어를 갖춘 ZIP·CRX3·TAR.GZ 스트리밍 추출을 수행합니다.\n- **CLI · GUI 듀얼 모드**: 터미널에서 `list`·`info`·`install --accept-license`·`verify`·`launch`·`remove`를 헤드리스로 실행하거나 다크글래스 GUI(`900x600`)로 대화형 관리가 가능합니다.\n\n## 제로 리호스팅 정책 및 실행 연동\n- **공식 출처 고지**: 모든 레시피는 공식 퍼블리셔·라이선스·HTTPS URL·비제휴 고지를 명시하고 동의 체크박스 확인 후에만 다운로드를 시작합니다.\n- **Win64 런처 연동**: 설치된 앱을 `/bin/peldr.elf`·`/bin/msiexec.elf`로 직접 실행하며 오프라인 `/home/Downloads` 로컬 설치도 지원합니다.\n\n## 단축키 · AI 시멘틱 지원\n- **단축키**: `↑`/`↓` 선택, `Space` 라이선스 동의 토글, `Enter` 설치, `L` 실행, `V` 검증, `Ctrl+F` 검색, `Ctrl+R` 새로고침, `Alt+F4` 종료.\n- **시멘틱 UI**: `fmos-bus ui-tree`/`ui-act`로 50여 개 라벨링된 컨트롤을 좌표 없이 자동 제어할 수 있습니다.\n\n## 설치 및 실행\n- **설치**: 터미널에서 `pkg install upget`으로 설치합니다.\n- **실행**: 런처에서 **UpGet 업스트림 설치기**(`bin/upget.elf`)를 실행하거나 터미널에서 `upget list`를 입력합니다."
         },
         "en": {
           "name": "UpGet Upstream Installer",
-          "summary": "Native FreeModOS installer and runtime manager for 23 official upstream Win64 apps, AI CLIs, and runtimes via direct vendor HTTPS",
-          "description": "UpGet is an original MIT-licensed native FreeModOS `uitk` Rust (`no_std + alloc`, zero-float) upstream app installer and runtime manager. It never hosts or redistributes third-party binaries; after explicit user consent, it streams official releases straight from each vendor's HTTPS URL into `/home/apps-upstream/`.\n\n## Key Features\n- **23 Official Recipes**: Filter by `LLM/AI` (10), `Dev/3D` (6), `Browsers` (4), and `Runtimes` (3), check compatibility tiers (`Verified`, `Ready`, `Exp`), search live, and install `Node.js`/`Python+uv`/`Mesa+DXVK` dependencies in one click.\n- **Constant-RAM Streaming**: Downloads 10–400+ MiB packages via native TLS and `write_file_bulk` in ~256 KiB RAM, verifies SHA-256 or file magic, and extracts ZIP/TAR.GZ with `..` and zip-bomb guards.\n- **CLI & GUI Dual Mode**: Run `list`, `info`, `install --accept-license`, `verify`, `launch`, and `remove` headless or via the `900x600` GUI.\n\n## Zero-Rehosting & Execution\n- **Vendor Provenance**: Displays publisher, license, HTTPS URL, and non-affiliation notice before consent; launches via `/bin/peldr.elf` or `/bin/msiexec.elf`.\n\n## Shortcuts & Semantic UI\n- **Controls**: `Up`/`Down` select, `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Installation & Launch\n- **Install**: Run `pkg install upget`, then open **UpGet** (`bin/upget.elf`) or run `upget list`."
+          "summary": "Native FreeModOS installer and runtime manager for 25 official upstream Win64 apps, AI browsers, AI CLIs, and runtimes via direct vendor HTTPS",
+          "description": "UpGet is an original MIT-licensed native FreeModOS `uitk` Rust (`no_std + alloc`, zero-float) upstream app installer and runtime manager. It never hosts or redistributes third-party binaries; after explicit user consent, it streams official releases straight from each vendor's HTTPS URL into `/home/apps-upstream/`.\n\n## Key Features\n- **25 Official Recipes**: Filter by `LLM/AI` (10), `Dev/3D` (6), `Browsers` (6, including Aside & Ego Lite), and `Runtimes` (3), check compatibility tiers (`Verified`, `Ready`, `Exp`), and install `Node.js`/`Python+uv`/`Mesa+DXVK` in one click.\n- **Constant-RAM Streaming**: Downloads 10–400+ MiB packages via native TLS and `write_file_bulk` in ~256 KiB RAM, verifies SHA-256 or file magic, and extracts ZIP/CRX3/TAR.GZ with `..` and zip-bomb guards.\n- **CLI & GUI Dual Mode**: Run `list`, `info`, `install --accept-license`, `verify`, `launch`, and `remove` headless or via the `900x600` GUI.\n\n## Zero-Rehosting & Execution\n- **Vendor Provenance**: Displays publisher, license, HTTPS URL, and non-affiliation notice before consent; launches via `/bin/peldr.elf` or `/bin/msiexec.elf`.\n\n## Shortcuts & Semantic UI\n- **Controls**: `Up`/`Down` select, `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Installation & Launch\n- **Install**: Run `pkg install upget`, then open **UpGet** (`bin/upget.elf`) or run `upget list`."
         }
       }
     },
@@ -3087,6 +3087,68 @@
           "name": "Mesa3D Vulkan/OpenGL + DXVK Runtime",
           "summary": "Official upstream installer for Mesa3D Vulkan/OpenGL + DXVK — direct verified HTTPS download from DXVK / Mesa3D Project (MIT / Zlib)",
           "description": "**Mesa3D Vulkan/OpenGL + DXVK** (`up-runtime-mesa`) is an MIT UpGet launcher fetching official DXVK 3.2.1 (D3D9/10/11/DXGI-over-Vulkan) Win64 graphics pack directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `DXVK / Mesa3D Project` / `MIT / Zlib` (unaffiliated).\n- **Release**: `v3.2.1` (~18 MiB), pinned SHA-256 (`18798917339c...`) -> `/home/apps-upstream/up-runtime-mesa/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Verified on FreeModOS` / Deps: None (standalone).\n- **Runtime**: Verifies the pinned `.tar.gz` SHA-256 and extracts Win64 `dxgi.dll` + Direct3D DLLs for `up-blender` and 3D apps.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-runtime-mesa` or `upget install up-runtime-mesa --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-aside",
+      "track": "B",
+      "name": "Aside AI 브라우저 (공식 설치기)",
+      "category": "internet",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": false,
+      "summary": "Aside AI Browser 공식 업스트림 설치기 — AT YOUR SIDE INC(Aside Software License) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**Aside AI Browser** 공식 업스트림 설치기(`up-aside`)는 AT YOUR SIDE INC 공식 에이전트 AI 데스크톱 브라우저(Win64 CRX3 오프라인 패키지)를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `AT YOUR SIDE INC` / `Aside Software License` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `2.0.2650.118`(약 232 MiB), 고정 SHA-256(`0d4a108bec54...`) 검증 후 `/home/apps-upstream/up-aside/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: FreeModOS `aside.rs`와 동일한 고정 SHA-256으로 CRX3 내부 `mini_installer.exe`를 스트리밍 추출해 `/bin/peldr.elf`로 설치·실행합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-aside` 후 런처에서 실행하거나 `upget install up-aside --accept-license`를 사용합니다.",
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — Aside AI Browser 2.0.2650.118(AT YOUR SIDE INC, Aside Software License) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "Aside AI 브라우저 (공식 설치기)",
+          "summary": "Aside AI Browser 공식 업스트림 설치기 — AT YOUR SIDE INC(Aside Software License) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**Aside AI Browser** 공식 업스트림 설치기(`up-aside`)는 AT YOUR SIDE INC 공식 에이전트 AI 데스크톱 브라우저(Win64 CRX3 오프라인 패키지)를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `AT YOUR SIDE INC` / `Aside Software License` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `2.0.2650.118`(약 232 MiB), 고정 SHA-256(`0d4a108bec54...`) 검증 후 `/home/apps-upstream/up-aside/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: FreeModOS `aside.rs`와 동일한 고정 SHA-256으로 CRX3 내부 `mini_installer.exe`를 스트리밍 추출해 `/bin/peldr.elf`로 설치·실행합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-aside` 후 런처에서 실행하거나 `upget install up-aside --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "Aside AI Browser (Official Installer)",
+          "summary": "Official upstream installer for Aside AI Browser — direct verified HTTPS download from AT YOUR SIDE INC (Aside Software License)",
+          "description": "**Aside AI Browser** (`up-aside`) is an MIT UpGet launcher fetching AT YOUR SIDE INC's official agentic AI desktop browser (Win64 CRX3 offline package) directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `AT YOUR SIDE INC` / `Aside Software License` (unaffiliated).\n- **Release**: `v2.0.2650.118` (~232 MiB), pinned SHA-256 (`0d4a108bec54...`) -> `/home/apps-upstream/up-aside/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Runtime Ready` / Deps: None (standalone).\n- **Runtime**: Verifies the pinned CRX3 SHA-256 matching FreeModOS `aside.rs`, extracts `mini_installer.exe`, and installs/launches `Aside.exe` via `/bin/peldr.elf`.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-aside` or `upget install up-aside --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-egolite",
+      "track": "B",
+      "name": "Ego Lite AI 브라우저 (공식 설치기)",
+      "category": "internet",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": false,
+      "summary": "Ego Lite AI Browser 공식 업스트림 설치기 — Citro Labs Pte. Limited(Ego Lite Terms / MIT (ego-browser)) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**Ego Lite AI Browser** 공식 업스트림 설치기(`up-egolite`)는 Citro Labs의 AI 에이전트 전용 병렬 Space 브라우저 및 MIT `ego-browser` 브리지를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Citro Labs Pte. Limited` / `Ego Lite Terms / MIT (ego-browser)` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `2.3.0`(약 18 MiB), 공식 HTTPS TLS + 파일 매직 헤더 검증 후 `/home/apps-upstream/up-egolite/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Experimental(실험적 지원)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 `egoliteSetup.exe`와 고정 SHA-256 검증 MIT `ego-browser-v2.3.0.zip`을 함께 배치해 `/bin/peldr.elf` 실험적 티어로 실행합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-egolite` 후 런처에서 실행하거나 `upget install up-egolite --accept-license`를 사용합니다.",
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — Ego Lite AI Browser 2.3.0(Citro Labs Pte. Limited, Ego Lite Terms / MIT (ego-browser)) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "Ego Lite AI 브라우저 (공식 설치기)",
+          "summary": "Ego Lite AI Browser 공식 업스트림 설치기 — Citro Labs Pte. Limited(Ego Lite Terms / MIT (ego-browser)) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**Ego Lite AI Browser** 공식 업스트림 설치기(`up-egolite`)는 Citro Labs의 AI 에이전트 전용 병렬 Space 브라우저 및 MIT `ego-browser` 브리지를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Citro Labs Pte. Limited` / `Ego Lite Terms / MIT (ego-browser)` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `2.3.0`(약 18 MiB), 공식 HTTPS TLS + 파일 매직 헤더 검증 후 `/home/apps-upstream/up-egolite/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Experimental(실험적 지원)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 `egoliteSetup.exe`와 고정 SHA-256 검증 MIT `ego-browser-v2.3.0.zip`을 함께 배치해 `/bin/peldr.elf` 실험적 티어로 실행합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-egolite` 후 런처에서 실행하거나 `upget install up-egolite --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "Ego Lite AI Browser (Official Installer)",
+          "summary": "Official upstream installer for Ego Lite AI Browser — direct verified HTTPS download from Citro Labs Pte. Limited (Ego Lite Terms / MIT (ego-browser))",
+          "description": "**Ego Lite AI Browser** (`up-egolite`) is an MIT UpGet launcher fetching Citro Labs' parallel-Space AI agent browser with MIT `ego-browser` bridge directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Citro Labs Pte. Limited` / `Ego Lite Terms / MIT (ego-browser)` (unaffiliated).\n- **Release**: `v2.3.0` (~18 MiB), HTTPS TLS + file magic verification -> `/home/apps-upstream/up-egolite/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Experimental` / Deps: None (standalone).\n- **Runtime**: Installs official `egoliteSetup.exe` alongside the SHA-256-verified MIT `ego-browser-v2.3.0.zip` skill bundle via `/bin/peldr.elf` (Experimental tier).\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-egolite` or `upget install up-egolite --accept-license`."
         }
       }
     }
