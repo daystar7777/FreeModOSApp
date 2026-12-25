@@ -1,78 +1,74 @@
 {
   "apps": [
     {
-      "id": "sevenzip",
-      "track": "A",
-      "name": "7-Zip",
-      "summary": "High-compression open-source file archiver (7z, ZIP, TAR, GZIP, XZ)",
-      "description": "7-Zip is a widely used open-source file archiver supporting 7z, XZ, BZIP2, GZIP, TAR, ZIP, and WIM formats. Packaged from the official Windows x64 release for FreeModOS.",
+      "id": "arcbox",
+      "track": "B",
+      "name": "ArcBox Archive Manager",
+      "summary": "Native archive manager for ZIP, TAR, and FreeModOS .fmp packages with CRC32 & SHA-256 verification",
+      "description": "ArcBox is a native FreeModOS uitk Rust archive manager. Browse ZIP (Store & Deflate), TAR (USTAR), and FreeModOS .fmp archives, inspect file trees and compression ratios, create new ZIP/TAR archives from /home files, extract entries safely with path traversal protection, and verify CRC32/SHA-256 integrity completely offline.",
       "category": "productivity",
       "caps": [
         "home-files"
       ],
-      "homepage": "https://www.7-zip.org/",
-      "license": "LGPL-2.1-or-later / BSD-3-Clause",
-      "upstream_hint": "https://www.7-zip.org/download.html (official 7z*-x64.exe or 7z*-x64.msi — extract 7zFM.exe, 7zG.exe, 7z.exe, 7z.dll, License.txt)",
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/arcbox",
+      "license": "MIT",
       "icon_style": [
         "archive",
         "#1E40AF",
         "#60A5FA",
-        "7Z"
+        "ARC"
       ]
     },
     {
-      "id": "sumatrapdf",
-      "track": "A",
-      "name": "SumatraPDF",
-      "summary": "Fast, lightweight PDF, eBook (EPUB/MOBI), XPS, DjVu, and comic viewer",
-      "description": "SumatraPDF is a fast, minimal open-source document reader for PDF, EPUB, MOBI, CBZ, CBR, DjVu, and XPS files. Packaged from the official portable Windows x64 release for FreeModOS.",
+      "id": "docview",
+      "track": "B",
+      "name": "DocView Reader",
+      "summary": "Fast native PDF, Markdown, and plain-text document viewer with outline, search, and zoom",
+      "description": "DocView is a native FreeModOS uitk Rust document reader. Opens PDF files (native object/page/text-stream parser), Markdown, and plain-text documents from /home with an interactive table-of-contents sidebar, live in-document text search, smooth zoom levels, page jumping, bookmarks, and a built-in FreeModOS Quick-Start guide.",
       "category": "productivity",
       "caps": [
         "home-files"
       ],
-      "homepage": "https://www.sumatrapdfreader.org/",
-      "license": "GPL-3.0-or-later",
-      "upstream_hint": "https://www.sumatrapdfreader.org/download-free-pdf-viewer (official portable 64-bit ZIP — single-binary SumatraPDF-*.exe)",
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/docview",
+      "license": "MIT",
       "icon_style": [
         "document",
         "#D97706",
         "#FDE047",
-        "PDF"
+        "DOC"
       ]
     },
     {
-      "id": "notepadpp",
-      "track": "A",
-      "name": "Notepad++",
-      "summary": "Powerful open-source source code editor with syntax highlighting",
-      "description": "Notepad++ is a feature-rich source code editor based on Scintilla supporting 80+ programming languages, tabbed editing, search/replace with regex, and macro recording. Packaged from the official portable Windows x64 release.",
+      "id": "codepad",
+      "track": "B",
+      "name": "CodePad Editor",
+      "summary": "Native multi-tab source code editor with syntax highlighting, find/replace, and undo/redo",
+      "description": "CodePad is a native FreeModOS uitk Rust source code and text editor. Features multi-tab editing, syntax highlighting (Rust, C/C++, Python, JSON, Markdown, TOML/INI), line-number gutter, live find and replace, word-wrap toggle, multi-level undo/redo, clipboard integration, and /home file open/save.",
       "category": "development",
       "caps": [
         "home-files"
       ],
-      "homepage": "https://notepad-plus-plus.org/",
-      "license": "GPL-3.0-or-later",
-      "upstream_hint": "GitHub notepad-plus-plus/notepad-plus-plus latest release portable x64 .zip (npp.*.portable.x64.zip); trim localization/ to english.xml + korean.xml to keep file count <= 256",
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/codepad",
+      "license": "MIT",
       "icon_style": [
         "code",
         "#15803D",
         "#4ADE80",
-        "N++"
+        "CODE"
       ]
     },
     {
-      "id": "keepassxc",
-      "track": "A",
-      "name": "KeePassXC",
-      "summary": "Cross-platform offline password manager with AES-256 KDBX vaults",
-      "description": "KeePassXC securely stores passwords, passkeys, and TOTP codes in encrypted KDBX databases completely offline. Packaged from the official portable Windows x64 release.",
+      "id": "keyvault",
+      "track": "B",
+      "name": "KeyVault Password Manager",
+      "summary": "Offline encrypted password vault with PBKDF2-SHA256, ChaCha20-HMAC, and password generator",
+      "description": "KeyVault is a native FreeModOS uitk Rust offline password manager. Protects credentials inside an authenticated encrypted vault (PBKDF2-HMAC-SHA256 key derivation + ChaCha20 + HMAC-SHA256) stored under /home/.appdata/keyvault, with master-password lock/unlock, category filtering, a configurable password generator, and zero-leak OS semantic masking.",
       "category": "productivity",
       "caps": [
         "home-files"
       ],
-      "homepage": "https://keepassxc.org/",
-      "license": "GPL-2.0-or-later / GPL-3.0-or-later",
-      "upstream_hint": "GitHub keepassxreboot/keepassxc latest release Win64.zip (KeePassXC-*-Win64.zip); trim share/translations to en/ko and keep <= 256 files and <= 4 path levels",
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/keyvault",
+      "license": "MIT",
       "icon_style": [
         "lock",
         "#166534",
@@ -81,18 +77,17 @@
       ]
     },
     {
-      "id": "sqlitebrowser",
-      "track": "A",
-      "name": "DB Browser for SQLite",
-      "summary": "Visual tool to create, browse, query, and edit SQLite databases",
-      "description": "DB Browser for SQLite (DB4S) is a high-quality visual open-source tool to design, browse, inspect, and execute SQL queries against SQLite database files. Packaged from the official Windows x64 release.",
+      "id": "tabledb",
+      "track": "B",
+      "name": "TableDB SQL Studio",
+      "summary": "Visual SQL database browser, SQLite3 file reader, and interactive query workbench",
+      "description": "TableDB is a native FreeModOS uitk Rust database studio. Inspects SQLite3 (.db/.sqlite) database headers, schemas, and tables, imports/exports CSV and TSV files from /home, and executes interactive SQL queries (SELECT, WHERE, ORDER BY, LIMIT, INSERT, UPDATE, DELETE, CREATE TABLE, aggregates) with live schema and data grid views.",
       "category": "development",
       "caps": [
         "home-files"
       ],
-      "homepage": "https://sqlitebrowser.org/",
-      "license": "MPL-2.0 / GPL-3.0-or-later",
-      "upstream_hint": "GitHub sqlitebrowser/sqlitebrowser latest release win64.zip (DB.Browser.for.SQLite-*-win64.zip); trim translations to keep <= 256 files and <= 4 path levels",
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/tabledb",
+      "license": "MIT",
       "icon_style": [
         "database",
         "#0369A1",
@@ -101,18 +96,17 @@
       ]
     },
     {
-      "id": "winmerge",
-      "track": "A",
-      "name": "WinMerge",
-      "summary": "Visual file and folder differencing and merging tool",
-      "description": "WinMerge is an open-source visual differencing and merging tool for Windows capable of comparing text files, folders, images, and tables side by side. Packaged from the official portable Windows x64 ZIP.",
+      "id": "diffmerge",
+      "track": "B",
+      "name": "DiffMerge Studio",
+      "summary": "Visual side-by-side and unified file differencing and hunk merging tool",
+      "description": "DiffMerge is a native FreeModOS uitk Rust visual diff and merge workbench. Computes exact LCS line diffs with intra-line change highlights, switches between side-by-side and unified patch views, merges individual hunks left-to-right or right-to-left, loads files from /home (auto-comparing /home/sample.txt and /home/sample2.txt when present), and saves merged outputs.",
       "category": "development",
       "caps": [
         "home-files"
       ],
-      "homepage": "https://winmerge.org/",
-      "license": "GPL-2.0-or-later",
-      "upstream_hint": "GitHub WinMerge/winmerge latest release x64 zip (winmerge-*-x64-exe.zip); trim Languages/MergePlugins/ColorSchemes/Docs to keep <= 256 files and <= 4 path levels",
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/diffmerge",
+      "license": "MIT",
       "icon_style": [
         "diff",
         "#7C3AED",
@@ -121,38 +115,36 @@
       ]
     },
     {
-      "id": "qview",
-      "track": "A",
-      "name": "qView",
-      "summary": "Practical, minimal, super-fast open-source image viewer",
-      "description": "qView is a fast, clutter-free Qt image viewer designed for viewing PNG, JPEG, GIF, WebP, BMP, and SVG images with keyboard shortcuts and smooth zooming. Packaged from the official Windows x64 release.",
+      "id": "picview",
+      "track": "B",
+      "name": "PicView Image Viewer",
+      "summary": "Ultra-fast native image viewer for PNG, BMP, PPM, and TGA with zoom, rotate, and filmstrip",
+      "description": "PicView is a native FreeModOS uitk Rust image viewer with built-in pure-Rust PNG, BMP, PPM/PGM, and TGA decoders. Supports smooth zoom (25%-400%), drag panning, 90-degree rotation, horizontal/vertical flip, /home folder filmstrip browsing, pixel/histogram HUD, and a crisp built-in test showcase image on launch.",
       "category": "graphics",
       "caps": [
         "home-files"
       ],
-      "homepage": "https://interversehq.com/qview/",
-      "license": "GPL-3.0-or-later",
-      "upstream_hint": "GitHub jurplel/qView latest release win64 installer or zip (extract with 7z); keep core Qt DLLs + platforms/qwindows.dll + imageformats + LICENSE, <= 256 files and <= 4 path levels",
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/picview",
+      "license": "MIT",
       "icon_style": [
         "image",
         "#BE185D",
         "#F472B6",
-        "IMG"
+        "PIC"
       ]
     },
     {
-      "id": "windirstat",
-      "track": "A",
-      "name": "WinDirStat",
-      "summary": "Disk usage statistics viewer and interactive treemap analyzer",
-      "description": "WinDirStat scans volumes and visualizes disk usage using a hierarchical directory tree, extension breakdown, and cushion treemap. Packaged from the official open-source Windows x64 release.",
+      "id": "treemap",
+      "track": "B",
+      "name": "TreeMap Disk Analyzer",
+      "summary": "Interactive disk usage scanner with directory tree, extension stats, and cushion treemap",
+      "description": "TreeMap is a native FreeModOS uitk Rust disk usage analyzer. Recursively scans /home directories, displays a sortable directory size tree, file extension distribution breakdown, largest-files list, and an interactive squarified 3D-shaded cushion treemap with click-to-drill-down navigation.",
       "category": "system",
       "caps": [
         "home-files"
       ],
-      "homepage": "https://windirstat.net/",
-      "license": "GPL-2.0-only",
-      "upstream_hint": "GitHub windirstat/windirstat latest release WinDirStat.zip (x64 WinDirStat.exe)",
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/treemap",
+      "license": "MIT",
       "icon_style": [
         "treemap",
         "#0F766E",
@@ -161,18 +153,17 @@
       ]
     },
     {
-      "id": "speedcrunch",
-      "track": "A",
-      "name": "SpeedCrunch",
-      "summary": "High-precision keyboard-driven scientific desktop calculator",
-      "description": "SpeedCrunch is a high-precision (50-digit) open-source scientific calculator with syntax highlighting, live expression preview, variables, unit conversions, and formula book. Packaged from the official portable Windows release.",
+      "id": "scicalc",
+      "track": "B",
+      "name": "SciCalc Scientific Calculator",
+      "summary": "Keyboard-driven scientific and programmer calculator with AST expressions, variables, and units",
+      "description": "SciCalc is a native FreeModOS uitk Rust scientific and programmer calculator. Evaluates live mathematical expressions with variables (ans and user assignments), trigonometric/logarithmic/combinatorial functions, unit conversions, Hex/Dec/Oct/Bin bit-level inspection, and a scrollable calculation history tape.",
       "category": "education",
       "caps": [
         "home-files"
       ],
-      "homepage": "https://heldercorreia.bitbucket.io/speedcrunch/",
-      "license": "GPL-2.0-or-later",
-      "upstream_hint": "Bitbucket heldercorreia/speedcrunch or GitHub mirror SpeedCrunch-0.12-win32/portable zip (note: if 32-bit x86, verify WoW64 peldr compatibility; prefer 64-bit build if available)",
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/scicalc",
+      "license": "MIT",
       "icon_style": [
         "calc",
         "#B45309",

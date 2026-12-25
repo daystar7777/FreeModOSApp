@@ -32,4 +32,6 @@ dist/live_prod_qemu_e2e/
 dist/workflow_summary.json
 dist/wave2_summary.json
 dist/qa_semantic_*.json
+dist/qa_9_new_native.json
+dist/build_9_native_summary.json
 dist/host_tests_all31.json

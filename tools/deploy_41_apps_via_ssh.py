@@ -35,14 +35,15 @@ DEFAULT_MIRROR_BASE = "https://github.com/daystar7777/FreeModOSApp/releases/down
 FEATURED_IDS = (
     "mdok",
     "devkit",
+    "codepad",
+    "keyvault",
+    "docview",
+    "tabledb",
+    "picview",
     "wikinote",
     "drawboard",
     "arcadepack",
     "chess",
-    "qview",
-    "keepassxc",
-    "sumatrapdf",
-    "sqlitebrowser",
 )
 
 

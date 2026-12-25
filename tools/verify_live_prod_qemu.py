@@ -5,11 +5,11 @@ Proves end-to-end on real booting FreeModOS with live HTTPS networking:
   1. `pkg repos` + `pkg sync` + `pkg catalog --refresh` against live https://store.freemodos.com/repo/stable
      (verifies 43 packages, hybrid Ed25519+ML-DSA-65 index.fmi & catalog.sig with key 19293424).
   2. Launches native `/bin/store.elf` GUI and captures screenshot.
-  3. Installs (`pkg install --accept-caps`) newly published v0.2.0 / Track A updated apps over real HTTPS:
-     - `devkit` v0.2.0 (native uitk Rust + live `fmos-bus ui-tree` & `ui-act` semantic verification)
-     - `arcadepack` v0.2.0 (native uitk Rust game)
-     - `notepadpp` v8.9.9.2 (Track A Windows x64 PE app + live Win32 semantic verification & Scintilla paint)
-     - `mdok` v0.3.0 (20.4 MiB migrated from OS default)
+  3. Installs (`pkg install --accept-caps`) newly published zero-risk MIT native apps over real HTTPS:
+     - `codepad` v0.1.0 (native uitk Rust code editor + live `fmos-bus ui-tree` & `ui-act` semantic verification)
+     - `keyvault` v0.1.0 (native uitk Rust password vault + live zero-leak semantic verification)
+     - `treemap` v0.1.0 (native uitk Rust disk usage & 3D cushion treemap analyzer)
+     - `mdok` v0.3.0 (20.4 MiB user-owned Markdown workspace)
   4. Launches and visually + semantically verifies installed apps (screenshots + pixel-diff + `fmos-bus` checks + clean close).
   5. Uninstalls (`pkg remove`) all 4 apps and confirms clean removal in `pkg list`.
   6. Confirms zero COM2 fatal errors and clean `fsck.fat -n` on `data.img`.
@@ -283,9 +283,9 @@ def main() -> int:
 
                 # 2. Install 4 diverse apps directly from live https://store.freemodos.com!
                 test_apps = [
-                    ("devkit", "0.2.0", "/home/apps/devkit/bin/devkit.elf", ("devkit",), 22, True, ""),
-                    ("arcadepack", "0.2.0", "/home/apps/arcadepack/bin/arcadepack.elf", ("arcadepack",), 22, False, ""),
-                    ("notepadpp", "8.9.9.2", "/home/apps/notepadpp/bin/notepadpp.elf", ("notepadpp", "peldr"), 28, True, "Word wrap"),
+                    ("codepad", "0.1.0", "/home/apps/codepad/bin/codepad.elf", ("codepad",), 22, True, ""),
+                    ("keyvault", "0.1.0", "/home/apps/keyvault/bin/keyvault.elf", ("keyvault",), 22, True, ""),
+                    ("treemap", "0.1.0", "/home/apps/treemap/bin/treemap.elf", ("treemap",), 22, True, ""),
                     ("mdok", "0.3.0", "/home/apps/mdok/bin/mdok.elf", ("mdok", "peldr"), 34, False, ""),
                 ]
                 for aid, expected_ver, _, _, _, _, _ in test_apps:

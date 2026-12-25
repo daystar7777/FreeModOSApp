@@ -1,0 +1,833 @@
+{
+  "release": "v0.3.0",
+  "repo": "daystar7777/FreeModOSApp",
+  "count": 41,
+  "packages": [
+    {
+      "id": "arcbox",
+      "track": "B",
+      "name": "ArcBox Archive Manager",
+      "category": "productivity",
+      "version": "0.1.0",
+      "filename": "arcbox-0.1.0.fmp",
+      "size": 236671,
+      "file_count": 1,
+      "sha256": "68ba2dfa5a8aecbe345813b28c1d085aec2cab9ece0fc756b5c6facd968dbdd3",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/arcbox",
+      "license": "MIT",
+      "notes": "Initial 100% original MIT native FreeModOS release with OS-native Semantic UI",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.3.0/arcbox-0.1.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "docview",
+      "track": "B",
+      "name": "DocView Reader",
+      "category": "productivity",
+      "version": "0.1.0",
+      "filename": "docview-0.1.0.fmp",
+      "size": 233112,
+      "file_count": 1,
+      "sha256": "ea50cc5b5e6a893e51cc80230f16b993291dbe8d7ca4834650ac906702e4238b",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/docview",
+      "license": "MIT",
+      "notes": "Initial 100% original MIT native FreeModOS release with OS-native Semantic UI",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.3.0/docview-0.1.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "codepad",
+      "track": "B",
+      "name": "CodePad Editor",
+      "category": "development",
+      "version": "0.1.0",
+      "filename": "codepad-0.1.0.fmp",
+      "size": 254465,
+      "file_count": 1,
+      "sha256": "698163d91e8fa05b6c249c9ac006d5d2554a89be1b299eb8c05e0e71950dcdca",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/codepad",
+      "license": "MIT",
+      "notes": "Initial 100% original MIT native FreeModOS release with OS-native Semantic UI",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.3.0/codepad-0.1.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "keyvault",
+      "track": "B",
+      "name": "KeyVault Password Manager",
+      "category": "productivity",
+      "version": "0.1.0",
+      "filename": "keyvault-0.1.0.fmp",
+      "size": 203896,
+      "file_count": 1,
+      "sha256": "c80b8cd5ec55e1023e2b2acc9ca029acade1aa613817a935df634da87c59f03c",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/keyvault",
+      "license": "MIT",
+      "notes": "Initial 100% original MIT native FreeModOS release with OS-native Semantic UI",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.3.0/keyvault-0.1.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "tabledb",
+      "track": "B",
+      "name": "TableDB SQL Studio",
+      "category": "development",
+      "version": "0.1.0",
+      "filename": "tabledb-0.1.0.fmp",
+      "size": 311293,
+      "file_count": 1,
+      "sha256": "b78b23d965de2035de363cb78bc299fbc0b85ab91e621eeab7c2cdb3010b5b51",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/tabledb",
+      "license": "MIT",
+      "notes": "Initial 100% original MIT native FreeModOS release with OS-native Semantic UI",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.3.0/tabledb-0.1.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "diffmerge",
+      "track": "B",
+      "name": "DiffMerge Studio",
+      "category": "development",
+      "version": "0.1.0",
+      "filename": "diffmerge-0.1.0.fmp",
+      "size": 191207,
+      "file_count": 1,
+      "sha256": "a9763c3e19746f893817815c359372c379eec079d5971842d4150bfc20644178",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/diffmerge",
+      "license": "MIT",
+      "notes": "Initial 100% original MIT native FreeModOS release with OS-native Semantic UI",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.3.0/diffmerge-0.1.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "picview",
+      "track": "B",
+      "name": "PicView Image Viewer",
+      "category": "graphics",
+      "version": "0.1.0",
+      "filename": "picview-0.1.0.fmp",
+      "size": 187856,
+      "file_count": 1,
+      "sha256": "fa32d4ba0d6426bb048c12fc722124ac8ef3a9956a4727100d24360c620fb595",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/picview",
+      "license": "MIT",
+      "notes": "Initial 100% original MIT native FreeModOS release with OS-native Semantic UI",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.3.0/picview-0.1.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "treemap",
+      "track": "B",
+      "name": "TreeMap Disk Analyzer",
+      "category": "system",
+      "version": "0.1.0",
+      "filename": "treemap-0.1.0.fmp",
+      "size": 216711,
+      "file_count": 1,
+      "sha256": "db8147160e75f7ebe4208e9c890bcdb4c4c3348e2214594f615e4efa04de80ff",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/treemap",
+      "license": "MIT",
+      "notes": "Initial 100% original MIT native FreeModOS release with OS-native Semantic UI",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.3.0/treemap-0.1.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "scicalc",
+      "track": "B",
+      "name": "SciCalc Scientific Calculator",
+      "category": "education",
+      "version": "0.1.0",
+      "filename": "scicalc-0.1.0.fmp",
+      "size": 325118,
+      "file_count": 1,
+      "sha256": "18f1b6805f6c429c43ff88eef0681b3c4a738ea230bb12c29da0a621f1d7bcd7",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/scicalc",
+      "license": "MIT",
+      "notes": "Initial 100% original MIT native FreeModOS release with OS-native Semantic UI",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.3.0/scicalc-0.1.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "puzzles",
+      "track": "A",
+      "name": "Portable Puzzles",
+      "category": "games",
+      "version": "2026.11.29",
+      "filename": "puzzles-2026.11.29.fmp",
+      "size": 7505361,
+      "file_count": 43,
+      "sha256": "d11b15636d7f70db6716b8e03e83299607a899ea0e2bc69553e48de43362cb68",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://www.chiark.greenend.org.uk/~sgtatham/puzzles/",
+      "license": "MIT",
+      "notes": "Packaged official upstream 2026.11.29 (20261129.8291b01) for FreeModOS App Store",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/puzzles-2026.11.29.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "devkit",
+      "track": "B",
+      "name": "DevKit Toolbox",
+      "category": "development",
+      "version": "0.2.0",
+      "filename": "devkit-0.2.0.fmp",
+      "size": 318734,
+      "file_count": 1,
+      "sha256": "cdfeced857513262abb8bc5e2f696eb209a1bb56d7bd85d348f6e7c0d680bd7f",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/devkit",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/devkit-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "cliptray",
+      "track": "B",
+      "name": "ClipTray",
+      "category": "productivity",
+      "version": "0.2.0",
+      "filename": "cliptray-0.2.0.fmp",
+      "size": 435576,
+      "file_count": 1,
+      "sha256": "963707d3e43e2990efdcdb12d61630b72822597fbcd5201b4e7eb75dc5520e5c",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/cliptray",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/cliptray-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "snapnote",
+      "track": "B",
+      "name": "SnapNote",
+      "category": "system",
+      "version": "0.2.0",
+      "filename": "snapnote-0.2.0.fmp",
+      "size": 211766,
+      "file_count": 1,
+      "sha256": "afc296f001ffb645c7abd2986be34356c454ba96ace55054f5545f90dd726069",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/snapnote",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/snapnote-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "localdrop",
+      "track": "B",
+      "name": "LocalDrop",
+      "category": "internet",
+      "version": "0.2.0",
+      "filename": "localdrop-0.2.0.fmp",
+      "size": 529239,
+      "file_count": 1,
+      "sha256": "50d24a1aa8d9169175e5cb27a9038158e44cedb75684c4ce563f647126ce2119",
+      "caps": [
+        "home-files",
+        "network"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/localdrop",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/localdrop-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "carddeck",
+      "track": "B",
+      "name": "CardDeck FSRS",
+      "category": "education",
+      "version": "0.2.0",
+      "filename": "carddeck-0.2.0.fmp",
+      "size": 463659,
+      "file_count": 1,
+      "sha256": "f32f82f1be83ed0f6852e1aa21e5d1ff715be49dd940a4dc9c894f2cf50cf5e9",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/carddeck",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/carddeck-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "modchat",
+      "track": "B",
+      "name": "ModChat AI",
+      "category": "other",
+      "version": "0.2.0",
+      "filename": "modchat-0.2.0.fmp",
+      "size": 479612,
+      "file_count": 1,
+      "sha256": "abf7076be1d857f16d5d065be955b2ae6d3d1901f20a7ee05d1e6d93000f8f86",
+      "caps": [
+        "home-files",
+        "network"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/modchat",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/modchat-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "apiclient",
+      "track": "B",
+      "name": "API Client",
+      "category": "development",
+      "version": "0.2.0",
+      "filename": "apiclient-0.2.0.fmp",
+      "size": 488766,
+      "file_count": 1,
+      "sha256": "e9f216c0cc260328486f527b9ce5f4c3e3e7c2276807b214b88fdbf985442c59",
+      "caps": [
+        "home-files",
+        "network"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/apiclient",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/apiclient-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "rssreader",
+      "track": "B",
+      "name": "RSS Reader",
+      "category": "internet",
+      "version": "0.2.0",
+      "filename": "rssreader-0.2.0.fmp",
+      "size": 472052,
+      "file_count": 1,
+      "sha256": "adde2e0fadbf3eed5473230414f9b2448e2058cb5f715042042c494a4e84f653",
+      "caps": [
+        "home-files",
+        "network"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/rssreader",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/rssreader-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "renamer",
+      "track": "B",
+      "name": "Batch Renamer",
+      "category": "system",
+      "version": "0.2.0",
+      "filename": "renamer-0.2.0.fmp",
+      "size": 421139,
+      "file_count": 1,
+      "sha256": "a8b55e8da096b38bab003f1c339729618482bb10c997767be2c90bc537acb7e4",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/renamer",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/renamer-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "chess",
+      "track": "B",
+      "name": "FreeModOS Chess",
+      "category": "games",
+      "version": "0.2.0",
+      "filename": "chess-0.2.0.fmp",
+      "size": 438318,
+      "file_count": 1,
+      "sha256": "d334eee4f231201894d9bb2b720de457e2d354b7bafef978b512fb7f6a35729d",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/chess",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/chess-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "mdok",
+      "track": "A",
+      "name": "mdok",
+      "category": "productivity",
+      "version": "0.3.0",
+      "filename": "mdok-0.3.0.fmp",
+      "size": 21431288,
+      "file_count": 8,
+      "sha256": "85721588a550eba61da767539eb21b41bbad66b392533bf8580dc6f0fb83fe02",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://mdok.net/",
+      "license": "Proprietary / FreeModOS Redistributable (with Third-Party Notices)",
+      "notes": "Official mdok 0.3.0-preview.17 (mdok.exe + pdfium.dll + mdok-mcp.exe + notices) migrated from OS default to App Store",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/mdok-0.3.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "wikinote",
+      "track": "B",
+      "name": "WikiNote",
+      "category": "productivity",
+      "version": "0.2.0",
+      "filename": "wikinote-0.2.0.fmp",
+      "size": 279088,
+      "file_count": 1,
+      "sha256": "c3c6f884cb8c45f4a52a516a2310eaeac2a035e6e0d9db10de0f568c670cfb84",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/wikinote",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/wikinote-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "dayplan",
+      "track": "B",
+      "name": "DayPlan",
+      "category": "productivity",
+      "version": "0.2.0",
+      "filename": "dayplan-0.2.0.fmp",
+      "size": 302187,
+      "file_count": 1,
+      "sha256": "b8f4f46c6362db0c1dbf27464ea9f5e324ba8b3135200082b40c8cfc9a5011e8",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/dayplan",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/dayplan-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "sheetlite",
+      "track": "B",
+      "name": "SheetLite",
+      "category": "productivity",
+      "version": "0.2.0",
+      "filename": "sheetlite-0.2.0.fmp",
+      "size": 548848,
+      "file_count": 1,
+      "sha256": "9295f6b7447caefc9f9d054308c5d60e1104e878320b09ed8a3d039ae84de359",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/sheetlite",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/sheetlite-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "pdfcraft",
+      "track": "B",
+      "name": "PDFCraft",
+      "category": "productivity",
+      "version": "0.2.0",
+      "filename": "pdfcraft-0.2.0.fmp",
+      "size": 236321,
+      "file_count": 1,
+      "sha256": "50de750ba412f7e0b1e2b1ceba83dd66b2ab548a506e5a706dac2d986bd7576f",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/pdfcraft",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/pdfcraft-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "hexview",
+      "track": "B",
+      "name": "HexView",
+      "category": "development",
+      "version": "0.2.0",
+      "filename": "hexview-0.2.0.fmp",
+      "size": 240247,
+      "file_count": 1,
+      "sha256": "4c63a2c585ab51004b981313176a59bf42c5cd39e81cbc2d20b517288eadeacf",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/hexview",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/hexview-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "gitdesk",
+      "track": "B",
+      "name": "GitDesk",
+      "category": "development",
+      "version": "0.2.0",
+      "filename": "gitdesk-0.2.0.fmp",
+      "size": 458616,
+      "file_count": 1,
+      "sha256": "159a12287771e28f38e03abf430a5d5120977ed4182772e008594d28c6ca52d2",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/gitdesk",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/gitdesk-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "drawboard",
+      "track": "B",
+      "name": "DrawBoard",
+      "category": "graphics",
+      "version": "0.2.0",
+      "filename": "drawboard-0.2.0.fmp",
+      "size": 347390,
+      "file_count": 1,
+      "sha256": "725285d148730742429c2b7827bda8157e03bd2762d239539b17b6e89710d1f9",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/drawboard",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/drawboard-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "spritepad",
+      "track": "B",
+      "name": "SpritePad",
+      "category": "graphics",
+      "version": "0.2.0",
+      "filename": "spritepad-0.2.0.fmp",
+      "size": 359642,
+      "file_count": 1,
+      "sha256": "cb784dae9b98072fdc73bbff3e511dd42dae25800e7459fdff250920e7638528",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/spritepad",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/spritepad-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "soundlab",
+      "track": "B",
+      "name": "SoundLab",
+      "category": "graphics",
+      "version": "0.2.0",
+      "filename": "soundlab-0.2.0.fmp",
+      "size": 241330,
+      "file_count": 1,
+      "sha256": "2f31ea8d183c09958d54f9f73e8a94bd47303a4f310fa5cae28034dcf496c9b6",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/soundlab",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/soundlab-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "imgbatch",
+      "track": "B",
+      "name": "ImgBatch",
+      "category": "graphics",
+      "version": "0.2.0",
+      "filename": "imgbatch-0.2.0.fmp",
+      "size": 388118,
+      "file_count": 1,
+      "sha256": "dce45434413ebe77aa393137593cd2533ff60740e002d53455a8414637803da7",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/imgbatch",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/imgbatch-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "mediaplay",
+      "track": "B",
+      "name": "MediaPlay Studio",
+      "category": "graphics",
+      "version": "0.2.0",
+      "filename": "mediaplay-0.2.0.fmp",
+      "size": 461151,
+      "file_count": 1,
+      "sha256": "83676ede211fa2df8add2481453c911ab77b7032e77d41064bebcba33b170fd8",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/mediaplay",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/mediaplay-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "dualpane",
+      "track": "B",
+      "name": "DualPane Commander",
+      "category": "system",
+      "version": "0.2.0",
+      "filename": "dualpane-0.2.0.fmp",
+      "size": 485837,
+      "file_count": 1,
+      "sha256": "cf62ea684880cb07f79068ecbc9b0411bdb53c286115cb96f1ecc27d8859fe49",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/dualpane",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/dualpane-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "quickfind",
+      "track": "B",
+      "name": "QuickFind",
+      "category": "system",
+      "version": "0.2.0",
+      "filename": "quickfind-0.2.0.fmp",
+      "size": 509160,
+      "file_count": 1,
+      "sha256": "38f1d91dae6235ffa2fcb39de9da42645834544b7eacc804dbc08654986fcfd9",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/quickfind",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/quickfind-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "diskbench",
+      "track": "B",
+      "name": "DiskBench",
+      "category": "system",
+      "version": "0.2.0",
+      "filename": "diskbench-0.2.0.fmp",
+      "size": 385004,
+      "file_count": 1,
+      "sha256": "e025b728e6f1f1269245ac0b127a792637405edd89d6c4ee64157c0115842ce3",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/diskbench",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/diskbench-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "getflow",
+      "track": "B",
+      "name": "GetFlow",
+      "category": "internet",
+      "version": "0.2.0",
+      "filename": "getflow-0.2.0.fmp",
+      "size": 456818,
+      "file_count": 1,
+      "sha256": "0056cf5038f652dcebf8a6d3f47611e363ba46ba745c9ddd7c86e987825b724d",
+      "caps": [
+        "home-files",
+        "network"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/getflow",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/getflow-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "netprobe",
+      "track": "B",
+      "name": "NetProbe",
+      "category": "internet",
+      "version": "0.2.0",
+      "filename": "netprobe-0.2.0.fmp",
+      "size": 483481,
+      "file_count": 1,
+      "sha256": "fed85db5e3b334b9e27ae06fd3b342a3da59f54147f61e6d76511ed417c01136",
+      "caps": [
+        "home-files",
+        "network"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/netprobe",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/netprobe-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "arcadepack",
+      "track": "B",
+      "name": "ArcadePack 3-in-1",
+      "category": "games",
+      "version": "0.2.0",
+      "filename": "arcadepack-0.2.0.fmp",
+      "size": 363444,
+      "file_count": 1,
+      "sha256": "7a223663be9c7294b58f3ff6ab6e252bcdaa5370f020894a4912624f7ea1eef1",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/arcadepack",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/arcadepack-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "bookread",
+      "track": "B",
+      "name": "BookRead",
+      "category": "education",
+      "version": "0.2.0",
+      "filename": "bookread-0.2.0.fmp",
+      "size": 483673,
+      "file_count": 1,
+      "sha256": "fe7368b47575af6cf0b10e95149d1e81d89b7f4cf9a7f2cb723ed9ce77b554a6",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/bookread",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/bookread-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "typeflow",
+      "track": "B",
+      "name": "TypeFlow",
+      "category": "education",
+      "version": "0.2.0",
+      "filename": "typeflow-0.2.0.fmp",
+      "size": 415720,
+      "file_count": 1,
+      "sha256": "51ad0bde8b7216b266253eac949a12af0a33dae23f09c350825f4d9367b04b9c",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/typeflow",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/typeflow-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    },
+    {
+      "id": "snipbox",
+      "track": "B",
+      "name": "SnipBox",
+      "category": "other",
+      "version": "0.2.0",
+      "filename": "snipbox-0.2.0.fmp",
+      "size": 423613,
+      "file_count": 1,
+      "sha256": "ad832b11cd5364ace9791dc10d5b35277a7f45e876426f50e0be3e7bb618524c",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/snipbox",
+      "license": "MIT",
+      "notes": "v0.2.0: Full OS-native Semantic UI + OP_SEMANTIC_ACT + Human/LLM QA usability upgrades",
+      "mirror_url": "https://github.com/daystar7777/FreeModOSApp/releases/download/v0.2.0/snipbox-0.2.0.fmp",
+      "verified_qemu": true,
+      "verified_semantic": true
+    }
+  ]
+}
