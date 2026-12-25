@@ -117,8 +117,7 @@ def ensure_prod_sys_img() -> Path:
         return out_img
     out_img.parent.mkdir(parents=True, exist_ok=True)
     # Extract production official public key line from ~/.freemodos/official.key (public bytes only!)
-    sys.path.insert(0, str(ROOT.parent / "store-portal-latest/store"))
-    from freemodos_store.pkgformat import fmpkg as store_fmpkg
+    import fmpkg as store_fmpkg
     import mkdisk
 
     k = store_fmpkg.load_key_text(Path("~/.freemodos/official.key").expanduser().read_text(encoding="utf-8"))
@@ -360,14 +359,19 @@ def main() -> int:
                                 act_ok = bool(aj and aj.get("ok") is True)
                                 act_mode = (aj or {}).get("mode_used", "")
                                 act_label = chosen.get("l", "")
+                        leaks = sum(
+                            1 for n in children
+                            if (n.get("r") == "password" or "sec" in (n.get("s") or [])) and (n.get("v") or "")
+                        )
                         entry_rep["semantic"] = {
                             "child_count": len(children),
+                            "secret_leaks": leaks,
                             "ui_act_ok": act_ok,
                             "ui_act_mode": act_mode,
                             "ui_act_label": act_label,
                         }
-                        print(f"[E2E] Semantic '{aid}': children={len(children)} ui_act_ok={act_ok} mode={act_mode} label={act_label!r}", flush=True)
-                        assert len(children) >= 3 and act_ok, f"Live semantic QA failed for {aid}: {entry_rep['semantic']}"
+                        print(f"[E2E] Semantic '{aid}': children={len(children)} leaks={leaks} ui_act_ok={act_ok} mode={act_mode} label={act_label!r}", flush=True)
+                        assert len(children) >= 3 and leaks == 0 and act_ok, f"Live semantic QA failed for {aid}: {entry_rep['semantic']}"
                     report["launched"][aid] = entry_rep
                     report["screenshots"].append(str(out_dir / f"{shot_name}.png"))
                     print(f"[E2E] Launched '{aid}' v{expected_ver}: painted={painted} diff_pixels={diff_px}", flush=True)
