@@ -126,7 +126,7 @@ def ensure_prod_sys_img() -> Path:
     kid = store_fmpkg.key_id(ed, pq)
     prod_keys = f"{kid} {ed.hex()} official mldsa65:{store_fmpkg.b64u_encode(pq)}\n".encode("utf-8")
 
-    def prod_repo_config(profile, *, local_key=None, apps=None, url=None, keys=None, disabled=False):
+    def prod_repo_config(profile, *, local_key=None, apps=None, url=None, keys=None, disabled=False, guest_tier=None):
         return [
             ("/etc/pkg/keys.txt", prod_keys),
             ("/etc/pkg/repos.txt", b"official https://store.freemodos.com/repo/stable\n"),
@@ -141,7 +141,15 @@ def ensure_prod_sys_img() -> Path:
     os.environ.pop("FREEMODOS_MDOK_SETUP", None)
     old_argv = sys.argv
     try:
-        sys.argv = [str(SDK / "tools/mkdisk.py"), "--profile", "gui-test", "--output", str(out_img)]
+        sys.argv = [
+            str(SDK / "tools/mkdisk.py"),
+            "--profile",
+            "gui-test",
+            "--guest-tier",
+            "slim",
+            "--output",
+            str(out_img),
+        ]
         rc = mkdisk.main()
         assert rc == 0, f"mkdisk.py failed rc={rc}"
     finally:
@@ -249,14 +257,14 @@ def main() -> int:
                 assert off and off.get("ok"), f"official repo not ok: {rj}"
                 report["repo_packages"] = int(off["packages"])
                 print(f"[E2E] pkg repos PASS: official={report['repo_packages']} packages", flush=True)
-                assert report["repo_packages"] >= 43, f"expected >=43 packages, got {report['repo_packages']}"
+                assert report["repo_packages"] >= 53, f"expected >=53 packages, got {report['repo_packages']}"
 
                 _, pos, cj, cc = serial_run(serial, pos, "run /bin/pkg.elf catalog --refresh", timeout_s=60.0)
                 assert cc == 0 and cj and cj.get("ok"), f"pkg catalog --refresh failed: {cj}"
                 report["catalog_count"] = int(cj.get("total", len(cj.get("apps", []))))
                 report["catalog_status"] = cj.get("catalog_status", "")
                 print(f"[E2E] pkg catalog --refresh PASS: total={report['catalog_count']} status={report['catalog_status']}", flush=True)
-                assert report["catalog_count"] >= 43
+                assert report["catalog_count"] >= 53
 
                 # 1. Open native /bin/store.elf GUI showing real production catalog!
                 w0, h0, rgb_desk = snap(cli, out_dir, "live_00_desktop")
@@ -280,12 +288,13 @@ def main() -> int:
                 # Close store.elf cleanly back to bare Terminal
                 close_app_to_term(cli, run_dir, rgb_term, "store", extra_x=(983, 58))
 
-                # 2. Install 4 diverse apps directly from live https://store.freemodos.com!
+                # 2. Install all 5 newly published Phase-2 Studio Pro apps directly from live https://store.freemodos.com!
                 test_apps = [
-                    ("codepad", "0.1.0", "/home/apps/codepad/bin/codepad.elf", ("codepad",), 22, True, ""),
-                    ("keyvault", "0.1.0", "/home/apps/keyvault/bin/keyvault.elf", ("keyvault",), 22, True, ""),
-                    ("treemap", "0.1.0", "/home/apps/treemap/bin/treemap.elf", ("treemap",), 22, True, ""),
-                    ("mdok", "0.3.0", "/home/apps/mdok/bin/mdok.elf", ("mdok", "peldr"), 34, False, ""),
+                    ("photostudio", "0.1.0", "/home/apps/photostudio/bin/photostudio.elf", ("photostudio",), 22, True, ""),
+                    ("wordstudio", "0.1.0", "/home/apps/wordstudio/bin/wordstudio.elf", ("wordstudio",), 22, True, ""),
+                    ("deckstudio", "0.1.0", "/home/apps/deckstudio/bin/deckstudio.elf", ("deckstudio",), 22, True, ""),
+                    ("gridstudio", "0.1.0", "/home/apps/gridstudio/bin/gridstudio.elf", ("gridstudio",), 22, True, ""),
+                    ("vectorstudio", "0.1.0", "/home/apps/vectorstudio/bin/vectorstudio.elf", ("vectorstudio",), 22, True, ""),
                 ]
                 for aid, expected_ver, _, _, _, _, _ in test_apps:
                     print(f"[E2E] Installing '{aid}' (expect v{expected_ver}) from https://store.freemodos.com...", flush=True)
