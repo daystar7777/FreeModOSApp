@@ -234,6 +234,9 @@ def publish() -> None:
     v05 = json.loads(V05_RELEASE_PATH.read_text(encoding="utf-8"))
     v05_by_id = {p["id"]: p for p in v05["packages"]}
 
+    key_obj = fmpkg.load_key_text(OFFICIAL_KEY.read_text(encoding="utf-8"))
+    key_id = fmpkg.key_id_of(key_obj)
+
     items = []
     with tempfile.TemporaryDirectory() as td:
         tar_path = Path(td) / "v05-17apps-payload.tar.gz"
@@ -243,6 +246,11 @@ def publish() -> None:
                 rel = v05_by_id[aid]
                 d = ROOT / "dist" / aid
                 pkg = json.loads((d / "package.json").read_text(encoding="utf-8"))
+                fmp_blob = (d / rel["filename"]).read_bytes()
+                ed_sig = fmpkg.sign_package(key_obj, fmp_blob).hex()
+                pq_raw = fmpkg.sign_package_pqc(key_obj, fmp_blob)
+                pq_sig = fmpkg.b64u_encode(pq_raw) if pq_raw else ""
+
                 media = []
                 icon_p = d / "icon.png"
                 assert icon_p.is_file(), f"Missing icon: {icon_p}"
@@ -272,13 +280,13 @@ def publish() -> None:
                     "notes_ko": e["notes_ko"].strip(),
                     "ko": e["ko"],
                     "en": e["en"],
-                    "dev_sig_ed25519": pkg["dev_sig_ed25519"],
-                    "dev_sig_mldsa65": pkg["dev_sig_mldsa65"],
+                    "dev_sig_ed25519": ed_sig,
+                    "dev_sig_mldsa65": pq_sig,
                     "media": media,
                 })
 
             payload_json = Path(td) / "payload.json"
-            payload_json.write_text(json.dumps({"items": items}, ensure_ascii=False, indent=2), encoding="utf-8")
+            payload_json.write_text(json.dumps({"dev_key_id": key_id, "items": items}, ensure_ascii=False, indent=2), encoding="utf-8")
             tf.add(payload_json, arcname="payload.json")
 
         print(f"Uploading {tar_path.stat().st_size / 1024:.1f} KiB payload (17 apps metadata + 17 icons + 34 screenshots)...")
@@ -311,8 +319,9 @@ store_ctx = app.extensions["store"]
 
 with eng.connect() as c:
     admin_uid = c.execute(sa.select(db.users.c.id).where(db.users.c.role == "admin").limit(1)).scalar()
+    want_kid = payload.get("dev_key_id", "")
     dev_uid = c.execute(
-        sa.select(db.developers.c.user_id).where(db.developers.c.key_id == "7aa4742f").limit(1)
+        sa.select(db.developers.c.user_id).where(db.developers.c.key_id == want_kid, db.developers.c.status == "approved").limit(1)
     ).scalar()
     if dev_uid is None:
         dev_uid = c.execute(sa.select(db.developers.c.user_id).where(db.developers.c.status == "approved").limit(1)).scalar()
@@ -448,6 +457,22 @@ PY
     print("REMOTE REGISTER & APPROVE OK:\n", res_reg.strip())
 
     # Step B: Prepare -> Offline Hybrid Sign (Ed25519 + ML-DSA-65) -> Publish BOTH stable and beta!
+    publish_channels()
+
+
+def publish_channels() -> None:
+    assert OFFICIAL_KEY.is_file(), f"Missing official key: {OFFICIAL_KEY}"
+    sys.path.insert(0, str(SDK / "tools"))
+    import fmpkg  # type: ignore
+
+    # Ensure server's fmpkg.py matches SDK 512 MiB MAX_PACKAGE limit (for 381 MiB browser-engine)
+    scp_to_remote(SDK / "tools" / "fmpkg.py", "/tmp/sdk-fmpkg.py")
+    ssh_run(
+        "set -euo pipefail; CUR=$(readlink -f /opt/freemodos-store/current); "
+        "install -m 0644 -o root -g freemodos-store /tmp/sdk-fmpkg.py \"$CUR/fmpkg.py\"; "
+        "rm -f /tmp/sdk-fmpkg.py; systemctl restart freemodos-store; sleep 1; systemctl is-active freemodos-store"
+    )
+
     key_obj = fmpkg.load_key_text(OFFICIAL_KEY.read_text(encoding="utf-8"))
     key_id = fmpkg.key_id_of(key_obj)
 
@@ -531,19 +556,21 @@ rm -f /tmp/v05-pub-payload.json
 ''')
         print(pub_out.strip())
 
-    # Cleanup remote temp files
-    ssh_run("rm -rf /tmp/v05-stage /tmp/v05-17apps-payload.tar.gz")
+    # Fix ownership & cleanup remote temp files
+    ssh_run('set -euo pipefail; set -a; source /etc/freemodos-store.env; set +a; chown -R freemodos-store:freemodos-store "${DATA_DIR:-/var/lib/freemodos-store}" "${PUBLIC_DIR:-/var/www/freemodos-store-repo}" 2>/dev/null || true; rm -rf /tmp/v05-stage /tmp/v05-17apps-payload.tar.gz')
     print("ALL 17 NEW APPS PUBLISHED TO STABLE + BETA (70 TOTAL APPS) & REMOTE TEMPS CLEANED!")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["prepare", "publish"])
+    ap.add_argument("cmd", choices=["prepare", "publish", "publish-channels"])
     args = ap.parse_args()
     if args.cmd == "prepare":
         prepare()
-    else:
+    elif args.cmd == "publish":
         publish()
+    else:
+        publish_channels()
 
 
 if __name__ == "__main__":

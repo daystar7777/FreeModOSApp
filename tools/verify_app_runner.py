@@ -515,19 +515,6 @@ def run_session(app_ids: list[str], *, live: bool = False, sys_img_path: Path | 
 
                 desk_img, term_img = gui_sign_in_and_open_terminal(vm, work)
 
-                if live:
-                    # Capture live native /bin/store.elf GUI screenshot showing new 15 categories!
-                    live_out = ROOT / "dist" / "live_prod_runner_e2e"
-                    live_out.mkdir(parents=True, exist_ok=True)
-                    vm.click(420, 320)
-                    time.sleep(0.3)
-                    vm.type_text("run /bin/store.elf")
-                    vm.key("enter")
-                    time.sleep(3.5)
-                    vm.screenshot(str(live_out / "live_01_store_gui.png"))
-                    vm.key_combo(["alt", "f4"])
-                    time.sleep(1.2)
-
                 for aid in app_ids:
                     entry = f"bin/{aid}.elf"
                     if not live:
@@ -547,6 +534,17 @@ def run_session(app_ids: list[str], *, live: bool = False, sys_img_path: Path | 
                         f"ui-act={sem['ui_act']['label']!r} | leaks={sem['secret_leaks']} | fatals={rep['com2_fatals']}",
                         flush=True,
                     )
+
+                if live:
+                    # Capture live native /bin/store.elf GUI screenshot showing live 70-app 15-category store!
+                    live_out = ROOT / "dist" / "live_prod_runner_e2e"
+                    live_out.mkdir(parents=True, exist_ok=True)
+                    vm.click(420, 320)
+                    time.sleep(0.3)
+                    vm.type_text("run /bin/store.elf")
+                    vm.key("enter")
+                    time.sleep(5.0)
+                    vm.screenshot(str(live_out / "live_01_store_gui.png"))
 
                 vm.call("power", action="quit")
         finally:
