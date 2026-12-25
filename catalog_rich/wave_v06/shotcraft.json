@@ -1,0 +1,18 @@
+{
+  "app_id": "shotcraft",
+  "category": "utilities",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 7종 정밀 주석·프라이버시 마스킹 도구(화살표·번호 배지·포커스 박스·형광펜·텍스트 필·8x8 모자이크·완전 블랙아웃), 6종 그라디언트 프레젠테이션 목업 엔진, PNG/A4 PDF 1.4/.shot.json 내보내기 최초 릴리스",
+  "ko": {
+    "name": "ShotCraft",
+    "summary": "CleanShot X 스타일 스크린샷 주석·프라이버시 모자이크·프레젠테이션 목업 스튜디오 — 7종 도구·6종 배경·PNG/PDF/JSON 내보내기",
+    "description": "ShotCraft는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 스크린샷 주석·프라이버시 마스킹·프레젠테이션 목업 스튜디오입니다. 순수 정수 합성 엔진으로 동작하며, 실행 즉시 API 키와 차트가 담긴 `360×220` 데모 캡처와 3종 스타터 주석(배지 `1`, 화살표, 8×8 모자이크)이 열립니다.\n\n## 주요 기능\n- **7종 주석·프라이버시 도구**: 화살표(`A`), 자동 번호 배지 `1–9`(`N`), 포커스 박스(`R`), 반투명 형광펜(`H`), 텍스트 필(`T`), 실제 8×8 블록 평균 **모자이크**(`P`), 영구 **블랙아웃 바**(`B`)를 지원합니다.\n- **목업 엔진**: 6종 배경(`Ocean Dusk`, `Sunset Rose`, `Aurora Mint`, `Cyber Violet`, `Slate Studio`, `Transparent`), 여백(`0/16/28/40px`), 모서리(`0/8/16px`), 윈도우 크롬·소프트 섀도우, 6색, 선 두께(`2–6px`), 24단계 Undo/Redo를 제공합니다.\n- **이미지 스캐너**: `/home`·`/home/Pictures`의 `.png`/`.bmp`/`.ppm`/`.shot.json`을 즉시 불러옵니다.\n\n## 지원 형식 및 호환성\n- **합성 PNG (`.png`)**: 배경·섀도우·크롬·주석이 합성된 RGBA PNG(투명 배경 시 알파 유지)를 출력합니다.\n- **A4 PDF 1.4 (`.pdf`) · `.shot.json`**: 주석 내역표가 포함된 A4 리포트 PDF와 무손실 프로젝트 JSON을 저장합니다.\n\n## 단축키 · 사용성 · AI 시멘틱 지원\n- **단축키**: `A`/`N`/`R`/`H`/`T`/`P`/`B` 도구, `V` 선택/이동, `1–6` 색상, `[`/`]` 두께, 방향키 이동, `Delete` 삭제, `Ctrl+Z`/`Y` 이력, `Ctrl+S`/`E`/`P` 저장·내보내기, `Alt+F4` 종료.\n- **권한·시멘틱**: `home-files`만 사용하며, `fmos-bus ui-tree`/`ui-act`로 60개 이상 컨트롤과 직접 주석 명령을 제어합니다.\n\n## 설치 및 실행\n- **설치**: `pkg install shotcraft`\n- **실행**: 런처에서 **ShotCraft**(`bin/shotcraft.elf`)를 실행합니다."
+  },
+  "en": {
+    "name": "ShotCraft",
+    "summary": "Native CleanShot X-style screenshot annotator, privacy redactor & presentation mockup studio with 7 tools, 6 backdrops, and PNG/PDF/JSON export",
+    "description": "ShotCraft is an MIT-licensed native FreeModOS `uitk` Rust screenshot annotator, privacy redactor, and presentation mockup studio. Its zero-float compositor opens a `360×220` demo capture with 3 starter annotations (step `1`, arrow, 8×8 token mosaic).\n\n## Key Features\n- **7 Tools**: Filled Arrow (`A`), Step Callouts `1–9` (`N`), Focus Box (`R`), Highlighter (`H`), Text Pill (`T`), 8×8 **Privacy Mosaic** (`P`), and opaque **Redact Bar** (`B`).\n- **Mockup Engine**: 6 backdrops (`Ocean Dusk`, `Sunset Rose`, `Aurora Mint`, `Cyber Violet`, `Slate Studio`, `Transparent`), padding (`0/16/28/40px`), radius (`0/8/16px`), Window Chrome & Soft Shadow, 6 colors, `2–6px` stroke, 24-level Undo/Redo.\n- **Scanner**: Loads `.png`, `.bmp`, `.ppm`, and `.shot.json` from `/home` and `/home/Pictures`.\n\n## Supported Formats & Compatibility\n- **PNG & A4 PDF 1.4**: Composited RGBA PNG (alpha on `Transparent`) and A4 PDF report with an annotation table.\n- **`.shot.json`**: Lossless project save/load with UTF-8 labels.\n\n## Shortcuts, Usability & AI Semantic Support\n- **Keys**: `A`/`N`/`R`/`H`/`T`/`P`/`B`, `V` Select, `1–6` colors, `[`/`]` stroke, Arrows, `Delete`, `Ctrl+Z`/`Y`, `Ctrl+S`/`E`/`P`, `Alt+F4`.\n- **Semantic UI**: `home-files` only; 60+ controls via `fmos-bus ui-tree`/`ui-act` plus canvas commands.\n\n## Installation & Launch\n- **Install**: `pkg install shotcraft`\n- **Launch**: **ShotCraft** (`bin/shotcraft.elf`)."
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "app_id": "quickbar",
+  "category": "productivity",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 5개 스코프 실시간 퍼지 커맨드 팔레트, 제로-플로트 고정소수점 계산기·단위/색상/진법 변환기, 8종 워크플로 스니펫·원자적 JSON 저장, Markdown 내보내기 및 50+ 시멘틱 컨트롤 최초 출시",
+  "ko": {
+    "name": "QuickBar",
+    "summary": "Raycast 스타일 즉시 커맨드 런처·고정소수점 계산기·단위/색상 변환기 및 워크플로 팔레트",
+    "description": "QuickBar는 FreeModOS 네이티브 `uitk`와 순수 Rust(`no_std`)로 제작된 MIT 라이선스 Raycast 스타일 즉시 커맨드 런처 겸 생산성 팔레트입니다.\n\n## 주요 기능\n- **5개 스코프 실시간 퍼지 팔레트**: `All`, `Apps`, `Files`, `Snippets`, `Tools`에서 일치 문자 하이라이트와 단어 경계 가중치로 즉시 검색합니다.\n- **라이브 앱 실행 & 파일 탐색**: `/home/apps/*/manifest.txt`, `/bin/*.elf`, `/home`·`/home/Documents`를 스캔해 앱 실행과 파일 열기를 즉시 수행합니다.\n- **고정소수점 계산기**: `(128 + 256) * 4`, `2^16`, `1024 / 8`, `19.99 * 12`를 실시간 계산하고 `Dec`/`Hex`/`Bin` 결과와 클립보드 복사를 제공합니다.\n- **단위·색상·진법 변환**: `100 km to mi`, `72 f to c`, `256 mib to mb`, `12 kg to lb`, `#38BDF8`(RGB/HSL 스와치), `0xFF`를 즉시 변환합니다.\n\n## 스니펫 · 워크플로 · 영구 저장\n- **8종 프리로드 워크플로**: `pkg sync`, `fmos-bus ui-tree`, ISO-8601, UUID, SHA-256 등 핵심 스니펫을 기본 제공합니다.\n- **원자적 저장 & 내보내기**: 스니펫 추가·핀·삭제 후 `/home/.appdata/quickbar/config.json`에 원자적 저장하며 `/home/quickbar_config.json`과 `/home/quickbar_workflows.md`로 내보냅니다.\n\n## 단축키 및 AI 시멘틱 지원\n- **단축키**: `↑`/`↓` 이동, `Enter` 실행/복사, `Ctrl+C` 복사, `Tab` 스코프 전환, `Ctrl+K` 검색, `Ctrl+S` 저장, `Ctrl+D` 테마, `Alt+F4` 종료.\n- **OS 시멘틱 UI**: 검색창 `SetValue`, 스코프 탭, 퀵 칩, 결과 목록, 스니펫 편집 등 50+ 인터랙티브 노드로 `fmos-bus ui-tree`/`ui-act` 자동화를 지원합니다.\n\n## 설치 및 실행\n- **설치**: App Store 또는 터미널에서 `pkg install quickbar`를 실행합니다.\n- **실행**: 시작 메뉴 **QuickBar** 또는 `quickbar` 명령으로 실행합니다."
+  },
+  "en": {
+    "name": "QuickBar",
+    "summary": "Raycast-style instant command launcher, fixed-point calculator, unit/color converter, and workflow palette for FreeModOS",
+    "description": "QuickBar is an original MIT-licensed native FreeModOS `uitk` Rust Raycast-style command launcher, calculator, converter, and workflow palette.\n\n## Key Features\n- **Fuzzy Palette**: Subsequence scoring with matched-char highlights across `All`, `Apps`, `Files`, `Snippets`, and `Tools`.\n- **App & File Discovery**: Scans `/home/apps/*/manifest.txt`, `/bin/*.elf`, and `/home` to launch apps or open files.\n- **Fixed-Point Calculator**: Zero-float math for `(128 + 256) * 4`, `2^16`, `1024 / 8`, and `19.99 * 12` with `Dec`/`Hex`/`Bin` copy.\n- **Unit & Color Converter**: Converts `100 km to mi`, `72 f to c`, `256 mib to mb`, `12 kg to lb`, `#38BDF8` (RGB/HSL swatch), and `0xFF`.\n\n## Snippets & Exports\n- **8 Preloaded Workflows**: Includes `pkg sync`, `fmos-bus ui-tree`, ISO-8601, UUID, and SHA-256 templates.\n- **Atomic Storage & Export**: Add, pin, and delete snippets in `/home/.appdata/quickbar/config.json`, or export `/home/quickbar_config.json` and `/home/quickbar_workflows.md`.\n\n## Shortcuts & Semantic UI\n- **Shortcuts**: `Up`/`Down`, `Enter`, `Ctrl+C`, `Tab`, `Ctrl+K`, `Ctrl+S`, `Ctrl+D`, `Alt+F4`.\n- **Semantic UI**: 50+ labeled controls (`SetValue`, scopes, chips, results, CRUD) for `fmos-bus ui-tree`/`ui-act`.\n\n## Installation & Launch\n- **Install**: Run `pkg install quickbar` or use the App Store.\n- **Launch**: Open **QuickBar** from the Start Menu or run `quickbar`."
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "app_id": "up-spine",
+  "category": "graphics",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": false,
+  "notes_ko": "v0.1.0 — Spine 2D 4.2(Esoteric Software, Esoteric Software License) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+  "ko": {
+    "name": "Spine 2D (공식/트라이얼 설치기)",
+    "summary": "Spine 2D 공식 업스트림 설치기 — Esoteric Software(Esoteric Software License) 공식 HTTPS 직접 다운로드·검증·실행",
+    "description": "**Spine 2D** 공식 업스트림 설치기(`up-spine`)는 Esoteric Software의 2D 스켈레탈 애니메이션 공식/트라이얼 로컬 설치 안내기를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Esoteric Software` / `Esoteric Software License` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `4.2`(약 45 MiB), 공식 HTTPS TLS + 파일 매직 헤더 검증 후 `/home/apps-upstream/up-spine/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Experimental(실험적 지원)` / 의존성: `up-runtime-mesa`.\n- **실행 구성**: 공식 포털(`esotericsoftware.com`)에서 직접 받은 `SpineSetup.exe`를 `/home/Downloads`에서 로컬 설치·실행하며, 무료 MIT 네이티브 대안 `bonestudio`도 함께 안내합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-spine` 후 런처에서 실행하거나 `upget install up-spine --accept-license`를 사용합니다."
+  },
+  "en": {
+    "name": "Spine 2D (Official / Trial Installer)",
+    "summary": "Official upstream installer for Spine 2D — direct verified HTTPS download from Esoteric Software (Esoteric Software License)",
+    "description": "**Spine 2D** (`up-spine`) is an MIT UpGet launcher fetching Official/trial local installer helper for Esoteric Software Spine 2D directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Esoteric Software` / `Esoteric Software License` (unaffiliated).\n- **Release**: `v4.2` (~45 MiB), HTTPS TLS + file magic verification -> `/home/apps-upstream/up-spine/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Experimental` / Deps: `up-runtime-mesa`.\n- **Runtime**: Guides installing your official trial/licensed `SpineSetup.exe` from `/home/Downloads` with `up-runtime-mesa`, while also highlighting free MIT native `bonestudio`.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-spine` or `upget install up-spine --accept-license`."
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "app_id": "bonestudio",
+  "category": "graphics",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 사이버 히어로 2D 스켈레탈 리그, 실시간 2-Bone 해석적 IK 솔버, 3종 스킨·애니메이션 클립, 키프레임 도프시트, 16단계 Undo/Redo, .skel.json·.atlas+PNG·GIF89a·스프라이트시트 내보내기 지원",
+  "ko": {
+    "name": "BoneStudio Pro",
+    "summary": "2D 스켈레탈 리깅·2-Bone IK 애니메이션 스튜디오 — .skel.json·.atlas·GIF89a·스프라이트시트 지원",
+    "description": "BoneStudio Pro는 FreeModOS `uitk` 네이티브 Rust와 순수 고정소수점 정수 연산으로 만든 100% 오리지널 MIT 라이선스 2D 스켈레탈 리깅·IK 애니메이션 스튜디오입니다. 실행 시 `Walk` 4번 프레임에 일시정지된 사이버 히어로 리그로 즉시 포징할 수 있습니다.\n\n## 주요 기능\n- **관절 리그 & 2-Bone 해석적 IK**: `root`·`hips`·`torso`·`head` 및 사지 본과 4개 IK 핸들(`Foot L/R`, `Hand L/R`)을 드래그하면 코사인 법칙 솔버가 부모·자식 각도를 실시간 계산합니다.\n- **본 트리 & 인스펙터**: 회전·길이·오프셋 X/Y·스케일 편집, 자식 본 추가, IK·본·메시 토글, 3종 스킨(`Cyber Cobalt`, `Crimson Mech`, `Emerald Ranger`), 16단계 Undo/Redo를 제공합니다.\n- **키프레임 도프시트**: `Walk`·`Idle`·`Jump` 3개 클립(16프레임 @ 12 FPS), 키 삽입/삭제(`K`), `Linear`·`EaseInOut`·`Stepped` 보간, 루프 재생(`Space`)을 지원합니다.\n\n## 지원 형식 및 호환성\n- **2D 스켈레탈 JSON (`.skel.json`)**: `skeleton`·`bones`·`slots`·`ik`·`skins`·`animations` 스키마 왕복 저장·불러오기를 지원합니다.\n- **텍스처 아틀라스 (`.atlas` + `.png`)**: `RGBA8888` 패킹 PNG와 `size`·`xy`·`orig`·`offset` 디스크립터를 출력합니다.\n- **GIF89a & PNG 시트**: 16프레임 루프 `_anim.gif`와 4×4 `_sheet.png`를 내보냅니다.\n\n## 단축키 · 사용성 · AI 시멘틱\n- **단축키**: `Space` 재생/정지, `K` 키 삽입, `Delete` 키 삭제, `I`/`B`/`M` IK·본·메시 토글, `,`/`.` 프레임 이동, `Ctrl+Z`/`Y` 실행 취소·복구, `Alt+F4` 종료.\n- **저장·시멘틱**: `/home/rig.skel.json` 기준 저장(`home-files`) 및 75개 이상 `ui-tree`/`ui-act` 컨트롤을 제공합니다.\n\n## 설치 및 실행\n- **설치**: 터미널에서 `pkg install bonestudio`로 설치합니다.\n- **실행**: 런처에서 **BoneStudio Pro**(`bin/bonestudio.elf`)를 실행합니다."
+  },
+  "en": {
+    "name": "BoneStudio Pro",
+    "summary": "Native 2D skeletal rigging and 2-bone IK animation studio with .skel.json, .atlas, GIF89a, and PNG sheet export",
+    "description": "BoneStudio Pro is an MIT-licensed native FreeModOS `uitk` Rust 2D skeletal rigging studio built on fixed-point integer math. It opens paused on mid-stride Frame 4 of `Walk` with a preloaded Cyber-Hero rig.\n\n## Key Features\n- **Articulated Rig & 2-Bone IK**: `root`, `hips`, `torso`, `head`, and 4 limbs with live `Foot L/R` and `Hand L/R` IK handles solved via the Law of Cosines.\n- **Hierarchy & Inspector**: Edit Rotation, Length, Offset X/Y, and Scale, add child bones, toggle IK/Bones/Mesh, switch 3 skins (`Cyber Cobalt`, `Crimson Mech`, `Emerald Ranger`), and use 16-level Undo/Redo.\n- **Keyframe Dopesheet**: `Walk`, `Idle`, and `Jump` clips (16 frames @ 12 FPS), keying (`K`), `Linear`/`EaseInOut`/`Stepped` curves, and playback (`Space`).\n\n## Supported Formats\n- **2D Skeletal JSON (`.skel.json`)**: `skeleton`, `bones`, `slots`, `ik`, `skins`, and `animations` timelines.\n- **Texture Atlas (`.atlas` + `.png`)**: Packed `RGBA8888` PNG and `.atlas` regions (`size`, `xy`, `orig`, `offset`).\n- **GIF89a & Sheet**: Exports `_anim.gif` and 4x4 `_sheet.png`.\n\n## Shortcuts & Semantic UI\n- **Keys**: `Space` Play, `K` Key, `Delete` Unkey, `I`/`B`/`M` toggles, `,`/`.` frames, `Ctrl+Z`/`Y` Undo/Redo, `Alt+F4` quit.\n- **AI & Storage**: Saves under `/home` (`home-files`), with 75+ `ui-tree`/`ui-act` controls.\n\n## Installation\n- **Install**: `pkg install bonestudio`.\n- **Launch**: **BoneStudio Pro** (`bin/bonestudio.elf`)."
+  }
+}

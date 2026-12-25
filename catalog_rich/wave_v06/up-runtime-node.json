@@ -1,0 +1,18 @@
+{
+  "app_id": "up-runtime-node",
+  "category": "system",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": false,
+  "notes_ko": "v0.1.0 — Node.js LTS Win64 Runtime 22.14.0(OpenJS Foundation, MIT) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+  "ko": {
+    "name": "Node.js LTS Win64 런타임",
+    "summary": "Node.js LTS Win64 Runtime 공식 업스트림 설치기 — OpenJS Foundation(MIT) 공식 HTTPS 직접 다운로드·검증·실행",
+    "description": "**Node.js LTS Win64 Runtime** 공식 업스트림 설치기(`up-runtime-node`)는 OpenJS Foundation 공식 Node.js v22.14.0 LTS Win64 포터블 런타임를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `OpenJS Foundation` / `MIT` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `22.14.0`(약 33 MiB), 고정 SHA-256(`55b639295920...`) 검증 후 `/home/apps-upstream/up-runtime-node/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 `nodejs.org` SHASUMS256 검증을 거쳐 `node.exe`를 설치하며 `up-claude-code`·`up-gemini-cli`의 공용 실행 기반을 제공합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-runtime-node` 후 런처에서 실행하거나 `upget install up-runtime-node --accept-license`를 사용합니다."
+  },
+  "en": {
+    "name": "Node.js LTS Win64 Runtime",
+    "summary": "Official upstream installer for Node.js LTS Win64 Runtime — direct verified HTTPS download from OpenJS Foundation (MIT)",
+    "description": "**Node.js LTS Win64 Runtime** (`up-runtime-node`) is an MIT UpGet launcher fetching OpenJS Foundation official Node.js v22.14.0 LTS Win64 portable runtime directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `OpenJS Foundation` / `MIT` (unaffiliated).\n- **Release**: `v22.14.0` (~33 MiB), pinned SHA-256 (`55b639295920...`) -> `/home/apps-upstream/up-runtime-node/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Runtime Ready` / Deps: None (standalone).\n- **Runtime**: Verified against official `nodejs.org` SHASUMS256 and installs portable `node.exe` powering `up-claude-code` and `up-gemini-cli`.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-runtime-node` or `upget install up-runtime-node --accept-license`."
+  }
+}

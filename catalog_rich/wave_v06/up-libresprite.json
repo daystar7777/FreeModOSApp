@@ -1,0 +1,18 @@
+{
+  "app_id": "up-libresprite",
+  "category": "graphics",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": false,
+  "notes_ko": "v0.1.0 — LibreSprite 1.3(LibreSprite Contributors, GPL-2.0) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+  "ko": {
+    "name": "LibreSprite (공식 설치기)",
+    "summary": "LibreSprite 공식 업스트림 설치기 — LibreSprite Contributors(GPL-2.0) 공식 HTTPS 직접 다운로드·검증·실행",
+    "description": "**LibreSprite** 공식 업스트림 설치기(`up-libresprite`)는 GPL-2.0 오픈소스 픽셀 아트 및 프레임 스프라이트 애니메이션 편집기를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `LibreSprite Contributors` / `GPL-2.0` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `1.3`(약 42 MiB), 고정 SHA-256(`8408d2f96212...`) 검증 후 `/home/apps-upstream/up-libresprite/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 GitHub v1.3 Win64 포터블 ZIP을 SHA-256 검증 후 추출해 픽셀 도트 작업과 스프라이트시트 제작에 바로 활용할 수 있습니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-libresprite` 후 런처에서 실행하거나 `upget install up-libresprite --accept-license`를 사용합니다."
+  },
+  "en": {
+    "name": "LibreSprite (Official Installer)",
+    "summary": "Official upstream installer for LibreSprite — direct verified HTTPS download from LibreSprite Contributors (GPL-2.0)",
+    "description": "**LibreSprite** (`up-libresprite`) is an MIT UpGet launcher fetching GPL-2.0 open-source pixel art and frame sprite animation editor directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `LibreSprite Contributors` / `GPL-2.0` (unaffiliated).\n- **Release**: `v1.3` (~42 MiB), pinned SHA-256 (`8408d2f96212...`) -> `/home/apps-upstream/up-libresprite/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Runtime Ready` / Deps: None (standalone).\n- **Runtime**: Extracts the SHA-256-verified v1.3 Win64 portable ZIP for pixel art, palette animation, and spritesheet workflows via `/bin/peldr.elf`.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-libresprite` or `upget install up-libresprite --accept-license`."
+  }
+}

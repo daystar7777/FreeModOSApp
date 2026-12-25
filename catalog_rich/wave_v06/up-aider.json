@@ -1,0 +1,18 @@
+{
+  "app_id": "up-aider",
+  "category": "ai",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": false,
+  "notes_ko": "v0.1.0 — Aider AI Pair Programmer 0.86.2(Paul Gauthier / Aider, Apache-2.0) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+  "ko": {
+    "name": "Aider CLI (공식 설치기)",
+    "summary": "Aider AI Pair Programmer 공식 업스트림 설치기 — Paul Gauthier / Aider(Apache-2.0) 공식 HTTPS 직접 다운로드·검증·실행",
+    "description": "**Aider AI Pair Programmer** 공식 업스트림 설치기(`up-aider`)는 Apache-2.0 Git 친화적 AI 페어 프로그래밍 CLI 공식 PyPI 패키지를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Paul Gauthier / Aider` / `Apache-2.0` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `0.86.2`(약 2 MiB), 고정 SHA-256(`f38a9d322f56...`) 검증 후 `/home/apps-upstream/up-aider/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: `up-runtime-python`.\n- **실행 구성**: PyPI 공식 `aider_chat-0.86.2.tar.gz`의 고정 SHA-256을 검증·추출하며 `up-runtime-python` 원클릭 의존성으로 실행합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-aider` 후 런처에서 실행하거나 `upget install up-aider --accept-license`를 사용합니다."
+  },
+  "en": {
+    "name": "Aider CLI (Official Installer)",
+    "summary": "Official upstream installer for Aider AI Pair Programmer — direct verified HTTPS download from Paul Gauthier / Aider (Apache-2.0)",
+    "description": "**Aider AI Pair Programmer** (`up-aider`) is an MIT UpGet launcher fetching Apache-2.0 Git-aware AI pair programming CLI from official PyPI directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Paul Gauthier / Aider` / `Apache-2.0` (unaffiliated).\n- **Release**: `v0.86.2` (~2 MiB), pinned SHA-256 (`f38a9d322f56...`) -> `/home/apps-upstream/up-aider/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Runtime Ready` / Deps: `up-runtime-python`.\n- **Runtime**: Verifies the pinned PyPI SHA-256 for `aider_chat-0.86.2.tar.gz` and executes via the one-click `up-runtime-python` runtime.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-aider` or `upget install up-aider --accept-license`."
+  }
+}

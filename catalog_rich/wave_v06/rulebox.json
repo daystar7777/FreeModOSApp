@@ -1,0 +1,18 @@
+{
+  "app_id": "rulebox",
+  "category": "files",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": false,
+  "notes_ko": "v0.1.0 — Hazel 스타일 로컬 폴더 자동화 규칙 엔진 최초 출시: 5종 스마트 프리셋, 확장자·접두사·포함·Glob·용량 조건, 안전 Dry-Run 미리보기·롤백 저널, /home 경로 보호 및 JSON/MD/CSV 감사 로그 내보내기 지원",
+  "ko": {
+    "name": "RuleBox",
+    "summary": "Hazel 스타일 로컬 폴더 자동화 규칙 엔진 & 안전 파일 정리기 — Dry-Run 미리보기·원클릭 롤백·JSON/MD/CSV 감사 로그 지원",
+    "description": "RuleBox는 Hazel 스타일의 폴더 자동화 규칙 엔진을 FreeModOS 네이티브 `uitk`와 순수 Rust(`no_std`)로 구현한 MIT 라이선스 파일 정리기입니다. 규칙 기반 분류·복사·이름 변경을 안전하게 자동화합니다.\n\n## 주요 기능\n- **5종 스마트 폴더 프리셋**: `Sort Images`(`/home/Pictures`), `Collect Documents`(`/home/Documents`), `Archive Logs`(`.log,.tmp` & 1 KiB 초과 시 `log_{stem}.{ext}`로 이름 변경 후 `/home/Logs`), `Organize Media`(`/home/Media`), `Group Code & Data`(`/home/Projects` 복사)를 토글하고 우선순위를 조정합니다.\n- **맞춤 규칙 편집기**: 규칙명, 감시 폴더, 조건(확장자·접두사·포함·`Glob *?`·최소/최대 KiB), 동작(이동·복사·`{stem}/{ext}/{idx}` 이름 변경·감사 전용), 충돌 정책(건너뛰기·번호 접미사·덮어쓰기)을 편집합니다.\n- **안전 Dry-Run & 롤백**: 파일 변경 없이 Before→After 차이를 검토하며(빈 `/home` 시 10종 샌드박스 샘플 자동 제공), 적용 후 `Undo Last Run`으로 원본 경로를 복원합니다.\n\n## 지원 형식 및 보안\n- **`/home` 경로 보호**: `..` 상위 탐색과 `/sys`·`/bin`·`/etc`·`/home/.appdata`를 원천 차단합니다.\n- **저장 및 내보내기**: `/home/.appdata/rulebox/rules.json` 자동 저장과 `rules.json`, `audit.md`, `audit.csv` 내보내기를 지원합니다.\n\n## 단축키 및 AI 시멘틱 지원\n- **단축키**: `Ctrl+R`(Dry-Run), `Ctrl+S`/`O`(저장/불러오기), `Ctrl+Z`(롤백), `Ctrl+N`(규칙 추가), `Ctrl+D`(테마), `Tab`(필드 이동), `Alt+F4`(종료).\n- **OS 시멘틱 UI**: 60개 이상의 레이블된 컨트롤을 노출해 `fmos-bus ui-tree`/`ui-act` 자동화를 지원합니다.\n\n## 설치 및 실행\n- **설치**: App Store 또는 `pkg install rulebox`로 설치합니다.\n- **실행**: 시작 메뉴 `RuleBox` 또는 터미널 `rulebox`로 실행합니다."
+  },
+  "en": {
+    "name": "RuleBox",
+    "summary": "Hazel-style automated local folder rule engine & safe file organizer with Dry-Run diff preview, rollback journal, and JSON/MD/CSV audit exports",
+    "description": "RuleBox is an MIT-licensed native FreeModOS `uitk` Rust folder rule engine inspired by Hazel. Organize `/home` files safely with zero-risk previews and instant rollback.\n\n## Key Features\n- **5 Smart Rules**: `Sort Images` (`/home/Pictures`), `Collect Documents` (`/home/Documents`), `Archive Logs` (`.log,.tmp` >1 KiB -> `log_{stem}.{ext}` in `/home/Logs`), `Organize Media` (`/home/Media`), and `Group Code & Data` (copy to `/home/Projects`) with toggles and priority order.\n- **Rule Editor**: Edit watch folders, match modes (`Ext`, `Prefix`, `Contains`, `Glob *?`, Min/Max KiB), actions (`Move`, `Copy`, `{stem}/{ext}/{idx}` rename, `Audit`), and conflicts (`Skip`, `Number Suffix`, `Overwrite`).\n- **Dry-Run & Rollback**: Preview Before -> After diffs safely (auto 10-file Sandbox if `/home` is empty), then apply and restore via `Undo Last Run`.\n\n## Safety & Exports\n- **`/home` Guard**: Blocks `..` traversal and `/sys`, `/bin`, `/etc`, `/home/.appdata`.\n- **Persistence**: Saves `/home/.appdata/rulebox/rules.json` and exports `rules.json`, `audit.md`, `audit.csv`.\n\n## Shortcuts & Semantic UI\n- **Keys**: `Ctrl+R` Dry-Run, `Ctrl+S`/`O` Save/Load, `Ctrl+Z` Undo, `Ctrl+N` Add, `Ctrl+D` Theme, `Alt+F4` Exit.\n- **Semantic UI**: 60+ labeled controls for `fmos-bus ui-tree`/`ui-act`.\n\n## Installation & Launch\n- **Install**: App Store or `pkg install rulebox`.\n- **Launch**: Start Menu `RuleBox` or `rulebox`."
+  }
+}

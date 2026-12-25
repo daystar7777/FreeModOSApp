@@ -1,0 +1,18 @@
+{
+  "app_id": "up-claude-code",
+  "category": "ai",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — Claude Code CLI 2.1.358(Anthropic PBC, Anthropic Commercial Terms) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+  "ko": {
+    "name": "Claude Code CLI (공식 설치기)",
+    "summary": "Claude Code CLI 공식 업스트림 설치기 — Anthropic PBC(Anthropic Commercial Terms) 공식 HTTPS 직접 다운로드·검증·실행",
+    "description": "**Claude Code CLI** 공식 업스트림 설치기(`up-claude-code`)는 Anthropic 공식 `@anthropic-ai/claude-code-win32-x64` 네이티브 에이전트 CLI를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Anthropic PBC` / `Anthropic Commercial Terms` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `2.1.358`(약 161 MiB), 고정 SHA-256(`d1c090f2df26...`) 검증 후 `/home/apps-upstream/up-claude-code/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: npm 공식 레지스트리 Win64 네이티브 `.tgz`의 고정 SHA-256을 검증·추출해 외부 런타임 없이 `package/claude.exe`를 `/bin/peldr.elf`로 바로 실행합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-claude-code` 후 런처에서 실행하거나 `upget install up-claude-code --accept-license`를 사용합니다."
+  },
+  "en": {
+    "name": "Claude Code CLI (Official Installer)",
+    "summary": "Official upstream installer for Claude Code CLI — direct verified HTTPS download from Anthropic PBC (Anthropic Commercial Terms)",
+    "description": "**Claude Code CLI** (`up-claude-code`) is an MIT UpGet launcher fetching Anthropic's official `@anthropic-ai/claude-code-win32-x64` native Win64 CLI directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Anthropic PBC` / `Anthropic Commercial Terms` (unaffiliated).\n- **Release**: `v2.1.358` (~161 MiB), pinned SHA-256 (`d1c090f2df26...`) -> `/home/apps-upstream/up-claude-code/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Runtime Ready` / Deps: None (standalone).\n- **Runtime**: Verifies the pinned SHA-256 of the official Win64 native `.tgz` tarball and launches standalone `package/claude.exe` directly via `/bin/peldr.elf`.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-claude-code` or `upget install up-claude-code --accept-license`."
+  }
+}

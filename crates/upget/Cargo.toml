@@ -1,0 +1,28 @@
+[package]
+name = "upget"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "UpGet — MIT-licensed native FreeModOS Official Upstream App Installer & Runtime Manager"
+
+[dependencies]
+gui-core = { path = "../../../appstore-sdk/user/gui-core" }
+app-semantic = { path = "../../shared/app-semantic" }
+miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"] }
+
+[target.'cfg(target_os = "none")'.dependencies]
+abi = { path = "../../../appstore-sdk/shared/abi" }
+winproto = { path = "../../../appstore-sdk/shared/winproto" }
+netproto = { path = "../../../appstore-sdk/shared/netproto" }
+uitk = { path = "../../../appstore-sdk/user/uitk" }
+userlib = { path = "../../../appstore-sdk/user/userlib", features = ["alloc", "verbose-panic"] }
+fetch = { path = "../../../appstore-sdk/user/fetch" }
+winshell-common = { path = "../../../appstore-sdk/user/winshell-common", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = "symbols"

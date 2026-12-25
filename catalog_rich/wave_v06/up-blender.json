@@ -1,0 +1,18 @@
+{
+  "app_id": "up-blender",
+  "category": "graphics",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — Blender 3D 4.3.2(Blender Foundation, GPL-3.0) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+  "ko": {
+    "name": "Blender 3D (공식 설치기)",
+    "summary": "Blender 3D 공식 업스트림 설치기 — Blender Foundation(GPL-3.0) 공식 HTTPS 직접 다운로드·검증·실행",
+    "description": "**Blender 3D** 공식 업스트림 설치기(`up-blender`)는 Blender Foundation의 GPL-3.0 3D 모델링·렌더링·애니메이션 스위트를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Blender Foundation` / `GPL-3.0` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `4.3.2`(약 386 MiB), 고정 SHA-256(`933a62a770c9...`) 검증 후 `/home/apps-upstream/up-blender/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: `up-runtime-mesa`.\n- **실행 구성**: 405 MiB 공식 Win64 포터블 ZIP을 상수 메모리 스트리밍으로 내려받아 고정 SHA-256을 검증하며, `up-runtime-mesa` 원클릭 의존성 설치를 지원합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-blender` 후 런처에서 실행하거나 `upget install up-blender --accept-license`를 사용합니다."
+  },
+  "en": {
+    "name": "Blender 3D (Official Installer)",
+    "summary": "Official upstream installer for Blender 3D — direct verified HTTPS download from Blender Foundation (GPL-3.0)",
+    "description": "**Blender 3D** (`up-blender`) is an MIT UpGet launcher fetching Blender Foundation's GPL-3.0 3D modeling, rendering, and animation suite directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Blender Foundation` / `GPL-3.0` (unaffiliated).\n- **Release**: `v4.3.2` (~386 MiB), pinned SHA-256 (`933a62a770c9...`) -> `/home/apps-upstream/up-blender/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Runtime Ready` / Deps: `up-runtime-mesa`.\n- **Runtime**: Streams the 405 MiB Win64 portable ZIP in constant RAM with pinned SHA-256 verification and one-click `up-runtime-mesa` dependency setup.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-blender` or `upget install up-blender --accept-license`."
+  }
+}

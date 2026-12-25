@@ -1,0 +1,18 @@
+{
+  "app_id": "up-tailscale",
+  "category": "internet",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — Tailscale Mesh VPN 1.106.6(Tailscale Inc., BSD-3-Clause) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+  "ko": {
+    "name": "Tailscale VPN (공식 설치기)",
+    "summary": "Tailscale Mesh VPN 공식 업스트림 설치기 — Tailscale Inc.(BSD-3-Clause) 공식 HTTPS 직접 다운로드·검증·실행",
+    "description": "**Tailscale Mesh VPN** 공식 업스트림 설치기(`up-tailscale`)는 WireGuard 기반 BSD-3-Clause 메시 VPN 공식 Win64 MSI 설치기를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Tailscale Inc.` / `BSD-3-Clause` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `1.106.6`(약 164 MiB), 공식 HTTPS TLS + 파일 매직 헤더 검증 후 `/home/apps-upstream/up-tailscale/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: `--tun=userspace-networking` 및 로컬 SOCKS5/HTTP 프록시(`127.0.0.1:1055`) 실행 인자를 기본 구성해 FreeModOS 사용자 공간 네트워킹에 최적화했습니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-tailscale` 후 런처에서 실행하거나 `upget install up-tailscale --accept-license`를 사용합니다."
+  },
+  "en": {
+    "name": "Tailscale VPN (Official Installer)",
+    "summary": "Official upstream installer for Tailscale Mesh VPN — direct verified HTTPS download from Tailscale Inc. (BSD-3-Clause)",
+    "description": "**Tailscale Mesh VPN** (`up-tailscale`) is an MIT UpGet launcher fetching Official BSD-3-Clause WireGuard mesh VPN Win64 MSI installer directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Tailscale Inc.` / `BSD-3-Clause` (unaffiliated).\n- **Release**: `v1.106.6` (~164 MiB), HTTPS TLS + file magic verification -> `/home/apps-upstream/up-tailscale/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Runtime Ready` / Deps: None (standalone).\n- **Runtime**: Preconfigured with `--tun=userspace-networking` and local SOCKS5/HTTP proxy (`127.0.0.1:1055`) for FreeModOS userspace networking.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-tailscale` or `upget install up-tailscale --accept-license`."
+  }
+}

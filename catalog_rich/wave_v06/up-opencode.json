@@ -1,0 +1,18 @@
+{
+  "app_id": "up-opencode",
+  "category": "ai",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — OpenCode CLI 2.6.7(Anomaly / OpenCode, MIT) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+  "ko": {
+    "name": "OpenCode CLI (공식 설치기)",
+    "summary": "OpenCode CLI 공식 업스트림 설치기 — Anomaly / OpenCode(MIT) 공식 HTTPS 직접 다운로드·검증·실행",
+    "description": "**OpenCode CLI** 공식 업스트림 설치기(`up-opencode`)는 MIT 라이선스 멀티 모델 터미널 AI 코딩 에이전트 Win64 공식 바이너리를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Anomaly / OpenCode` / `MIT` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `2.6.7`(약 125 MiB), 고정 SHA-256(`f0714eb89b2d...`) 검증 후 `/home/apps-upstream/up-opencode/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 GitHub 릴리스 ZIP의 고정 SHA-256을 검증해 추출하며 별도 런타임 의존성 없이 `/bin/peldr.elf`로 바로 실행합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-opencode` 후 런처에서 실행하거나 `upget install up-opencode --accept-license`를 사용합니다."
+  },
+  "en": {
+    "name": "OpenCode CLI (Official Installer)",
+    "summary": "Official upstream installer for OpenCode CLI — direct verified HTTPS download from Anomaly / OpenCode (MIT)",
+    "description": "**OpenCode CLI** (`up-opencode`) is an MIT UpGet launcher fetching MIT-licensed multi-model terminal AI coding agent Win64 binary directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Anomaly / OpenCode` / `MIT` (unaffiliated).\n- **Release**: `v2.6.7` (~125 MiB), pinned SHA-256 (`f0714eb89b2d...`) -> `/home/apps-upstream/up-opencode/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Runtime Ready` / Deps: None (standalone).\n- **Runtime**: Verifies the pinned GitHub release SHA-256 and extracts standalone `opencode.exe` ready to launch via `/bin/peldr.elf`.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-opencode` or `upget install up-opencode --accept-license`."
+  }
+}

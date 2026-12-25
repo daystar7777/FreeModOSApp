@@ -2110,6 +2110,985 @@
           "description": "BoxStudio Pro is a 100% original MIT-licensed native FreeModOS `uitk` Rust guided VM profile manager and binary disk/package image inspector. Built for FreeModOS's 3-tier guest workflows (`console`, `slim`, `full`) and isolated developer sandboxes, it combines interactive VM resource tuning with genuine binary header inspection and one-click QEMU script and audit report exports.\n\n## Key Features\n- **4 Preloaded FreeModOS VM Profiles**: Ships ready with `FreeModOS Console (AI Agent)` (2 vCPU, 256 MiB RAM, 40 MiB FAT32, `slim-guest`, headless serial/MCP), `FreeModOS Slim GUI (Default)` (4 vCPU, 512 MiB RAM, 160 MiB FAT32, VirtIO-GPU), `FreeModOS Full Offline` (4 vCPU, 2048 MiB RAM, 768 MiB FAT32, Chromium + fonts), and `Custom Dev Sandbox` (4 vCPU, 1024 MiB RAM, isolated NAT, VirtIO-blk + shared folder).\n- **Guided VM Wizard & Live Feasibility Checks**: Create, clone, or delete profiles; tune vCPU (`1–16`), RAM (`128–8192 MiB`), disk (`40–32768 MiB`), tier, display (`Headless`/`VirtIO-GPU`/`VGA`), network (`Isolated NAT`/`User Slirp`/`Offline`), boot mode (`UEFI OVMF`/`Direct Kernel`), and VirtIO-blk/9p/Serial MCP options with live `READY`/`CAUTION`/`BLOCKED` warnings (e.g., flagging `slim < 192 MiB` or `console < 152 MiB`).\n- **Genuine `no_std` Binary Image Inspector**: Scans `/home` files or inspects built-in binary samples to decode `QCOW2`, `FAT32/VBR`, `MBR/GPT`, `ELF64`, and FreeModOS `.fmp` (`FMPK`) headers alongside a 64-byte Hex+ASCII header viewer.\n- **Live QEMU, JSON & Audit Preview**: Inspect syntax-highlighted QEMU launch commands, `.box.json` configs, and Markdown audit reports in the `QEMU & Audit` tab with one-click clipboard copy.\n\n## Supported Formats & Compatibility\n- **Binary Parsers**: Decodes `QCOW2` (`QFI\\xfb`, v2/v3, virtual size, cluster bits, backing file, snapshots), `FAT32/VBR` (OEM name, sector/cluster geometry, volume label, MiB capacity, `0x55AA`), `MBR & GPT` partition tables (count, type codes, GUIDs, LBA ranges), `ELF64` (class, endianness, x86_64/aarch64 machine, entry point, program headers), and FreeModOS `.fmp` (`FMPK` v1/v2 manifest and file table).\n- **Exports under `/home/.appdata/boxstudio`**: Generates lossless round-trip VM profile JSON (`.box.json`), ready-to-run QEMU launch shell scripts (`.sh`) with exact `-m`, `-smp`, `-drive`, `-netdev`, and `-display` flags, and combined VM & image audit reports in Markdown (`.md`) and A4 `PDF 1.4` (`.pdf`).\n\n## Shortcuts, Usability & AI Semantic Support\n- **Keyboard Shortcuts**: `Tab`/`Shift+Tab` (switch views), `Ctrl+N` (new profile), `Ctrl+D` (clone), `Delete` (remove profile), `Ctrl+S` (export `.box.json`), `Ctrl+E` (export QEMU `.sh`), `Ctrl+M` (export `.md`), `Ctrl+P` (export `.pdf`), `Ctrl+C` (copy preview), `Up`/`Down` (navigate/scroll), `Esc` (unfocus input), `Alt+F4` (clean exit).\n- **Permissions & Offline Safety**: Uses only the `home-files` capability; operates 100% offline within FreeModOS's 64 KiB bare-metal user stack.\n- **OS-Native Semantic UI**: Exposes 62+ labeled interactive controls across Profiles, Inspector, and Preview views for full `fmos-bus ui-tree` and `OP_SEMANTIC_ACT` automation.\n\n## Installation & Launch\n- **Install**: Run `pkg install boxstudio` in the terminal or install from the FreeModOS App Store.\n- **Launch**: Start **BoxStudio Pro** (`bin/boxstudio.elf`) from the application launcher."
         }
       }
+    },
+    {
+      "id": "dotstudio",
+      "track": "B",
+      "name": "DotStudio Pro",
+      "summary": "네이티브 픽셀 아트·프레임별 스프라이트 애니메이션 스튜디오 — 3레이어 타임라인·어니언 스키닝·대칭·3×3 타일맵·GIF/아틀라스 내보내기",
+      "description": "DotStudio Pro는 FreeModOS `uitk` 네이티브 Rust로 제작된 100% 오리지널 MIT 라이선스 픽셀 아트·스프라이트 애니메이션 스튜디오입니다. 순수 정수 엔진으로 동작하며 3레이어(`Shadow`, `Character`, `Weapon/FX`)·8프레임 32×32 픽셀 나이트 쇼케이스를 Frame 2(어니언 스킨 ON)로 열어 즉시 편집·재생할 수 있습니다.\n\n## 주요 기능\n- **픽셀 도구 9종**: L자 중복 픽셀을 제거하는 픽셀 퍼펙트 연필(`B`), 지우개(`E`), 채우기(`G`), 스포이드(`I`), 직선(`L`), 사각형(`R`), 타원(`O`), Bayer 2×2·체커 디더(`D`), 명암 셰이딩(`S`)을 제공합니다.\n- **대칭·타일맵·어니언 스킨**: 수평(`X`)/수직(`Y`) 4방향 대칭, 3×3 타일맵 미리보기(`T`), 로즈/시안 어니언 스킨(`N`), 캔버스 프리셋(`16/32/48/64px`), `4x–16x` 줌, 24단계 Undo/Redo를 지원합니다.\n- **3레이어 타임라인**: 레이어 표시/잠금, 프레임 추가·복제·삭제, `8/12 FPS` 루프 재생(`Space`), 실시간 미니 프리뷰를 제공합니다.\n\n## 지원 형식 및 호환성\n- **스프라이트 출력**: `NETSCAPE2.0` 루프 **Animated GIF89a**(`sprite.gif`), 가로 스트립 **PNG 스프라이트시트**(`spritesheet.png`), **JSON 스프라이트 아틀라스**(`atlas.json`)를 내보냅니다.\n- **팔레트·프로젝트**: 16색 큐레이션 램프, `.gpl`/`.pal`/`.hex` 팔레트 입출력, 무손실 `.dot.json` 프로젝트 왕복 저장을 지원합니다.\n\n## 단축키 · 사용성 · AI 시멘틱 지원\n- **단축키**: `B/E/G/I/L/R/O/D/S` 도구, `X/Y` 대칭, `T` 타일맵, `N` 어니언, `Space` 재생, `,`/`.` 프레임 이동, `Ctrl+Z`/`Y` 실행 취소·복구, `Ctrl+S` 저장, `Alt+F4` 종료.\n- **시멘틱**: `home-files` 권한만 사용하며 `fmos-bus ui-tree`/`ui-act`로 80여 개 컨트롤과 캔버스 드로잉 명령(`px`, `line`, `rect`, `fill`, `dither`)을 제어합니다.\n\n## 설치 및 실행\n- **설치**: 터미널에서 `pkg install dotstudio`로 설치합니다.\n- **실행**: 런처에서 **DotStudio Pro**(`bin/dotstudio.elf`)를 실행합니다.",
+      "category": "graphics",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/dotstudio",
+      "license": "MIT",
+      "notes": "v0.1.0 — 3레이어·8프레임 픽셀 나이트 쇼케이스, 픽셀 퍼펙트 연필·디더·셰이딩·X/Y 대칭·3×3 타일맵 미리보기, 어니언 스키닝, GIF89a·PNG 스프라이트시트·JSON 아틀라스·.gpl/.pal/.hex·.dot.json 내보내기 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "DotStudio Pro",
+          "summary": "네이티브 픽셀 아트·프레임별 스프라이트 애니메이션 스튜디오 — 3레이어 타임라인·어니언 스키닝·대칭·3×3 타일맵·GIF/아틀라스 내보내기",
+          "description": "DotStudio Pro는 FreeModOS `uitk` 네이티브 Rust로 제작된 100% 오리지널 MIT 라이선스 픽셀 아트·스프라이트 애니메이션 스튜디오입니다. 순수 정수 엔진으로 동작하며 3레이어(`Shadow`, `Character`, `Weapon/FX`)·8프레임 32×32 픽셀 나이트 쇼케이스를 Frame 2(어니언 스킨 ON)로 열어 즉시 편집·재생할 수 있습니다.\n\n## 주요 기능\n- **픽셀 도구 9종**: L자 중복 픽셀을 제거하는 픽셀 퍼펙트 연필(`B`), 지우개(`E`), 채우기(`G`), 스포이드(`I`), 직선(`L`), 사각형(`R`), 타원(`O`), Bayer 2×2·체커 디더(`D`), 명암 셰이딩(`S`)을 제공합니다.\n- **대칭·타일맵·어니언 스킨**: 수평(`X`)/수직(`Y`) 4방향 대칭, 3×3 타일맵 미리보기(`T`), 로즈/시안 어니언 스킨(`N`), 캔버스 프리셋(`16/32/48/64px`), `4x–16x` 줌, 24단계 Undo/Redo를 지원합니다.\n- **3레이어 타임라인**: 레이어 표시/잠금, 프레임 추가·복제·삭제, `8/12 FPS` 루프 재생(`Space`), 실시간 미니 프리뷰를 제공합니다.\n\n## 지원 형식 및 호환성\n- **스프라이트 출력**: `NETSCAPE2.0` 루프 **Animated GIF89a**(`sprite.gif`), 가로 스트립 **PNG 스프라이트시트**(`spritesheet.png`), **JSON 스프라이트 아틀라스**(`atlas.json`)를 내보냅니다.\n- **팔레트·프로젝트**: 16색 큐레이션 램프, `.gpl`/`.pal`/`.hex` 팔레트 입출력, 무손실 `.dot.json` 프로젝트 왕복 저장을 지원합니다.\n\n## 단축키 · 사용성 · AI 시멘틱 지원\n- **단축키**: `B/E/G/I/L/R/O/D/S` 도구, `X/Y` 대칭, `T` 타일맵, `N` 어니언, `Space` 재생, `,`/`.` 프레임 이동, `Ctrl+Z`/`Y` 실행 취소·복구, `Ctrl+S` 저장, `Alt+F4` 종료.\n- **시멘틱**: `home-files` 권한만 사용하며 `fmos-bus ui-tree`/`ui-act`로 80여 개 컨트롤과 캔버스 드로잉 명령(`px`, `line`, `rect`, `fill`, `dither`)을 제어합니다.\n\n## 설치 및 실행\n- **설치**: 터미널에서 `pkg install dotstudio`로 설치합니다.\n- **실행**: 런처에서 **DotStudio Pro**(`bin/dotstudio.elf`)를 실행합니다."
+        },
+        "en": {
+          "name": "DotStudio Pro",
+          "summary": "Native pixel art and sprite animation studio with 3-layer timeline, onion skinning, symmetry, 3x3 tilemap preview, and GIF/atlas export",
+          "description": "DotStudio Pro is an MIT-licensed native FreeModOS `uitk` Rust pixel art and sprite animation studio. Its pure-integer engine opens paused on Frame 2 of an 8-frame 32x32 Pixel Knight showcase across 3 layers (`Shadow`, `Character`, `Weapon/FX`) with Onion Skin ON.\n\n## Key Features\n- **9 Pixel Tools**: Pixel-Perfect Pencil (`B`), Eraser (`E`), Flood Fill (`G`), Picker (`I`), Line (`L`), Rect (`R`), Ellipse (`O`), Bayer 2x2 / Checker Dither (`D`), and Lighten/Darken Shading (`S`).\n- **Symmetry & Tilemap**: X/Y mirror axes, 3x3 Tilemap Preview (`T`), rose/cyan Onion Skin (`N`), `16/32/48/64` sizes, `4x–16x` zoom, and 24-level Undo/Redo.\n- **3-Layer Timeline**: Visibility/lock, frame add/dup/delete, `8/12 FPS` loop (`Space`), and live mini-preview.\n\n## Supported Formats & Compatibility\n- **Exports**: Looping `NETSCAPE2.0` GIF89a (`sprite.gif`), RGBA PNG Spritesheet (`spritesheet.png`), and JSON Sprite Atlas (`atlas.json`).\n- **Palettes & Projects**: 16-color ramp, `.gpl`/`.pal`/`.hex` I/O, and lossless `.dot.json` save/load.\n\n## Shortcuts, Usability & AI Semantic Support\n- **Keys**: `B/E/G/I/L/R/O/D/S`, `X/Y`, `T`, `N`, `Space`, `,`/`.`, `Ctrl+Z`/`Y`, `Alt+F4`.\n- **AI Semantic**: `home-files` only; 80+ controls via `fmos-bus ui-tree`/`ui-act` plus canvas drawing commands.\n\n## Installation & Launch\n- **Install**: `pkg install dotstudio`.\n- **Launch**: **DotStudio Pro** (`bin/dotstudio.elf`)."
+        }
+      }
+    },
+    {
+      "id": "iconstudio",
+      "track": "B",
+      "name": "IconStudio Pro",
+      "summary": "멀티 해상도 앱 아이콘·파비콘 디자이너 — 7종 실시간 프리뷰·OS 마스크·엠블럼 스탬프·표준 ICO/ICNS/SVG 내보내기",
+      "description": "IconStudio Pro는 FreeModOS `uitk` 네이티브 Rust로 제작된 100% 오리지널 MIT 라이선스 멀티 해상도 앱 아이콘 및 파비콘 디자이너입니다. 실행 즉시 그라데이션 스쿼클 배경, 로켓 엠블럼, 에메랄드 배지로 구성된 `64×64` 마스터 아이콘과 7종 동시 미리보기를 바로 편집할 수 있습니다.\n\n## 주요 기능\n- **7종 실시간 멀티 해상도 스트립**: `16·24·32·48·64·128·256px` 아이콘을 정확한 정수 에어리어 박스 필터로 동시 렌더링하며 픽셀 그리드 토글을 지원합니다.\n- **5종 플랫폼 마스크 & 배경 프리셋**: FreeModOS 스쿼클, macOS Big Sur 스쿼클, Windows 둥근 사각형, 원형, 원본 사각형 마스크와 단색·대각 그라데이션·방사 글로우·투명 배경, 테두리·그림자·배지 토글을 제공합니다.\n- **드로잉 도구 & 10종 엠블럼 스탬프**: 브러시(`1/2/4px`), 지우개, 채우기, 직선, 사각형, 타원, X/Y 대칭, 16색 팔레트, 10종 엠블럼(로켓·코드·기어·폴더·별·음표·번개·방패·하트·말풍선) 및 24단계 Undo/Redo를 지원합니다.\n\n## 지원 형식 및 호환성\n- **Windows `.ico` (`app.ico`)**: `16·24·32·48·256px` 5개 PNG 프레임을 내장한 표준 바이너리 `ICONDIR` 파비콘·아이콘을 생성합니다.\n- **macOS `.icns` (`app.icns`)**: `icp4·icp5·icp6·ic07·ic08` 5개 빅엔디안 PNG 청크로 구성된 표준 번들을 출력합니다.\n- **SVG·PNG·프로젝트**: 벡터+RLE 픽셀 `icon.svg`, `icon_256.png`, 7종 PNG 팩, 무손실 `.icon.json` 왕복 저장을 지원합니다.\n\n## 단축키 · AI 시멘틱 지원\n- **단축키**: `B` 브러시, `E` 지우개, `G` 채우기, `L` 직선, `R` 사각형, `O` 타원, `1/2/4` 굵기, `X`/`Y` 대칭, `Ctrl+Z`/`Ctrl+Y` 실행 취소·복구, `Ctrl+S` 저장, `Alt+F4` 종료.\n- **저장 및 시멘틱**: `/home` 경로(`home-files`)에 내보내며 `fmos-bus ui-tree`/`ui-act`로 70여 개 컨트롤을 제어합니다.\n\n## 설치 및 실행\n- **설치**: 터미널에서 `pkg install iconstudio`로 설치합니다.\n- **실행**: 런처에서 **IconStudio Pro**(`bin/iconstudio.elf`)를 실행합니다.",
+      "category": "graphics",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/iconstudio",
+      "license": "MIT",
+      "notes": "v0.1.0 — 64x64 마스터 캔버스, 7종 실시간 멀티 해상도 미리보기(16–256px), 5종 OS 마스크, 10종 엠블럼 스탬프, X/Y 대칭, 24단계 Undo/Redo, 표준 .ico·.icns·.svg·PNG 내보내기 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "IconStudio Pro",
+          "summary": "멀티 해상도 앱 아이콘·파비콘 디자이너 — 7종 실시간 프리뷰·OS 마스크·엠블럼 스탬프·표준 ICO/ICNS/SVG 내보내기",
+          "description": "IconStudio Pro는 FreeModOS `uitk` 네이티브 Rust로 제작된 100% 오리지널 MIT 라이선스 멀티 해상도 앱 아이콘 및 파비콘 디자이너입니다. 실행 즉시 그라데이션 스쿼클 배경, 로켓 엠블럼, 에메랄드 배지로 구성된 `64×64` 마스터 아이콘과 7종 동시 미리보기를 바로 편집할 수 있습니다.\n\n## 주요 기능\n- **7종 실시간 멀티 해상도 스트립**: `16·24·32·48·64·128·256px` 아이콘을 정확한 정수 에어리어 박스 필터로 동시 렌더링하며 픽셀 그리드 토글을 지원합니다.\n- **5종 플랫폼 마스크 & 배경 프리셋**: FreeModOS 스쿼클, macOS Big Sur 스쿼클, Windows 둥근 사각형, 원형, 원본 사각형 마스크와 단색·대각 그라데이션·방사 글로우·투명 배경, 테두리·그림자·배지 토글을 제공합니다.\n- **드로잉 도구 & 10종 엠블럼 스탬프**: 브러시(`1/2/4px`), 지우개, 채우기, 직선, 사각형, 타원, X/Y 대칭, 16색 팔레트, 10종 엠블럼(로켓·코드·기어·폴더·별·음표·번개·방패·하트·말풍선) 및 24단계 Undo/Redo를 지원합니다.\n\n## 지원 형식 및 호환성\n- **Windows `.ico` (`app.ico`)**: `16·24·32·48·256px` 5개 PNG 프레임을 내장한 표준 바이너리 `ICONDIR` 파비콘·아이콘을 생성합니다.\n- **macOS `.icns` (`app.icns`)**: `icp4·icp5·icp6·ic07·ic08` 5개 빅엔디안 PNG 청크로 구성된 표준 번들을 출력합니다.\n- **SVG·PNG·프로젝트**: 벡터+RLE 픽셀 `icon.svg`, `icon_256.png`, 7종 PNG 팩, 무손실 `.icon.json` 왕복 저장을 지원합니다.\n\n## 단축키 · AI 시멘틱 지원\n- **단축키**: `B` 브러시, `E` 지우개, `G` 채우기, `L` 직선, `R` 사각형, `O` 타원, `1/2/4` 굵기, `X`/`Y` 대칭, `Ctrl+Z`/`Ctrl+Y` 실행 취소·복구, `Ctrl+S` 저장, `Alt+F4` 종료.\n- **저장 및 시멘틱**: `/home` 경로(`home-files`)에 내보내며 `fmos-bus ui-tree`/`ui-act`로 70여 개 컨트롤을 제어합니다.\n\n## 설치 및 실행\n- **설치**: 터미널에서 `pkg install iconstudio`로 설치합니다.\n- **실행**: 런처에서 **IconStudio Pro**(`bin/iconstudio.elf`)를 실행합니다."
+        },
+        "en": {
+          "name": "IconStudio Pro",
+          "summary": "Multi-resolution app icon and favicon designer with live 7-size preview, platform masks, emblem stamps, and real ICO/ICNS/SVG export",
+          "description": "IconStudio Pro is an original MIT-licensed native FreeModOS `uitk` Rust multi-resolution app icon and favicon designer. It opens with a preloaded `64×64` showcase icon (gradient squircle backdrop, rocket emblem, and accent badge).\n\n## Key Features\n- **Live 7-Size Preview**: Renders `16, 24, 32, 48, 64, 128, 256px` previews simultaneously with exact integer area-box filtering and a pixel grid toggle.\n- **Platform Masks & Backdrops**: Switch among FreeModOS Squircle, macOS Big Sur Squircle, Windows Rounded Square, Circle, and Raw Square with Solid, Diagonal Gradient, Radial Glow, or Transparent backdrops plus Border, Shadow, and Badge toggles.\n- **Drawing & 10 Stamps**: Brush (`1/2/4px`), Eraser, Fill, Line, Rect, Ellipse, X/Y symmetry, 16-color palette, 10 stamps (Rocket, Code, Gear, Folder, Star, Music, Bolt, Shield, Heart, Chat), and 24-level Undo/Redo.\n\n## Supported Formats\n- **Windows `.ico` (`app.ico`)**: 5 embedded PNG frames (`16–256px`).\n- **macOS `.icns` (`app.icns`)**: `icp4/icp5/icp6/ic07/ic08` PNG chunks.\n- **SVG, PNG & JSON**: `icon.svg`, `icon_256.png`, 7-size PNG pack, and lossless `.icon.json`.\n\n## Shortcuts & Semantic UI\n- `B/E/G/L/R/O` tools, `1/2/4` size, `X/Y` symmetry, `Ctrl+Z/Y/S`, `Alt+F4`; 72 controls via `fmos-bus ui-tree`/`ui-act` (`home-files`).\n\n## Installation & Launch\n- `pkg install iconstudio` -> launch **IconStudio Pro** (`bin/iconstudio.elf`)."
+        }
+      }
+    },
+    {
+      "id": "bonestudio",
+      "track": "B",
+      "name": "BoneStudio Pro",
+      "summary": "2D 스켈레탈 리깅·2-Bone IK 애니메이션 스튜디오 — .skel.json·.atlas·GIF89a·스프라이트시트 지원",
+      "description": "BoneStudio Pro는 FreeModOS `uitk` 네이티브 Rust와 순수 고정소수점 정수 연산으로 만든 100% 오리지널 MIT 라이선스 2D 스켈레탈 리깅·IK 애니메이션 스튜디오입니다. 실행 시 `Walk` 4번 프레임에 일시정지된 사이버 히어로 리그로 즉시 포징할 수 있습니다.\n\n## 주요 기능\n- **관절 리그 & 2-Bone 해석적 IK**: `root`·`hips`·`torso`·`head` 및 사지 본과 4개 IK 핸들(`Foot L/R`, `Hand L/R`)을 드래그하면 코사인 법칙 솔버가 부모·자식 각도를 실시간 계산합니다.\n- **본 트리 & 인스펙터**: 회전·길이·오프셋 X/Y·스케일 편집, 자식 본 추가, IK·본·메시 토글, 3종 스킨(`Cyber Cobalt`, `Crimson Mech`, `Emerald Ranger`), 16단계 Undo/Redo를 제공합니다.\n- **키프레임 도프시트**: `Walk`·`Idle`·`Jump` 3개 클립(16프레임 @ 12 FPS), 키 삽입/삭제(`K`), `Linear`·`EaseInOut`·`Stepped` 보간, 루프 재생(`Space`)을 지원합니다.\n\n## 지원 형식 및 호환성\n- **2D 스켈레탈 JSON (`.skel.json`)**: `skeleton`·`bones`·`slots`·`ik`·`skins`·`animations` 스키마 왕복 저장·불러오기를 지원합니다.\n- **텍스처 아틀라스 (`.atlas` + `.png`)**: `RGBA8888` 패킹 PNG와 `size`·`xy`·`orig`·`offset` 디스크립터를 출력합니다.\n- **GIF89a & PNG 시트**: 16프레임 루프 `_anim.gif`와 4×4 `_sheet.png`를 내보냅니다.\n\n## 단축키 · 사용성 · AI 시멘틱\n- **단축키**: `Space` 재생/정지, `K` 키 삽입, `Delete` 키 삭제, `I`/`B`/`M` IK·본·메시 토글, `,`/`.` 프레임 이동, `Ctrl+Z`/`Y` 실행 취소·복구, `Alt+F4` 종료.\n- **저장·시멘틱**: `/home/rig.skel.json` 기준 저장(`home-files`) 및 75개 이상 `ui-tree`/`ui-act` 컨트롤을 제공합니다.\n\n## 설치 및 실행\n- **설치**: 터미널에서 `pkg install bonestudio`로 설치합니다.\n- **실행**: 런처에서 **BoneStudio Pro**(`bin/bonestudio.elf`)를 실행합니다.",
+      "category": "graphics",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/bonestudio",
+      "license": "MIT",
+      "notes": "v0.1.0 — 사이버 히어로 2D 스켈레탈 리그, 실시간 2-Bone 해석적 IK 솔버, 3종 스킨·애니메이션 클립, 키프레임 도프시트, 16단계 Undo/Redo, .skel.json·.atlas+PNG·GIF89a·스프라이트시트 내보내기 지원",
+      "translations": {
+        "ko": {
+          "name": "BoneStudio Pro",
+          "summary": "2D 스켈레탈 리깅·2-Bone IK 애니메이션 스튜디오 — .skel.json·.atlas·GIF89a·스프라이트시트 지원",
+          "description": "BoneStudio Pro는 FreeModOS `uitk` 네이티브 Rust와 순수 고정소수점 정수 연산으로 만든 100% 오리지널 MIT 라이선스 2D 스켈레탈 리깅·IK 애니메이션 스튜디오입니다. 실행 시 `Walk` 4번 프레임에 일시정지된 사이버 히어로 리그로 즉시 포징할 수 있습니다.\n\n## 주요 기능\n- **관절 리그 & 2-Bone 해석적 IK**: `root`·`hips`·`torso`·`head` 및 사지 본과 4개 IK 핸들(`Foot L/R`, `Hand L/R`)을 드래그하면 코사인 법칙 솔버가 부모·자식 각도를 실시간 계산합니다.\n- **본 트리 & 인스펙터**: 회전·길이·오프셋 X/Y·스케일 편집, 자식 본 추가, IK·본·메시 토글, 3종 스킨(`Cyber Cobalt`, `Crimson Mech`, `Emerald Ranger`), 16단계 Undo/Redo를 제공합니다.\n- **키프레임 도프시트**: `Walk`·`Idle`·`Jump` 3개 클립(16프레임 @ 12 FPS), 키 삽입/삭제(`K`), `Linear`·`EaseInOut`·`Stepped` 보간, 루프 재생(`Space`)을 지원합니다.\n\n## 지원 형식 및 호환성\n- **2D 스켈레탈 JSON (`.skel.json`)**: `skeleton`·`bones`·`slots`·`ik`·`skins`·`animations` 스키마 왕복 저장·불러오기를 지원합니다.\n- **텍스처 아틀라스 (`.atlas` + `.png`)**: `RGBA8888` 패킹 PNG와 `size`·`xy`·`orig`·`offset` 디스크립터를 출력합니다.\n- **GIF89a & PNG 시트**: 16프레임 루프 `_anim.gif`와 4×4 `_sheet.png`를 내보냅니다.\n\n## 단축키 · 사용성 · AI 시멘틱\n- **단축키**: `Space` 재생/정지, `K` 키 삽입, `Delete` 키 삭제, `I`/`B`/`M` IK·본·메시 토글, `,`/`.` 프레임 이동, `Ctrl+Z`/`Y` 실행 취소·복구, `Alt+F4` 종료.\n- **저장·시멘틱**: `/home/rig.skel.json` 기준 저장(`home-files`) 및 75개 이상 `ui-tree`/`ui-act` 컨트롤을 제공합니다.\n\n## 설치 및 실행\n- **설치**: 터미널에서 `pkg install bonestudio`로 설치합니다.\n- **실행**: 런처에서 **BoneStudio Pro**(`bin/bonestudio.elf`)를 실행합니다."
+        },
+        "en": {
+          "name": "BoneStudio Pro",
+          "summary": "Native 2D skeletal rigging and 2-bone IK animation studio with .skel.json, .atlas, GIF89a, and PNG sheet export",
+          "description": "BoneStudio Pro is an MIT-licensed native FreeModOS `uitk` Rust 2D skeletal rigging studio built on fixed-point integer math. It opens paused on mid-stride Frame 4 of `Walk` with a preloaded Cyber-Hero rig.\n\n## Key Features\n- **Articulated Rig & 2-Bone IK**: `root`, `hips`, `torso`, `head`, and 4 limbs with live `Foot L/R` and `Hand L/R` IK handles solved via the Law of Cosines.\n- **Hierarchy & Inspector**: Edit Rotation, Length, Offset X/Y, and Scale, add child bones, toggle IK/Bones/Mesh, switch 3 skins (`Cyber Cobalt`, `Crimson Mech`, `Emerald Ranger`), and use 16-level Undo/Redo.\n- **Keyframe Dopesheet**: `Walk`, `Idle`, and `Jump` clips (16 frames @ 12 FPS), keying (`K`), `Linear`/`EaseInOut`/`Stepped` curves, and playback (`Space`).\n\n## Supported Formats\n- **2D Skeletal JSON (`.skel.json`)**: `skeleton`, `bones`, `slots`, `ik`, `skins`, and `animations` timelines.\n- **Texture Atlas (`.atlas` + `.png`)**: Packed `RGBA8888` PNG and `.atlas` regions (`size`, `xy`, `orig`, `offset`).\n- **GIF89a & Sheet**: Exports `_anim.gif` and 4x4 `_sheet.png`.\n\n## Shortcuts & Semantic UI\n- **Keys**: `Space` Play, `K` Key, `Delete` Unkey, `I`/`B`/`M` toggles, `,`/`.` frames, `Ctrl+Z`/`Y` Undo/Redo, `Alt+F4` quit.\n- **AI & Storage**: Saves under `/home` (`home-files`), with 75+ `ui-tree`/`ui-act` controls.\n\n## Installation\n- **Install**: `pkg install bonestudio`.\n- **Launch**: **BoneStudio Pro** (`bin/bonestudio.elf`)."
+        }
+      }
+    },
+    {
+      "id": "quickbar",
+      "track": "B",
+      "name": "QuickBar",
+      "summary": "Raycast 스타일 즉시 커맨드 런처·고정소수점 계산기·단위/색상 변환기 및 워크플로 팔레트",
+      "description": "QuickBar는 FreeModOS 네이티브 `uitk`와 순수 Rust(`no_std`)로 제작된 MIT 라이선스 Raycast 스타일 즉시 커맨드 런처 겸 생산성 팔레트입니다.\n\n## 주요 기능\n- **5개 스코프 실시간 퍼지 팔레트**: `All`, `Apps`, `Files`, `Snippets`, `Tools`에서 일치 문자 하이라이트와 단어 경계 가중치로 즉시 검색합니다.\n- **라이브 앱 실행 & 파일 탐색**: `/home/apps/*/manifest.txt`, `/bin/*.elf`, `/home`·`/home/Documents`를 스캔해 앱 실행과 파일 열기를 즉시 수행합니다.\n- **고정소수점 계산기**: `(128 + 256) * 4`, `2^16`, `1024 / 8`, `19.99 * 12`를 실시간 계산하고 `Dec`/`Hex`/`Bin` 결과와 클립보드 복사를 제공합니다.\n- **단위·색상·진법 변환**: `100 km to mi`, `72 f to c`, `256 mib to mb`, `12 kg to lb`, `#38BDF8`(RGB/HSL 스와치), `0xFF`를 즉시 변환합니다.\n\n## 스니펫 · 워크플로 · 영구 저장\n- **8종 프리로드 워크플로**: `pkg sync`, `fmos-bus ui-tree`, ISO-8601, UUID, SHA-256 등 핵심 스니펫을 기본 제공합니다.\n- **원자적 저장 & 내보내기**: 스니펫 추가·핀·삭제 후 `/home/.appdata/quickbar/config.json`에 원자적 저장하며 `/home/quickbar_config.json`과 `/home/quickbar_workflows.md`로 내보냅니다.\n\n## 단축키 및 AI 시멘틱 지원\n- **단축키**: `↑`/`↓` 이동, `Enter` 실행/복사, `Ctrl+C` 복사, `Tab` 스코프 전환, `Ctrl+K` 검색, `Ctrl+S` 저장, `Ctrl+D` 테마, `Alt+F4` 종료.\n- **OS 시멘틱 UI**: 검색창 `SetValue`, 스코프 탭, 퀵 칩, 결과 목록, 스니펫 편집 등 50+ 인터랙티브 노드로 `fmos-bus ui-tree`/`ui-act` 자동화를 지원합니다.\n\n## 설치 및 실행\n- **설치**: App Store 또는 터미널에서 `pkg install quickbar`를 실행합니다.\n- **실행**: 시작 메뉴 **QuickBar** 또는 `quickbar` 명령으로 실행합니다.",
+      "category": "productivity",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "caps": [
+        "home-files",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/quickbar",
+      "license": "MIT",
+      "notes": "v0.1.0 — 5개 스코프 실시간 퍼지 커맨드 팔레트, 제로-플로트 고정소수점 계산기·단위/색상/진법 변환기, 8종 워크플로 스니펫·원자적 JSON 저장, Markdown 내보내기 및 50+ 시멘틱 컨트롤 최초 출시",
+      "translations": {
+        "ko": {
+          "name": "QuickBar",
+          "summary": "Raycast 스타일 즉시 커맨드 런처·고정소수점 계산기·단위/색상 변환기 및 워크플로 팔레트",
+          "description": "QuickBar는 FreeModOS 네이티브 `uitk`와 순수 Rust(`no_std`)로 제작된 MIT 라이선스 Raycast 스타일 즉시 커맨드 런처 겸 생산성 팔레트입니다.\n\n## 주요 기능\n- **5개 스코프 실시간 퍼지 팔레트**: `All`, `Apps`, `Files`, `Snippets`, `Tools`에서 일치 문자 하이라이트와 단어 경계 가중치로 즉시 검색합니다.\n- **라이브 앱 실행 & 파일 탐색**: `/home/apps/*/manifest.txt`, `/bin/*.elf`, `/home`·`/home/Documents`를 스캔해 앱 실행과 파일 열기를 즉시 수행합니다.\n- **고정소수점 계산기**: `(128 + 256) * 4`, `2^16`, `1024 / 8`, `19.99 * 12`를 실시간 계산하고 `Dec`/`Hex`/`Bin` 결과와 클립보드 복사를 제공합니다.\n- **단위·색상·진법 변환**: `100 km to mi`, `72 f to c`, `256 mib to mb`, `12 kg to lb`, `#38BDF8`(RGB/HSL 스와치), `0xFF`를 즉시 변환합니다.\n\n## 스니펫 · 워크플로 · 영구 저장\n- **8종 프리로드 워크플로**: `pkg sync`, `fmos-bus ui-tree`, ISO-8601, UUID, SHA-256 등 핵심 스니펫을 기본 제공합니다.\n- **원자적 저장 & 내보내기**: 스니펫 추가·핀·삭제 후 `/home/.appdata/quickbar/config.json`에 원자적 저장하며 `/home/quickbar_config.json`과 `/home/quickbar_workflows.md`로 내보냅니다.\n\n## 단축키 및 AI 시멘틱 지원\n- **단축키**: `↑`/`↓` 이동, `Enter` 실행/복사, `Ctrl+C` 복사, `Tab` 스코프 전환, `Ctrl+K` 검색, `Ctrl+S` 저장, `Ctrl+D` 테마, `Alt+F4` 종료.\n- **OS 시멘틱 UI**: 검색창 `SetValue`, 스코프 탭, 퀵 칩, 결과 목록, 스니펫 편집 등 50+ 인터랙티브 노드로 `fmos-bus ui-tree`/`ui-act` 자동화를 지원합니다.\n\n## 설치 및 실행\n- **설치**: App Store 또는 터미널에서 `pkg install quickbar`를 실행합니다.\n- **실행**: 시작 메뉴 **QuickBar** 또는 `quickbar` 명령으로 실행합니다."
+        },
+        "en": {
+          "name": "QuickBar",
+          "summary": "Raycast-style instant command launcher, fixed-point calculator, unit/color converter, and workflow palette for FreeModOS",
+          "description": "QuickBar is an original MIT-licensed native FreeModOS `uitk` Rust Raycast-style command launcher, calculator, converter, and workflow palette.\n\n## Key Features\n- **Fuzzy Palette**: Subsequence scoring with matched-char highlights across `All`, `Apps`, `Files`, `Snippets`, and `Tools`.\n- **App & File Discovery**: Scans `/home/apps/*/manifest.txt`, `/bin/*.elf`, and `/home` to launch apps or open files.\n- **Fixed-Point Calculator**: Zero-float math for `(128 + 256) * 4`, `2^16`, `1024 / 8`, and `19.99 * 12` with `Dec`/`Hex`/`Bin` copy.\n- **Unit & Color Converter**: Converts `100 km to mi`, `72 f to c`, `256 mib to mb`, `12 kg to lb`, `#38BDF8` (RGB/HSL swatch), and `0xFF`.\n\n## Snippets & Exports\n- **8 Preloaded Workflows**: Includes `pkg sync`, `fmos-bus ui-tree`, ISO-8601, UUID, and SHA-256 templates.\n- **Atomic Storage & Export**: Add, pin, and delete snippets in `/home/.appdata/quickbar/config.json`, or export `/home/quickbar_config.json` and `/home/quickbar_workflows.md`.\n\n## Shortcuts & Semantic UI\n- **Shortcuts**: `Up`/`Down`, `Enter`, `Ctrl+C`, `Tab`, `Ctrl+K`, `Ctrl+S`, `Ctrl+D`, `Alt+F4`.\n- **Semantic UI**: 50+ labeled controls (`SetValue`, scopes, chips, results, CRUD) for `fmos-bus ui-tree`/`ui-act`.\n\n## Installation & Launch\n- **Install**: Run `pkg install quickbar` or use the App Store.\n- **Launch**: Open **QuickBar** from the Start Menu or run `quickbar`."
+        }
+      }
+    },
+    {
+      "id": "shotcraft",
+      "track": "B",
+      "name": "ShotCraft",
+      "summary": "CleanShot X 스타일 스크린샷 주석·프라이버시 모자이크·프레젠테이션 목업 스튜디오 — 7종 도구·6종 배경·PNG/PDF/JSON 내보내기",
+      "description": "ShotCraft는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 스크린샷 주석·프라이버시 마스킹·프레젠테이션 목업 스튜디오입니다. 순수 정수 합성 엔진으로 동작하며, 실행 즉시 API 키와 차트가 담긴 `360×220` 데모 캡처와 3종 스타터 주석(배지 `1`, 화살표, 8×8 모자이크)이 열립니다.\n\n## 주요 기능\n- **7종 주석·프라이버시 도구**: 화살표(`A`), 자동 번호 배지 `1–9`(`N`), 포커스 박스(`R`), 반투명 형광펜(`H`), 텍스트 필(`T`), 실제 8×8 블록 평균 **모자이크**(`P`), 영구 **블랙아웃 바**(`B`)를 지원합니다.\n- **목업 엔진**: 6종 배경(`Ocean Dusk`, `Sunset Rose`, `Aurora Mint`, `Cyber Violet`, `Slate Studio`, `Transparent`), 여백(`0/16/28/40px`), 모서리(`0/8/16px`), 윈도우 크롬·소프트 섀도우, 6색, 선 두께(`2–6px`), 24단계 Undo/Redo를 제공합니다.\n- **이미지 스캐너**: `/home`·`/home/Pictures`의 `.png`/`.bmp`/`.ppm`/`.shot.json`을 즉시 불러옵니다.\n\n## 지원 형식 및 호환성\n- **합성 PNG (`.png`)**: 배경·섀도우·크롬·주석이 합성된 RGBA PNG(투명 배경 시 알파 유지)를 출력합니다.\n- **A4 PDF 1.4 (`.pdf`) · `.shot.json`**: 주석 내역표가 포함된 A4 리포트 PDF와 무손실 프로젝트 JSON을 저장합니다.\n\n## 단축키 · 사용성 · AI 시멘틱 지원\n- **단축키**: `A`/`N`/`R`/`H`/`T`/`P`/`B` 도구, `V` 선택/이동, `1–6` 색상, `[`/`]` 두께, 방향키 이동, `Delete` 삭제, `Ctrl+Z`/`Y` 이력, `Ctrl+S`/`E`/`P` 저장·내보내기, `Alt+F4` 종료.\n- **권한·시멘틱**: `home-files`만 사용하며, `fmos-bus ui-tree`/`ui-act`로 60개 이상 컨트롤과 직접 주석 명령을 제어합니다.\n\n## 설치 및 실행\n- **설치**: `pkg install shotcraft`\n- **실행**: 런처에서 **ShotCraft**(`bin/shotcraft.elf`)를 실행합니다.",
+      "category": "utilities",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/shotcraft",
+      "license": "MIT",
+      "notes": "v0.1.0 — 7종 정밀 주석·프라이버시 마스킹 도구(화살표·번호 배지·포커스 박스·형광펜·텍스트 필·8x8 모자이크·완전 블랙아웃), 6종 그라디언트 프레젠테이션 목업 엔진, PNG/A4 PDF 1.4/.shot.json 내보내기 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "ShotCraft",
+          "summary": "CleanShot X 스타일 스크린샷 주석·프라이버시 모자이크·프레젠테이션 목업 스튜디오 — 7종 도구·6종 배경·PNG/PDF/JSON 내보내기",
+          "description": "ShotCraft는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 스크린샷 주석·프라이버시 마스킹·프레젠테이션 목업 스튜디오입니다. 순수 정수 합성 엔진으로 동작하며, 실행 즉시 API 키와 차트가 담긴 `360×220` 데모 캡처와 3종 스타터 주석(배지 `1`, 화살표, 8×8 모자이크)이 열립니다.\n\n## 주요 기능\n- **7종 주석·프라이버시 도구**: 화살표(`A`), 자동 번호 배지 `1–9`(`N`), 포커스 박스(`R`), 반투명 형광펜(`H`), 텍스트 필(`T`), 실제 8×8 블록 평균 **모자이크**(`P`), 영구 **블랙아웃 바**(`B`)를 지원합니다.\n- **목업 엔진**: 6종 배경(`Ocean Dusk`, `Sunset Rose`, `Aurora Mint`, `Cyber Violet`, `Slate Studio`, `Transparent`), 여백(`0/16/28/40px`), 모서리(`0/8/16px`), 윈도우 크롬·소프트 섀도우, 6색, 선 두께(`2–6px`), 24단계 Undo/Redo를 제공합니다.\n- **이미지 스캐너**: `/home`·`/home/Pictures`의 `.png`/`.bmp`/`.ppm`/`.shot.json`을 즉시 불러옵니다.\n\n## 지원 형식 및 호환성\n- **합성 PNG (`.png`)**: 배경·섀도우·크롬·주석이 합성된 RGBA PNG(투명 배경 시 알파 유지)를 출력합니다.\n- **A4 PDF 1.4 (`.pdf`) · `.shot.json`**: 주석 내역표가 포함된 A4 리포트 PDF와 무손실 프로젝트 JSON을 저장합니다.\n\n## 단축키 · 사용성 · AI 시멘틱 지원\n- **단축키**: `A`/`N`/`R`/`H`/`T`/`P`/`B` 도구, `V` 선택/이동, `1–6` 색상, `[`/`]` 두께, 방향키 이동, `Delete` 삭제, `Ctrl+Z`/`Y` 이력, `Ctrl+S`/`E`/`P` 저장·내보내기, `Alt+F4` 종료.\n- **권한·시멘틱**: `home-files`만 사용하며, `fmos-bus ui-tree`/`ui-act`로 60개 이상 컨트롤과 직접 주석 명령을 제어합니다.\n\n## 설치 및 실행\n- **설치**: `pkg install shotcraft`\n- **실행**: 런처에서 **ShotCraft**(`bin/shotcraft.elf`)를 실행합니다."
+        },
+        "en": {
+          "name": "ShotCraft",
+          "summary": "Native CleanShot X-style screenshot annotator, privacy redactor & presentation mockup studio with 7 tools, 6 backdrops, and PNG/PDF/JSON export",
+          "description": "ShotCraft is an MIT-licensed native FreeModOS `uitk` Rust screenshot annotator, privacy redactor, and presentation mockup studio. Its zero-float compositor opens a `360×220` demo capture with 3 starter annotations (step `1`, arrow, 8×8 token mosaic).\n\n## Key Features\n- **7 Tools**: Filled Arrow (`A`), Step Callouts `1–9` (`N`), Focus Box (`R`), Highlighter (`H`), Text Pill (`T`), 8×8 **Privacy Mosaic** (`P`), and opaque **Redact Bar** (`B`).\n- **Mockup Engine**: 6 backdrops (`Ocean Dusk`, `Sunset Rose`, `Aurora Mint`, `Cyber Violet`, `Slate Studio`, `Transparent`), padding (`0/16/28/40px`), radius (`0/8/16px`), Window Chrome & Soft Shadow, 6 colors, `2–6px` stroke, 24-level Undo/Redo.\n- **Scanner**: Loads `.png`, `.bmp`, `.ppm`, and `.shot.json` from `/home` and `/home/Pictures`.\n\n## Supported Formats & Compatibility\n- **PNG & A4 PDF 1.4**: Composited RGBA PNG (alpha on `Transparent`) and A4 PDF report with an annotation table.\n- **`.shot.json`**: Lossless project save/load with UTF-8 labels.\n\n## Shortcuts, Usability & AI Semantic Support\n- **Keys**: `A`/`N`/`R`/`H`/`T`/`P`/`B`, `V` Select, `1–6` colors, `[`/`]` stroke, Arrows, `Delete`, `Ctrl+Z`/`Y`, `Ctrl+S`/`E`/`P`, `Alt+F4`.\n- **Semantic UI**: `home-files` only; 60+ controls via `fmos-bus ui-tree`/`ui-act` plus canvas commands.\n\n## Installation & Launch\n- **Install**: `pkg install shotcraft`\n- **Launch**: **ShotCraft** (`bin/shotcraft.elf`)."
+        }
+      }
+    },
+    {
+      "id": "mindstudio",
+      "track": "B",
+      "name": "MindStudio Pro",
+      "summary": "4종 자동 레이아웃(Radial·Logic·Org·Fishbone), 5종 테마, OPML 2.0·Mermaid·SVG·PNG·PDF 내보내기를 지원하는 네이티브 Rust 마인드맵 스튜디오",
+      "description": "MindStudio Pro는 XMind 및 Obsidian Canvas 스타일의 워크플로를 FreeModOS `uitk` 네이티브 Rust로 구현한 MIT 라이선스 마인드맵·다이어그램 스튜디오입니다. 순수 정수 렌더링과 64 KiB 스택 안전 구조로 실행 즉시 14노드 **FreeModOS v0.6 제품 로드맵**을 열어 편집할 수 있습니다.\n\n## 주요 기능\n- **4종 자동 비겹침 레이아웃**: 중심 균형 **Radial**, 좌우 계층 **Logic Tree**, 직각 계단형 **Org Chart**, 경사 뼈대 **Fishbone / Ishikawa** 다이어그램을 원클릭으로 전환합니다.\n- **직관적 트리 편집**: 자식(`Tab`), 형제(`Enter`), 접기(`Space`), 삭제(`Del`), 순서 이동(`Alt+Up/Down`), 우선순위(`P1`–`P3`), 진행률(`0%`–`Done`), 6색 가지 팔레트 및 24단계 Undo/Redo를 지원합니다.\n- **5종 테마와 탐색**: `Midnight Neon`, `Ocean Slate`, `Forest Mint`, `Paper Light`, `Warm Amber` 테마와 팬/줌(`Fit`/`+`/`-`), 좌측 아웃라인, 검색 점프를 제공합니다.\n\n## 지원 형식 및 호환성\n- **OPML 2.0(`.opml`) 양방향**: 중첩 `<outline text=\"...\" _note=\"...\"/>` 내보내기 및 가져오기를 모두 지원합니다.\n- **Mermaid(`.mmd`) · SVG 1.1(`.svg`)**: GitHub·Notion·mdok 호환 `mindmap` 문법과 베지어 곡선 벡터 SVG를 생성합니다.\n- **PNG · 가로 PDF 1.4 · `.mind.json`**: 래스터 PNG, 가로 A4 벡터 PDF, 무손실 JSON 프로젝트를 지원합니다.\n\n## 단축키 및 AI 시멘틱 지원\n- **단축키**: `Tab`, `Enter`, `Space`, `Del`, `F2`, `Ctrl+F`, `Ctrl+Z`/`Y`, `Ctrl+S`/`O`, `Alt+F4`.\n- **OS 시멘틱 UI**: 60+ 인터랙티브 컨트롤로 `fmos-bus ui-tree`/`ui-act` 자동화와 `home-files` 저장을 지원합니다.\n\n## 설치 및 실행\n- **설치**: `pkg install mindstudio` 또는 FreeModOS App Store에서 설치합니다.\n- **실행**: 시작 메뉴 **MindStudio Pro** 또는 터미널 `mindstudio` 명령으로 실행합니다.",
+      "category": "productivity",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/mindstudio",
+      "license": "MIT",
+      "notes": "v0.1.0 — 4종 자동 레이아웃(Radial·Logic·Org·Fishbone), 5종 테마, 24단계 Undo/Redo, OPML 2.0 양방향·Mermaid·SVG·PNG·PDF 1.4 및 OS 시멘틱 제어 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "MindStudio Pro",
+          "summary": "4종 자동 레이아웃(Radial·Logic·Org·Fishbone), 5종 테마, OPML 2.0·Mermaid·SVG·PNG·PDF 내보내기를 지원하는 네이티브 Rust 마인드맵 스튜디오",
+          "description": "MindStudio Pro는 XMind 및 Obsidian Canvas 스타일의 워크플로를 FreeModOS `uitk` 네이티브 Rust로 구현한 MIT 라이선스 마인드맵·다이어그램 스튜디오입니다. 순수 정수 렌더링과 64 KiB 스택 안전 구조로 실행 즉시 14노드 **FreeModOS v0.6 제품 로드맵**을 열어 편집할 수 있습니다.\n\n## 주요 기능\n- **4종 자동 비겹침 레이아웃**: 중심 균형 **Radial**, 좌우 계층 **Logic Tree**, 직각 계단형 **Org Chart**, 경사 뼈대 **Fishbone / Ishikawa** 다이어그램을 원클릭으로 전환합니다.\n- **직관적 트리 편집**: 자식(`Tab`), 형제(`Enter`), 접기(`Space`), 삭제(`Del`), 순서 이동(`Alt+Up/Down`), 우선순위(`P1`–`P3`), 진행률(`0%`–`Done`), 6색 가지 팔레트 및 24단계 Undo/Redo를 지원합니다.\n- **5종 테마와 탐색**: `Midnight Neon`, `Ocean Slate`, `Forest Mint`, `Paper Light`, `Warm Amber` 테마와 팬/줌(`Fit`/`+`/`-`), 좌측 아웃라인, 검색 점프를 제공합니다.\n\n## 지원 형식 및 호환성\n- **OPML 2.0(`.opml`) 양방향**: 중첩 `<outline text=\"...\" _note=\"...\"/>` 내보내기 및 가져오기를 모두 지원합니다.\n- **Mermaid(`.mmd`) · SVG 1.1(`.svg`)**: GitHub·Notion·mdok 호환 `mindmap` 문법과 베지어 곡선 벡터 SVG를 생성합니다.\n- **PNG · 가로 PDF 1.4 · `.mind.json`**: 래스터 PNG, 가로 A4 벡터 PDF, 무손실 JSON 프로젝트를 지원합니다.\n\n## 단축키 및 AI 시멘틱 지원\n- **단축키**: `Tab`, `Enter`, `Space`, `Del`, `F2`, `Ctrl+F`, `Ctrl+Z`/`Y`, `Ctrl+S`/`O`, `Alt+F4`.\n- **OS 시멘틱 UI**: 60+ 인터랙티브 컨트롤로 `fmos-bus ui-tree`/`ui-act` 자동화와 `home-files` 저장을 지원합니다.\n\n## 설치 및 실행\n- **설치**: `pkg install mindstudio` 또는 FreeModOS App Store에서 설치합니다.\n- **실행**: 시작 메뉴 **MindStudio Pro** 또는 터미널 `mindstudio` 명령으로 실행합니다."
+        },
+        "en": {
+          "name": "MindStudio Pro",
+          "summary": "Native Rust mindmap and diagram studio with 4 auto-layouts (Radial, Logic, Org, Fishbone), 5 themes, and OPML 2.0/Mermaid/SVG/PNG/PDF interop",
+          "description": "MindStudio Pro is an MIT-licensed native FreeModOS `uitk` Rust mindmap studio inspired by XMind and Obsidian Canvas. Built with zero-float geometry for the 64 KiB stack, it opens directly into a 14-node **FreeModOS v0.6 Roadmap**.\n\n## Key Features\n- **4 Auto-Layouts**: Switch between **Radial**, **Logic Tree**, **Org Chart**, and **Fishbone / Ishikawa** diagrams with non-overlapping nodes.\n- **Tree Editing**: Add child (`Tab`), sibling (`Enter`), fold (`Space`), delete (`Del`), reorder (`Alt+Up/Down`), tag `P1`–`P3`, track `%`/`Done`, pick 6 colors, and undo 24 steps.\n- **5 Themes & Navigation**: Choose `Midnight Neon`, `Ocean Slate`, `Forest Mint`, `Paper Light`, or `Warm Amber`, pan/zoom (`Fit`/`+`/`-`), and jump via search.\n\n## Supported Formats\n- **OPML 2.0 (`.opml`)**: Bidirectional XML import/export with nested outlines, notes, priorities, and progress.\n- **Mermaid & SVG 1.1**: Export GitHub/Notion/mdok `.mmd` mindmaps and curved `.svg` vectors.\n- **PNG, Landscape PDF 1.4 & `.mind.json`**: Raster PNGs, Landscape A4 PDFs, and lossless saves.\n\n## Shortcuts & AI Semantic UI\n- **Shortcuts**: `Tab`, `Enter`, `Space`, `Del`, `F2`, `Ctrl+F`, `Ctrl+Z`/`Y`, `Ctrl+S`/`O`, `Alt+F4`.\n- **Semantic UI**: 60+ controls for `fmos-bus ui-tree`/`ui-act` (`home-files`).\n\n## Installation & Launch\n- **Install**: `pkg install mindstudio` or install via the App Store.\n- **Launch**: Open **MindStudio Pro** or run `mindstudio`."
+        }
+      }
+    },
+    {
+      "id": "rulebox",
+      "track": "B",
+      "name": "RuleBox",
+      "summary": "Hazel 스타일 로컬 폴더 자동화 규칙 엔진 & 안전 파일 정리기 — Dry-Run 미리보기·원클릭 롤백·JSON/MD/CSV 감사 로그 지원",
+      "description": "RuleBox는 Hazel 스타일의 폴더 자동화 규칙 엔진을 FreeModOS 네이티브 `uitk`와 순수 Rust(`no_std`)로 구현한 MIT 라이선스 파일 정리기입니다. 규칙 기반 분류·복사·이름 변경을 안전하게 자동화합니다.\n\n## 주요 기능\n- **5종 스마트 폴더 프리셋**: `Sort Images`(`/home/Pictures`), `Collect Documents`(`/home/Documents`), `Archive Logs`(`.log,.tmp` & 1 KiB 초과 시 `log_{stem}.{ext}`로 이름 변경 후 `/home/Logs`), `Organize Media`(`/home/Media`), `Group Code & Data`(`/home/Projects` 복사)를 토글하고 우선순위를 조정합니다.\n- **맞춤 규칙 편집기**: 규칙명, 감시 폴더, 조건(확장자·접두사·포함·`Glob *?`·최소/최대 KiB), 동작(이동·복사·`{stem}/{ext}/{idx}` 이름 변경·감사 전용), 충돌 정책(건너뛰기·번호 접미사·덮어쓰기)을 편집합니다.\n- **안전 Dry-Run & 롤백**: 파일 변경 없이 Before→After 차이를 검토하며(빈 `/home` 시 10종 샌드박스 샘플 자동 제공), 적용 후 `Undo Last Run`으로 원본 경로를 복원합니다.\n\n## 지원 형식 및 보안\n- **`/home` 경로 보호**: `..` 상위 탐색과 `/sys`·`/bin`·`/etc`·`/home/.appdata`를 원천 차단합니다.\n- **저장 및 내보내기**: `/home/.appdata/rulebox/rules.json` 자동 저장과 `rules.json`, `audit.md`, `audit.csv` 내보내기를 지원합니다.\n\n## 단축키 및 AI 시멘틱 지원\n- **단축키**: `Ctrl+R`(Dry-Run), `Ctrl+S`/`O`(저장/불러오기), `Ctrl+Z`(롤백), `Ctrl+N`(규칙 추가), `Ctrl+D`(테마), `Tab`(필드 이동), `Alt+F4`(종료).\n- **OS 시멘틱 UI**: 60개 이상의 레이블된 컨트롤을 노출해 `fmos-bus ui-tree`/`ui-act` 자동화를 지원합니다.\n\n## 설치 및 실행\n- **설치**: App Store 또는 `pkg install rulebox`로 설치합니다.\n- **실행**: 시작 메뉴 `RuleBox` 또는 터미널 `rulebox`로 실행합니다.",
+      "category": "files",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": false,
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/rulebox",
+      "license": "MIT",
+      "notes": "v0.1.0 — Hazel 스타일 로컬 폴더 자동화 규칙 엔진 최초 출시: 5종 스마트 프리셋, 확장자·접두사·포함·Glob·용량 조건, 안전 Dry-Run 미리보기·롤백 저널, /home 경로 보호 및 JSON/MD/CSV 감사 로그 내보내기 지원",
+      "translations": {
+        "ko": {
+          "name": "RuleBox",
+          "summary": "Hazel 스타일 로컬 폴더 자동화 규칙 엔진 & 안전 파일 정리기 — Dry-Run 미리보기·원클릭 롤백·JSON/MD/CSV 감사 로그 지원",
+          "description": "RuleBox는 Hazel 스타일의 폴더 자동화 규칙 엔진을 FreeModOS 네이티브 `uitk`와 순수 Rust(`no_std`)로 구현한 MIT 라이선스 파일 정리기입니다. 규칙 기반 분류·복사·이름 변경을 안전하게 자동화합니다.\n\n## 주요 기능\n- **5종 스마트 폴더 프리셋**: `Sort Images`(`/home/Pictures`), `Collect Documents`(`/home/Documents`), `Archive Logs`(`.log,.tmp` & 1 KiB 초과 시 `log_{stem}.{ext}`로 이름 변경 후 `/home/Logs`), `Organize Media`(`/home/Media`), `Group Code & Data`(`/home/Projects` 복사)를 토글하고 우선순위를 조정합니다.\n- **맞춤 규칙 편집기**: 규칙명, 감시 폴더, 조건(확장자·접두사·포함·`Glob *?`·최소/최대 KiB), 동작(이동·복사·`{stem}/{ext}/{idx}` 이름 변경·감사 전용), 충돌 정책(건너뛰기·번호 접미사·덮어쓰기)을 편집합니다.\n- **안전 Dry-Run & 롤백**: 파일 변경 없이 Before→After 차이를 검토하며(빈 `/home` 시 10종 샌드박스 샘플 자동 제공), 적용 후 `Undo Last Run`으로 원본 경로를 복원합니다.\n\n## 지원 형식 및 보안\n- **`/home` 경로 보호**: `..` 상위 탐색과 `/sys`·`/bin`·`/etc`·`/home/.appdata`를 원천 차단합니다.\n- **저장 및 내보내기**: `/home/.appdata/rulebox/rules.json` 자동 저장과 `rules.json`, `audit.md`, `audit.csv` 내보내기를 지원합니다.\n\n## 단축키 및 AI 시멘틱 지원\n- **단축키**: `Ctrl+R`(Dry-Run), `Ctrl+S`/`O`(저장/불러오기), `Ctrl+Z`(롤백), `Ctrl+N`(규칙 추가), `Ctrl+D`(테마), `Tab`(필드 이동), `Alt+F4`(종료).\n- **OS 시멘틱 UI**: 60개 이상의 레이블된 컨트롤을 노출해 `fmos-bus ui-tree`/`ui-act` 자동화를 지원합니다.\n\n## 설치 및 실행\n- **설치**: App Store 또는 `pkg install rulebox`로 설치합니다.\n- **실행**: 시작 메뉴 `RuleBox` 또는 터미널 `rulebox`로 실행합니다."
+        },
+        "en": {
+          "name": "RuleBox",
+          "summary": "Hazel-style automated local folder rule engine & safe file organizer with Dry-Run diff preview, rollback journal, and JSON/MD/CSV audit exports",
+          "description": "RuleBox is an MIT-licensed native FreeModOS `uitk` Rust folder rule engine inspired by Hazel. Organize `/home` files safely with zero-risk previews and instant rollback.\n\n## Key Features\n- **5 Smart Rules**: `Sort Images` (`/home/Pictures`), `Collect Documents` (`/home/Documents`), `Archive Logs` (`.log,.tmp` >1 KiB -> `log_{stem}.{ext}` in `/home/Logs`), `Organize Media` (`/home/Media`), and `Group Code & Data` (copy to `/home/Projects`) with toggles and priority order.\n- **Rule Editor**: Edit watch folders, match modes (`Ext`, `Prefix`, `Contains`, `Glob *?`, Min/Max KiB), actions (`Move`, `Copy`, `{stem}/{ext}/{idx}` rename, `Audit`), and conflicts (`Skip`, `Number Suffix`, `Overwrite`).\n- **Dry-Run & Rollback**: Preview Before -> After diffs safely (auto 10-file Sandbox if `/home` is empty), then apply and restore via `Undo Last Run`.\n\n## Safety & Exports\n- **`/home` Guard**: Blocks `..` traversal and `/sys`, `/bin`, `/etc`, `/home/.appdata`.\n- **Persistence**: Saves `/home/.appdata/rulebox/rules.json` and exports `rules.json`, `audit.md`, `audit.csv`.\n\n## Shortcuts & Semantic UI\n- **Keys**: `Ctrl+R` Dry-Run, `Ctrl+S`/`O` Save/Load, `Ctrl+Z` Undo, `Ctrl+N` Add, `Ctrl+D` Theme, `Alt+F4` Exit.\n- **Semantic UI**: 60+ labeled controls for `fmos-bus ui-tree`/`ui-act`.\n\n## Installation & Launch\n- **Install**: App Store or `pkg install rulebox`.\n- **Launch**: Start Menu `RuleBox` or `rulebox`."
+        }
+      }
+    },
+    {
+      "id": "agenthub",
+      "track": "B",
+      "name": "AgentHub",
+      "summary": "멀티 프로바이더 AI 데스크톱 워크스페이스 — 6종 LLM·로컬 BM25 RAG·MCP 레지스트리·12종 CLI/데스크톱 AI 에이전트 런처·제로리크 BYOK",
+      "description": "AgentHub는 FreeModOS 네이티브 `uitk`와 순수 Rust(`no_std`)로 제작된 100% 오리지널 MIT 라이선스 멀티 프로바이더 AI 워크스페이스, 로컬 RAG, MCP 인스펙터 및 에이전트 런처입니다.\n\n## 주요 기능\n- **6종 AI 프로바이더 채팅**: Ollama Local(`127.0.0.1:11434`), OpenAI, Anthropic Claude, Google Gemini, OpenRouter, Custom OpenAI 호환 프로필, 모델 전환, Temperature·Max Tokens 정수 스테퍼, 4종 프리셋(`Coding Agent`, `Architect`, `Translator`, `Docs Writer`)과 실시간 토큰 추정을 제공합니다. 시작 시 네트워크를 호출하지 않고 `Send Live` 클릭 시에만 실호출하며, 오프라인 RAG 어시스턴트로 즉시 응답합니다.\n- **로컬 지식 RAG (정수 BM25)**: `/home`의 `.md`·`.txt`·`.rs`·`.json` 문서와 내장 가이드 3종을 청킹·검색해 상위 3건을 `[source:path]` 인용으로 대화에 첨부합니다.\n- **12종 AI 에이전트 & MCP 레지스트리**: Claude Code, Codex CLI, Gemini CLI, OpenCode, Aider, Goose, Ollama, Claude Desktop, Cherry Studio, Jan, CraftStudio, ModChat 설치를 자동 감지해 원클릭 실행하거나 `pkg install up-...` 명령을 복사하고, `fmos-bus`·`mdok-mcp`·`filesystem` MCP 도구를 검사합니다.\n\n## 제로리크 BYOK 보안\n- API 키는 `Role::Password` + `ST_SECRET`(빈 값)과 화면 `********` 마스킹으로 보호되며 `workspace.agent.json`·`chat.md`·`chat.pdf`·상태바에 절대 기록되지 않고 초기화 시 volatile 제로화됩니다.\n\n## 내보내기 및 시멘틱 UI\n- Markdown(`chat.md`), PDF 1.4(`chat.pdf`), 마스킹 JSON(`workspace.agent.json`) 내보내기, `Ctrl+1..4`·`Alt+F4` 단축키 및 4개 탭 75+ OS 시멘틱 컨트롤(`fmos-bus`)을 지원합니다.\n\n## 설치 및 실행\n- **설치**: `pkg install agenthub` 또는 App Store에서 설치.\n- **실행**: 런처에서 **AgentHub**(`bin/agenthub.elf`)를 실행합니다.",
+      "category": "ai",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/agenthub",
+      "license": "MIT",
+      "notes": "v0.1.0 — 6종 AI 프로바이더 통합 채팅, 로컬 BM25 RAG([source:path] 인용), 12종 CLI·데스크톱 AI 에이전트 원클릭 실행기, MCP 도구 레지스트리, 제로리크 BYOK 및 MD·PDF·JSON 내보내기 최초 출시",
+      "translations": {
+        "ko": {
+          "name": "AgentHub",
+          "summary": "멀티 프로바이더 AI 데스크톱 워크스페이스 — 6종 LLM·로컬 BM25 RAG·MCP 레지스트리·12종 CLI/데스크톱 AI 에이전트 런처·제로리크 BYOK",
+          "description": "AgentHub는 FreeModOS 네이티브 `uitk`와 순수 Rust(`no_std`)로 제작된 100% 오리지널 MIT 라이선스 멀티 프로바이더 AI 워크스페이스, 로컬 RAG, MCP 인스펙터 및 에이전트 런처입니다.\n\n## 주요 기능\n- **6종 AI 프로바이더 채팅**: Ollama Local(`127.0.0.1:11434`), OpenAI, Anthropic Claude, Google Gemini, OpenRouter, Custom OpenAI 호환 프로필, 모델 전환, Temperature·Max Tokens 정수 스테퍼, 4종 프리셋(`Coding Agent`, `Architect`, `Translator`, `Docs Writer`)과 실시간 토큰 추정을 제공합니다. 시작 시 네트워크를 호출하지 않고 `Send Live` 클릭 시에만 실호출하며, 오프라인 RAG 어시스턴트로 즉시 응답합니다.\n- **로컬 지식 RAG (정수 BM25)**: `/home`의 `.md`·`.txt`·`.rs`·`.json` 문서와 내장 가이드 3종을 청킹·검색해 상위 3건을 `[source:path]` 인용으로 대화에 첨부합니다.\n- **12종 AI 에이전트 & MCP 레지스트리**: Claude Code, Codex CLI, Gemini CLI, OpenCode, Aider, Goose, Ollama, Claude Desktop, Cherry Studio, Jan, CraftStudio, ModChat 설치를 자동 감지해 원클릭 실행하거나 `pkg install up-...` 명령을 복사하고, `fmos-bus`·`mdok-mcp`·`filesystem` MCP 도구를 검사합니다.\n\n## 제로리크 BYOK 보안\n- API 키는 `Role::Password` + `ST_SECRET`(빈 값)과 화면 `********` 마스킹으로 보호되며 `workspace.agent.json`·`chat.md`·`chat.pdf`·상태바에 절대 기록되지 않고 초기화 시 volatile 제로화됩니다.\n\n## 내보내기 및 시멘틱 UI\n- Markdown(`chat.md`), PDF 1.4(`chat.pdf`), 마스킹 JSON(`workspace.agent.json`) 내보내기, `Ctrl+1..4`·`Alt+F4` 단축키 및 4개 탭 75+ OS 시멘틱 컨트롤(`fmos-bus`)을 지원합니다.\n\n## 설치 및 실행\n- **설치**: `pkg install agenthub` 또는 App Store에서 설치.\n- **실행**: 런처에서 **AgentHub**(`bin/agenthub.elf`)를 실행합니다."
+        },
+        "en": {
+          "name": "AgentHub",
+          "summary": "Native multi-provider AI desktop workspace with 6 LLM profiles, local BM25 RAG, MCP tool registry, 12-agent launcher, and zero-leak BYOK",
+          "description": "AgentHub is a 100% original MIT-licensed native FreeModOS `uitk` Rust multi-provider AI workspace, local RAG engine, MCP inspector, and agent launcher built zero-float for 64 KiB stack safety.\n\n## Key Features\n- **6-Provider Chat**: Switch Ollama Local (`127.0.0.1:11434`), OpenAI, Claude, Gemini, OpenRouter, and Custom OpenAI-Compat with model cycling, integer temp/max-tokens steppers, 4 presets (`Coding Agent`, `Architect`, `Translator`, `Docs Writer`), and token estimation. Live HTTP runs only on `Send Live`, paired with an Offline RAG Assistant.\n- **Local BM25 RAG**: Indexes `/home` `.md`/`.txt`/`.rs`/`.json` files plus 3 built-in guides and attaches Top-3 hits with `[source:path]` citations.\n- **12 Agents & MCP**: Auto-detects Claude Code, Codex CLI, Gemini CLI, OpenCode, Aider, Goose, Ollama, Claude Desktop, Cherry Studio, Jan, CraftStudio, and ModChat for one-click launch or `pkg install up-...`, plus `fmos-bus`, `mdok-mcp`, and `filesystem` MCP inspection.\n\n## Zero-Leak BYOK\n- Keys use `Role::Password` + `ST_SECRET` (empty value), mask as `********`, never write to exports or status, and volatile-zeroize on clear.\n\n## Exports & Semantic UI\n- Export `chat.md`, PDF 1.4 `chat.pdf`, and redacted `workspace.agent.json`, with `Ctrl+1..4`, `Alt+F4`, and 75+ `fmos-bus` controls.\n\n## Install & Launch\n- Run `pkg install agenthub`, then launch **AgentHub** (`bin/agenthub.elf`)."
+        }
+      }
+    },
+    {
+      "id": "upget",
+      "track": "B",
+      "name": "UpGet 업스트림 설치기",
+      "summary": "23종 공식 업스트림 Win64 앱·LLM CLI·런타임을 벤더 공식 HTTPS에서 직접 검증·설치하는 FreeModOS 네이티브 관리자",
+      "description": "UpGet은 FreeModOS `uitk` 네이티브 Rust(`no_std + alloc`, 제로 플로트)로 제작된 100% 오리지널 MIT 라이선스 공식 업스트림 앱 설치기 및 런타임 관리자입니다. 제3자 바이너리를 재배포·호스팅하지 않으며, 사용자가 명시적으로 동의할 때만 각 벤더 공식 HTTPS 서버에서 직접 스트리밍 다운로드·무결성 검증·압축 해제 후 실행합니다.\n\n## 주요 기능\n- **23종 공식 업스트림 레시피 카탈로그**: `LLM/AI`(10), `Dev/3D`(6), `Browsers`(4), `Runtimes`(3) 카테고리 필터, 호환 티어 필터(`Verified`/`Ready`/`Exp`), 실시간 검색, 원클릭 의존성(`Node.js`/`Python+uv`/`Mesa+DXVK`) 설치를 지원합니다.\n- **상수 메모리 스트리밍 다운로드 & 압축 해제**: `fetch` 네이티브 TLS 클라이언트와 `write_file_bulk`로 수백 MiB 설치 파일도 약 256 KiB RAM으로 `/home/apps-upstream/.cache`에 저장하며, SHA-256 검증과 `..` 경로 탈출·ZIP 폭탄 방어를 갖춘 ZIP·TAR.GZ 스트리밍 추출을 수행합니다.\n- **CLI · GUI 듀얼 모드**: 터미널에서 `list`·`info`·`install --accept-license`·`verify`·`launch`·`remove`를 헤드리스로 실행하거나 다크글래스 GUI(`900x600`)로 대화형 관리가 가능합니다.\n\n## 제로 리호스팅 정책 및 실행 연동\n- **공식 출처 고지**: 모든 레시피는 공식 퍼블리셔·라이선스·HTTPS URL·비제휴 고지를 명시하고 동의 체크박스 확인 후에만 다운로드를 시작합니다.\n- **Win64 런처 연동**: 설치된 앱을 `/bin/peldr.elf`·`/bin/msiexec.elf`로 직접 실행하며 오프라인 `/home/Downloads` 로컬 설치도 지원합니다.\n\n## 단축키 · AI 시멘틱 지원\n- **단축키**: `↑`/`↓` 선택, `Space` 라이선스 동의 토글, `Enter` 설치, `L` 실행, `V` 검증, `Ctrl+F` 검색, `Ctrl+R` 새로고침, `Alt+F4` 종료.\n- **시멘틱 UI**: `fmos-bus ui-tree`/`ui-act`로 50여 개 라벨링된 컨트롤을 좌표 없이 자동 제어할 수 있습니다.\n\n## 설치 및 실행\n- **설치**: 터미널에서 `pkg install upget`으로 설치합니다.\n- **실행**: 런처에서 **UpGet 업스트림 설치기**(`bin/upget.elf`)를 실행하거나 터미널에서 `upget list`를 입력합니다.",
+      "category": "system",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — 23종 공식 업스트림 Win64 앱·AI CLI·런타임 직접 다운로드 설치기, 상수 메모리 스트리밍 ZIP/TAR.GZ 압축 해제, SHA-256 검증, CLI/GUI 듀얼 모드, OS 시멘틱 UI 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "UpGet 업스트림 설치기",
+          "summary": "23종 공식 업스트림 Win64 앱·LLM CLI·런타임을 벤더 공식 HTTPS에서 직접 검증·설치하는 FreeModOS 네이티브 관리자",
+          "description": "UpGet은 FreeModOS `uitk` 네이티브 Rust(`no_std + alloc`, 제로 플로트)로 제작된 100% 오리지널 MIT 라이선스 공식 업스트림 앱 설치기 및 런타임 관리자입니다. 제3자 바이너리를 재배포·호스팅하지 않으며, 사용자가 명시적으로 동의할 때만 각 벤더 공식 HTTPS 서버에서 직접 스트리밍 다운로드·무결성 검증·압축 해제 후 실행합니다.\n\n## 주요 기능\n- **23종 공식 업스트림 레시피 카탈로그**: `LLM/AI`(10), `Dev/3D`(6), `Browsers`(4), `Runtimes`(3) 카테고리 필터, 호환 티어 필터(`Verified`/`Ready`/`Exp`), 실시간 검색, 원클릭 의존성(`Node.js`/`Python+uv`/`Mesa+DXVK`) 설치를 지원합니다.\n- **상수 메모리 스트리밍 다운로드 & 압축 해제**: `fetch` 네이티브 TLS 클라이언트와 `write_file_bulk`로 수백 MiB 설치 파일도 약 256 KiB RAM으로 `/home/apps-upstream/.cache`에 저장하며, SHA-256 검증과 `..` 경로 탈출·ZIP 폭탄 방어를 갖춘 ZIP·TAR.GZ 스트리밍 추출을 수행합니다.\n- **CLI · GUI 듀얼 모드**: 터미널에서 `list`·`info`·`install --accept-license`·`verify`·`launch`·`remove`를 헤드리스로 실행하거나 다크글래스 GUI(`900x600`)로 대화형 관리가 가능합니다.\n\n## 제로 리호스팅 정책 및 실행 연동\n- **공식 출처 고지**: 모든 레시피는 공식 퍼블리셔·라이선스·HTTPS URL·비제휴 고지를 명시하고 동의 체크박스 확인 후에만 다운로드를 시작합니다.\n- **Win64 런처 연동**: 설치된 앱을 `/bin/peldr.elf`·`/bin/msiexec.elf`로 직접 실행하며 오프라인 `/home/Downloads` 로컬 설치도 지원합니다.\n\n## 단축키 · AI 시멘틱 지원\n- **단축키**: `↑`/`↓` 선택, `Space` 라이선스 동의 토글, `Enter` 설치, `L` 실행, `V` 검증, `Ctrl+F` 검색, `Ctrl+R` 새로고침, `Alt+F4` 종료.\n- **시멘틱 UI**: `fmos-bus ui-tree`/`ui-act`로 50여 개 라벨링된 컨트롤을 좌표 없이 자동 제어할 수 있습니다.\n\n## 설치 및 실행\n- **설치**: 터미널에서 `pkg install upget`으로 설치합니다.\n- **실행**: 런처에서 **UpGet 업스트림 설치기**(`bin/upget.elf`)를 실행하거나 터미널에서 `upget list`를 입력합니다."
+        },
+        "en": {
+          "name": "UpGet Upstream Installer",
+          "summary": "Native FreeModOS installer and runtime manager for 23 official upstream Win64 apps, AI CLIs, and runtimes via direct vendor HTTPS",
+          "description": "UpGet is an original MIT-licensed native FreeModOS `uitk` Rust (`no_std + alloc`, zero-float) upstream app installer and runtime manager. It never hosts or redistributes third-party binaries; after explicit user consent, it streams official releases straight from each vendor's HTTPS URL into `/home/apps-upstream/`.\n\n## Key Features\n- **23 Official Recipes**: Filter by `LLM/AI` (10), `Dev/3D` (6), `Browsers` (4), and `Runtimes` (3), check compatibility tiers (`Verified`, `Ready`, `Exp`), search live, and install `Node.js`/`Python+uv`/`Mesa+DXVK` dependencies in one click.\n- **Constant-RAM Streaming**: Downloads 10–400+ MiB packages via native TLS and `write_file_bulk` in ~256 KiB RAM, verifies SHA-256 or file magic, and extracts ZIP/TAR.GZ with `..` and zip-bomb guards.\n- **CLI & GUI Dual Mode**: Run `list`, `info`, `install --accept-license`, `verify`, `launch`, and `remove` headless or via the `900x600` GUI.\n\n## Zero-Rehosting & Execution\n- **Vendor Provenance**: Displays publisher, license, HTTPS URL, and non-affiliation notice before consent; launches via `/bin/peldr.elf` or `/bin/msiexec.elf`.\n\n## Shortcuts & Semantic UI\n- **Controls**: `Up`/`Down` select, `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Installation & Launch\n- **Install**: Run `pkg install upget`, then open **UpGet** (`bin/upget.elf`) or run `upget list`."
+        }
+      }
+    },
+    {
+      "id": "up-vscode",
+      "track": "B",
+      "name": "VS Code (공식 설치기)",
+      "summary": "Visual Studio Code 공식 업스트림 설치기 — Microsoft Corporation(Microsoft Software License) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**Visual Studio Code** 공식 업스트림 설치기(`up-vscode`)는 마이크로소프트의 대표 오픈 확장 코드 에디터(Win64 포터블 ZIP)를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Microsoft Corporation` / `Microsoft Software License` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `1.149+`(약 150 MiB), 공식 HTTPS TLS + 파일 매직 헤더 검증 후 `/home/apps-upstream/up-vscode/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Verified(FreeModOS 검증 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: Git 통합·디버거·확장 마켓플레이스를 갖춘 데스크톱 IDE로 `--disable-gpu` 옵션과 함께 `/bin/peldr.elf`로 안정적으로 기동합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-vscode` 후 런처에서 실행하거나 `upget install up-vscode --accept-license`를 사용합니다.",
+      "category": "development",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — Visual Studio Code 1.149+(Microsoft Corporation, Microsoft Software License) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "VS Code (공식 설치기)",
+          "summary": "Visual Studio Code 공식 업스트림 설치기 — Microsoft Corporation(Microsoft Software License) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**Visual Studio Code** 공식 업스트림 설치기(`up-vscode`)는 마이크로소프트의 대표 오픈 확장 코드 에디터(Win64 포터블 ZIP)를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Microsoft Corporation` / `Microsoft Software License` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `1.149+`(약 150 MiB), 공식 HTTPS TLS + 파일 매직 헤더 검증 후 `/home/apps-upstream/up-vscode/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Verified(FreeModOS 검증 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: Git 통합·디버거·확장 마켓플레이스를 갖춘 데스크톱 IDE로 `--disable-gpu` 옵션과 함께 `/bin/peldr.elf`로 안정적으로 기동합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-vscode` 후 런처에서 실행하거나 `upget install up-vscode --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "VS Code (Official Installer)",
+          "summary": "Official upstream installer for Visual Studio Code — direct verified HTTPS download from Microsoft Corporation (Microsoft Software License)",
+          "description": "**Visual Studio Code** (`up-vscode`) is an MIT UpGet launcher fetching Microsoft's flagship extensible code editor (Win64 portable ZIP) directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Microsoft Corporation` / `Microsoft Software License` (unaffiliated).\n- **Release**: `v1.149+` (~150 MiB), HTTPS TLS + file magic verification -> `/home/apps-upstream/up-vscode/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Verified on FreeModOS` / Deps: None (standalone).\n- **Runtime**: Full desktop IDE with Git, debugging, and extensions, launched reliably via `/bin/peldr.elf` with `--disable-gpu`.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-vscode` or `upget install up-vscode --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-vscodium",
+      "track": "B",
+      "name": "VSCodium (공식 설치기)",
+      "summary": "VSCodium 공식 업스트림 설치기 — VSCodium Contributors(MIT) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**VSCodium** 공식 업스트림 설치기(`up-vscodium`)는 텔레메트리가 제거된 MIT 라이선스 VS Code 커뮤니티 빌드(Win64 ZIP)를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `VSCodium Contributors` / `MIT` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `1.143.17232`(약 221 MiB), 고정 SHA-256(`a1090868af8a...`) 검증 후 `/home/apps-upstream/up-vscodium/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Verified(FreeModOS 검증 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 GitHub 릴리스의 고정 SHA-256 검증을 거쳐 Open VSX 확장 생태계를 `--disable-gpu` 모드로 바로 실행할 수 있습니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-vscodium` 후 런처에서 실행하거나 `upget install up-vscodium --accept-license`를 사용합니다.",
+      "category": "development",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — VSCodium 1.143.17232(VSCodium Contributors, MIT) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "VSCodium (공식 설치기)",
+          "summary": "VSCodium 공식 업스트림 설치기 — VSCodium Contributors(MIT) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**VSCodium** 공식 업스트림 설치기(`up-vscodium`)는 텔레메트리가 제거된 MIT 라이선스 VS Code 커뮤니티 빌드(Win64 ZIP)를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `VSCodium Contributors` / `MIT` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `1.143.17232`(약 221 MiB), 고정 SHA-256(`a1090868af8a...`) 검증 후 `/home/apps-upstream/up-vscodium/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Verified(FreeModOS 검증 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 GitHub 릴리스의 고정 SHA-256 검증을 거쳐 Open VSX 확장 생태계를 `--disable-gpu` 모드로 바로 실행할 수 있습니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-vscodium` 후 런처에서 실행하거나 `upget install up-vscodium --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "VSCodium (Official Installer)",
+          "summary": "Official upstream installer for VSCodium — direct verified HTTPS download from VSCodium Contributors (MIT)",
+          "description": "**VSCodium** (`up-vscodium`) is an MIT UpGet launcher fetching Telemetry-free MIT-licensed community build of VS Code (Win64 ZIP) directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `VSCodium Contributors` / `MIT` (unaffiliated).\n- **Release**: `v1.143.17232` (~221 MiB), pinned SHA-256 (`a1090868af8a...`) -> `/home/apps-upstream/up-vscodium/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Verified on FreeModOS` / Deps: None (standalone).\n- **Runtime**: Verified against its pinned GitHub release SHA-256 and launched via `/bin/peldr.elf --disable-gpu` with Open VSX support.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-vscodium` or `upget install up-vscodium --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-chrome",
+      "track": "B",
+      "name": "Google Chrome (공식 설치기)",
+      "summary": "Google Chrome 공식 업스트림 설치기 — Google LLC(Google Chrome ToS) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**Google Chrome** 공식 업스트림 설치기(`up-chrome`)는 Google 공식 엔터프라이즈 64비트 MSI 웹 브라우저 설치 패키지를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Google LLC` / `Google Chrome ToS` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `stable`(약 140 MiB), 공식 HTTPS TLS + 파일 매직 헤더 검증 후 `/home/apps-upstream/up-chrome/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Experimental(실험적 지원)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 `dl.google.com` HTTPS에서 MSI를 직접 내려받아 `/bin/msiexec.elf`로 설치하며, FreeModOS 실험적(Experimental) 브라우저 호환 티어로 제공됩니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-chrome` 후 런처에서 실행하거나 `upget install up-chrome --accept-license`를 사용합니다.",
+      "category": "internet",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": false,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — Google Chrome stable(Google LLC, Google Chrome ToS) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "Google Chrome (공식 설치기)",
+          "summary": "Google Chrome 공식 업스트림 설치기 — Google LLC(Google Chrome ToS) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**Google Chrome** 공식 업스트림 설치기(`up-chrome`)는 Google 공식 엔터프라이즈 64비트 MSI 웹 브라우저 설치 패키지를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Google LLC` / `Google Chrome ToS` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `stable`(약 140 MiB), 공식 HTTPS TLS + 파일 매직 헤더 검증 후 `/home/apps-upstream/up-chrome/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Experimental(실험적 지원)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 `dl.google.com` HTTPS에서 MSI를 직접 내려받아 `/bin/msiexec.elf`로 설치하며, FreeModOS 실험적(Experimental) 브라우저 호환 티어로 제공됩니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-chrome` 후 런처에서 실행하거나 `upget install up-chrome --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "Google Chrome (Official Installer)",
+          "summary": "Official upstream installer for Google Chrome — direct verified HTTPS download from Google LLC (Google Chrome ToS)",
+          "description": "**Google Chrome** (`up-chrome`) is an MIT UpGet launcher fetching Google's official 64-bit Enterprise MSI web browser installer directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Google LLC` / `Google Chrome ToS` (unaffiliated).\n- **Release**: `stable` (~140 MiB), HTTPS TLS + file magic verification -> `/home/apps-upstream/up-chrome/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Experimental` / Deps: None (standalone).\n- **Runtime**: Downloads the Enterprise MSI straight from `dl.google.com`, installs via `/bin/msiexec.elf`, and launches with `--disable-gpu` (Experimental tier).\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-chrome` or `upget install up-chrome --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-edge",
+      "track": "B",
+      "name": "Microsoft Edge (공식 설치기)",
+      "summary": "Microsoft Edge 공식 업스트림 설치기 — Microsoft Corporation(Microsoft Edge License) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**Microsoft Edge** 공식 업스트림 설치기(`up-edge`)는 Microsoft 공식 엔터프라이즈 64비트 MSI 웹 브라우저 설치 패키지를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Microsoft Corporation` / `Microsoft Edge License` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `stable`(약 180 MiB), 공식 HTTPS TLS + 파일 매직 헤더 검증 후 `/home/apps-upstream/up-edge/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Experimental(실험적 지원)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 Microsoft 리디렉터에서 MSI를 직접 수신해 `/bin/msiexec.elf`로 설치하고 `--disable-gpu` 플래그로 실행하는 실험적 브라우저 레시피입니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-edge` 후 런처에서 실행하거나 `upget install up-edge --accept-license`를 사용합니다.",
+      "category": "internet",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": false,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — Microsoft Edge stable(Microsoft Corporation, Microsoft Edge License) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "Microsoft Edge (공식 설치기)",
+          "summary": "Microsoft Edge 공식 업스트림 설치기 — Microsoft Corporation(Microsoft Edge License) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**Microsoft Edge** 공식 업스트림 설치기(`up-edge`)는 Microsoft 공식 엔터프라이즈 64비트 MSI 웹 브라우저 설치 패키지를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Microsoft Corporation` / `Microsoft Edge License` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `stable`(약 180 MiB), 공식 HTTPS TLS + 파일 매직 헤더 검증 후 `/home/apps-upstream/up-edge/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Experimental(실험적 지원)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 Microsoft 리디렉터에서 MSI를 직접 수신해 `/bin/msiexec.elf`로 설치하고 `--disable-gpu` 플래그로 실행하는 실험적 브라우저 레시피입니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-edge` 후 런처에서 실행하거나 `upget install up-edge --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "Microsoft Edge (Official Installer)",
+          "summary": "Official upstream installer for Microsoft Edge — direct verified HTTPS download from Microsoft Corporation (Microsoft Edge License)",
+          "description": "**Microsoft Edge** (`up-edge`) is an MIT UpGet launcher fetching Microsoft's official 64-bit Enterprise MSI web browser installer directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Microsoft Corporation` / `Microsoft Edge License` (unaffiliated).\n- **Release**: `stable` (~180 MiB), HTTPS TLS + file magic verification -> `/home/apps-upstream/up-edge/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Experimental` / Deps: None (standalone).\n- **Runtime**: Fetches the official Enterprise MSI via Microsoft's HTTPS link, installs through `/bin/msiexec.elf`, and launches with `--disable-gpu` (Experimental tier).\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-edge` or `upget install up-edge --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-firefox",
+      "track": "B",
+      "name": "Mozilla Firefox (공식 설치기)",
+      "summary": "Mozilla Firefox 공식 업스트림 설치기 — Mozilla Foundation(MPL-2.0) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**Mozilla Firefox** 공식 업스트림 설치기(`up-firefox`)는 Mozilla Foundation의 MPL-2.0 오픈소스 Win64 웹 브라우저 공식 설치기를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Mozilla Foundation` / `MPL-2.0` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `latest`(약 65 MiB), 공식 HTTPS TLS + 파일 매직 헤더 검증 후 `/home/apps-upstream/up-firefox/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Experimental(실험적 지원)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 `download.mozilla.org` HTTPS 리디렉터에서 최신 Win64 설치 파일을 직접 받아 `/bin/peldr.elf`로 실행하는 실험적 호환 레시피입니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-firefox` 후 런처에서 실행하거나 `upget install up-firefox --accept-license`를 사용합니다.",
+      "category": "internet",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — Mozilla Firefox latest(Mozilla Foundation, MPL-2.0) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "Mozilla Firefox (공식 설치기)",
+          "summary": "Mozilla Firefox 공식 업스트림 설치기 — Mozilla Foundation(MPL-2.0) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**Mozilla Firefox** 공식 업스트림 설치기(`up-firefox`)는 Mozilla Foundation의 MPL-2.0 오픈소스 Win64 웹 브라우저 공식 설치기를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Mozilla Foundation` / `MPL-2.0` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `latest`(약 65 MiB), 공식 HTTPS TLS + 파일 매직 헤더 검증 후 `/home/apps-upstream/up-firefox/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Experimental(실험적 지원)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 `download.mozilla.org` HTTPS 리디렉터에서 최신 Win64 설치 파일을 직접 받아 `/bin/peldr.elf`로 실행하는 실험적 호환 레시피입니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-firefox` 후 런처에서 실행하거나 `upget install up-firefox --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "Mozilla Firefox (Official Installer)",
+          "summary": "Official upstream installer for Mozilla Firefox — direct verified HTTPS download from Mozilla Foundation (MPL-2.0)",
+          "description": "**Mozilla Firefox** (`up-firefox`) is an MIT UpGet launcher fetching Mozilla Foundation's MPL-2.0 open-source Win64 web browser installer directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Mozilla Foundation` / `MPL-2.0` (unaffiliated).\n- **Release**: `latest` (~65 MiB), HTTPS TLS + file magic verification -> `/home/apps-upstream/up-firefox/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Experimental` / Deps: None (standalone).\n- **Runtime**: Downloads the latest Win64 installer directly from Mozilla's official HTTPS redirector and runs via `/bin/peldr.elf` (Experimental tier).\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-firefox` or `upget install up-firefox --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-blender",
+      "track": "B",
+      "name": "Blender 3D (공식 설치기)",
+      "summary": "Blender 3D 공식 업스트림 설치기 — Blender Foundation(GPL-3.0) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**Blender 3D** 공식 업스트림 설치기(`up-blender`)는 Blender Foundation의 GPL-3.0 3D 모델링·렌더링·애니메이션 스위트를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Blender Foundation` / `GPL-3.0` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `4.3.2`(약 386 MiB), 고정 SHA-256(`933a62a770c9...`) 검증 후 `/home/apps-upstream/up-blender/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: `up-runtime-mesa`.\n- **실행 구성**: 405 MiB 공식 Win64 포터블 ZIP을 상수 메모리 스트리밍으로 내려받아 고정 SHA-256을 검증하며, `up-runtime-mesa` 원클릭 의존성 설치를 지원합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-blender` 후 런처에서 실행하거나 `upget install up-blender --accept-license`를 사용합니다.",
+      "category": "graphics",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — Blender 3D 4.3.2(Blender Foundation, GPL-3.0) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "Blender 3D (공식 설치기)",
+          "summary": "Blender 3D 공식 업스트림 설치기 — Blender Foundation(GPL-3.0) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**Blender 3D** 공식 업스트림 설치기(`up-blender`)는 Blender Foundation의 GPL-3.0 3D 모델링·렌더링·애니메이션 스위트를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Blender Foundation` / `GPL-3.0` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `4.3.2`(약 386 MiB), 고정 SHA-256(`933a62a770c9...`) 검증 후 `/home/apps-upstream/up-blender/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: `up-runtime-mesa`.\n- **실행 구성**: 405 MiB 공식 Win64 포터블 ZIP을 상수 메모리 스트리밍으로 내려받아 고정 SHA-256을 검증하며, `up-runtime-mesa` 원클릭 의존성 설치를 지원합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-blender` 후 런처에서 실행하거나 `upget install up-blender --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "Blender 3D (Official Installer)",
+          "summary": "Official upstream installer for Blender 3D — direct verified HTTPS download from Blender Foundation (GPL-3.0)",
+          "description": "**Blender 3D** (`up-blender`) is an MIT UpGet launcher fetching Blender Foundation's GPL-3.0 3D modeling, rendering, and animation suite directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Blender Foundation` / `GPL-3.0` (unaffiliated).\n- **Release**: `v4.3.2` (~386 MiB), pinned SHA-256 (`933a62a770c9...`) -> `/home/apps-upstream/up-blender/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Runtime Ready` / Deps: `up-runtime-mesa`.\n- **Runtime**: Streams the 405 MiB Win64 portable ZIP in constant RAM with pinned SHA-256 verification and one-click `up-runtime-mesa` dependency setup.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-blender` or `upget install up-blender --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-godot",
+      "track": "B",
+      "name": "Godot Engine (공식 설치기)",
+      "summary": "Godot Engine 공식 업스트림 설치기 — Godot Engine Contributors(MIT) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**Godot Engine** 공식 업스트림 설치기(`up-godot`)는 MIT 라이선스 2D/3D 크로스플랫폼 게임 엔진 공식 Win64 단일 바이너리를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Godot Engine Contributors` / `MIT` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `4.8-stable`(약 67 MiB), 고정 SHA-256(`a7e86c1dcbf8...`) 검증 후 `/home/apps-upstream/up-godot/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 GitHub 릴리스 ZIP의 고정 SHA-256을 검증해 추출하며 별도 외부 런타임 없이 `/bin/peldr.elf`로 즉시 실행됩니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-godot` 후 런처에서 실행하거나 `upget install up-godot --accept-license`를 사용합니다.",
+      "category": "development",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — Godot Engine 4.8-stable(Godot Engine Contributors, MIT) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "Godot Engine (공식 설치기)",
+          "summary": "Godot Engine 공식 업스트림 설치기 — Godot Engine Contributors(MIT) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**Godot Engine** 공식 업스트림 설치기(`up-godot`)는 MIT 라이선스 2D/3D 크로스플랫폼 게임 엔진 공식 Win64 단일 바이너리를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Godot Engine Contributors` / `MIT` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `4.8-stable`(약 67 MiB), 고정 SHA-256(`a7e86c1dcbf8...`) 검증 후 `/home/apps-upstream/up-godot/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 GitHub 릴리스 ZIP의 고정 SHA-256을 검증해 추출하며 별도 외부 런타임 없이 `/bin/peldr.elf`로 즉시 실행됩니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-godot` 후 런처에서 실행하거나 `upget install up-godot --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "Godot Engine (Official Installer)",
+          "summary": "Official upstream installer for Godot Engine — direct verified HTTPS download from Godot Engine Contributors (MIT)",
+          "description": "**Godot Engine** (`up-godot`) is an MIT UpGet launcher fetching MIT-licensed 2D/3D cross-platform game engine official Win64 binary directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Godot Engine Contributors` / `MIT` (unaffiliated).\n- **Release**: `v4.8-stable` (~67 MiB), pinned SHA-256 (`a7e86c1dcbf8...`) -> `/home/apps-upstream/up-godot/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Runtime Ready` / Deps: None (standalone).\n- **Runtime**: Verifies the pinned GitHub release SHA-256, extracts cleanly into `/home/apps-upstream/up-godot`, and launches standalone via `/bin/peldr.elf`.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-godot` or `upget install up-godot --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-libresprite",
+      "track": "B",
+      "name": "LibreSprite (공식 설치기)",
+      "summary": "LibreSprite 공식 업스트림 설치기 — LibreSprite Contributors(GPL-2.0) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**LibreSprite** 공식 업스트림 설치기(`up-libresprite`)는 GPL-2.0 오픈소스 픽셀 아트 및 프레임 스프라이트 애니메이션 편집기를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `LibreSprite Contributors` / `GPL-2.0` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `1.3`(약 42 MiB), 고정 SHA-256(`8408d2f96212...`) 검증 후 `/home/apps-upstream/up-libresprite/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 GitHub v1.3 Win64 포터블 ZIP을 SHA-256 검증 후 추출해 픽셀 도트 작업과 스프라이트시트 제작에 바로 활용할 수 있습니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-libresprite` 후 런처에서 실행하거나 `upget install up-libresprite --accept-license`를 사용합니다.",
+      "category": "graphics",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": false,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — LibreSprite 1.3(LibreSprite Contributors, GPL-2.0) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "LibreSprite (공식 설치기)",
+          "summary": "LibreSprite 공식 업스트림 설치기 — LibreSprite Contributors(GPL-2.0) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**LibreSprite** 공식 업스트림 설치기(`up-libresprite`)는 GPL-2.0 오픈소스 픽셀 아트 및 프레임 스프라이트 애니메이션 편집기를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `LibreSprite Contributors` / `GPL-2.0` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `1.3`(약 42 MiB), 고정 SHA-256(`8408d2f96212...`) 검증 후 `/home/apps-upstream/up-libresprite/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 GitHub v1.3 Win64 포터블 ZIP을 SHA-256 검증 후 추출해 픽셀 도트 작업과 스프라이트시트 제작에 바로 활용할 수 있습니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-libresprite` 후 런처에서 실행하거나 `upget install up-libresprite --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "LibreSprite (Official Installer)",
+          "summary": "Official upstream installer for LibreSprite — direct verified HTTPS download from LibreSprite Contributors (GPL-2.0)",
+          "description": "**LibreSprite** (`up-libresprite`) is an MIT UpGet launcher fetching GPL-2.0 open-source pixel art and frame sprite animation editor directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `LibreSprite Contributors` / `GPL-2.0` (unaffiliated).\n- **Release**: `v1.3` (~42 MiB), pinned SHA-256 (`8408d2f96212...`) -> `/home/apps-upstream/up-libresprite/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Runtime Ready` / Deps: None (standalone).\n- **Runtime**: Extracts the SHA-256-verified v1.3 Win64 portable ZIP for pixel art, palette animation, and spritesheet workflows via `/bin/peldr.elf`.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-libresprite` or `upget install up-libresprite --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-spine",
+      "track": "B",
+      "name": "Spine 2D (공식/트라이얼 설치기)",
+      "summary": "Spine 2D 공식 업스트림 설치기 — Esoteric Software(Esoteric Software License) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**Spine 2D** 공식 업스트림 설치기(`up-spine`)는 Esoteric Software의 2D 스켈레탈 애니메이션 공식/트라이얼 로컬 설치 안내기를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Esoteric Software` / `Esoteric Software License` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `4.2`(약 45 MiB), 공식 HTTPS TLS + 파일 매직 헤더 검증 후 `/home/apps-upstream/up-spine/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Experimental(실험적 지원)` / 의존성: `up-runtime-mesa`.\n- **실행 구성**: 공식 포털(`esotericsoftware.com`)에서 직접 받은 `SpineSetup.exe`를 `/home/Downloads`에서 로컬 설치·실행하며, 무료 MIT 네이티브 대안 `bonestudio`도 함께 안내합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-spine` 후 런처에서 실행하거나 `upget install up-spine --accept-license`를 사용합니다.",
+      "category": "graphics",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": false,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — Spine 2D 4.2(Esoteric Software, Esoteric Software License) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "Spine 2D (공식/트라이얼 설치기)",
+          "summary": "Spine 2D 공식 업스트림 설치기 — Esoteric Software(Esoteric Software License) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**Spine 2D** 공식 업스트림 설치기(`up-spine`)는 Esoteric Software의 2D 스켈레탈 애니메이션 공식/트라이얼 로컬 설치 안내기를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Esoteric Software` / `Esoteric Software License` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `4.2`(약 45 MiB), 공식 HTTPS TLS + 파일 매직 헤더 검증 후 `/home/apps-upstream/up-spine/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Experimental(실험적 지원)` / 의존성: `up-runtime-mesa`.\n- **실행 구성**: 공식 포털(`esotericsoftware.com`)에서 직접 받은 `SpineSetup.exe`를 `/home/Downloads`에서 로컬 설치·실행하며, 무료 MIT 네이티브 대안 `bonestudio`도 함께 안내합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-spine` 후 런처에서 실행하거나 `upget install up-spine --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "Spine 2D (Official / Trial Installer)",
+          "summary": "Official upstream installer for Spine 2D — direct verified HTTPS download from Esoteric Software (Esoteric Software License)",
+          "description": "**Spine 2D** (`up-spine`) is an MIT UpGet launcher fetching Official/trial local installer helper for Esoteric Software Spine 2D directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Esoteric Software` / `Esoteric Software License` (unaffiliated).\n- **Release**: `v4.2` (~45 MiB), HTTPS TLS + file magic verification -> `/home/apps-upstream/up-spine/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Experimental` / Deps: `up-runtime-mesa`.\n- **Runtime**: Guides installing your official trial/licensed `SpineSetup.exe` from `/home/Downloads` with `up-runtime-mesa`, while also highlighting free MIT native `bonestudio`.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-spine` or `upget install up-spine --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-tailscale",
+      "track": "B",
+      "name": "Tailscale VPN (공식 설치기)",
+      "summary": "Tailscale Mesh VPN 공식 업스트림 설치기 — Tailscale Inc.(BSD-3-Clause) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**Tailscale Mesh VPN** 공식 업스트림 설치기(`up-tailscale`)는 WireGuard 기반 BSD-3-Clause 메시 VPN 공식 Win64 MSI 설치기를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Tailscale Inc.` / `BSD-3-Clause` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `1.106.6`(약 164 MiB), 공식 HTTPS TLS + 파일 매직 헤더 검증 후 `/home/apps-upstream/up-tailscale/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: `--tun=userspace-networking` 및 로컬 SOCKS5/HTTP 프록시(`127.0.0.1:1055`) 실행 인자를 기본 구성해 FreeModOS 사용자 공간 네트워킹에 최적화했습니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-tailscale` 후 런처에서 실행하거나 `upget install up-tailscale --accept-license`를 사용합니다.",
+      "category": "internet",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — Tailscale Mesh VPN 1.106.6(Tailscale Inc., BSD-3-Clause) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "Tailscale VPN (공식 설치기)",
+          "summary": "Tailscale Mesh VPN 공식 업스트림 설치기 — Tailscale Inc.(BSD-3-Clause) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**Tailscale Mesh VPN** 공식 업스트림 설치기(`up-tailscale`)는 WireGuard 기반 BSD-3-Clause 메시 VPN 공식 Win64 MSI 설치기를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Tailscale Inc.` / `BSD-3-Clause` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `1.106.6`(약 164 MiB), 공식 HTTPS TLS + 파일 매직 헤더 검증 후 `/home/apps-upstream/up-tailscale/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: `--tun=userspace-networking` 및 로컬 SOCKS5/HTTP 프록시(`127.0.0.1:1055`) 실행 인자를 기본 구성해 FreeModOS 사용자 공간 네트워킹에 최적화했습니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-tailscale` 후 런처에서 실행하거나 `upget install up-tailscale --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "Tailscale VPN (Official Installer)",
+          "summary": "Official upstream installer for Tailscale Mesh VPN — direct verified HTTPS download from Tailscale Inc. (BSD-3-Clause)",
+          "description": "**Tailscale Mesh VPN** (`up-tailscale`) is an MIT UpGet launcher fetching Official BSD-3-Clause WireGuard mesh VPN Win64 MSI installer directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Tailscale Inc.` / `BSD-3-Clause` (unaffiliated).\n- **Release**: `v1.106.6` (~164 MiB), HTTPS TLS + file magic verification -> `/home/apps-upstream/up-tailscale/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Runtime Ready` / Deps: None (standalone).\n- **Runtime**: Preconfigured with `--tun=userspace-networking` and local SOCKS5/HTTP proxy (`127.0.0.1:1055`) for FreeModOS userspace networking.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-tailscale` or `upget install up-tailscale --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-claude-code",
+      "track": "B",
+      "name": "Claude Code CLI (공식 설치기)",
+      "summary": "Claude Code CLI 공식 업스트림 설치기 — Anthropic PBC(Anthropic Commercial Terms) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**Claude Code CLI** 공식 업스트림 설치기(`up-claude-code`)는 Anthropic 공식 `@anthropic-ai/claude-code-win32-x64` 네이티브 에이전트 CLI를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Anthropic PBC` / `Anthropic Commercial Terms` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `2.1.358`(약 161 MiB), 고정 SHA-256(`d1c090f2df26...`) 검증 후 `/home/apps-upstream/up-claude-code/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: npm 공식 레지스트리 Win64 네이티브 `.tgz`의 고정 SHA-256을 검증·추출해 외부 런타임 없이 `package/claude.exe`를 `/bin/peldr.elf`로 바로 실행합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-claude-code` 후 런처에서 실행하거나 `upget install up-claude-code --accept-license`를 사용합니다.",
+      "category": "ai",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — Claude Code CLI 2.1.358(Anthropic PBC, Anthropic Commercial Terms) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "Claude Code CLI (공식 설치기)",
+          "summary": "Claude Code CLI 공식 업스트림 설치기 — Anthropic PBC(Anthropic Commercial Terms) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**Claude Code CLI** 공식 업스트림 설치기(`up-claude-code`)는 Anthropic 공식 `@anthropic-ai/claude-code-win32-x64` 네이티브 에이전트 CLI를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Anthropic PBC` / `Anthropic Commercial Terms` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `2.1.358`(약 161 MiB), 고정 SHA-256(`d1c090f2df26...`) 검증 후 `/home/apps-upstream/up-claude-code/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: npm 공식 레지스트리 Win64 네이티브 `.tgz`의 고정 SHA-256을 검증·추출해 외부 런타임 없이 `package/claude.exe`를 `/bin/peldr.elf`로 바로 실행합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-claude-code` 후 런처에서 실행하거나 `upget install up-claude-code --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "Claude Code CLI (Official Installer)",
+          "summary": "Official upstream installer for Claude Code CLI — direct verified HTTPS download from Anthropic PBC (Anthropic Commercial Terms)",
+          "description": "**Claude Code CLI** (`up-claude-code`) is an MIT UpGet launcher fetching Anthropic's official `@anthropic-ai/claude-code-win32-x64` native Win64 CLI directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Anthropic PBC` / `Anthropic Commercial Terms` (unaffiliated).\n- **Release**: `v2.1.358` (~161 MiB), pinned SHA-256 (`d1c090f2df26...`) -> `/home/apps-upstream/up-claude-code/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Runtime Ready` / Deps: None (standalone).\n- **Runtime**: Verifies the pinned SHA-256 of the official Win64 native `.tgz` tarball and launches standalone `package/claude.exe` directly via `/bin/peldr.elf`.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-claude-code` or `upget install up-claude-code --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-codex-cli",
+      "track": "B",
+      "name": "OpenAI Codex CLI (공식 설치기)",
+      "summary": "OpenAI Codex CLI 공식 업스트림 설치기 — OpenAI(Apache-2.0) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**OpenAI Codex CLI** 공식 업스트림 설치기(`up-codex-cli`)는 OpenAI 공식 Apache-2.0 Rust 단일 바이너리 AI 코딩 에이전트 CLI를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `OpenAI` / `Apache-2.0` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `0.180.0`(약 198 MiB), 고정 SHA-256(`d2255d6a7941...`) 검증 후 `/home/apps-upstream/up-codex-cli/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Verified(FreeModOS 검증 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 외부 런타임이 필요 없는 공식 Win64 네이티브 EXE ZIP(고정 SHA-256 검증)으로 FreeModOS `/bin/peldr.elf`에서 즉시 실행이 검증되었습니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-codex-cli` 후 런처에서 실행하거나 `upget install up-codex-cli --accept-license`를 사용합니다.",
+      "category": "ai",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — OpenAI Codex CLI 0.180.0(OpenAI, Apache-2.0) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "OpenAI Codex CLI (공식 설치기)",
+          "summary": "OpenAI Codex CLI 공식 업스트림 설치기 — OpenAI(Apache-2.0) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**OpenAI Codex CLI** 공식 업스트림 설치기(`up-codex-cli`)는 OpenAI 공식 Apache-2.0 Rust 단일 바이너리 AI 코딩 에이전트 CLI를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `OpenAI` / `Apache-2.0` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `0.180.0`(약 198 MiB), 고정 SHA-256(`d2255d6a7941...`) 검증 후 `/home/apps-upstream/up-codex-cli/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Verified(FreeModOS 검증 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 외부 런타임이 필요 없는 공식 Win64 네이티브 EXE ZIP(고정 SHA-256 검증)으로 FreeModOS `/bin/peldr.elf`에서 즉시 실행이 검증되었습니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-codex-cli` 후 런처에서 실행하거나 `upget install up-codex-cli --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "OpenAI Codex CLI (Official Installer)",
+          "summary": "Official upstream installer for OpenAI Codex CLI — direct verified HTTPS download from OpenAI (Apache-2.0)",
+          "description": "**OpenAI Codex CLI** (`up-codex-cli`) is an MIT UpGet launcher fetching OpenAI's official Apache-2.0 standalone Rust AI coding CLI directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `OpenAI` / `Apache-2.0` (unaffiliated).\n- **Release**: `v0.180.0` (~198 MiB), pinned SHA-256 (`d2255d6a7941...`) -> `/home/apps-upstream/up-codex-cli/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Verified on FreeModOS` / Deps: None (standalone).\n- **Runtime**: Standalone Win64 Rust binary ZIP with pinned SHA-256 verification—no runtime dependencies required, verified on FreeModOS via `/bin/peldr.elf`.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-codex-cli` or `upget install up-codex-cli --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-gemini-cli",
+      "track": "B",
+      "name": "Gemini CLI (공식 설치기)",
+      "summary": "Gemini CLI 공식 업스트림 설치기 — Google LLC(Apache-2.0) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**Gemini CLI** 공식 업스트림 설치기(`up-gemini-cli`)는 Google 공식 Apache-2.0 `@google/gemini-cli` 터미널 AI 에이전트를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Google LLC` / `Apache-2.0` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `0.74.1`(약 24 MiB), 고정 SHA-256(`12d15ca4ec5e...`) 검증 후 `/home/apps-upstream/up-gemini-cli/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: `up-runtime-node`.\n- **실행 구성**: npm 공식 레지스트리 `.tgz`의 고정 SHA-256을 검증·추출해 `package/bundle/gemini.js`를 `up-runtime-node` 의존성으로 실행합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-gemini-cli` 후 런처에서 실행하거나 `upget install up-gemini-cli --accept-license`를 사용합니다.",
+      "category": "ai",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — Gemini CLI 0.74.1(Google LLC, Apache-2.0) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "Gemini CLI (공식 설치기)",
+          "summary": "Gemini CLI 공식 업스트림 설치기 — Google LLC(Apache-2.0) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**Gemini CLI** 공식 업스트림 설치기(`up-gemini-cli`)는 Google 공식 Apache-2.0 `@google/gemini-cli` 터미널 AI 에이전트를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Google LLC` / `Apache-2.0` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `0.74.1`(약 24 MiB), 고정 SHA-256(`12d15ca4ec5e...`) 검증 후 `/home/apps-upstream/up-gemini-cli/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: `up-runtime-node`.\n- **실행 구성**: npm 공식 레지스트리 `.tgz`의 고정 SHA-256을 검증·추출해 `package/bundle/gemini.js`를 `up-runtime-node` 의존성으로 실행합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-gemini-cli` 후 런처에서 실행하거나 `upget install up-gemini-cli --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "Gemini CLI (Official Installer)",
+          "summary": "Official upstream installer for Gemini CLI — direct verified HTTPS download from Google LLC (Apache-2.0)",
+          "description": "**Gemini CLI** (`up-gemini-cli`) is an MIT UpGet launcher fetching Google's official Apache-2.0 `@google/gemini-cli` terminal AI agent directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Google LLC` / `Apache-2.0` (unaffiliated).\n- **Release**: `v0.74.1` (~24 MiB), pinned SHA-256 (`12d15ca4ec5e...`) -> `/home/apps-upstream/up-gemini-cli/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Runtime Ready` / Deps: `up-runtime-node`.\n- **Runtime**: Verifies the pinned SHA-256 of the official npm `.tgz` archive and runs `package/bundle/gemini.js` using the `up-runtime-node` runtime.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-gemini-cli` or `upget install up-gemini-cli --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-opencode",
+      "track": "B",
+      "name": "OpenCode CLI (공식 설치기)",
+      "summary": "OpenCode CLI 공식 업스트림 설치기 — Anomaly / OpenCode(MIT) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**OpenCode CLI** 공식 업스트림 설치기(`up-opencode`)는 MIT 라이선스 멀티 모델 터미널 AI 코딩 에이전트 Win64 공식 바이너리를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Anomaly / OpenCode` / `MIT` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `2.6.7`(약 125 MiB), 고정 SHA-256(`f0714eb89b2d...`) 검증 후 `/home/apps-upstream/up-opencode/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 GitHub 릴리스 ZIP의 고정 SHA-256을 검증해 추출하며 별도 런타임 의존성 없이 `/bin/peldr.elf`로 바로 실행합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-opencode` 후 런처에서 실행하거나 `upget install up-opencode --accept-license`를 사용합니다.",
+      "category": "ai",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — OpenCode CLI 2.6.7(Anomaly / OpenCode, MIT) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "OpenCode CLI (공식 설치기)",
+          "summary": "OpenCode CLI 공식 업스트림 설치기 — Anomaly / OpenCode(MIT) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**OpenCode CLI** 공식 업스트림 설치기(`up-opencode`)는 MIT 라이선스 멀티 모델 터미널 AI 코딩 에이전트 Win64 공식 바이너리를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Anomaly / OpenCode` / `MIT` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `2.6.7`(약 125 MiB), 고정 SHA-256(`f0714eb89b2d...`) 검증 후 `/home/apps-upstream/up-opencode/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 GitHub 릴리스 ZIP의 고정 SHA-256을 검증해 추출하며 별도 런타임 의존성 없이 `/bin/peldr.elf`로 바로 실행합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-opencode` 후 런처에서 실행하거나 `upget install up-opencode --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "OpenCode CLI (Official Installer)",
+          "summary": "Official upstream installer for OpenCode CLI — direct verified HTTPS download from Anomaly / OpenCode (MIT)",
+          "description": "**OpenCode CLI** (`up-opencode`) is an MIT UpGet launcher fetching MIT-licensed multi-model terminal AI coding agent Win64 binary directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Anomaly / OpenCode` / `MIT` (unaffiliated).\n- **Release**: `v2.6.7` (~125 MiB), pinned SHA-256 (`f0714eb89b2d...`) -> `/home/apps-upstream/up-opencode/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Runtime Ready` / Deps: None (standalone).\n- **Runtime**: Verifies the pinned GitHub release SHA-256 and extracts standalone `opencode.exe` ready to launch via `/bin/peldr.elf`.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-opencode` or `upget install up-opencode --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-aider",
+      "track": "B",
+      "name": "Aider CLI (공식 설치기)",
+      "summary": "Aider AI Pair Programmer 공식 업스트림 설치기 — Paul Gauthier / Aider(Apache-2.0) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**Aider AI Pair Programmer** 공식 업스트림 설치기(`up-aider`)는 Apache-2.0 Git 친화적 AI 페어 프로그래밍 CLI 공식 PyPI 패키지를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Paul Gauthier / Aider` / `Apache-2.0` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `0.86.2`(약 2 MiB), 고정 SHA-256(`f38a9d322f56...`) 검증 후 `/home/apps-upstream/up-aider/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: `up-runtime-python`.\n- **실행 구성**: PyPI 공식 `aider_chat-0.86.2.tar.gz`의 고정 SHA-256을 검증·추출하며 `up-runtime-python` 원클릭 의존성으로 실행합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-aider` 후 런처에서 실행하거나 `upget install up-aider --accept-license`를 사용합니다.",
+      "category": "ai",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": false,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — Aider AI Pair Programmer 0.86.2(Paul Gauthier / Aider, Apache-2.0) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "Aider CLI (공식 설치기)",
+          "summary": "Aider AI Pair Programmer 공식 업스트림 설치기 — Paul Gauthier / Aider(Apache-2.0) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**Aider AI Pair Programmer** 공식 업스트림 설치기(`up-aider`)는 Apache-2.0 Git 친화적 AI 페어 프로그래밍 CLI 공식 PyPI 패키지를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Paul Gauthier / Aider` / `Apache-2.0` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `0.86.2`(약 2 MiB), 고정 SHA-256(`f38a9d322f56...`) 검증 후 `/home/apps-upstream/up-aider/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: `up-runtime-python`.\n- **실행 구성**: PyPI 공식 `aider_chat-0.86.2.tar.gz`의 고정 SHA-256을 검증·추출하며 `up-runtime-python` 원클릭 의존성으로 실행합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-aider` 후 런처에서 실행하거나 `upget install up-aider --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "Aider CLI (Official Installer)",
+          "summary": "Official upstream installer for Aider AI Pair Programmer — direct verified HTTPS download from Paul Gauthier / Aider (Apache-2.0)",
+          "description": "**Aider AI Pair Programmer** (`up-aider`) is an MIT UpGet launcher fetching Apache-2.0 Git-aware AI pair programming CLI from official PyPI directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Paul Gauthier / Aider` / `Apache-2.0` (unaffiliated).\n- **Release**: `v0.86.2` (~2 MiB), pinned SHA-256 (`f38a9d322f56...`) -> `/home/apps-upstream/up-aider/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Runtime Ready` / Deps: `up-runtime-python`.\n- **Runtime**: Verifies the pinned PyPI SHA-256 for `aider_chat-0.86.2.tar.gz` and executes via the one-click `up-runtime-python` runtime.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-aider` or `upget install up-aider --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-goose",
+      "track": "B",
+      "name": "Goose AI CLI (공식 설치기)",
+      "summary": "Goose AI CLI 공식 업스트림 설치기 — Block / AAIF Goose(Apache-2.0) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**Goose AI CLI** 공식 업스트림 설치기(`up-goose`)는 Block/AAIF의 Apache-2.0 오픈소스 자율 개발 에이전트 Win64 바이너리를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Block / AAIF Goose` / `Apache-2.0` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `1.64.0`(약 52 MiB), 고정 SHA-256(`a02da1200886...`) 검증 후 `/home/apps-upstream/up-goose/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 GitHub 릴리스 Win64 ZIP의 고정 SHA-256을 검증해 추출하며 독립 실행형 `goose.exe`를 `/bin/peldr.elf`로 실행합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-goose` 후 런처에서 실행하거나 `upget install up-goose --accept-license`를 사용합니다.",
+      "category": "ai",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": false,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — Goose AI CLI 1.64.0(Block / AAIF Goose, Apache-2.0) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "Goose AI CLI (공식 설치기)",
+          "summary": "Goose AI CLI 공식 업스트림 설치기 — Block / AAIF Goose(Apache-2.0) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**Goose AI CLI** 공식 업스트림 설치기(`up-goose`)는 Block/AAIF의 Apache-2.0 오픈소스 자율 개발 에이전트 Win64 바이너리를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Block / AAIF Goose` / `Apache-2.0` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `1.64.0`(약 52 MiB), 고정 SHA-256(`a02da1200886...`) 검증 후 `/home/apps-upstream/up-goose/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 GitHub 릴리스 Win64 ZIP의 고정 SHA-256을 검증해 추출하며 독립 실행형 `goose.exe`를 `/bin/peldr.elf`로 실행합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-goose` 후 런처에서 실행하거나 `upget install up-goose --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "Goose AI CLI (Official Installer)",
+          "summary": "Official upstream installer for Goose AI CLI — direct verified HTTPS download from Block / AAIF Goose (Apache-2.0)",
+          "description": "**Goose AI CLI** (`up-goose`) is an MIT UpGet launcher fetching Block/AAIF's Apache-2.0 open-source autonomous developer CLI directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Block / AAIF Goose` / `Apache-2.0` (unaffiliated).\n- **Release**: `v1.64.0` (~52 MiB), pinned SHA-256 (`a02da1200886...`) -> `/home/apps-upstream/up-goose/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Runtime Ready` / Deps: None (standalone).\n- **Runtime**: Verifies the pinned GitHub release SHA-256 and extracts standalone `goose.exe` for immediate launch via `/bin/peldr.elf`.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-goose` or `upget install up-goose --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-ollama",
+      "track": "B",
+      "name": "Ollama 로컬 LLM (공식 설치기)",
+      "summary": "Ollama Local LLM 공식 업스트림 설치기 — Ollama Inc.(MIT) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**Ollama Local LLM** 공식 업스트림 설치기(`up-ollama`)는 MIT 라이선스 로컬 대형언어모델 실행 엔진 공식 Win64 포터블 ZIP를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Ollama Inc.` / `MIT` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `0.40.26`(약 1728 MiB), 고정 SHA-256(`29af00634c3e...`) 검증 후 `/home/apps-upstream/up-ollama/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 대용량 공식 GitHub ZIP을 상수 메모리 스트리밍으로 내려받아 고정 SHA-256 검증 후 추출하며 `ollama.exe serve` 실행을 지원합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-ollama` 후 런처에서 실행하거나 `upget install up-ollama --accept-license`를 사용합니다.",
+      "category": "ai",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — Ollama Local LLM 0.40.26(Ollama Inc., MIT) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "Ollama 로컬 LLM (공식 설치기)",
+          "summary": "Ollama Local LLM 공식 업스트림 설치기 — Ollama Inc.(MIT) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**Ollama Local LLM** 공식 업스트림 설치기(`up-ollama`)는 MIT 라이선스 로컬 대형언어모델 실행 엔진 공식 Win64 포터블 ZIP를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Ollama Inc.` / `MIT` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `0.40.26`(약 1728 MiB), 고정 SHA-256(`29af00634c3e...`) 검증 후 `/home/apps-upstream/up-ollama/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 대용량 공식 GitHub ZIP을 상수 메모리 스트리밍으로 내려받아 고정 SHA-256 검증 후 추출하며 `ollama.exe serve` 실행을 지원합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-ollama` 후 런처에서 실행하거나 `upget install up-ollama --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "Ollama Local LLM (Official Installer)",
+          "summary": "Official upstream installer for Ollama Local LLM — direct verified HTTPS download from Ollama Inc. (MIT)",
+          "description": "**Ollama Local LLM** (`up-ollama`) is an MIT UpGet launcher fetching MIT-licensed local LLM inference engine official Win64 portable ZIP directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Ollama Inc.` / `MIT` (unaffiliated).\n- **Release**: `v0.40.26` (~1728 MiB), pinned SHA-256 (`29af00634c3e...`) -> `/home/apps-upstream/up-ollama/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Runtime Ready` / Deps: None (standalone).\n- **Runtime**: Streams the large official Win64 ZIP in constant RAM with pinned SHA-256 verification and launches `ollama.exe serve` via `/bin/peldr.elf`.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-ollama` or `upget install up-ollama --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-claude-desktop",
+      "track": "B",
+      "name": "Claude Desktop (공식 설치기)",
+      "summary": "Claude Desktop 공식 업스트림 설치기 — Anthropic PBC(Anthropic Terms) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**Claude Desktop** 공식 업스트림 설치기(`up-claude-desktop`)는 Anthropic 공식 Windows x64 데스크톱 AI 클라이언트 설치기를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Anthropic PBC` / `Anthropic Terms` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `latest`(약 110 MiB), 공식 HTTPS TLS + 파일 매직 헤더 검증 후 `/home/apps-upstream/up-claude-desktop/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Verified(FreeModOS 검증 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 Google Cloud Storage 배포 URL에서 직접 내려받아 `--no-stdio-init` 플래그와 함께 `/bin/peldr.elf`로 검증된 실행 환경을 제공합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-claude-desktop` 후 런처에서 실행하거나 `upget install up-claude-desktop --accept-license`를 사용합니다.",
+      "category": "ai",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": false,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — Claude Desktop latest(Anthropic PBC, Anthropic Terms) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "Claude Desktop (공식 설치기)",
+          "summary": "Claude Desktop 공식 업스트림 설치기 — Anthropic PBC(Anthropic Terms) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**Claude Desktop** 공식 업스트림 설치기(`up-claude-desktop`)는 Anthropic 공식 Windows x64 데스크톱 AI 클라이언트 설치기를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Anthropic PBC` / `Anthropic Terms` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `latest`(약 110 MiB), 공식 HTTPS TLS + 파일 매직 헤더 검증 후 `/home/apps-upstream/up-claude-desktop/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Verified(FreeModOS 검증 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 Google Cloud Storage 배포 URL에서 직접 내려받아 `--no-stdio-init` 플래그와 함께 `/bin/peldr.elf`로 검증된 실행 환경을 제공합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-claude-desktop` 후 런처에서 실행하거나 `upget install up-claude-desktop --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "Claude Desktop (Official Installer)",
+          "summary": "Official upstream installer for Claude Desktop — direct verified HTTPS download from Anthropic PBC (Anthropic Terms)",
+          "description": "**Claude Desktop** (`up-claude-desktop`) is an MIT UpGet launcher fetching Anthropic's official Windows x64 desktop AI client installer directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Anthropic PBC` / `Anthropic Terms` (unaffiliated).\n- **Release**: `latest` (~110 MiB), HTTPS TLS + file magic verification -> `/home/apps-upstream/up-claude-desktop/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Verified on FreeModOS` / Deps: None (standalone).\n- **Runtime**: Downloads directly from Anthropic's official release storage and launches via `/bin/peldr.elf` with `--no-stdio-init` (Verified tier).\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-claude-desktop` or `upget install up-claude-desktop --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-cherrystudio",
+      "track": "B",
+      "name": "Cherry Studio (공식 설치기)",
+      "summary": "Cherry Studio 공식 업스트림 설치기 — CherryHQ(AGPL-3.0) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**Cherry Studio** 공식 업스트림 설치기(`up-cherrystudio`)는 AGPL-3.0 멀티 프로바이더 데스크톱 AI 클라이언트 포터블 Win64 EXE를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `CherryHQ` / `AGPL-3.0` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `2.2.11`(약 308 MiB), 고정 SHA-256(`bddbc53ac9d2...`) 검증 후 `/home/apps-upstream/up-cherrystudio/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Experimental(실험적 지원)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 GitHub 릴리스 포터블 실행 파일의 고정 SHA-256을 검증해 설치하며 `--disable-gpu` 플래그로 실험적 실행을 지원합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-cherrystudio` 후 런처에서 실행하거나 `upget install up-cherrystudio --accept-license`를 사용합니다.",
+      "category": "ai",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": false,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — Cherry Studio 2.2.11(CherryHQ, AGPL-3.0) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "Cherry Studio (공식 설치기)",
+          "summary": "Cherry Studio 공식 업스트림 설치기 — CherryHQ(AGPL-3.0) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**Cherry Studio** 공식 업스트림 설치기(`up-cherrystudio`)는 AGPL-3.0 멀티 프로바이더 데스크톱 AI 클라이언트 포터블 Win64 EXE를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `CherryHQ` / `AGPL-3.0` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `2.2.11`(약 308 MiB), 고정 SHA-256(`bddbc53ac9d2...`) 검증 후 `/home/apps-upstream/up-cherrystudio/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Experimental(실험적 지원)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 GitHub 릴리스 포터블 실행 파일의 고정 SHA-256을 검증해 설치하며 `--disable-gpu` 플래그로 실험적 실행을 지원합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-cherrystudio` 후 런처에서 실행하거나 `upget install up-cherrystudio --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "Cherry Studio (Official Installer)",
+          "summary": "Official upstream installer for Cherry Studio — direct verified HTTPS download from CherryHQ (AGPL-3.0)",
+          "description": "**Cherry Studio** (`up-cherrystudio`) is an MIT UpGet launcher fetching AGPL-3.0 multi-provider desktop AI client portable Win64 EXE directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `CherryHQ` / `AGPL-3.0` (unaffiliated).\n- **Release**: `v2.2.11` (~308 MiB), pinned SHA-256 (`bddbc53ac9d2...`) -> `/home/apps-upstream/up-cherrystudio/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Experimental` / Deps: None (standalone).\n- **Runtime**: Verifies the pinned GitHub SHA-256 for the portable Win64 EXE and launches via `/bin/peldr.elf --disable-gpu` (Experimental tier).\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-cherrystudio` or `upget install up-cherrystudio --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-jan",
+      "track": "B",
+      "name": "Jan AI Desktop (공식 설치기)",
+      "summary": "Jan AI Desktop 공식 업스트림 설치기 — Menlo Research / Jan(AGPL-3.0) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**Jan AI Desktop** 공식 업스트림 설치기(`up-jan`)는 AGPL-3.0 오프라인 우선 로컬 AI 데스크톱 앱 공식 Win64 설치기를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Menlo Research / Jan` / `AGPL-3.0` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `0.8.8`(약 545 MiB), 고정 SHA-256(`08aca371733b...`) 검증 후 `/home/apps-upstream/up-jan/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Experimental(실험적 지원)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 GitHub 릴리스 설치 파일의 고정 SHA-256을 검증해 배치하며 `--disable-gpu` 옵션과 함께 실험적 티어로 실행합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-jan` 후 런처에서 실행하거나 `upget install up-jan --accept-license`를 사용합니다.",
+      "category": "ai",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": false,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — Jan AI Desktop 0.8.8(Menlo Research / Jan, AGPL-3.0) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "Jan AI Desktop (공식 설치기)",
+          "summary": "Jan AI Desktop 공식 업스트림 설치기 — Menlo Research / Jan(AGPL-3.0) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**Jan AI Desktop** 공식 업스트림 설치기(`up-jan`)는 AGPL-3.0 오프라인 우선 로컬 AI 데스크톱 앱 공식 Win64 설치기를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Menlo Research / Jan` / `AGPL-3.0` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `0.8.8`(약 545 MiB), 고정 SHA-256(`08aca371733b...`) 검증 후 `/home/apps-upstream/up-jan/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Experimental(실험적 지원)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 GitHub 릴리스 설치 파일의 고정 SHA-256을 검증해 배치하며 `--disable-gpu` 옵션과 함께 실험적 티어로 실행합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-jan` 후 런처에서 실행하거나 `upget install up-jan --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "Jan AI Desktop (Official Installer)",
+          "summary": "Official upstream installer for Jan AI Desktop — direct verified HTTPS download from Menlo Research / Jan (AGPL-3.0)",
+          "description": "**Jan AI Desktop** (`up-jan`) is an MIT UpGet launcher fetching AGPL-3.0 offline-first local AI desktop app official Win64 setup directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Menlo Research / Jan` / `AGPL-3.0` (unaffiliated).\n- **Release**: `v0.8.8` (~545 MiB), pinned SHA-256 (`08aca371733b...`) -> `/home/apps-upstream/up-jan/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Experimental` / Deps: None (standalone).\n- **Runtime**: Verifies the pinned GitHub SHA-256 for the Win64 setup EXE and launches via `/bin/peldr.elf --disable-gpu` (Experimental tier).\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-jan` or `upget install up-jan --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-runtime-node",
+      "track": "B",
+      "name": "Node.js LTS Win64 런타임",
+      "summary": "Node.js LTS Win64 Runtime 공식 업스트림 설치기 — OpenJS Foundation(MIT) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**Node.js LTS Win64 Runtime** 공식 업스트림 설치기(`up-runtime-node`)는 OpenJS Foundation 공식 Node.js v22.14.0 LTS Win64 포터블 런타임를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `OpenJS Foundation` / `MIT` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `22.14.0`(약 33 MiB), 고정 SHA-256(`55b639295920...`) 검증 후 `/home/apps-upstream/up-runtime-node/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 `nodejs.org` SHASUMS256 검증을 거쳐 `node.exe`를 설치하며 `up-claude-code`·`up-gemini-cli`의 공용 실행 기반을 제공합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-runtime-node` 후 런처에서 실행하거나 `upget install up-runtime-node --accept-license`를 사용합니다.",
+      "category": "system",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": false,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — Node.js LTS Win64 Runtime 22.14.0(OpenJS Foundation, MIT) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "Node.js LTS Win64 런타임",
+          "summary": "Node.js LTS Win64 Runtime 공식 업스트림 설치기 — OpenJS Foundation(MIT) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**Node.js LTS Win64 Runtime** 공식 업스트림 설치기(`up-runtime-node`)는 OpenJS Foundation 공식 Node.js v22.14.0 LTS Win64 포터블 런타임를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `OpenJS Foundation` / `MIT` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `22.14.0`(약 33 MiB), 고정 SHA-256(`55b639295920...`) 검증 후 `/home/apps-upstream/up-runtime-node/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 `nodejs.org` SHASUMS256 검증을 거쳐 `node.exe`를 설치하며 `up-claude-code`·`up-gemini-cli`의 공용 실행 기반을 제공합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-runtime-node` 후 런처에서 실행하거나 `upget install up-runtime-node --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "Node.js LTS Win64 Runtime",
+          "summary": "Official upstream installer for Node.js LTS Win64 Runtime — direct verified HTTPS download from OpenJS Foundation (MIT)",
+          "description": "**Node.js LTS Win64 Runtime** (`up-runtime-node`) is an MIT UpGet launcher fetching OpenJS Foundation official Node.js v22.14.0 LTS Win64 portable runtime directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `OpenJS Foundation` / `MIT` (unaffiliated).\n- **Release**: `v22.14.0` (~33 MiB), pinned SHA-256 (`55b639295920...`) -> `/home/apps-upstream/up-runtime-node/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Runtime Ready` / Deps: None (standalone).\n- **Runtime**: Verified against official `nodejs.org` SHASUMS256 and installs portable `node.exe` powering `up-claude-code` and `up-gemini-cli`.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-runtime-node` or `upget install up-runtime-node --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-runtime-python",
+      "track": "B",
+      "name": "Python 3.12 + uv Win64 런타임",
+      "summary": "Python 3.12 + uv Win64 Runtime 공식 업스트림 설치기 — Python Software Foundation / Astral(PSF / MIT) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**Python 3.12 + uv Win64 Runtime** 공식 업스트림 설치기(`up-runtime-python`)는 PSF 공식 Python 3.12.9 임베디드 ZIP + Astral uv 0.14.0 통합 런타임를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Python Software Foundation / Astral` / `PSF / MIT` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `3.12.9`(약 26 MiB), 고정 SHA-256(`615861fb801e...`) 검증 후 `/home/apps-upstream/up-runtime-python/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 두 공식 아카이브 모두 고정 SHA-256 검증 후 `/home/apps-upstream/up-runtime-python`에 통합 추출되어 `python.exe`와 `uv.exe`를 즉시 실행합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-runtime-python` 후 런처에서 실행하거나 `upget install up-runtime-python --accept-license`를 사용합니다.",
+      "category": "system",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": false,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — Python 3.12 + uv Win64 Runtime 3.12.9(Python Software Foundation / Astral, PSF / MIT) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "Python 3.12 + uv Win64 런타임",
+          "summary": "Python 3.12 + uv Win64 Runtime 공식 업스트림 설치기 — Python Software Foundation / Astral(PSF / MIT) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**Python 3.12 + uv Win64 Runtime** 공식 업스트림 설치기(`up-runtime-python`)는 PSF 공식 Python 3.12.9 임베디드 ZIP + Astral uv 0.14.0 통합 런타임를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Python Software Foundation / Astral` / `PSF / MIT` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `3.12.9`(약 26 MiB), 고정 SHA-256(`615861fb801e...`) 검증 후 `/home/apps-upstream/up-runtime-python/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 두 공식 아카이브 모두 고정 SHA-256 검증 후 `/home/apps-upstream/up-runtime-python`에 통합 추출되어 `python.exe`와 `uv.exe`를 즉시 실행합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-runtime-python` 후 런처에서 실행하거나 `upget install up-runtime-python --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "Python 3.12 + uv Win64 Runtime",
+          "summary": "Official upstream installer for Python 3.12 + uv Win64 Runtime — direct verified HTTPS download from Python Software Foundation / Astral (PSF / MIT)",
+          "description": "**Python 3.12 + uv Win64 Runtime** (`up-runtime-python`) is an MIT UpGet launcher fetching official Python 3.12.9 embeddable ZIP + Astral uv 0.14.0 bundle directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Python Software Foundation / Astral` / `PSF / MIT` (unaffiliated).\n- **Release**: `v3.12.9` (~26 MiB), pinned SHA-256 (`615861fb801e...`) -> `/home/apps-upstream/up-runtime-python/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Runtime Ready` / Deps: None (standalone).\n- **Runtime**: Verifies both pinned SHA-256 digests and extracts `python.exe` + `uv.exe` for immediate `peldr` execution.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-runtime-python` or `upget install up-runtime-python --accept-license`."
+        }
+      }
+    },
+    {
+      "id": "up-runtime-mesa",
+      "track": "B",
+      "name": "Mesa3D Vulkan/OpenGL + DXVK 런타임",
+      "summary": "Mesa3D Vulkan/OpenGL + DXVK 공식 업스트림 설치기 — DXVK / Mesa3D Project(MIT / Zlib) 공식 HTTPS 직접 다운로드·검증·실행",
+      "description": "**Mesa3D Vulkan/OpenGL + DXVK** 공식 업스트림 설치기(`up-runtime-mesa`)는 공식 DXVK 3.2.1(D3D9/10/11/DXGI-over-Vulkan) Win64 그래픽 런타임 팩를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `DXVK / Mesa3D Project` / `MIT / Zlib` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `3.2.1`(약 18 MiB), 고정 SHA-256(`18798917339c...`) 검증 후 `/home/apps-upstream/up-runtime-mesa/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Verified(FreeModOS 검증 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 GitHub `.tar.gz`의 고정 SHA-256을 검증·추출해 `dxgi.dll` 등 그래픽 DLL을 제공하며 `up-blender`와 3D 앱 호환성을 뒷받침합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-runtime-mesa` 후 런처에서 실행하거나 `upget install up-runtime-mesa --accept-license`를 사용합니다.",
+      "category": "system",
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": false,
+      "caps": [
+        "home-files",
+        "network",
+        "launch-apps"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
+      "license": "MIT",
+      "notes": "v0.1.0 — Mesa3D Vulkan/OpenGL + DXVK 3.2.1(DXVK / Mesa3D Project, MIT / Zlib) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "Mesa3D Vulkan/OpenGL + DXVK 런타임",
+          "summary": "Mesa3D Vulkan/OpenGL + DXVK 공식 업스트림 설치기 — DXVK / Mesa3D Project(MIT / Zlib) 공식 HTTPS 직접 다운로드·검증·실행",
+          "description": "**Mesa3D Vulkan/OpenGL + DXVK** 공식 업스트림 설치기(`up-runtime-mesa`)는 공식 DXVK 3.2.1(D3D9/10/11/DXGI-over-Vulkan) Win64 그래픽 런타임 팩를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `DXVK / Mesa3D Project` / `MIT / Zlib` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `3.2.1`(약 18 MiB), 고정 SHA-256(`18798917339c...`) 검증 후 `/home/apps-upstream/up-runtime-mesa/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Verified(FreeModOS 검증 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 GitHub `.tar.gz`의 고정 SHA-256을 검증·추출해 `dxgi.dll` 등 그래픽 DLL을 제공하며 `up-blender`와 3D 앱 호환성을 뒷받침합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-runtime-mesa` 후 런처에서 실행하거나 `upget install up-runtime-mesa --accept-license`를 사용합니다."
+        },
+        "en": {
+          "name": "Mesa3D Vulkan/OpenGL + DXVK Runtime",
+          "summary": "Official upstream installer for Mesa3D Vulkan/OpenGL + DXVK — direct verified HTTPS download from DXVK / Mesa3D Project (MIT / Zlib)",
+          "description": "**Mesa3D Vulkan/OpenGL + DXVK** (`up-runtime-mesa`) is an MIT UpGet launcher fetching official DXVK 3.2.1 (D3D9/10/11/DXGI-over-Vulkan) Win64 graphics pack directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `DXVK / Mesa3D Project` / `MIT / Zlib` (unaffiliated).\n- **Release**: `v3.2.1` (~18 MiB), pinned SHA-256 (`18798917339c...`) -> `/home/apps-upstream/up-runtime-mesa/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Verified on FreeModOS` / Deps: None (standalone).\n- **Runtime**: Verifies the pinned `.tar.gz` SHA-256 and extracts Win64 `dxgi.dll` + Direct3D DLLs for `up-blender` and 3D apps.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-runtime-mesa` or `upget install up-runtime-mesa --accept-license`."
+        }
+      }
     }
   ]
 }

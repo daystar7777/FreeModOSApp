@@ -1,0 +1,18 @@
+{
+  "app_id": "upget",
+  "category": "system",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 23종 공식 업스트림 Win64 앱·AI CLI·런타임 직접 다운로드 설치기, 상수 메모리 스트리밍 ZIP/TAR.GZ 압축 해제, SHA-256 검증, CLI/GUI 듀얼 모드, OS 시멘틱 UI 최초 릴리스",
+  "ko": {
+    "name": "UpGet 업스트림 설치기",
+    "summary": "23종 공식 업스트림 Win64 앱·LLM CLI·런타임을 벤더 공식 HTTPS에서 직접 검증·설치하는 FreeModOS 네이티브 관리자",
+    "description": "UpGet은 FreeModOS `uitk` 네이티브 Rust(`no_std + alloc`, 제로 플로트)로 제작된 100% 오리지널 MIT 라이선스 공식 업스트림 앱 설치기 및 런타임 관리자입니다. 제3자 바이너리를 재배포·호스팅하지 않으며, 사용자가 명시적으로 동의할 때만 각 벤더 공식 HTTPS 서버에서 직접 스트리밍 다운로드·무결성 검증·압축 해제 후 실행합니다.\n\n## 주요 기능\n- **23종 공식 업스트림 레시피 카탈로그**: `LLM/AI`(10), `Dev/3D`(6), `Browsers`(4), `Runtimes`(3) 카테고리 필터, 호환 티어 필터(`Verified`/`Ready`/`Exp`), 실시간 검색, 원클릭 의존성(`Node.js`/`Python+uv`/`Mesa+DXVK`) 설치를 지원합니다.\n- **상수 메모리 스트리밍 다운로드 & 압축 해제**: `fetch` 네이티브 TLS 클라이언트와 `write_file_bulk`로 수백 MiB 설치 파일도 약 256 KiB RAM으로 `/home/apps-upstream/.cache`에 저장하며, SHA-256 검증과 `..` 경로 탈출·ZIP 폭탄 방어를 갖춘 ZIP·TAR.GZ 스트리밍 추출을 수행합니다.\n- **CLI · GUI 듀얼 모드**: 터미널에서 `list`·`info`·`install --accept-license`·`verify`·`launch`·`remove`를 헤드리스로 실행하거나 다크글래스 GUI(`900x600`)로 대화형 관리가 가능합니다.\n\n## 제로 리호스팅 정책 및 실행 연동\n- **공식 출처 고지**: 모든 레시피는 공식 퍼블리셔·라이선스·HTTPS URL·비제휴 고지를 명시하고 동의 체크박스 확인 후에만 다운로드를 시작합니다.\n- **Win64 런처 연동**: 설치된 앱을 `/bin/peldr.elf`·`/bin/msiexec.elf`로 직접 실행하며 오프라인 `/home/Downloads` 로컬 설치도 지원합니다.\n\n## 단축키 · AI 시멘틱 지원\n- **단축키**: `↑`/`↓` 선택, `Space` 라이선스 동의 토글, `Enter` 설치, `L` 실행, `V` 검증, `Ctrl+F` 검색, `Ctrl+R` 새로고침, `Alt+F4` 종료.\n- **시멘틱 UI**: `fmos-bus ui-tree`/`ui-act`로 50여 개 라벨링된 컨트롤을 좌표 없이 자동 제어할 수 있습니다.\n\n## 설치 및 실행\n- **설치**: 터미널에서 `pkg install upget`으로 설치합니다.\n- **실행**: 런처에서 **UpGet 업스트림 설치기**(`bin/upget.elf`)를 실행하거나 터미널에서 `upget list`를 입력합니다."
+  },
+  "en": {
+    "name": "UpGet Upstream Installer",
+    "summary": "Native FreeModOS installer and runtime manager for 23 official upstream Win64 apps, AI CLIs, and runtimes via direct vendor HTTPS",
+    "description": "UpGet is an original MIT-licensed native FreeModOS `uitk` Rust (`no_std + alloc`, zero-float) upstream app installer and runtime manager. It never hosts or redistributes third-party binaries; after explicit user consent, it streams official releases straight from each vendor's HTTPS URL into `/home/apps-upstream/`.\n\n## Key Features\n- **23 Official Recipes**: Filter by `LLM/AI` (10), `Dev/3D` (6), `Browsers` (4), and `Runtimes` (3), check compatibility tiers (`Verified`, `Ready`, `Exp`), search live, and install `Node.js`/`Python+uv`/`Mesa+DXVK` dependencies in one click.\n- **Constant-RAM Streaming**: Downloads 10–400+ MiB packages via native TLS and `write_file_bulk` in ~256 KiB RAM, verifies SHA-256 or file magic, and extracts ZIP/TAR.GZ with `..` and zip-bomb guards.\n- **CLI & GUI Dual Mode**: Run `list`, `info`, `install --accept-license`, `verify`, `launch`, and `remove` headless or via the `900x600` GUI.\n\n## Zero-Rehosting & Execution\n- **Vendor Provenance**: Displays publisher, license, HTTPS URL, and non-affiliation notice before consent; launches via `/bin/peldr.elf` or `/bin/msiexec.elf`.\n\n## Shortcuts & Semantic UI\n- **Controls**: `Up`/`Down` select, `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Installation & Launch\n- **Install**: Run `pkg install upget`, then open **UpGet** (`bin/upget.elf`) or run `upget list`."
+  }
+}

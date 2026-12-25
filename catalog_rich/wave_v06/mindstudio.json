@@ -1,0 +1,18 @@
+{
+  "app_id": "mindstudio",
+  "category": "productivity",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 4종 자동 레이아웃(Radial·Logic·Org·Fishbone), 5종 테마, 24단계 Undo/Redo, OPML 2.0 양방향·Mermaid·SVG·PNG·PDF 1.4 및 OS 시멘틱 제어 최초 릴리스",
+  "ko": {
+    "name": "MindStudio Pro",
+    "summary": "4종 자동 레이아웃(Radial·Logic·Org·Fishbone), 5종 테마, OPML 2.0·Mermaid·SVG·PNG·PDF 내보내기를 지원하는 네이티브 Rust 마인드맵 스튜디오",
+    "description": "MindStudio Pro는 XMind 및 Obsidian Canvas 스타일의 워크플로를 FreeModOS `uitk` 네이티브 Rust로 구현한 MIT 라이선스 마인드맵·다이어그램 스튜디오입니다. 순수 정수 렌더링과 64 KiB 스택 안전 구조로 실행 즉시 14노드 **FreeModOS v0.6 제품 로드맵**을 열어 편집할 수 있습니다.\n\n## 주요 기능\n- **4종 자동 비겹침 레이아웃**: 중심 균형 **Radial**, 좌우 계층 **Logic Tree**, 직각 계단형 **Org Chart**, 경사 뼈대 **Fishbone / Ishikawa** 다이어그램을 원클릭으로 전환합니다.\n- **직관적 트리 편집**: 자식(`Tab`), 형제(`Enter`), 접기(`Space`), 삭제(`Del`), 순서 이동(`Alt+Up/Down`), 우선순위(`P1`–`P3`), 진행률(`0%`–`Done`), 6색 가지 팔레트 및 24단계 Undo/Redo를 지원합니다.\n- **5종 테마와 탐색**: `Midnight Neon`, `Ocean Slate`, `Forest Mint`, `Paper Light`, `Warm Amber` 테마와 팬/줌(`Fit`/`+`/`-`), 좌측 아웃라인, 검색 점프를 제공합니다.\n\n## 지원 형식 및 호환성\n- **OPML 2.0(`.opml`) 양방향**: 중첩 `<outline text=\"...\" _note=\"...\"/>` 내보내기 및 가져오기를 모두 지원합니다.\n- **Mermaid(`.mmd`) · SVG 1.1(`.svg`)**: GitHub·Notion·mdok 호환 `mindmap` 문법과 베지어 곡선 벡터 SVG를 생성합니다.\n- **PNG · 가로 PDF 1.4 · `.mind.json`**: 래스터 PNG, 가로 A4 벡터 PDF, 무손실 JSON 프로젝트를 지원합니다.\n\n## 단축키 및 AI 시멘틱 지원\n- **단축키**: `Tab`, `Enter`, `Space`, `Del`, `F2`, `Ctrl+F`, `Ctrl+Z`/`Y`, `Ctrl+S`/`O`, `Alt+F4`.\n- **OS 시멘틱 UI**: 60+ 인터랙티브 컨트롤로 `fmos-bus ui-tree`/`ui-act` 자동화와 `home-files` 저장을 지원합니다.\n\n## 설치 및 실행\n- **설치**: `pkg install mindstudio` 또는 FreeModOS App Store에서 설치합니다.\n- **실행**: 시작 메뉴 **MindStudio Pro** 또는 터미널 `mindstudio` 명령으로 실행합니다."
+  },
+  "en": {
+    "name": "MindStudio Pro",
+    "summary": "Native Rust mindmap and diagram studio with 4 auto-layouts (Radial, Logic, Org, Fishbone), 5 themes, and OPML 2.0/Mermaid/SVG/PNG/PDF interop",
+    "description": "MindStudio Pro is an MIT-licensed native FreeModOS `uitk` Rust mindmap studio inspired by XMind and Obsidian Canvas. Built with zero-float geometry for the 64 KiB stack, it opens directly into a 14-node **FreeModOS v0.6 Roadmap**.\n\n## Key Features\n- **4 Auto-Layouts**: Switch between **Radial**, **Logic Tree**, **Org Chart**, and **Fishbone / Ishikawa** diagrams with non-overlapping nodes.\n- **Tree Editing**: Add child (`Tab`), sibling (`Enter`), fold (`Space`), delete (`Del`), reorder (`Alt+Up/Down`), tag `P1`–`P3`, track `%`/`Done`, pick 6 colors, and undo 24 steps.\n- **5 Themes & Navigation**: Choose `Midnight Neon`, `Ocean Slate`, `Forest Mint`, `Paper Light`, or `Warm Amber`, pan/zoom (`Fit`/`+`/`-`), and jump via search.\n\n## Supported Formats\n- **OPML 2.0 (`.opml`)**: Bidirectional XML import/export with nested outlines, notes, priorities, and progress.\n- **Mermaid & SVG 1.1**: Export GitHub/Notion/mdok `.mmd` mindmaps and curved `.svg` vectors.\n- **PNG, Landscape PDF 1.4 & `.mind.json`**: Raster PNGs, Landscape A4 PDFs, and lossless saves.\n\n## Shortcuts & AI Semantic UI\n- **Shortcuts**: `Tab`, `Enter`, `Space`, `Del`, `F2`, `Ctrl+F`, `Ctrl+Z`/`Y`, `Ctrl+S`/`O`, `Alt+F4`.\n- **Semantic UI**: 60+ controls for `fmos-bus ui-tree`/`ui-act` (`home-files`).\n\n## Installation & Launch\n- **Install**: `pkg install mindstudio` or install via the App Store.\n- **Launch**: Open **MindStudio Pro** or run `mindstudio`."
+  }
+}

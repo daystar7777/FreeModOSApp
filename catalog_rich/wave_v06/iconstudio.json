@@ -1,0 +1,18 @@
+{
+  "app_id": "iconstudio",
+  "category": "graphics",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 64x64 마스터 캔버스, 7종 실시간 멀티 해상도 미리보기(16–256px), 5종 OS 마스크, 10종 엠블럼 스탬프, X/Y 대칭, 24단계 Undo/Redo, 표준 .ico·.icns·.svg·PNG 내보내기 최초 릴리스",
+  "ko": {
+    "name": "IconStudio Pro",
+    "summary": "멀티 해상도 앱 아이콘·파비콘 디자이너 — 7종 실시간 프리뷰·OS 마스크·엠블럼 스탬프·표준 ICO/ICNS/SVG 내보내기",
+    "description": "IconStudio Pro는 FreeModOS `uitk` 네이티브 Rust로 제작된 100% 오리지널 MIT 라이선스 멀티 해상도 앱 아이콘 및 파비콘 디자이너입니다. 실행 즉시 그라데이션 스쿼클 배경, 로켓 엠블럼, 에메랄드 배지로 구성된 `64×64` 마스터 아이콘과 7종 동시 미리보기를 바로 편집할 수 있습니다.\n\n## 주요 기능\n- **7종 실시간 멀티 해상도 스트립**: `16·24·32·48·64·128·256px` 아이콘을 정확한 정수 에어리어 박스 필터로 동시 렌더링하며 픽셀 그리드 토글을 지원합니다.\n- **5종 플랫폼 마스크 & 배경 프리셋**: FreeModOS 스쿼클, macOS Big Sur 스쿼클, Windows 둥근 사각형, 원형, 원본 사각형 마스크와 단색·대각 그라데이션·방사 글로우·투명 배경, 테두리·그림자·배지 토글을 제공합니다.\n- **드로잉 도구 & 10종 엠블럼 스탬프**: 브러시(`1/2/4px`), 지우개, 채우기, 직선, 사각형, 타원, X/Y 대칭, 16색 팔레트, 10종 엠블럼(로켓·코드·기어·폴더·별·음표·번개·방패·하트·말풍선) 및 24단계 Undo/Redo를 지원합니다.\n\n## 지원 형식 및 호환성\n- **Windows `.ico` (`app.ico`)**: `16·24·32·48·256px` 5개 PNG 프레임을 내장한 표준 바이너리 `ICONDIR` 파비콘·아이콘을 생성합니다.\n- **macOS `.icns` (`app.icns`)**: `icp4·icp5·icp6·ic07·ic08` 5개 빅엔디안 PNG 청크로 구성된 표준 번들을 출력합니다.\n- **SVG·PNG·프로젝트**: 벡터+RLE 픽셀 `icon.svg`, `icon_256.png`, 7종 PNG 팩, 무손실 `.icon.json` 왕복 저장을 지원합니다.\n\n## 단축키 · AI 시멘틱 지원\n- **단축키**: `B` 브러시, `E` 지우개, `G` 채우기, `L` 직선, `R` 사각형, `O` 타원, `1/2/4` 굵기, `X`/`Y` 대칭, `Ctrl+Z`/`Ctrl+Y` 실행 취소·복구, `Ctrl+S` 저장, `Alt+F4` 종료.\n- **저장 및 시멘틱**: `/home` 경로(`home-files`)에 내보내며 `fmos-bus ui-tree`/`ui-act`로 70여 개 컨트롤을 제어합니다.\n\n## 설치 및 실행\n- **설치**: 터미널에서 `pkg install iconstudio`로 설치합니다.\n- **실행**: 런처에서 **IconStudio Pro**(`bin/iconstudio.elf`)를 실행합니다."
+  },
+  "en": {
+    "name": "IconStudio Pro",
+    "summary": "Multi-resolution app icon and favicon designer with live 7-size preview, platform masks, emblem stamps, and real ICO/ICNS/SVG export",
+    "description": "IconStudio Pro is an original MIT-licensed native FreeModOS `uitk` Rust multi-resolution app icon and favicon designer. It opens with a preloaded `64×64` showcase icon (gradient squircle backdrop, rocket emblem, and accent badge).\n\n## Key Features\n- **Live 7-Size Preview**: Renders `16, 24, 32, 48, 64, 128, 256px` previews simultaneously with exact integer area-box filtering and a pixel grid toggle.\n- **Platform Masks & Backdrops**: Switch among FreeModOS Squircle, macOS Big Sur Squircle, Windows Rounded Square, Circle, and Raw Square with Solid, Diagonal Gradient, Radial Glow, or Transparent backdrops plus Border, Shadow, and Badge toggles.\n- **Drawing & 10 Stamps**: Brush (`1/2/4px`), Eraser, Fill, Line, Rect, Ellipse, X/Y symmetry, 16-color palette, 10 stamps (Rocket, Code, Gear, Folder, Star, Music, Bolt, Shield, Heart, Chat), and 24-level Undo/Redo.\n\n## Supported Formats\n- **Windows `.ico` (`app.ico`)**: 5 embedded PNG frames (`16–256px`).\n- **macOS `.icns` (`app.icns`)**: `icp4/icp5/icp6/ic07/ic08` PNG chunks.\n- **SVG, PNG & JSON**: `icon.svg`, `icon_256.png`, 7-size PNG pack, and lossless `.icon.json`.\n\n## Shortcuts & Semantic UI\n- `B/E/G/L/R/O` tools, `1/2/4` size, `X/Y` symmetry, `Ctrl+Z/Y/S`, `Alt+F4`; 72 controls via `fmos-bus ui-tree`/`ui-act` (`home-files`).\n\n## Installation & Launch\n- `pkg install iconstudio` -> launch **IconStudio Pro** (`bin/iconstudio.elf`)."
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "app_id": "up-godot",
+  "category": "development",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — Godot Engine 4.8-stable(Godot Engine Contributors, MIT) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+  "ko": {
+    "name": "Godot Engine (공식 설치기)",
+    "summary": "Godot Engine 공식 업스트림 설치기 — Godot Engine Contributors(MIT) 공식 HTTPS 직접 다운로드·검증·실행",
+    "description": "**Godot Engine** 공식 업스트림 설치기(`up-godot`)는 MIT 라이선스 2D/3D 크로스플랫폼 게임 엔진 공식 Win64 단일 바이너리를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `Godot Engine Contributors` / `MIT` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `4.8-stable`(약 67 MiB), 고정 SHA-256(`a7e86c1dcbf8...`) 검증 후 `/home/apps-upstream/up-godot/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Runtime Ready(런타임 준비 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 GitHub 릴리스 ZIP의 고정 SHA-256을 검증해 추출하며 별도 외부 런타임 없이 `/bin/peldr.elf`로 즉시 실행됩니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-godot` 후 런처에서 실행하거나 `upget install up-godot --accept-license`를 사용합니다."
+  },
+  "en": {
+    "name": "Godot Engine (Official Installer)",
+    "summary": "Official upstream installer for Godot Engine — direct verified HTTPS download from Godot Engine Contributors (MIT)",
+    "description": "**Godot Engine** (`up-godot`) is an MIT UpGet launcher fetching MIT-licensed 2D/3D cross-platform game engine official Win64 binary directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `Godot Engine Contributors` / `MIT` (unaffiliated).\n- **Release**: `v4.8-stable` (~67 MiB), pinned SHA-256 (`a7e86c1dcbf8...`) -> `/home/apps-upstream/up-godot/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Runtime Ready` / Deps: None (standalone).\n- **Runtime**: Verifies the pinned GitHub release SHA-256, extracts cleanly into `/home/apps-upstream/up-godot`, and launches standalone via `/bin/peldr.elf`.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-godot` or `upget install up-godot --accept-license`."
+  }
+}

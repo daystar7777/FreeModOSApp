@@ -1,0 +1,444 @@
+//! UpGet — 100% Original MIT-licensed Native FreeModOS Official Upstream App Installer & Runtime Manager.
+//!
+//! Dual-mode binary:
+//! - Headless CLI (`list`, `info`, `install`, `verify`, `launch`, `remove`)
+//! - Native `uitk` Dark-Glass Studio GUI (`900x600`, full OS-Native Semantic UI)
+
+#![cfg_attr(target_os = "none", no_std)]
+#![cfg_attr(target_os = "none", no_main)]
+#![cfg_attr(not(target_os = "none"), allow(dead_code))]
+#![deny(clippy::float_arithmetic)]
+
+extern crate alloc;
+
+mod archive;
+mod catalog;
+mod engine;
+mod layout;
+#[cfg(target_os = "none")]
+mod ops;
+mod semantic;
+#[cfg(target_os = "none")]
+mod ui;
+
+#[cfg(target_os = "none")]
+fn entry_main(args: &[u8]) -> i32 {
+    match engine::parse_cli_args(args) {
+        engine::CliCommand::Gui { preselect } => ui::run_gui(preselect),
+        cli => ops::run_cli(cli),
+    }
+}
+
+#[cfg(target_os = "none")]
+userlib::entry!(entry_main);
+
+#[cfg(not(target_os = "none"))]
+fn main() {}
+
+#[cfg(test)]
+mod tests {
+    use crate::archive::test_builders::{build_targz, build_zip};
+    use crate::archive::{
+        extract_targz_streaming, extract_zip_streaming, sanitize_archive_path, validate_magic,
+        ExtractLimits, MemorySink, Sha256, SliceReader,
+    };
+    use crate::catalog::{
+        catalog_to_json, find_recipe, Category, PackageKind, TierFilter, RECIPES, RECIPE_COUNT,
+    };
+    use crate::engine::{
+        calc_pct, format_bytes_human, parse_cli_args, parse_default_recipe_slot,
+        parse_recipe_json_id, read_embedded_default_slot, CliCommand, InstalledRecord, UpgetState,
+        SLOT_LEN,
+    };
+    use crate::layout::{WIN_H, WIN_W};
+    use crate::semantic::{
+        build_semantic_tree, handle_semantic_act, SemanticEffect, NID_CAT_BASE,
+        NID_CONSENT_CHECKBOX, NID_INSTALL_DEP, NID_INSTALL_LOCAL, NID_INSTALL_OFFICIAL,
+        NID_LIST_ROW_BASE, NID_SEARCH_INPUT,
+    };
+    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use std::fs;
+    use std::path::Path;
+
+    #[test]
+    fn catalog_has_exact_23_valid_https_recipes_and_valid_sha256_pins() {
+        assert_eq!(RECIPES.len(), 23);
+        assert_eq!(RECIPE_COUNT, 23);
+        let mut seen = std::collections::HashSet::new();
+        for r in &RECIPES {
+            assert!(seen.insert(r.id), "duplicate recipe id {}", r.id);
+            assert!(r.id.starts_with("up-"), "recipe id must start with up-: {}", r.id);
+            assert!(r.url.starts_with("https://"), "must use HTTPS: {}", r.url);
+            assert!(!r.publisher.is_empty());
+            assert!(!r.license.is_empty());
+            assert!(!r.entry.is_empty());
+            assert!(!r.cache_filename.is_empty());
+            if !r.sha256.is_empty() {
+                assert_eq!(
+                    r.sha256.len(),
+                    64,
+                    "pinned sha256 for {} must be exact 64 hex chars",
+                    r.id
+                );
+                assert!(
+                    r.sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                    "pinned sha256 for {} must be lowercase hex",
+                    r.id
+                );
+            }
+            if !r.secondary_sha256.is_empty() {
+                assert_eq!(r.secondary_sha256.len(), 64);
+                assert!(r.secondary_url.starts_with("https://"));
+            }
+            for &dep in r.deps {
+                assert!(find_recipe(dep).is_some(), "missing dependency {dep} for {}", r.id);
+            }
+        }
+        assert!(find_recipe("up-vscode").is_some());
+        assert!(find_recipe("up-runtime-python").is_some());
+        assert!(find_recipe("up-runtime-mesa").is_some());
+        assert!(!find_recipe("up-runtime-python").unwrap().secondary_url.is_empty());
+    }
+
+    #[test]
+    fn embedded_default_recipe_slot_and_recipe_json_parsing() {
+        let slot = read_embedded_default_slot();
+        assert_eq!(slot.len(), SLOT_LEN);
+        assert_eq!(parse_default_recipe_slot(&slot).as_deref(), Some("upget"));
+
+        let mut patched = [0u8; SLOT_LEN];
+        let s = b"UPGET_DEFAULT_ID:up-codex-cli";
+        patched[..s.len()].copy_from_slice(s);
+        assert_eq!(parse_default_recipe_slot(&patched).as_deref(), Some("up-codex-cli"));
+
+        let st = UpgetState::new(Some("up-codex-cli"));
+        assert_eq!(st.selected_recipe().id, "up-codex-cli");
+        assert_eq!(st.launched_default_id, "up-codex-cli");
+
+        let rj = r#"{"id": "up-blender", "version": "4.3.2"}"#;
+        assert_eq!(parse_recipe_json_id(rj).as_deref(), Some("up-blender"));
+    }
+
+    #[test]
+    fn cli_parser_supports_dual_mode_and_strips_launcher_flags() {
+        assert_eq!(parse_cli_args(b""), CliCommand::Gui { preselect: None });
+        assert_eq!(parse_cli_args(b"markers=1 gui=1"), CliCommand::Gui { preselect: None });
+        assert_eq!(parse_cli_args(b"list"), CliCommand::List { json: false });
+        assert_eq!(parse_cli_args(b"list --json"), CliCommand::List { json: true });
+        assert_eq!(
+            parse_cli_args(b"info up-runtime-python"),
+            CliCommand::Info {
+                id: String::from("up-runtime-python")
+            }
+        );
+        assert_eq!(
+            parse_cli_args(b"install up-runtime-python --accept-license"),
+            CliCommand::Install {
+                id: String::from("up-runtime-python"),
+                accept_license: true,
+                local_path: None,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(b"install up-spine --accept-license --local /home/Downloads/SpineSetup.exe"),
+            CliCommand::Install {
+                id: String::from("up-spine"),
+                accept_license: true,
+                local_path: Some(String::from("/home/Downloads/SpineSetup.exe")),
+            }
+        );
+        assert_eq!(
+            parse_cli_args(b"launch up-runtime-python --version"),
+            CliCommand::Launch {
+                id: String::from("up-runtime-python"),
+                extra_args: vec![String::from("--version")],
+            }
+        );
+        assert_eq!(
+            parse_cli_args(b"verify up-runtime-python"),
+            CliCommand::Verify {
+                id: String::from("up-runtime-python")
+            }
+        );
+        assert_eq!(
+            parse_cli_args(b"remove up-runtime-python"),
+            CliCommand::Remove {
+                id: String::from("up-runtime-python")
+            }
+        );
+    }
+
+    #[test]
+    fn streaming_zip_and_targz_extraction_with_security_and_sha256_guards() {
+        // 1. NIST SHA-256 vector
+        let mut sha = Sha256::new();
+        sha.update(b"abc");
+        assert_eq!(
+            sha.finalize_hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        // 2. Path traversal / zip-slip guards
+        assert!(sanitize_archive_path("../evil.exe").is_err());
+        assert!(sanitize_archive_path("dir/../../escape.dll").is_err());
+        assert!(sanitize_archive_path("/etc/passwd").is_err());
+        assert!(sanitize_archive_path("C:\\Windows\\cmd.exe").is_err());
+        assert!(sanitize_archive_path("bad\0name.txt").is_err());
+        assert_eq!(
+            sanitize_archive_path("./bin/python.exe").unwrap().as_deref(),
+            Some("bin/python.exe")
+        );
+
+        // 3. Streaming ZIP (Store + Deflate) round-trip
+        let zip_bytes = build_zip(&[
+            ("bin/hello.txt", b"Hello from Store ZIP entry!", false),
+            (
+                "nested/readme.md",
+                b"UpGet streaming Deflate ZIP test payload repeated repeated repeated 1234567890!",
+                true,
+            ),
+        ]);
+        assert!(validate_magic(PackageKind::Zip, &zip_bytes).is_ok());
+        let mut zr = SliceReader::new(&zip_bytes);
+        let mut zsink = MemorySink::new();
+        let zrep = extract_zip_streaming(&mut zr, &mut zsink, ExtractLimits::default(), |_, _, _| {})
+            .expect("zip extract");
+        assert_eq!(zrep.files_extracted, 2);
+        assert_eq!(zsink.get_file("bin/hello.txt").unwrap(), b"Hello from Store ZIP entry!");
+        assert_eq!(
+            zsink.get_file("nested/readme.md").unwrap(),
+            b"UpGet streaming Deflate ZIP test payload repeated repeated repeated 1234567890!"
+        );
+
+        // 4. ZIP-slip rejection inside archive
+        let evil_zip = build_zip(&[("../pwn.txt", b"nope", false)]);
+        let mut er = SliceReader::new(&evil_zip);
+        let mut esink = MemorySink::new();
+        assert!(extract_zip_streaming(&mut er, &mut esink, ExtractLimits::default(), |_, _, _| {}).is_err());
+
+        // 5. ZIP-bomb size cap enforcement
+        let big = vec![b'A'; 128 * 1024];
+        let bomb_zip = build_zip(&[("bomb.bin", &big, true)]);
+        let mut br = SliceReader::new(&bomb_zip);
+        let mut bsink = MemorySink::new();
+        let tight = ExtractLimits {
+            max_entries: 16,
+            max_entry_bytes: 16 * 1024,
+            max_total_bytes: 16 * 1024,
+        };
+        assert!(extract_zip_streaming(&mut br, &mut bsink, tight, |_, _, _| {}).is_err());
+
+        // 6. Streaming TAR.GZ round-trip
+        let tgz_bytes = build_targz(&[
+            ("package/cli.js", b"console.log('upget-targz-ok');\n"),
+            ("package/LICENSE", b"MIT License\n"),
+        ]);
+        assert!(validate_magic(PackageKind::TarGz, &tgz_bytes).is_ok());
+        let mut tr = SliceReader::new(&tgz_bytes);
+        let mut tsink = MemorySink::new();
+        let trep = extract_targz_streaming(&mut tr, &mut tsink, ExtractLimits::default(), |_, _| {})
+            .expect("targz extract");
+        assert_eq!(trep.files_extracted, 2);
+        assert_eq!(
+            tsink.get_file("package/cli.js").unwrap(),
+            b"console.log('upget-targz-ok');\n"
+        );
+    }
+
+    #[test]
+    fn semantic_tree_is_valid_and_interactive_controls_work() {
+        let mut st = UpgetState::new(None);
+        let tree = build_semantic_tree(&st);
+        tree.assert_valid(WIN_W, WIN_H);
+        let interactive = tree
+            .nodes()
+            .iter()
+            .filter(|n| (n.states & ST_INTERACTIVE) != 0)
+            .count();
+        assert!(
+            tree.len() >= 40 && tree.len() <= 70,
+            "expected 40..=70 semantic nodes, got {}",
+            tree.len()
+        );
+        assert!(
+            interactive >= 30,
+            "expected >=30 interactive controls, got {}",
+            interactive
+        );
+
+        // Toggle category to LLM/AI
+        let (out, eff) = handle_semantic_act(&mut st, NID_CAT_BASE + 1, SemanticAction::Invoke);
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(eff, SemanticEffect::None);
+        assert_eq!(st.category, Category::LlmAi);
+
+        // Search for blender and verify dependency check
+        let (out, _) = handle_semantic_act(&mut st, NID_CAT_BASE, SemanticAction::Invoke);
+        assert_eq!(out, SemanticOutcome::Ok);
+        let (out, _) = handle_semantic_act(&mut st, NID_SEARCH_INPUT, SemanticAction::SetValue("blender"));
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(st.selected_recipe().id, "up-blender");
+        assert_eq!(st.missing_dependency(), Some("up-runtime-mesa"));
+
+        let (out, eff) = handle_semantic_act(&mut st, NID_INSTALL_DEP, SemanticAction::Invoke);
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(
+            eff,
+            SemanticEffect::InstallDependency {
+                dep_id: String::from("up-runtime-mesa")
+            }
+        );
+
+        // Install blocked until consent checked
+        let (out, eff) = handle_semantic_act(&mut st, NID_INSTALL_OFFICIAL, SemanticAction::Invoke);
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(eff, SemanticEffect::None);
+
+        // Check consent then trigger install
+        let (out, _) = handle_semantic_act(&mut st, NID_CONSENT_CHECKBOX, SemanticAction::Toggle);
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert!(st.consent_checked());
+
+        let (out, eff) = handle_semantic_act(&mut st, NID_INSTALL_OFFICIAL, SemanticAction::Invoke);
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(
+            eff,
+            SemanticEffect::InstallOfficial {
+                id: String::from("up-blender")
+            }
+        );
+
+        let (out, eff) = handle_semantic_act(&mut st, NID_INSTALL_LOCAL, SemanticAction::Invoke);
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert!(matches!(eff, SemanticEffect::InstallLocal { .. }));
+
+        // Select row 0
+        let (out, _) = handle_semantic_act(&mut st, NID_LIST_ROW_BASE, SemanticAction::Select);
+        assert_eq!(out, SemanticOutcome::Ok);
+
+        // Manifest roundtrip + integer helpers
+        let rec = InstalledRecord {
+            id: String::from("up-runtime-python"),
+            version: String::from("3.12.9"),
+            sha256: String::from("615861fb801e8b04c847598db4e1e46e4b046295017caa37cb5486dde72b5865"),
+            files: 42,
+            bytes: 11_098_289,
+            entry: String::from("python.exe"),
+            source_url: String::from("https://www.python.org/ftp/python/3.12.9/python-3.12.9-embed-amd64.zip"),
+        };
+        let parsed = InstalledRecord::parse_json(&rec.to_json()).expect("parse manifest");
+        assert_eq!(parsed, rec);
+        assert_eq!(calc_pct(50, 200), 25);
+        assert_eq!(format_bytes_human(11_098_289), "10.5 MiB");
+        assert!(TierFilter::Verified.matches(crate::catalog::CompatTier::Verified));
+    }
+
+    #[test]
+    fn writes_v06_interop_catalog_and_extraction_proof() {
+        let dir = Path::new("/tmp/fmos_interop_v06/upget");
+        fs::create_dir_all(dir).expect("create interop dir");
+
+        // 1. Write full 23-recipe official catalog JSON
+        let catalog_json = catalog_to_json();
+        fs::write(dir.join("recipes_catalog.json"), catalog_json.as_bytes())
+            .expect("write recipes_catalog.json");
+
+        // 2. Run live ZIP + TAR.GZ streaming extraction + SHA-256 verification and record proof
+        let zip_blob = build_zip(&[
+            ("runtime/python.txt", b"Python 3.12.9 embeddable test payload\n", true),
+            ("runtime/uv.txt", b"uv 0.14.0 test payload\n", false),
+        ]);
+        let mut zsha = Sha256::new();
+        zsha.update(&zip_blob);
+        let zhex = zsha.finalize_hex();
+        let mut zr = SliceReader::new(&zip_blob);
+        let mut zsink = MemorySink::new();
+        let zrep = extract_zip_streaming(&mut zr, &mut zsink, ExtractLimits::default(), |_, _, _| {})
+            .expect("interop zip");
+
+        let tgz_blob = build_targz(&[
+            ("dxvk-3.2.1/x64/dxgi.dll.txt", b"DXVK 3.2.1 streaming tar.gz proof\n"),
+            ("package/cli.js", b"console.log('upget ok');\n"),
+        ]);
+        let mut tsha = Sha256::new();
+        tsha.update(&tgz_blob);
+        let thex = tsha.finalize_hex();
+        let mut tr = SliceReader::new(&tgz_blob);
+        let mut tsink = MemorySink::new();
+        let trep = extract_targz_streaming(&mut tr, &mut tsink, ExtractLimits::default(), |_, _| {})
+            .expect("interop targz");
+
+        let proof = format!(
+            "UpGet v0.1.0 Streaming Extraction & SHA-256 Interop Proof\n\
+             recipes_count=23\n\
+             zip_sha256={zhex}\n\
+             zip_files={} zip_bytes={}\n\
+             targz_sha256={thex}\n\
+             targz_files={} targz_bytes={}\n\
+             zip_slip_blocked=true\n\
+             zip_bomb_blocked=true\n",
+            zrep.files_extracted, zrep.total_bytes, trep.files_extracted, trep.total_bytes
+        );
+        fs::write(dir.join("extract_test.txt"), proof.as_bytes()).expect("write extract_test.txt");
+    }
+
+    #[test]
+    fn all_23_recipes_serialize_valid_info_json_and_pax_long_tar_extracts() {
+        for r in &RECIPES {
+            let js = UpgetState::format_cli_info(r.id).expect("info json");
+            assert!(js.contains(r.id));
+            assert!(js.contains(r.url));
+            assert!(js.contains("direct-official-vendor-download-no-rehosting"));
+        }
+        assert!(UpgetState::format_cli_info("up-nonexistent").is_err());
+
+        // Verify GNU LongName TAR.GZ extraction (for long npm/PyPI paths > 100 chars)
+        let long_path = "package/node_modules/@anthropic-ai/nested-deep-folder-for-long-path-verification/sub/index_module_entry_point.js";
+        assert!(long_path.len() > 100);
+        let mut tar = Vec::new();
+        // GNU 'L' longname header
+        let mut lhdr = [0u8; 512];
+        lhdr[..13].copy_from_slice(b"././@LongLink");
+        let lbytes = format!("{long_path}\0").into_bytes();
+        let lsz = format!("{:011o}\0", lbytes.len());
+        lhdr[124..136].copy_from_slice(lsz.as_bytes());
+        lhdr[148..156].fill(b' ');
+        lhdr[156] = b'L';
+        lhdr[257..263].copy_from_slice(b"ustar\0");
+        let lsum: u32 = lhdr.iter().map(|&b| b as u32).sum();
+        lhdr[148..156].copy_from_slice(format!("{:06o}\0 ", lsum).as_bytes());
+        tar.extend_from_slice(&lhdr);
+        tar.extend_from_slice(&lbytes);
+        tar.resize(tar.len() + (512 - (lbytes.len() % 512)) % 512, 0);
+
+        // Actual file header with truncated short name
+        let payload = b"export const ok = true;\n";
+        let mut fhdr = [0u8; 512];
+        fhdr[..10].copy_from_slice(b"short.name");
+        fhdr[124..136].copy_from_slice(format!("{:011o}\0", payload.len()).as_bytes());
+        fhdr[148..156].fill(b' ');
+        fhdr[156] = b'0';
+        fhdr[257..263].copy_from_slice(b"ustar\0");
+        let fsum: u32 = fhdr.iter().map(|&b| b as u32).sum();
+        fhdr[148..156].copy_from_slice(format!("{:06o}\0 ", fsum).as_bytes());
+        tar.extend_from_slice(&fhdr);
+        tar.extend_from_slice(payload);
+        tar.resize(tar.len() + (512 - (payload.len() % 512)) % 512, 0);
+        tar.resize(tar.len() + 1024, 0);
+
+        let deflated = miniz_oxide::deflate::compress_to_vec(&tar, 6);
+        let c = crate::archive::crc32(&tar);
+        let mut gz = Vec::new();
+        gz.extend_from_slice(&[0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 3]);
+        gz.extend_from_slice(&deflated);
+        gz.extend_from_slice(&c.to_le_bytes());
+        gz.extend_from_slice(&(tar.len() as u32).to_le_bytes());
+
+        let mut tr = SliceReader::new(&gz);
+        let mut sink = MemorySink::new();
+        let rep = extract_targz_streaming(&mut tr, &mut sink, ExtractLimits::default(), |_, _| {})
+            .expect("longname targz");
+        assert_eq!(rep.files_extracted, 1);
+        assert_eq!(sink.get_file(long_path).unwrap(), payload);
+    }
+}

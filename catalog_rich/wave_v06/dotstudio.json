@@ -1,0 +1,18 @@
+{
+  "app_id": "dotstudio",
+  "category": "graphics",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 3레이어·8프레임 픽셀 나이트 쇼케이스, 픽셀 퍼펙트 연필·디더·셰이딩·X/Y 대칭·3×3 타일맵 미리보기, 어니언 스키닝, GIF89a·PNG 스프라이트시트·JSON 아틀라스·.gpl/.pal/.hex·.dot.json 내보내기 최초 릴리스",
+  "ko": {
+    "name": "DotStudio Pro",
+    "summary": "네이티브 픽셀 아트·프레임별 스프라이트 애니메이션 스튜디오 — 3레이어 타임라인·어니언 스키닝·대칭·3×3 타일맵·GIF/아틀라스 내보내기",
+    "description": "DotStudio Pro는 FreeModOS `uitk` 네이티브 Rust로 제작된 100% 오리지널 MIT 라이선스 픽셀 아트·스프라이트 애니메이션 스튜디오입니다. 순수 정수 엔진으로 동작하며 3레이어(`Shadow`, `Character`, `Weapon/FX`)·8프레임 32×32 픽셀 나이트 쇼케이스를 Frame 2(어니언 스킨 ON)로 열어 즉시 편집·재생할 수 있습니다.\n\n## 주요 기능\n- **픽셀 도구 9종**: L자 중복 픽셀을 제거하는 픽셀 퍼펙트 연필(`B`), 지우개(`E`), 채우기(`G`), 스포이드(`I`), 직선(`L`), 사각형(`R`), 타원(`O`), Bayer 2×2·체커 디더(`D`), 명암 셰이딩(`S`)을 제공합니다.\n- **대칭·타일맵·어니언 스킨**: 수평(`X`)/수직(`Y`) 4방향 대칭, 3×3 타일맵 미리보기(`T`), 로즈/시안 어니언 스킨(`N`), 캔버스 프리셋(`16/32/48/64px`), `4x–16x` 줌, 24단계 Undo/Redo를 지원합니다.\n- **3레이어 타임라인**: 레이어 표시/잠금, 프레임 추가·복제·삭제, `8/12 FPS` 루프 재생(`Space`), 실시간 미니 프리뷰를 제공합니다.\n\n## 지원 형식 및 호환성\n- **스프라이트 출력**: `NETSCAPE2.0` 루프 **Animated GIF89a**(`sprite.gif`), 가로 스트립 **PNG 스프라이트시트**(`spritesheet.png`), **JSON 스프라이트 아틀라스**(`atlas.json`)를 내보냅니다.\n- **팔레트·프로젝트**: 16색 큐레이션 램프, `.gpl`/`.pal`/`.hex` 팔레트 입출력, 무손실 `.dot.json` 프로젝트 왕복 저장을 지원합니다.\n\n## 단축키 · 사용성 · AI 시멘틱 지원\n- **단축키**: `B/E/G/I/L/R/O/D/S` 도구, `X/Y` 대칭, `T` 타일맵, `N` 어니언, `Space` 재생, `,`/`.` 프레임 이동, `Ctrl+Z`/`Y` 실행 취소·복구, `Ctrl+S` 저장, `Alt+F4` 종료.\n- **시멘틱**: `home-files` 권한만 사용하며 `fmos-bus ui-tree`/`ui-act`로 80여 개 컨트롤과 캔버스 드로잉 명령(`px`, `line`, `rect`, `fill`, `dither`)을 제어합니다.\n\n## 설치 및 실행\n- **설치**: 터미널에서 `pkg install dotstudio`로 설치합니다.\n- **실행**: 런처에서 **DotStudio Pro**(`bin/dotstudio.elf`)를 실행합니다."
+  },
+  "en": {
+    "name": "DotStudio Pro",
+    "summary": "Native pixel art and sprite animation studio with 3-layer timeline, onion skinning, symmetry, 3x3 tilemap preview, and GIF/atlas export",
+    "description": "DotStudio Pro is an MIT-licensed native FreeModOS `uitk` Rust pixel art and sprite animation studio. Its pure-integer engine opens paused on Frame 2 of an 8-frame 32x32 Pixel Knight showcase across 3 layers (`Shadow`, `Character`, `Weapon/FX`) with Onion Skin ON.\n\n## Key Features\n- **9 Pixel Tools**: Pixel-Perfect Pencil (`B`), Eraser (`E`), Flood Fill (`G`), Picker (`I`), Line (`L`), Rect (`R`), Ellipse (`O`), Bayer 2x2 / Checker Dither (`D`), and Lighten/Darken Shading (`S`).\n- **Symmetry & Tilemap**: X/Y mirror axes, 3x3 Tilemap Preview (`T`), rose/cyan Onion Skin (`N`), `16/32/48/64` sizes, `4x–16x` zoom, and 24-level Undo/Redo.\n- **3-Layer Timeline**: Visibility/lock, frame add/dup/delete, `8/12 FPS` loop (`Space`), and live mini-preview.\n\n## Supported Formats & Compatibility\n- **Exports**: Looping `NETSCAPE2.0` GIF89a (`sprite.gif`), RGBA PNG Spritesheet (`spritesheet.png`), and JSON Sprite Atlas (`atlas.json`).\n- **Palettes & Projects**: 16-color ramp, `.gpl`/`.pal`/`.hex` I/O, and lossless `.dot.json` save/load.\n\n## Shortcuts, Usability & AI Semantic Support\n- **Keys**: `B/E/G/I/L/R/O/D/S`, `X/Y`, `T`, `N`, `Space`, `,`/`.`, `Ctrl+Z`/`Y`, `Alt+F4`.\n- **AI Semantic**: `home-files` only; 80+ controls via `fmos-bus ui-tree`/`ui-act` plus canvas drawing commands.\n\n## Installation & Launch\n- **Install**: `pkg install dotstudio`.\n- **Launch**: **DotStudio Pro** (`bin/dotstudio.elf`)."
+  }
+}

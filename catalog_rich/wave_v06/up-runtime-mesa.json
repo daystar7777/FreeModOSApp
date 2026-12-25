@@ -1,0 +1,18 @@
+{
+  "app_id": "up-runtime-mesa",
+  "category": "system",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": false,
+  "notes_ko": "v0.1.0 — Mesa3D Vulkan/OpenGL + DXVK 3.2.1(DXVK / Mesa3D Project, MIT / Zlib) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+  "ko": {
+    "name": "Mesa3D Vulkan/OpenGL + DXVK 런타임",
+    "summary": "Mesa3D Vulkan/OpenGL + DXVK 공식 업스트림 설치기 — DXVK / Mesa3D Project(MIT / Zlib) 공식 HTTPS 직접 다운로드·검증·실행",
+    "description": "**Mesa3D Vulkan/OpenGL + DXVK** 공식 업스트림 설치기(`up-runtime-mesa`)는 공식 DXVK 3.2.1(D3D9/10/11/DXGI-over-Vulkan) Win64 그래픽 런타임 팩를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `DXVK / Mesa3D Project` / `MIT / Zlib` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `3.2.1`(약 18 MiB), 고정 SHA-256(`18798917339c...`) 검증 후 `/home/apps-upstream/up-runtime-mesa/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Verified(FreeModOS 검증 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 공식 GitHub `.tar.gz`의 고정 SHA-256을 검증·추출해 `dxgi.dll` 등 그래픽 DLL을 제공하며 `up-blender`와 3D 앱 호환성을 뒷받침합니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-runtime-mesa` 후 런처에서 실행하거나 `upget install up-runtime-mesa --accept-license`를 사용합니다."
+  },
+  "en": {
+    "name": "Mesa3D Vulkan/OpenGL + DXVK Runtime",
+    "summary": "Official upstream installer for Mesa3D Vulkan/OpenGL + DXVK — direct verified HTTPS download from DXVK / Mesa3D Project (MIT / Zlib)",
+    "description": "**Mesa3D Vulkan/OpenGL + DXVK** (`up-runtime-mesa`) is an MIT UpGet launcher fetching official DXVK 3.2.1 (D3D9/10/11/DXGI-over-Vulkan) Win64 graphics pack directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `DXVK / Mesa3D Project` / `MIT / Zlib` (unaffiliated).\n- **Release**: `v3.2.1` (~18 MiB), pinned SHA-256 (`18798917339c...`) -> `/home/apps-upstream/up-runtime-mesa/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Verified on FreeModOS` / Deps: None (standalone).\n- **Runtime**: Verifies the pinned `.tar.gz` SHA-256 and extracts Win64 `dxgi.dll` + Direct3D DLLs for `up-blender` and 3D apps.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-runtime-mesa` or `upget install up-runtime-mesa --accept-license`."
+  }
+}

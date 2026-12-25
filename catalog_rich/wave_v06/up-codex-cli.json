@@ -1,0 +1,18 @@
+{
+  "app_id": "up-codex-cli",
+  "category": "ai",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — OpenAI Codex CLI 0.180.0(OpenAI, Apache-2.0) 공식 HTTPS 직접 다운로드·무결성 검증·FreeModOS 런처 패키지 최초 릴리스",
+  "ko": {
+    "name": "OpenAI Codex CLI (공식 설치기)",
+    "summary": "OpenAI Codex CLI 공식 업스트림 설치기 — OpenAI(Apache-2.0) 공식 HTTPS 직접 다운로드·검증·실행",
+    "description": "**OpenAI Codex CLI** 공식 업스트림 설치기(`up-codex-cli`)는 OpenAI 공식 Apache-2.0 Rust 단일 바이너리 AI 코딩 에이전트 CLI를 벤더 공식 HTTPS에서 직접 내려받아 설치·실행하는 MIT 라이선스 UpGet 런처입니다. FreeModOS는 제3자 바이너리를 호스팅·재배포하지 않으며 사용자 동의 후에만 공식 서버에서 직접 수신합니다.\n\n## 공식 출처 및 라이선스\n- **퍼블리셔 · 라이선스**: `OpenAI` / `Apache-2.0` (비제휴 공식 다운로드 레시피).\n- **버전 · 무결성**: `0.180.0`(약 198 MiB), 고정 SHA-256(`d2255d6a7941...`) 검증 후 `/home/apps-upstream/up-codex-cli/`에 설치합니다.\n\n## FreeModOS 호환성 및 실행\n- **호환 티어 · 의존성**: `Verified(FreeModOS 검증 완료)` / 의존성: 없음(단독 실행).\n- **실행 구성**: 외부 런타임이 필요 없는 공식 Win64 네이티브 EXE ZIP(고정 SHA-256 검증)으로 FreeModOS `/bin/peldr.elf`에서 즉시 실행이 검증되었습니다.\n\n## 단축키 · 시멘틱 UI\n- **단축키 · 제어**: `Space` 동의, `Enter` 설치, `L` 실행, `V` 검증, `Alt+F4` 종료 및 50+ `ui-tree`/`ui-act` 컨트롤을 지원합니다.\n\n## 설치 및 실행\n- **설치 · 실행**: `pkg install up-codex-cli` 후 런처에서 실행하거나 `upget install up-codex-cli --accept-license`를 사용합니다."
+  },
+  "en": {
+    "name": "OpenAI Codex CLI (Official Installer)",
+    "summary": "Official upstream installer for OpenAI Codex CLI — direct verified HTTPS download from OpenAI (Apache-2.0)",
+    "description": "**OpenAI Codex CLI** (`up-codex-cli`) is an MIT UpGet launcher fetching OpenAI's official Apache-2.0 standalone Rust AI coding CLI directly from the vendor's HTTPS URL. FreeModOS never hosts third-party binaries; explicit consent is required.\n\n## Official Source & License\n- **Vendor / License**: `OpenAI` / `Apache-2.0` (unaffiliated).\n- **Release**: `v0.180.0` (~198 MiB), pinned SHA-256 (`d2255d6a7941...`) -> `/home/apps-upstream/up-codex-cli/`.\n\n## FreeModOS Compatibility\n- **Tier / Deps**: `Verified on FreeModOS` / Deps: None (standalone).\n- **Runtime**: Standalone Win64 Rust binary ZIP with pinned SHA-256 verification—no runtime dependencies required, verified on FreeModOS via `/bin/peldr.elf`.\n\n## Shortcuts & Semantic UI\n- `Space` consent, `Enter` install, `L` launch, `V` verify, `Alt+F4` quit; 50+ `ui-tree`/`ui-act` controls.\n\n## Install & Launch\n- `pkg install up-codex-cli` or `upget install up-codex-cli --accept-license`."
+  }
+}

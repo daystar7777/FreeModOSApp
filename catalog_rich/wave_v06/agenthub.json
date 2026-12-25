@@ -1,0 +1,18 @@
+{
+  "app_id": "agenthub",
+  "category": "ai",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 6종 AI 프로바이더 통합 채팅, 로컬 BM25 RAG([source:path] 인용), 12종 CLI·데스크톱 AI 에이전트 원클릭 실행기, MCP 도구 레지스트리, 제로리크 BYOK 및 MD·PDF·JSON 내보내기 최초 출시",
+  "ko": {
+    "name": "AgentHub",
+    "summary": "멀티 프로바이더 AI 데스크톱 워크스페이스 — 6종 LLM·로컬 BM25 RAG·MCP 레지스트리·12종 CLI/데스크톱 AI 에이전트 런처·제로리크 BYOK",
+    "description": "AgentHub는 FreeModOS 네이티브 `uitk`와 순수 Rust(`no_std`)로 제작된 100% 오리지널 MIT 라이선스 멀티 프로바이더 AI 워크스페이스, 로컬 RAG, MCP 인스펙터 및 에이전트 런처입니다.\n\n## 주요 기능\n- **6종 AI 프로바이더 채팅**: Ollama Local(`127.0.0.1:11434`), OpenAI, Anthropic Claude, Google Gemini, OpenRouter, Custom OpenAI 호환 프로필, 모델 전환, Temperature·Max Tokens 정수 스테퍼, 4종 프리셋(`Coding Agent`, `Architect`, `Translator`, `Docs Writer`)과 실시간 토큰 추정을 제공합니다. 시작 시 네트워크를 호출하지 않고 `Send Live` 클릭 시에만 실호출하며, 오프라인 RAG 어시스턴트로 즉시 응답합니다.\n- **로컬 지식 RAG (정수 BM25)**: `/home`의 `.md`·`.txt`·`.rs`·`.json` 문서와 내장 가이드 3종을 청킹·검색해 상위 3건을 `[source:path]` 인용으로 대화에 첨부합니다.\n- **12종 AI 에이전트 & MCP 레지스트리**: Claude Code, Codex CLI, Gemini CLI, OpenCode, Aider, Goose, Ollama, Claude Desktop, Cherry Studio, Jan, CraftStudio, ModChat 설치를 자동 감지해 원클릭 실행하거나 `pkg install up-...` 명령을 복사하고, `fmos-bus`·`mdok-mcp`·`filesystem` MCP 도구를 검사합니다.\n\n## 제로리크 BYOK 보안\n- API 키는 `Role::Password` + `ST_SECRET`(빈 값)과 화면 `********` 마스킹으로 보호되며 `workspace.agent.json`·`chat.md`·`chat.pdf`·상태바에 절대 기록되지 않고 초기화 시 volatile 제로화됩니다.\n\n## 내보내기 및 시멘틱 UI\n- Markdown(`chat.md`), PDF 1.4(`chat.pdf`), 마스킹 JSON(`workspace.agent.json`) 내보내기, `Ctrl+1..4`·`Alt+F4` 단축키 및 4개 탭 75+ OS 시멘틱 컨트롤(`fmos-bus`)을 지원합니다.\n\n## 설치 및 실행\n- **설치**: `pkg install agenthub` 또는 App Store에서 설치.\n- **실행**: 런처에서 **AgentHub**(`bin/agenthub.elf`)를 실행합니다."
+  },
+  "en": {
+    "name": "AgentHub",
+    "summary": "Native multi-provider AI desktop workspace with 6 LLM profiles, local BM25 RAG, MCP tool registry, 12-agent launcher, and zero-leak BYOK",
+    "description": "AgentHub is a 100% original MIT-licensed native FreeModOS `uitk` Rust multi-provider AI workspace, local RAG engine, MCP inspector, and agent launcher built zero-float for 64 KiB stack safety.\n\n## Key Features\n- **6-Provider Chat**: Switch Ollama Local (`127.0.0.1:11434`), OpenAI, Claude, Gemini, OpenRouter, and Custom OpenAI-Compat with model cycling, integer temp/max-tokens steppers, 4 presets (`Coding Agent`, `Architect`, `Translator`, `Docs Writer`), and token estimation. Live HTTP runs only on `Send Live`, paired with an Offline RAG Assistant.\n- **Local BM25 RAG**: Indexes `/home` `.md`/`.txt`/`.rs`/`.json` files plus 3 built-in guides and attaches Top-3 hits with `[source:path]` citations.\n- **12 Agents & MCP**: Auto-detects Claude Code, Codex CLI, Gemini CLI, OpenCode, Aider, Goose, Ollama, Claude Desktop, Cherry Studio, Jan, CraftStudio, and ModChat for one-click launch or `pkg install up-...`, plus `fmos-bus`, `mdok-mcp`, and `filesystem` MCP inspection.\n\n## Zero-Leak BYOK\n- Keys use `Role::Password` + `ST_SECRET` (empty value), mask as `********`, never write to exports or status, and volatile-zeroize on clear.\n\n## Exports & Semantic UI\n- Export `chat.md`, PDF 1.4 `chat.pdf`, and redacted `workspace.agent.json`, with `Ctrl+1..4`, `Alt+F4`, and 75+ `fmos-bus` controls.\n\n## Install & Launch\n- Run `pkg install agenthub`, then launch **AgentHub** (`bin/agenthub.elf`)."
+  }
+}
