@@ -1,0 +1,460 @@
+//! CADStudio Pro — 100% original MIT-licensed native FreeModOS `uitk` Rust
+//! precision 2D CAD technical drafting workstation with AutoCAD DXF R12/R2000
+//! read/write, precision SVG 1.1, and Scale Technical PDF 1.4 export.
+#![cfg_attr(target_os = "none", no_std)]
+#![cfg_attr(target_os = "none", no_main)]
+#![cfg_attr(not(target_os = "none"), allow(dead_code))]
+
+extern crate alloc;
+
+mod cad;
+mod dxf;
+mod engine;
+mod export;
+mod layout;
+mod semantic;
+#[cfg(target_os = "none")]
+mod ui;
+
+#[cfg(target_os = "none")]
+userlib::entry!(ui::run_main);
+
+#[cfg(not(target_os = "none"))]
+fn main() {}
+
+#[cfg(test)]
+mod tests {
+    use crate::cad::{
+        apply_ortho, distance_mm, entity_area_mm2, find_osnap, polygon_area_shoelace,
+        polyline_length_mm, CadEntity, CadLayer, EntityKind, LineType, OsnapConfig, OsnapKind, Pt,
+    };
+    use crate::dxf::{parse_dxf, write_dxf};
+    use crate::engine::{CadDoc, CadTool, InspectorTab};
+    use crate::layout::{WIN_H, WIN_W};
+    use crate::semantic::{
+        build_semantic_tree, handle_semantic_act, NID_ADD_LAYER, NID_ADD_QUICK_ENTITY,
+        NID_EXPORT_PDF, NID_EXPORT_SVG, NID_FILENAME, NID_GRID, NID_LAYER_LOCK_BASE,
+        NID_LAYER_ROW_BASE, NID_LAYER_VIS_BASE, NID_LOAD_DXF, NID_ORTHO, NID_OSNAP, NID_REDO,
+        NID_SAVE_DXF, NID_TAB_FILES, NID_TAB_LAYERS, NID_TEXT_INPUT, NID_TOOL_BASE, NID_UNDO,
+        NID_ZOOM_FIT, NID_ZOOM_IN, NID_ZOOM_OUT,
+    };
+    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use studio_io::{FsBackend, MemoryFs};
+
+    #[test]
+    fn osnap_endpoint_midpoint_center_and_grid_snapping() {
+        let layers = CadDoc::default_layers();
+        let entities = vec![
+            CadEntity::new(
+                1,
+                "0",
+                EntityKind::Line {
+                    p1: Pt::new(10.0, 20.0),
+                    p2: Pt::new(50.0, 20.0),
+                },
+            ),
+            CadEntity::new(
+                2,
+                "0",
+                EntityKind::Circle {
+                    center: Pt::new(100.0, 80.0),
+                    radius: 15.0,
+                },
+            ),
+        ];
+        let cfg = OsnapConfig::default();
+
+        // Endpoint snap near (10, 20)
+        let h_end = find_osnap(Pt::new(11.2, 19.3), 4.0, &entities, &layers, cfg).unwrap();
+        assert_eq!(h_end.kind, OsnapKind::Endpoint);
+        assert!(h_end.point.dist(Pt::new(10.0, 20.0)) < 1e-6);
+
+        // Midpoint snap near (30, 20)
+        let h_mid = find_osnap(Pt::new(30.8, 21.0), 4.0, &entities, &layers, cfg).unwrap();
+        assert_eq!(h_mid.kind, OsnapKind::Midpoint);
+        assert!(h_mid.point.dist(Pt::new(30.0, 20.0)) < 1e-6);
+
+        // Center snap near (100, 80)
+        let h_cen = find_osnap(Pt::new(98.5, 81.2), 4.0, &entities, &layers, cfg).unwrap();
+        assert_eq!(h_cen.kind, OsnapKind::Center);
+        assert!(h_cen.point.dist(Pt::new(100.0, 80.0)) < 1e-6);
+
+        // Grid fallback far from geometry
+        let h_grid = find_osnap(Pt::new(213.4, 157.8), 3.0, &entities, &layers, cfg).unwrap();
+        assert_eq!(h_grid.kind, OsnapKind::Grid);
+        assert!(h_grid.point.dist(Pt::new(210.0, 160.0)) < 1e-6);
+
+        // Hidden layers must be ignored by OSNAP
+        let mut hidden_layers = layers.clone();
+        hidden_layers[0].visible = false;
+        let h_hidden = find_osnap(Pt::new(10.5, 20.5), 4.0, &entities, &hidden_layers, cfg).unwrap();
+        assert_eq!(h_hidden.kind, OsnapKind::Grid);
+    }
+
+    #[test]
+    fn ortho_90_degree_lock_constrains_horizontal_and_vertical() {
+        let anchor = Pt::new(50.0, 40.0);
+
+        // Horizontal-dominant movement snaps to Y = anchor.y
+        let h = apply_ortho(anchor, Pt::new(125.5, 58.0));
+        assert!((h.x - 125.5).abs() < 1e-9);
+        assert!((h.y - 40.0).abs() < 1e-9);
+
+        // Vertical-dominant movement snaps to X = anchor.x
+        let v = apply_ortho(anchor, Pt::new(62.0, 110.25));
+        assert!((v.x - 50.0).abs() < 1e-9);
+        assert!((v.y - 110.25).abs() < 1e-9);
+
+        // Integrated inside CadDoc drafting with ortho enabled
+        let mut doc = CadDoc::new();
+        doc.osnap.enabled = false;
+        doc.show_grid = false;
+        doc.ortho = true;
+        doc.tool = CadTool::Line;
+        doc.handle_canvas_click(Pt::new(20.0, 30.0));
+        doc.handle_canvas_click(Pt::new(80.0, 42.0));
+        match doc.selected_entity().unwrap().kind {
+            EntityKind::Line { p1, p2 } => {
+                assert!((p1.y - 30.0).abs() < 1e-6);
+                assert!((p2.y - 30.0).abs() < 1e-6);
+                assert!((p2.x - 80.0).abs() < 1e-6);
+            }
+            _ => panic!("expected ortho-constrained LINE"),
+        }
+    }
+
+    #[test]
+    fn distance_perimeter_and_shoelace_polygon_area_accuracy() {
+        // 3-4-5 right triangle scaled by 10 -> sides 30, 40, 50 mm; perimeter 120 mm; area 600 mm²
+        let tri = [Pt::new(0.0, 0.0), Pt::new(30.0, 0.0), Pt::new(30.0, 40.0)];
+        assert!((distance_mm(tri[0], tri[2]) - 50.0).abs() < 1e-9);
+        assert!((polyline_length_mm(&tri, true) - 120.0).abs() < 1e-9);
+        assert!((polygon_area_shoelace(&tri) - 600.0).abs() < 1e-9);
+
+        // Chamfered mechanical bracket flange: 120x100 rectangle minus 4x (10x10/2 = 50) corners = 11,800 mm²
+        let doc = CadDoc::new();
+        let bracket = doc
+            .entities
+            .iter()
+            .find(|e| matches!(&e.kind, EntityKind::LwPolyline { points, closed: true } if points.len() == 8))
+            .expect("showcase chamfered bracket LWPOLYLINE");
+        let area = entity_area_mm2(bracket).expect("closed bracket area");
+        assert!((area - 11_800.0).abs() < 1e-3, "expected 11800 mm², got {area}");
+
+        // Live Measure tool in CadDoc
+        let mut mdoc = CadDoc::new();
+        mdoc.osnap.enabled = false;
+        mdoc.show_grid = false;
+        mdoc.tool = CadTool::Measure;
+        mdoc.handle_canvas_click(Pt::new(0.0, 0.0));
+        mdoc.handle_canvas_click(Pt::new(40.0, 0.0));
+        mdoc.handle_canvas_click(Pt::new(40.0, 25.0));
+        mdoc.handle_canvas_click(Pt::new(0.0, 25.0));
+        assert!((mdoc.measure.closed_area_mm2 - 1000.0).abs() < 1e-6);
+        assert!((mdoc.measure.last_segment_mm - 40.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dxf_r2000_writer_and_parser_full_roundtrip_all_entities_and_layers() {
+        let mut doc = CadDoc::new();
+        // Mark one layer locked and one hidden to test DXF layer flags (70=4) & negative color (62<0)
+        doc.layers[1].locked = true;   // WALLS locked
+        doc.layers[3].visible = false; // CENTERLINES hidden
+
+        let dxf_text = doc.serialize_dxf();
+        assert!(dxf_text.contains("$ACADVER\n  1\nAC1015\n"));
+        assert!(dxf_text.contains("$INSUNITS\n 70\n4\n"));
+        assert!(dxf_text.contains("SECTION\n  2\nTABLES\n"));
+        assert!(dxf_text.contains("TABLE\n  2\nLAYER\n"));
+        assert!(dxf_text.contains("SECTION\n  2\nENTITIES\n"));
+        assert!(dxf_text.contains("LWPOLYLINE\n"));
+        assert!(dxf_text.contains("CIRCLE\n"));
+        assert!(dxf_text.contains("ARC\n"));
+        assert!(dxf_text.contains("LINE\n"));
+        assert!(dxf_text.contains("DIMENSION\n"));
+        assert!(dxf_text.contains("TEXT\n"));
+        assert!(dxf_text.ends_with("  0\nEOF\n"));
+
+        let parsed = parse_dxf(&dxf_text).expect("roundtrip parse_dxf");
+        assert_eq!(parsed.version, "AC1015");
+        assert_eq!(parsed.layers.len(), doc.layers.len());
+        assert_eq!(parsed.entities.len(), doc.entities.len());
+
+        // Check layer attributes preserved
+        let walls = parsed.layers.iter().find(|l| l.name == "WALLS").unwrap();
+        assert_eq!(walls.aci_color, 4);
+        assert!(walls.visible);
+        assert!(walls.locked, "DXF layer lock flag (70=4) must round-trip");
+
+        let center = parsed.layers.iter().find(|l| l.name == "CENTERLINES").unwrap();
+        assert_eq!(center.aci_color, 1);
+        assert!(!center.visible, "DXF hidden layer (negative 62) must round-trip");
+        assert_eq!(center.linetype, LineType::Center);
+
+        // Verify all 7 entity kinds survived roundtrip
+        let has_line = parsed.entities.iter().any(|e| matches!(e.kind, EntityKind::Line { .. }));
+        let has_pl = parsed.entities.iter().any(|e| matches!(e.kind, EntityKind::LwPolyline { .. }));
+        let has_rect = parsed.entities.iter().any(|e| matches!(e.kind, EntityKind::Rect { .. }));
+        let has_circ = parsed.entities.iter().any(|e| matches!(e.kind, EntityKind::Circle { .. }));
+        let has_arc = parsed.entities.iter().any(|e| matches!(e.kind, EntityKind::Arc { .. }));
+        let has_dim = parsed.entities.iter().any(|e| matches!(e.kind, EntityKind::Dimension { .. }));
+        let has_text = parsed.entities.iter().any(|e| matches!(e.kind, EntityKind::Text { .. }));
+        assert!(has_line && has_pl && has_rect && has_circ && has_arc && has_dim && has_text);
+    }
+
+    #[test]
+    fn dxf_parser_reads_external_r12_polyline_and_mtext_files() {
+        let external_r12 = concat!(
+            "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n0\nENDSEC\n",
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n",
+            "0\nLAYER\n2\nSTRUCT\n70\n0\n62\n5\n6\nDASHED\n",
+            "0\nENDTAB\n0\nENDSEC\n",
+            "0\nSECTION\n2\nENTITIES\n",
+            "0\nLINE\n8\nSTRUCT\n10\n0.0\n20\n0.0\n11\n100.0\n21\n50.0\n",
+            "0\nPOLYLINE\n8\nSTRUCT\n70\n1\n",
+            "0\nVERTEX\n10\n10.0\n20\n10.0\n",
+            "0\nVERTEX\n10\n60.0\n20\n10.0\n",
+            "0\nVERTEX\n10\n35.0\n20\n55.0\n",
+            "0\nSEQEND\n",
+            "0\nCIRCLE\n8\n0\n10\n50.0\n20\n50.0\n40\n12.5\n",
+            "0\nARC\n8\n0\n10\n50.0\n20\n50.0\n40\n20.0\n50\n0.0\n51\n90.0\n",
+            "0\nMTEXT\n8\nANNOT\n10\n5.0\n20\n80.0\n40\n5.0\n1\n{\\fArial;EXTERNAL R12\\PDRAWING}\n",
+            "0\nENDSEC\n0\nEOF\n"
+        );
+
+        let parsed = parse_dxf(external_r12).expect("parse external R12 DXF");
+        assert_eq!(parsed.version, "AC1009");
+        assert_eq!(parsed.entities.len(), 5);
+        assert!(parsed.layers.iter().any(|l| l.name == "STRUCT" && l.linetype == LineType::Dashed));
+        assert!(parsed.layers.iter().any(|l| l.name == "ANNOT"));
+        assert!(parsed.entities.iter().any(|e| matches!(
+            &e.kind,
+            EntityKind::LwPolyline { points, closed: true } if points.len() == 3
+        )));
+        assert!(parsed.entities.iter().any(|e| matches!(
+            &e.kind,
+            EntityKind::Text { content, .. } if content == "EXTERNAL R12 DRAWING"
+        )));
+    }
+
+    #[test]
+    fn layer_locking_and_24_level_undo_redo_stack() {
+        let mut doc = CadDoc::new();
+        let initial_len = doc.entities.len();
+
+        // Lock layer "0" and verify adding/deleting on it is blocked
+        doc.toggle_layer_locked(0);
+        assert!(doc.layers[0].locked);
+        doc.tool = CadTool::Circle;
+        assert!(!doc.add_quick_entity_for_tool());
+        assert_eq!(doc.entities.len(), initial_len);
+
+        // Unlock layer "0" and add 26 entities to test bounded 24-level Undo/Redo
+        doc.toggle_layer_locked(0);
+        for _ in 0..26 {
+            assert!(doc.add_quick_entity_for_tool());
+        }
+        assert_eq!(doc.entities.len(), initial_len + 26);
+
+        let mut undone = 0;
+        while doc.undo() {
+            undone += 1;
+        }
+        assert_eq!(undone, 24, "undo stack must hold exact 24 levels");
+        assert_eq!(doc.entities.len(), initial_len + 2);
+
+        let mut redone = 0;
+        while doc.redo() {
+            redone += 1;
+        }
+        assert_eq!(redone, 24, "redo stack must restore all 24 levels");
+        assert_eq!(doc.entities.len(), initial_len + 26);
+    }
+
+    #[test]
+    fn svg_11_and_scale_pdf_14_export_and_interop_artifacts() {
+        let doc = CadDoc::new();
+        let dxf = doc.serialize_dxf();
+        let svg = doc.serialize_svg();
+        let pdf = doc.serialize_pdf();
+
+        // Validate SVG 1.1 structure
+        assert!(svg.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\""));
+        assert!(svg.contains("xmlns=\"http://www.w3.org/2000/svg\""));
+        assert!(svg.contains("version=\"1.1\""));
+        assert!(svg.contains("mm\""));
+        assert!(svg.contains("data-layer=\"WALLS\""));
+        assert!(svg.contains("data-layer=\"DIMENSIONS\""));
+        assert!(svg.contains("data-layer=\"CENTERLINES\""));
+        assert!(svg.contains("stroke-dasharray=\"8,2.5,2,2.5\""));
+        assert!(svg.contains("<circle"));
+        assert!(svg.contains("<path d=\"M "));
+        assert!(svg.contains("120.0 mm"));
+
+        // Validate PDF 1.4 structure
+        assert!(pdf.starts_with(b"%PDF-1.4\n"));
+        assert!(pdf.ends_with(b"%%EOF\n"));
+        assert!(pdf.len() > 2500, "Scale technical PDF should contain complete vector content");
+
+        // Write verified sample artifacts to /tmp/fmos_interop_v05/cadstudio/
+        let out_dir = std::path::Path::new("/tmp/fmos_interop_v05/cadstudio");
+        std::fs::create_dir_all(out_dir).expect("create /tmp/fmos_interop_v05/cadstudio");
+        std::fs::write(out_dir.join("drawing.dxf"), dxf.as_bytes()).expect("write drawing.dxf");
+        std::fs::write(out_dir.join("drawing.svg"), svg.as_bytes()).expect("write drawing.svg");
+        std::fs::write(out_dir.join("drawing.pdf"), &pdf).expect("write drawing.pdf");
+
+        // Verify write_dxf helper directly on minimal synthetic set
+        let min_dxf = write_dxf(
+            &[CadLayer::new("0", 7, LineType::Continuous, 0.25)],
+            &[CadEntity::new(1, "0", EntityKind::Line { p1: Pt::ZERO, p2: Pt::new(50.0, 0.0) })],
+        );
+        assert_eq!(parse_dxf(&min_dxf).unwrap().entities.len(), 1);
+    }
+
+    #[test]
+    fn semantic_tree_exposes_38_plus_controls_and_full_agent_workflow() {
+        let mut doc = CadDoc::new();
+        let mut fs = MemoryFs::new();
+
+        // Tab 0 (Layers & CAD): verify invariants and >= 38 interactive controls
+        let tree0 = build_semantic_tree(&doc);
+        tree0.assert_valid(WIN_W, WIN_H);
+        let interactive_count = tree0
+            .nodes()
+            .iter()
+            .filter(|n| (n.states & ST_INTERACTIVE) != 0)
+            .count();
+        assert!(
+            interactive_count >= 38,
+            "expected >= 38 interactive semantic controls, got {interactive_count}"
+        );
+
+        // Tab 1 (Files): verify invariants
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_TAB_FILES, SemanticAction::Select), SemanticOutcome::Ok);
+        assert_eq!(doc.inspector_tab, InspectorTab::Files);
+        build_semantic_tree(&doc).assert_valid(WIN_W, WIN_H);
+
+        // Switch back to Layers & CAD and exercise tools, drafting aids, layers, zoom, undo/redo, and file I/O
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_TAB_LAYERS, SemanticAction::Select), SemanticOutcome::Ok);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_OSNAP, SemanticAction::Toggle), SemanticOutcome::Ok);
+        assert!(!doc.osnap.enabled);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_ORTHO, SemanticAction::Toggle), SemanticOutcome::Ok);
+        assert!(doc.ortho);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_GRID, SemanticAction::Toggle), SemanticOutcome::Ok);
+        assert!(!doc.show_grid);
+
+        // Select Circle tool and insert entity, then undo & redo
+        let prev = doc.entities.len();
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_TOOL_BASE + 3, SemanticAction::Invoke), SemanticOutcome::Ok);
+        assert_eq!(doc.tool, CadTool::Circle);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_ADD_QUICK_ENTITY, SemanticAction::Invoke), SemanticOutcome::Ok);
+        assert_eq!(doc.entities.len(), prev + 1);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_UNDO, SemanticAction::Invoke), SemanticOutcome::Ok);
+        assert_eq!(doc.entities.len(), prev);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_REDO, SemanticAction::Invoke), SemanticOutcome::Ok);
+        assert_eq!(doc.entities.len(), prev + 1);
+
+        // Layer visibility, lock, select, and add layer
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_LAYER_VIS_BASE + 1, SemanticAction::Toggle), SemanticOutcome::Ok);
+        assert!(!doc.layers[1].visible);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_LAYER_LOCK_BASE + 2, SemanticAction::Toggle), SemanticOutcome::Ok);
+        assert!(doc.layers[2].locked);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_LAYER_ROW_BASE + 1, SemanticAction::Select), SemanticOutcome::Ok);
+        assert_eq!(doc.active_layer, 1);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_ADD_LAYER, SemanticAction::Invoke), SemanticOutcome::Ok);
+        assert_eq!(doc.layers.len(), 6);
+
+        // Zoom In/Out/Fit
+        let z0 = doc.camera.px_per_mm;
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_ZOOM_IN, SemanticAction::Invoke), SemanticOutcome::Ok);
+        assert!(doc.camera.px_per_mm > z0);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_ZOOM_OUT, SemanticAction::Invoke), SemanticOutcome::Ok);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_ZOOM_FIT, SemanticAction::Invoke), SemanticOutcome::Ok);
+
+        // Text label & filename SetValue + Save DXF / Load DXF / Export SVG / Export PDF
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_TEXT_INPUT, SemanticAction::SetValue("M8x1.25 THREAD")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.text_input, "M8x1.25 THREAD");
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_FILENAME, SemanticAction::SetValue("/home/bracket.dxf")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_SAVE_DXF, SemanticAction::Invoke), SemanticOutcome::Ok);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_EXPORT_SVG, SemanticAction::Invoke), SemanticOutcome::Ok);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_EXPORT_PDF, SemanticAction::Invoke), SemanticOutcome::Ok);
+        assert!(fs.read_file("/home/bracket.dxf", 4 * 1024 * 1024).is_ok());
+        assert!(fs.read_file("/home/bracket.svg", 4 * 1024 * 1024).is_ok());
+        assert!(fs.read_file("/home/bracket.pdf", 4 * 1024 * 1024).is_ok());
+
+        // Reload saved DXF from MemoryFs via semantic action
+        let saved_cnt = doc.entities.len();
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_LOAD_DXF, SemanticAction::Invoke), SemanticOutcome::Ok);
+        assert_eq!(doc.entities.len(), saved_cnt);
+
+        // Re-validate tree with 6 layers
+        build_semantic_tree(&doc).assert_valid(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn camera_pan_zoom_hit_testing_and_interactive_entity_drafting() {
+        let mut doc = CadDoc::new();
+        doc.osnap.enabled = false;
+        doc.show_grid = false;
+
+        // World <-> Screen camera roundtrip & zoom-at-anchor invariance
+        let anchor = Pt::new(85.0, 110.0);
+        let (sx0, sy0) = doc.camera.world_to_screen(84, 68, 584, 506, anchor);
+        let back = doc.camera.screen_to_world(84, 68, 584, 506, sx0, sy0);
+        assert!(anchor.dist(back) < 1e-6);
+
+        doc.camera.zoom_at(1.5, anchor);
+        let (sx1, sy1) = doc.camera.world_to_screen(84, 68, 584, 506, anchor);
+        assert!((sx1 - sx0).abs() < 1e-5 && (sy1 - sy0).abs() < 1e-5);
+
+        // Draft Circle, Arc, Rect, Polyline (auto-close), Dimension, Text
+        let start_n = doc.entities.len();
+        doc.tool = CadTool::Circle;
+        doc.handle_canvas_click(Pt::new(100.0, 100.0));
+        doc.handle_canvas_click(Pt::new(115.0, 100.0));
+        assert_eq!(doc.entities.len(), start_n + 1);
+
+        doc.tool = CadTool::Arc;
+        doc.handle_canvas_click(Pt::new(100.0, 100.0));
+        doc.handle_canvas_click(Pt::new(120.0, 100.0));
+        doc.handle_canvas_click(Pt::new(100.0, 120.0));
+        assert_eq!(doc.entities.len(), start_n + 2);
+
+        doc.tool = CadTool::Rect;
+        doc.handle_canvas_click(Pt::new(10.0, 10.0));
+        doc.handle_canvas_click(Pt::new(50.0, 40.0));
+        assert_eq!(doc.entities.len(), start_n + 3);
+
+        doc.tool = CadTool::Polyline;
+        doc.handle_canvas_click(Pt::new(200.0, 20.0));
+        doc.handle_canvas_click(Pt::new(230.0, 20.0));
+        doc.handle_canvas_click(Pt::new(215.0, 45.0));
+        doc.handle_canvas_click(Pt::new(201.0, 21.0)); // near start -> auto-close
+        assert_eq!(doc.entities.len(), start_n + 4);
+        assert!(matches!(
+            doc.selected_entity().unwrap().kind,
+            EntityKind::LwPolyline { closed: true, .. }
+        ));
+
+        doc.tool = CadTool::Dimension;
+        doc.handle_canvas_click(Pt::new(10.0, 10.0));
+        doc.handle_canvas_click(Pt::new(50.0, 10.0));
+        assert_eq!(doc.entities.len(), start_n + 5);
+
+        doc.tool = CadTool::Text;
+        doc.text_input = String::from("SECTION A-A");
+        doc.handle_canvas_click(Pt::new(60.0, 60.0));
+        assert_eq!(doc.entities.len(), start_n + 6);
+
+        // Select via hit-testing on the drafted Rect edge
+        doc.tool = CadTool::Select;
+        doc.handle_canvas_click(Pt::new(30.0, 10.0));
+        assert!(doc.selected.is_some());
+    }
+}

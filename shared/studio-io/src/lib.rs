@@ -10,8 +10,10 @@ extern crate alloc;
 
 pub mod deflate;
 pub mod fs;
+pub mod gif;
 pub mod img;
 pub mod pdf;
+pub mod wav;
 pub mod xml;
 pub mod zip;
 
@@ -21,8 +23,10 @@ pub use fs::{parent_dir, DiskFile, FsBackend};
 pub use fs::NativeFs;
 #[cfg(not(target_os = "none"))]
 pub use fs::MemoryFs;
+pub use gif::encode_animated_gif;
 pub use img::{decode_bmp, decode_image, decode_jpeg, decode_png, decode_ppm, encode_bmp, encode_png, encode_ppm, RgbaImage};
 pub use pdf::{PdfColor, PdfDoc, PdfFont, PdfPage};
+pub use wav::{decode_midi, decode_wav, encode_midi, encode_wav_mono_i16, encode_wav_stereo_i16, DecodedWav, MidiNote};
 pub use xml::{escape_xml, local_name, parse_xml, XmlElem, XmlNode, XmlWriter};
 pub use zip::{parse_zip, write_zip, zip_find, ZipEntry, ZipMethod};
 
@@ -104,5 +108,32 @@ mod tests {
         let pdf_bytes = doc.finish();
         assert!(pdf_bytes.starts_with(b"%PDF-1.4\n"));
         assert!(pdf_bytes.ends_with(b"%%EOF\n"));
+    }
+
+    #[test]
+    fn animated_gif_wav_and_midi_roundtrip() {
+        let f1 = RgbaImage::new(32, 24, RgbaImage::pack(30, 80, 190, 255)).unwrap();
+        let f2 = RgbaImage::new(32, 24, RgbaImage::pack(220, 90, 40, 255)).unwrap();
+        let gif = encode_animated_gif(&[(&f1, 10), (&f2, 10)], true);
+        assert!(gif.starts_with(b"GIF89a"));
+        assert_eq!(*gif.last().unwrap(), 0x3B);
+
+        let samples: Vec<i16> = (0..441).map(|i| ((i * 137) % 12000) as i16 - 6000).collect();
+        let wav = encode_wav_mono_i16(&samples, 22050);
+        let dec = decode_wav(&wav).unwrap();
+        assert_eq!(dec.sample_rate, 22050);
+        assert_eq!(dec.channels, 1);
+        assert_eq!(dec.samples_mono, samples);
+
+        let notes = [
+            MidiNote { tick: 0, duration: 240, channel: 0, pitch: 60, velocity: 100 },
+            MidiNote { tick: 240, duration: 240, channel: 0, pitch: 64, velocity: 96 },
+            MidiNote { tick: 480, duration: 480, channel: 9, pitch: 36, velocity: 120 },
+        ];
+        let mid = encode_midi(128, 480, &notes);
+        let (bpm, ppq, back) = decode_midi(&mid).unwrap();
+        assert_eq!(bpm, 128);
+        assert_eq!(ppq, 480);
+        assert_eq!(back, notes);
     }
 }
