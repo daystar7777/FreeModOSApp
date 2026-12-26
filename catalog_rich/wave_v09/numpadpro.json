@@ -1,0 +1,18 @@
+{
+  "app_id": "numpadpro",
+  "category": "utilities",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 순수 정수 Q4 고정소수점 자연어 계산기·환율·단위·시간대·진법·chmod·5필드 Cron 노트북, 4개 프리셋, Markdown·TXT·JSON 출력 최초 릴리스",
+  "ko": {
+    "name": "NumPad Pro",
+    "summary": "네이티브 자연어 계산·환율·단위·시간대·개발자 변환 노트북 — 순수 정수 Q4 고정소수점·분할 컬럼 실시간 답안·Cron/chmod 디코더",
+    "description": "NumPad Pro는 FreeModOS `uitk` 네이티브 Rust로 만든 MIT 라이선스 자연어 계산·단위·개발자 변환 노트북입니다. 순수 정수 Q4(`10_000`) 고정소수점으로 14줄 파워유저 시트와 에메랄드/시안 실시간 답안 컬럼을 즉시 엽니다.\n\n## 주요 기능\n- **수식·변수·집계**: 사칙·거듭제곱·`sqrt`/`sin`/`cos`, 변수(`tax = 10%`, `total = $450 + tax`), 백분율(`20% off 89000`), `sum`/`avg`/`prev`, `#` 주석.\n- **환율·단위**: 6개 통화(`USD`/`KRW`/`EUR`/`JPY`/`GBP`/`CNY`), 길이·질량·온도(`72 F to C`, `10 km in mi`), 데이터(`256 MiB in KB`), CSS(`1920px to rem`).\n- **시간대·개발자**: 날짜 롤오버 시간대(`14:30 KST in PST`), 진법(`0xFF to bin`), `chmod 755`, 5필드 `cron */15 9-17 * * 1-5` 디코더.\n\n## 출력 · 제어\n- **워크플로**: 4개 프리셋, 10개 스니펫, 복사, 24단계 Undo/Redo, `.md`·`.txt`·`.numpad.json` 저장·복원.\n- **AI·단축키**: `↑↓`, `Enter`, `Ctrl+C/Z/Y/S/E`, `Alt+F4`, 61개 시맨틱 제어.\n\n## 설치\n- `pkg install numpadpro` 후 **NumPad Pro** 실행."
+  },
+  "en": {
+    "name": "NumPad Pro",
+    "summary": "Native natural-language calculation, currency, unit, timezone, and developer conversion notebook with pure Q4 fixed-point math and live split-column answers",
+    "description": "NumPad Pro is an MIT-licensed native FreeModOS `uitk` Rust natural-language calculation and developer conversion notebook. Powered by pure integer Q4 (`10_000`) fixed-point math, it opens on a 14-line Power-User sheet with a glowing split answer column.\n\n## Key Features\n- **Math & Variables**: Operators, powers, `sqrt`/`sin`/`cos`, variables (`tax = 10%`, `total = $450 + tax`), percents (`20% off 89000`), `sum`/`avg`/`prev`, `#` headings.\n- **FX & Units**: `USD`/`KRW`/`EUR`/`JPY`/`GBP`/`CNY`, length/mass/temp (`72 F to C`, `10 km in mi`), data (`256 MiB in KB`), CSS (`1920px to rem`).\n- **Time & Dev**: Rollover timezones (`14:30 KST in PST`), bases (`0xFF to bin`), `chmod 755`, 5-field `cron */15 9-17 * * 1-5` decoder.\n\n## Exports & Controls\n- **Files**: 4 presets, 10 snippets, click-to-copy, 24-level Undo/Redo, `.md`/`.txt`/`.numpad.json` I/O, 61 `ui-act` controls.\n\n## Install\n- Run `pkg install numpadpro` and launch **NumPad Pro**."
+  }
+}

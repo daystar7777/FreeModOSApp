@@ -1,0 +1,18 @@
+{
+  "app_id": "regexlab",
+  "category": "development",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 순수 Rust no_std 정규식 컴파일러·ReDoS 5만 스텝 가드·캡처 그룹($0~$4) 분석·실시간 치환·AST 설명·6종 프리셋·유닛 테스트·CSV/Markdown/.regex.json 내보내기 최초 릴리스",
+  "ko": {
+    "name": "RegexLab",
+    "summary": "네이티브 실시간 정규표현식 테스터·디버거·치환 워크벤치 — ReDoS 스텝 가드·캡처 그룹 분석·AST 설명·유닛 테스트·CSV/Markdown 내보내기",
+    "description": "RegexLab은 외부 크레이트 없이 FreeModOS `uitk` 네이티브 순수 정수 Rust(`no_std`)로 구현된 MIT 라이선스 실시간 정규표현식 테스터·디버거·치환 워크벤치입니다. 실행 즉시 서버 로그 & SemVer 추출 쇼케이스를 열어 색상 매치 하이라이트, 캡처 그룹(`$0`~`$4`) 분해표, 실시간 치환 미리보기(`$3@$4 ($2 on $1)`), 실행 스텝 카운터 및 AST 설명을 한 화면에 표시합니다.\n\n## 주요 기능\n- **자체 `no_std` 엔진 & ReDoS 가드**: 문자 클래스(`[a-z]`·`[^...]`), 수량자(`*`·`+`·`?`·`{m,n}`·지연 `*?`/`+?`), 그룹(`(...)`·`(?:...)`), 플래그(`g`·`i`·`m`·`s`) 지원 및 `50,000` 스텝 상한으로 `(a+)+b` 역추적 폭주를 안전하게 차단.\n- **프리셋 & 유닛 테스트**: 6종 개발자 프리셋(Log & SemVer·Email·IPv4:Port·ISO Dates·Key=Val·MD Links), 4건 내장 PASS/FAIL 어설션, 클릭형 치트시트, 24단계 Undo/Redo.\n\n## 내보내기 · 설치\n- **출력·호환**: 매치/캡처 CSV, Markdown 리포트, `.regex.json` 왕복 저장 · 49개 OS 시맨틱 제어 · `pkg install regexlab`."
+  },
+  "en": {
+    "name": "RegexLab",
+    "summary": "Native real-time regular expression tester, debugger, and replacement workbench with ReDoS step guard, capture groups, AST explain, and unit tests",
+    "description": "RegexLab is an MIT-licensed native FreeModOS `uitk` pure-integer Rust regex tester, debugger, and replacement workbench powered by an original `no_std` engine. It opens on a Server Log & SemVer showcase with color-coded highlights, a `$0..$4` capture table, live `$3@$4 ($2 on $1)` replacement preview, step counter, and AST explanation.\n\n## Key Features\n- **ReDoS-Safe `no_std` Engine**: Supports character classes (`[a-z]`, `[^...]`), greedy/lazy quantifiers (`*`, `+`, `?`, `{m,n}`, `*?`/`+?`), alternation, groups (`(...)`, `(?:...)`), `g`/`i`/`m`/`s` flags, and a `50,000`-step guard against `(a+)+b`.\n- **Presets & Unit Tests**: 6 curated presets (`Log & SemVer`, `Email`, `IPv4:Port`, `ISO Dates`, `Key=Val`, `MD Links`), 4 live PASS/FAIL assertions, interactive cheat sheet, and 24-level undo/redo.\n\n## Exports & Install\n- **Interop**: Matches CSV, Markdown report, `.regex.json` round-trip · `pkg install regexlab`."
+  }
+}

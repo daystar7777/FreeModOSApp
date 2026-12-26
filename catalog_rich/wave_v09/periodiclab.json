@@ -1,0 +1,18 @@
+{
+  "app_id": "periodiclab",
+  "category": "education",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 118원소 IUPAC 주기율표, 2D 보어 전자껍질 시각화, 4종 히트맵·온도 상변화 시뮬레이션, 재귀 화학식 몰질량 계산기, 원소 퀴즈 및 CSV/MD/A4 PDF 출력 최초 릴리스",
+  "ko": {
+    "name": "PeriodicLab",
+    "summary": "118원소 인터랙티브 주기율표·2D 보어 전자껍질 시각화·화학식 몰질량 계산기·원소 퀴즈 스튜디오",
+    "description": "PeriodicLab은 순수 정수 Rust(`uitk`)로 제작된 MIT 라이선스 FreeModOS 화학 학습·계산 스튜디오입니다. 실행 즉시 118원소 주기율표, 탄소(`6 C`)의 2D 보어 전자껍질 모델, `C6H12O6` (`180.156 g/mol`) 조성 분석을 표시합니다.\n\n## 118원소 데이터 · 히트맵\n- **IUPAC 118원소**: `H(1)`~`Og(118)` 영문·한국어 원소명, 원자량, 10개 화학족, 전자껍질·배치, 전기음성도, 반지름, 녹는점·끓는점.\n- **4종 히트맵 & 온도**: `화학족`·`온도별 상태`·`전기음성도`·`원자반지름` 및 `0~4000 K` 온도 슬라이더.\n- **2D 보어 모델**: 동심 궤도와 전자 점, 궤도 애니메이션.\n\n## 몰질량 · 퀴즈 · 출력\n- **화학식 계산기**: `C6H12O6`, `Ca(OH)2`, `Al2(SO4)3`, `CH3COOH` 몰질량과 100% 조성 막대.\n- **퀴즈 & 내보내기**: 기호·이름·번호 퀴즈, **CSV**·**Markdown**·**A4 PDF 1.4** 출력.\n\n## 설치 및 실행\n- `pkg install periodiclab` 후 런처에서 **PeriodicLab** 실행."
+  },
+  "en": {
+    "name": "PeriodicLab",
+    "summary": "Interactive 118-element periodic table, 2D Bohr shell visualizer, stoichiometry molar-mass calculator, and element quiz",
+    "description": "PeriodicLab is an MIT-licensed native FreeModOS `uitk` chemistry studio in pure integer Rust. It opens with the full 118-element periodic table, Carbon (`6 C`) in a 2D Bohr shell diagram, and `C6H12O6` (`180.156 g/mol`) analysis.\n\n## 118-Element Reference & Visuals\n- **IUPAC Dataset**: `H` (1) to `Og` (118) with English/Korean names, atomic weights, 10 families, shells, electron configs, electronegativity, radius, and melting/boiling points.\n- **4 Heatmaps & Temp**: `Family`, `Phase at Temp`, `Electronegativity`, `Radius`, plus a `0-4000 K` slider (`77K`–`3000K`).\n- **2D Bohr Atom**: Concentric orbital rings with optional orbit animation.\n\n## Stoichiometry, Quiz & Exports\n- **Formula Parser**: `C6H12O6`, `Ca(OH)2`, `Al2(SO4)3`, `CH3COOH` molar mass & mass-% bars.\n- **Quiz & Exports**: Streak quiz plus **CSV**, **Markdown**, and **A4 PDF 1.4**.\n\n## Install\n- Run `pkg install periodiclab` and launch **PeriodicLab**."
+  }
+}

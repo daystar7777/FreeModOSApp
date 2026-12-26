@@ -558,6 +558,117 @@ def render_icon(kind: str, primary: str, accent: str, badge: str) -> Image.Image
         d.line([(128, 124), (128, 84)], fill=white, width=10)
         d.line([(128, 124), (160, 124)], fill=(250, 204, 21, 255), width=10)
         d.ellipse([118, 114, 138, 134], fill=white)
+    elif kind == "ledger":
+        # Envelope budget bars + golden coin emblem
+        d.rounded_rectangle([38, 48, 218, 208], radius=22, fill=panel, outline=soft, width=7)
+        d.rounded_rectangle([56, 70, 140, 88], radius=7, fill=(74, 222, 128, 255))
+        d.rounded_rectangle([56, 102, 122, 120], radius=7, fill=soft)
+        d.rounded_rectangle([56, 134, 152, 152], radius=7, fill=white)
+        d.rounded_rectangle([56, 166, 108, 184], radius=7, fill=(250, 204, 21, 255))
+        d.ellipse([142, 68, 202, 128], fill=(250, 204, 21, 255), outline=white, width=5)
+        d.ellipse([156, 82, 188, 114], outline=panel, width=5)
+    elif kind == "invoice":
+        # Crisp white A4 invoice sheet with header bar, line items, and PAID badge
+        d.rounded_rectangle([50, 36, 206, 220], radius=18, fill=white, outline=soft, width=6)
+        d.rounded_rectangle([66, 54, 190, 84], radius=8, fill=(*c1, 240))
+        for y, endx in ((102, 184), (126, 166), (150, 184)):
+            d.rounded_rectangle([68, y, endx, y + 12], radius=5, fill=(100, 116, 139, 210))
+        d.rounded_rectangle([118, 174, 190, 204], radius=9, fill=(34, 197, 94, 255))
+        d.line([(134, 190), (146, 198), (174, 180)], fill=white, width=7, joint="curve")
+    elif kind == "graphfunc":
+        # Coordinate axes + glowing sine curve + parabola + intersection dot
+        d.rounded_rectangle([38, 42, 218, 214], radius=22, fill=panel, outline=soft, width=6)
+        d.line([(54, 128), (202, 128)], fill=(148, 163, 184, 170), width=5)
+        d.line([(128, 56), (128, 200)], fill=(148, 163, 184, 170), width=5)
+        sine = [(56, 128), (74, 86), (92, 74), (110, 96), (128, 128), (146, 160), (164, 182), (182, 166), (200, 128)]
+        d.line(sine, fill=soft, width=10, joint="curve")
+        parab = [(68, 72), (98, 136), (128, 164), (158, 136), (188, 72)]
+        d.line(parab, fill=(250, 204, 21, 255), width=8, joint="curve")
+        d.ellipse([142, 146, 164, 168], fill=white, outline=(244, 114, 182, 255), width=5)
+    elif kind == "circuit":
+        # PCB logic gate + glowing emerald copper traces + amber LED
+        d.rounded_rectangle([38, 44, 218, 212], radius=22, fill=panel, outline=soft, width=7)
+        d.line([(54, 96), (94, 96)], fill=(74, 222, 128, 255), width=9)
+        d.line([(54, 160), (94, 160)], fill=(74, 222, 128, 255), width=9)
+        d.line([(162, 128), (196, 128)], fill=(250, 204, 21, 255), width=9)
+        d.rounded_rectangle([88, 76, 150, 180], radius=16, fill=(30, 41, 59, 255), outline=white, width=7)
+        d.chord([112, 76, 172, 180], start=270, end=90, fill=(30, 41, 59, 255), outline=white, width=7)
+        d.ellipse([180, 112, 208, 144], fill=(250, 204, 21, 255), outline=white, width=4)
+    elif kind == "atom":
+        # Luminous Bohr electron shell orbits + glowing nucleus
+        d.rounded_rectangle([38, 42, 218, 214], radius=22, fill=panel, outline=soft, width=6)
+        d.ellipse([54, 54, 202, 202], outline=(*c2, 170), width=6)
+        d.ellipse([80, 80, 176, 176], outline=white, width=6)
+        d.ellipse([110, 110, 146, 146], fill=(250, 204, 21, 255), outline=white, width=4)
+        for ex, ey, col in ((128, 54, soft), (202, 128, (74, 222, 128, 255)), (54, 128, (244, 114, 182, 255)), (176, 128, white), (96, 92, soft)):
+            d.ellipse([ex - 10, ey - 10, ex + 10, ey + 10], fill=col)
+    elif kind == "citation":
+        # Scholarly book + bold quotation badge + gold bookmark ribbon
+        d.rounded_rectangle([46, 40, 210, 216], radius=20, fill=panel, outline=soft, width=7)
+        d.rectangle([68, 40, 82, 216], fill=soft)
+        d.polygon([(156, 40), (186, 40), (186, 108), (171, 92), (156, 108)], fill=(250, 204, 21, 255))
+        d.ellipse([98, 106, 126, 134], fill=white)
+        d.polygon([(112, 134), (126, 134), (110, 162), (100, 156)], fill=white)
+        d.ellipse([142, 106, 170, 134], fill=white)
+        d.polygon([(156, 134), (170, 134), (154, 162), (144, 156)], fill=white)
+    elif kind == "feather":
+        # Manuscript sheet with sweeping golden quill feather nib
+        d.rounded_rectangle([46, 40, 198, 216], radius=18, fill=panel, outline=soft, width=7)
+        for y, endx in ((76, 156), (104, 142), (132, 126), (160, 156)):
+            d.rounded_rectangle([68, y, endx, y + 11], radius=5, fill=(148, 163, 184, 210))
+        d.polygon([(206, 56), (144, 116), (118, 186), (166, 158), (212, 92)], fill=(250, 204, 21, 245), outline=white, width=4)
+        d.line([(122, 182), (198, 74)], fill=panel, width=5)
+    elif kind == "musicnote":
+        # 5-line musical staff + beamed eighth notes
+        d.rounded_rectangle([38, 44, 218, 212], radius=22, fill=panel, outline=soft, width=7)
+        for y in (84, 106, 128, 150, 172):
+            d.line([(54, y), (202, y)], fill=(148, 163, 184, 160), width=4)
+        d.line([(106, 158), (106, 76)], fill=white, width=10)
+        d.line([(168, 140), (168, 66)], fill=white, width=10)
+        d.polygon([(102, 74), (172, 62), (172, 82), (102, 94)], fill=soft)
+        d.ellipse([78, 144, 112, 172], fill=white)
+        d.ellipse([140, 128, 174, 156], fill=(250, 204, 21, 255))
+    elif kind == "regex":
+        # Glowing regex slashes, dot-star badge & colored capture highlight bars
+        d.rounded_rectangle([38, 48, 218, 208], radius=22, fill=panel, outline=soft, width=7)
+        d.line([(74, 158), (94, 86)], fill=soft, width=12)
+        d.line([(166, 158), (186, 86)], fill=soft, width=12)
+        d.ellipse([98, 134, 116, 152], fill=white)
+        d.line([(136, 94), (136, 134)], fill=(250, 204, 21, 255), width=9)
+        d.line([(118, 104), (154, 124)], fill=(250, 204, 21, 255), width=9)
+        d.line([(154, 104), (118, 124)], fill=(250, 204, 21, 255), width=9)
+        d.rounded_rectangle([62, 174, 122, 190], radius=6, fill=(74, 222, 128, 255))
+        d.rounded_rectangle([132, 174, 194, 190], radius=6, fill=(244, 114, 182, 255))
+    elif kind == "numpad":
+        # Split natural-language calc sheet with glowing emerald right answers
+        d.rounded_rectangle([38, 44, 218, 212], radius=20, fill=panel, outline=soft, width=7)
+        d.line([(138, 56), (138, 200)], fill=(148, 163, 184, 140), width=4)
+        for y, lw, rw in ((72, 68, 48), (108, 54, 54), (144, 72, 44), (178, 58, 56)):
+            d.rounded_rectangle([54, y, 54 + lw, y + 14], radius=5, fill=white)
+            d.rounded_rectangle([148, y, 148 + rw, y + 14], radius=5, fill=(74, 222, 128, 255))
+    elif kind == "playingcard":
+        # Fanned ivory playing cards with crimson heart & obsidian spade pips
+        d.rounded_rectangle([42, 60, 146, 202], radius=16, fill=(226, 232, 240, 240), outline=soft, width=5)
+        d.rounded_rectangle([108, 44, 214, 196], radius=16, fill=white, outline=soft, width=6)
+        # Crimson diamond on front card
+        d.polygon([(161, 88), (189, 122), (161, 156), (133, 122)], fill=(239, 68, 68, 255))
+        # Dark pip on back card
+        d.ellipse([66, 98, 98, 130], fill=(15, 23, 42, 240))
+    elif kind == "picross":
+        # 4x4 crisp Nonogram/Sudoku logic grid with filled cobalt cells & X mark
+        d.rounded_rectangle([40, 40, 216, 216], radius=20, fill=panel, outline=soft, width=7)
+        filled = {(0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (3, 1), (3, 2)}
+        for r in range(4):
+            for col in range(4):
+                x = 56 + col * 36
+                y = 56 + r * 36
+                if (r, col) in filled:
+                    d.rounded_rectangle([x, y, x + 30, y + 30], radius=6, fill=soft if r < 2 else white)
+                else:
+                    d.rounded_rectangle([x, y, x + 30, y + 30], radius=6, fill=(30, 41, 59, 230), outline=(71, 85, 105, 200), width=2)
+                    if (r, col) in ((0, 0), (3, 3)):
+                        d.line([(x + 8, y + 8), (x + 22, y + 22)], fill=(250, 204, 21, 240), width=4)
+                        d.line([(x + 22, y + 8), (x + 8, y + 22)], fill=(250, 204, 21, 240), width=4)
     else:
         d.rounded_rectangle([44, 44, 212, 212], radius=24, fill=panel, outline=soft, width=8)
 

@@ -15,7 +15,7 @@ pub const HEADER_BAR: Rect = Rect::from_xywh(0, 32, WIN_W, 38);
 pub const LEFT_PANE: Rect = Rect::from_xywh(12, 74, 332, 494);
 pub const STATUS_BAR: Rect = Rect::from_xywh(0, 572, WIN_W, 28);
 
-// Top bar category pills (6) — fits "All 52", "LLM/AI 10", "Dev/Tools 17", "Creator 16", "Browsers 6", "Runtimes 3"
+// Top bar category pills (6) — fits "All 64", "LLM/AI 10", "Dev/Tools 25", "Creator 18", "Browsers 8", "Runtimes 3"
 pub const CAT_PILLS: [Rect; 6] = [
     Rect::from_xywh(12, 38, 56, 26),
     Rect::from_xywh(72, 38, 80, 26),

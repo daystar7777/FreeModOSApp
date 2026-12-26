@@ -1,0 +1,18 @@
+{
+  "app_id": "scorestudio",
+  "category": "media",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — Dawn Prelude(C Major 112 BPM) 4마디 오선보 쇼케이스, 2옥타브 피아노·6현 기타 지판·5도권 화성학 랩, 4종 코드 진행 생성기, 무손실 MIDI(.mid)·정수 신스 WAV·A4 악보 PDF 1.4 내보내기 최초 릴리스",
+  "ko": {
+    "name": "ScoreStudio",
+    "summary": "네이티브 악보 표기·피아노·기타 지판 화성학 & MIDI 작곡 스튜디오 — 5선 오선보·5도권·4종 코드 생성기·MIDI/WAV/PDF 출력",
+    "description": "ScoreStudio는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 악보 표기·화성학·MIDI 작곡 스튜디오입니다. 순수 정수 엔진으로 동작하며 `Dawn Prelude (C Major · 112 BPM)` 4마디 쇼케이스(`C-G-Am-F`)를 열어 즉시 편집합니다.\n\n## 주요 기능\n- **5선 오선보 편집기**: 4마디×4박(16스텝) 그리드에 2분·4분·8분 음표와 쉼표(`C4~C6`)를 오선보나 2옥타브 피아노로 입력하고, 반음 이조(`-1/+1`), 템포(`60~180 BPM`), 24단계 Undo/Redo를 제공합니다.\n- **화성학 & 6현 기타 지판**: 12조성×5종 스케일(`Major`·`Minor`·`Pentatonic`·`Dorian`·`Blues`)을 피아노·6현 기타 지판(`E-A-D-G-B-E`, 0~12프렛)·5도권에 표시합니다.\n- **4종 코드 생성기**: `Pop I-V-vi-IV`, `Jazz ii-V-I`, `Epic vi-IV-I-V`, `Canon I-V-vi-iii` 화음·멜로디를 자동 생성합니다.\n\n## 내보내기 · 단축키\n- **출력**: 무손실 `.mid`, 16-bit `.wav`, A4 악보 `.pdf`, `.score.json` (`Space` 재생, `Alt+F4` 종료, `pkg install scorestudio`)."
+  },
+  "en": {
+    "name": "ScoreStudio",
+    "summary": "Native music notation, 2-octave piano & 6-string guitar fretboard theory, Circle of Fifths, chord progression generators, and MIDI/WAV/PDF studio",
+    "description": "ScoreStudio is an MIT-licensed native FreeModOS `uitk` Rust music notation, theory, and MIDI studio. Powered by a pure-integer engine, it opens paused on the 4-bar `Dawn Prelude (C Major · 112 BPM)` (`C-G-Am-F`) showcase.\n\n## Key Features\n- **Treble Staff Editor**: 4-bar × 4-beat (16-step) grid for Half, Quarter, Eighth notes & Rests (`C4..C6`) via staff or 2-octave piano clicks, `-1/+1` transpose, `60..180 BPM`, and 24-level Undo/Redo.\n- **Theory & Fretboard**: 12 keys × 5 scales (`Major`, `Minor`, `Pentatonic`, `Dorian`, `Blues`) live on piano, 6-string guitar (`E-A-D-G-B-E`, frets 0..12), and Circle of Fifths.\n- **4 Generators**: `Pop I-V-vi-IV`, `Jazz ii-V-I`, `Epic vi-IV-I-V`, and `Canon I-V-vi-iii`.\n\n## Exports & Keys\n- **Formats**: Lossless `.mid`, integer electric-piano `.wav`, A4 `.pdf`, `.score.json` (`Space`, `Alt+F4`, `pkg install scorestudio`)."
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "app_id": "logicgrid",
+  "category": "games",
+  "target_scope": "game",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 10x10 노노그램(6종+커스텀)·9x9 스도쿠(연필 노트·충돌 감지)·12x10 지뢰찾기 프로(첫 클릭 안전·BFS·코딩), 24단계 무르기 및 전적/세션 저장 최초 릴리스",
+  "ko": {
+    "name": "LogicGrid 3-in-1",
+    "summary": "네이티브 3종 논리 퍼즐 스튜디오 — 10x10 노노그램(피크로스)·9x9 스도쿠·12x10 지뢰찾기 프로, 순수 정수 엔진 및 JSON 저장",
+    "description": "LogicGrid 3-in-1은 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 논리 퍼즐 스튜디오입니다. 순수 정수 연산으로 절반 풀린 10×10 **Pixel Rocket** 노노그램 쇼케이스로 열리며 상단 탭에서 3종 퍼즐을 전환합니다.\n\n## 수록 퍼즐 3종\n- **노노그램 10×10**: 로켓·하트·고양이·왕관·닻·버섯 6종 + **커스텀 편집**, 에메랄드 힌트 완성, 미니 프리뷰, 컬러 리빌.\n- **스도쿠 9×9**: `Easy`/`Medium`/`Hard` 유일해 퍼즐, 3×3 **연필 노트(`N`)**, `Auto-Notes`, 실시간 충돌 강조.\n- **지뢰찾기 프로 12×10**: `15`/`20`/`26` 지뢰, **첫 클릭 안전**, BFS 확장, 깃발(`F`), **코딩(`C`)**.\n\n## 스튜디오 · 저장\n- **도구**: 24단계 무르기(`Ctrl+Z`), 힌트(`H`), 검증(`V`), 초기화(`R`), 숫자 패드 `1-9`.\n- **저장**: `records.json`, `.logicgrid.json`, 46노드 `ui-act` 제어.\n\n## 설치\n- `pkg install logicgrid` 후 **LogicGrid 3-in-1** 실행."
+  },
+  "en": {
+    "name": "LogicGrid 3-in-1",
+    "summary": "Native 3-in-1 logic puzzle studio: Nonogram (Picross 10x10), Sudoku 9x9 with pencil notes, and Minesweeper Pro 12x10 with safe first-click and chording",
+    "description": "LogicGrid 3-in-1 is an MIT-licensed native FreeModOS `uitk` Rust puzzle studio. Built in pure integer Rust, it opens on a half-solved 10x10 **Pixel Rocket** Nonogram with instant tabs for three logic games.\n\n## Three Real Puzzle Engines\n- **Nonogram 10x10**: 6 pixel-art puzzles + **Custom Edit**, emerald clue highlights, live mini preview, and victory color reveal.\n- **Sudoku 9x9**: Unique-solution `Easy`/`Medium`/`Hard`, 3x3 **Pencil Notes (`N`)**, `Auto-Notes`, and live conflict highlights.\n- **Minesweeper Pro 12x10**: `15`/`20`/`26` mines, **safe first-click**, BFS flood-open, flags (`F`), and **chording (`C`)**.\n\n## Controls & Persistence\n- **Studio**: 24-level Undo (`Ctrl+Z`), Hint (`H`), Verify (`V`), Reset (`R`), `1-9` pad.\n- **Files**: `records.json`, `.logicgrid.json` save/load, 46-node `ui-act` control.\n\n## Install\n- Run `pkg install logicgrid` and launch **LogicGrid 3-in-1**."
+  }
+}

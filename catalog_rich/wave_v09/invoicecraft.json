@@ -1,0 +1,18 @@
+{
+  "app_id": "invoicecraft",
+  "category": "office",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 5건 클라이언트 인보이스 쇼케이스(INV-2026-041~045), 정수 단위 KRW/USD/EUR 회계·부가세·할인, 실시간 A4 미리보기, A4 PDF 1.4·CSV·Markdown·.inv.json 내보내기 최초 릴리스",
+  "ko": {
+    "name": "InvoiceCraft",
+    "summary": "프리랜서·1인 기업용 네이티브 인보이스·견적서·영수증 스튜디오 — 정수 기반 다통화 회계·실시간 A4 미리보기·PDF 1.4/CSV 출력",
+    "description": "InvoiceCraft는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 인보이스·견적서·영수증 스튜디오입니다. 다크글래스 UI와 실시간 A4 인보이스 용지 미리보기로 **INV-2026-041~045** 5건 쇼케이스를 즉시 관리합니다.\n\n## 주요 기능\n- **문서·KPI·필터**: `Invoice`·`Quote`·`Receipt` 자동 순번(`INV-2026-046`), 상태 순환(`Draft`→`Sent`→`Paid`→`Overdue`), 실시간 KPI 바(`Total Paid`·`Pending`·`Overdue`), 검색·상태 필터, 24단계 Undo/Redo.\n- **정밀 정수 회계**: `i64` 소수 단위와 `bps` 반올림으로 품목(`Description`·`Qty`·`Unit Price`), 할인(`0/5/10%`), 부가세(`0/10/20%`), 다통화(`KRW`/`USD`/`EUR`) 총액을 실시간 A4 미리보기에 반영합니다.\n\n## 지원 형식 · 단축키\n- **내보내기**: A4 PDF 1.4(`/home/invoice.pdf`), 회계 CSV(`/home/invoices.csv`), Markdown(`/home/invoice.md`), `.inv.json` 왕복 저장.\n- **단축키·AI**: `Ctrl+N/D/Z/Y/S/P`, `Alt+F4`, 63개 시맨틱 노드(57개 인터랙티브).\n\n## 설치 및 실행\n- `pkg install invoicecraft` 후 **InvoiceCraft** 실행."
+  },
+  "en": {
+    "name": "InvoiceCraft",
+    "summary": "Native freelancer & solo-business invoice, quote & receipt studio with exact integer multi-currency math, live A4 preview, and PDF 1.4/CSV exports",
+    "description": "InvoiceCraft is an MIT-licensed native FreeModOS `uitk` Rust invoicing studio. Built in pure integer Rust, it opens with 5 client invoices (**INV-2026-041**–**045**) and a live WYSIWYG A4 paper preview.\n\n## Key Features\n- **Documents & KPIs**: `Invoice`, `Quote`, `Receipt` with auto numbering (`INV-2026-046`), live KPI bar (`Total Paid`, `Pending`, `Overdue`), status cycling, filters, and 24-level Undo/Redo.\n- **Exact Integer Math**: Zero-float minor units (`i64`) & basis-point (`bps`) rounding for items (`Description`, `Qty`, `Unit Price`), VAT (`0/10/20%`), Discount (`0/5/10%`), and `KRW`/`USD`/`EUR`.\n\n## Formats & Controls\n- **Exports**: A4 PDF 1.4 (`/home/invoice.pdf`), Ledger CSV (`/home/invoices.csv`), Markdown (`/home/invoice.md`), `.inv.json`.\n- **Keys & AI**: `Ctrl+N/D/Z/Y/S/P`, `Alt+F4`, 63 semantic nodes (57 interactive).\n\n## Install\n- Run `pkg install invoicecraft` and launch **InvoiceCraft**."
+  }
+}

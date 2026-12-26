@@ -1,0 +1,18 @@
+{
+  "app_id": "circuitsim",
+  "category": "education",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — Half Adder·Full Adder·SR NAND Latch·LED Resistor Divider 4종 프리셋, 10종 전자·디지털 부품, 7-세그먼트 헥스 표시기, 4채널 32틱 로직 애널라이저, SPICE(.cir)·SVG·PNG·A4 PDF·.circuit.json 출력 최초 릴리스",
+  "ko": {
+    "name": "CircuitSim",
+    "summary": "네이티브 전자회로·디지털 논리 시뮬레이터 — 10종 부품·4종 프리셋·옴의 법칙 DC 해석·4채널 32틱 오실로스코프·SPICE/SVG/PNG/PDF 출력",
+    "description": "CircuitSim은 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 인터랙티브 전자회로 및 디지털 논리 시뮬레이터입니다. 순수 정수(`mV`/`uA`/`Ω`) 엔진으로 **Half Adder + LED Carry** 회로를 즉시 정착 상태로 열어 실시간 전압·전류와 파형을 탐구합니다.\n\n## 주요 기능\n- **10종 부품·7-Seg**: `Switch`·`Clock`·`5V DC`·`Resistor`·`LED` 및 `AND`·`OR`·`XOR`·`NOT`·`NAND` 게이트와 라이브 7-세그먼트 헥스 표시기.\n- **4종 프리셋**: `Half Adder`, `Full Adder`, 순차 메모리 `SR NAND Latch`, 옴의 법칙 `LED Resistor Divider`.\n- **실시간 분석**: 4채널 32틱 로직 애널라이저, 실시간 진리표·전력(`mW`) 계산, 24단계 Undo/Redo.\n\n## 출력 · 제어\n- **표준 포맷**: **SPICE(`.cir`)** 넷리스트, 벡터 **SVG**, **PNG**, A4 실습지 **PDF 1.4**, `.circuit.json` 저장.\n- **단축키·AI**: `1–4`, `Space`, `T`, `W`, `R`, `G`, `V`, `Ctrl+Z/Y/S`, `Alt+F4`, 57+ `ui-act` 제어.\n\n## 설치 및 실행\n- `pkg install circuitsim` 후 런처에서 **CircuitSim** 실행."
+  },
+  "en": {
+    "name": "CircuitSim",
+    "summary": "Native electronic circuit and digital logic simulator with 10 parts, 4 presets, exact integer Ohm's Law DC solver, 4-channel scope, and SPICE/SVG/PNG/PDF export",
+    "description": "CircuitSim is an MIT-licensed native FreeModOS `uitk` Rust electronic circuit and digital logic simulator. Built on a pure-integer (`mV`/`uA`/`Ω`) solver, it opens settled on a **Half Adder + LED Carry** schematic with live telemetry and waveforms.\n\n## Key Features\n- **10 Parts & 7-Seg**: `Switch`, `Clock`, `5V DC`, `Resistor`, `LED`, `AND`, `OR`, `XOR`, `NOT`, `NAND`, plus a 7-segment hex display.\n- **4 Presets**: `Half Adder`, `Full Adder`, stateful `SR NAND Latch`, and Ohm's Law `LED Resistor Divider`.\n- **Scope & Editor**: 4-channel 32-tick logic analyzer, live truth table, grid snap, wiring, rotation, and 24-level Undo/Redo.\n\n## Exports & Controls\n- **Formats**: **SPICE (`.cir`)**, vector **SVG**, **PNG**, A4 Lab **PDF 1.4**, and `.circuit.json`.\n- **Keys & AI**: `1-4`, `Space`, `T`, `W`, `R`, `G`, `V`, `Ctrl+Z/Y/S`, `Alt+F4`, 57+ `ui-act` controls.\n\n## Install\n- Run `pkg install circuitsim` and launch **CircuitSim**."
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "app_id": "citevault",
+  "category": "education",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — CS·AI 핵심 논문 8편 프리로드, BibTeX(.bib)·RIS(.ris) 왕복 파서/직렬화, APA 7th·IEEE·MLA 9th·Chicago·Nature 5종 실시간 인용 포매터, 컬렉션·읽기 상태·태그·노트·24단계 Undo/Redo, A4 PDF 1.4/Markdown 내보내기 최초 릴리스",
+  "ko": {
+    "name": "CiteVault",
+    "summary": "네이티브 학술 참고문헌 관리기 & BibTeX/RIS 인용 워크스테이션 — APA 7th·IEEE·MLA 9th·Chicago·Nature 실시간 포매팅 및 A4 PDF 내보내기",
+    "description": "CiteVault는 FreeModOS `uitk` 순수 정수 Rust로 제작된 MIT 라이선스 네이티브 학술 참고문헌 관리기·인용 워크스테이션입니다. 실행 즉시 CS·AI 대표 논문 8편(Attention, seL4, RustBelt, ML-DSA, AlphaFold, SQLite, Raft, B-Tree)을 불러와 컬렉션·읽기 상태·태그·실시간 인용 미리보기와 BibTeX 소스를 제공합니다.\n\n## 주요 기능\n- **표준 파서 왕복**: 중첩 `{...}` 중괄호와 인용부호를 지원하는 **BibTeX(`.bib`)** 및 **RIS(`.ris`)** 가져오기·내보내기.\n- **5종 학술 인용 스타일**: **APA 7th**, **IEEE**, **MLA 9th**, **Chicago**, **Nature** 실시간 미리보기 및 인용/`\\cite{key}` 복사.\n- **라이브러리 관리**: 컬렉션(`AI & LLMs`·`OS & Systems`·`Security`·`Starred`), 상태 필터(`Unread`·`Reading`·`Done`), 태그, 검색·정렬, 읽기 노트, 24단계 Undo/Redo.\n\n## 내보내기 · 설치\n- **출력**: `.bib`, `.ris`, Markdown 참고문헌, 인쇄용 **A4 PDF 1.4** · `pkg install citevault`."
+  },
+  "en": {
+    "name": "CiteVault",
+    "summary": "Native academic reference manager and BibTeX/RIS citation workstation with live APA 7th, IEEE, MLA 9th, Chicago, and Nature formatting plus A4 PDF export",
+    "description": "CiteVault is an MIT-licensed native FreeModOS `uitk` pure-integer Rust reference manager and citation workstation. It opens on a curated 8-paper Computer Science & AI Systems library (Attention Is All You Need, seL4, RustBelt, ML-DSA, AlphaFold, SQLite, Raft, B-Tree) with collections, reading status pills, tags, live citations, and a syntax-highlighted BibTeX/RIS inspector.\n\n## Key Features\n- **Real BibTeX & RIS Engine**: Full `.bib` (nested `{...}`, quotes, `@article`/`@inproceedings`/`@book`/`@misc`) and `.ris` round-trip parser & serializer.\n- **5 Citation Styles**: Instant **APA 7th**, **IEEE**, **MLA 9th**, **Chicago**, and **Nature** previews with clipboard copy & `\\cite{key}`.\n- **Library Workflow**: Search, sort, tags, reading notes, starring, and 24-level Undo/Redo.\n\n## Exports & Install\n- **Outputs**: `.bib`, `.ris`, Markdown bibliography, and printable **A4 PDF 1.4** · `pkg install citevault`."
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "app_id": "cardtable",
+  "category": "games",
+  "target_scope": "game",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 클론다이크·프리셀·스파이더(1/2수트)·블랙잭 AI 4종 통합, 순수 정수 커스텀 카드, 힌트·24단계 무르기·전적/세이브 최초 릴리스",
+  "ko": {
+    "name": "CardTable 4-in-1",
+    "summary": "네이티브 4종 클래식 카드 테이블 — 클론다이크·프리셀·스파이더·블랙잭 AI, 커스텀 벡터 카드, 힌트·24단계 무르기·전적 저장",
+    "description": "CardTable 4-in-1은 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 클래식 카드 게임 스위트입니다. 순수 정수 커스텀 벡터 카드로 클론다이크 솔리테어가 즉시 열리며 상단 탭에서 4종 게임을 전환합니다.\n\n## 수록 카드 게임 4종\n- **클론다이크**: `Draw 1/3`, 7열 타블로, 4수트 파운데이션, 더블클릭·자동 정리(`A`) 및 자동 완성.\n- **프리셀**: 52장 공개 8열, 프리셀 4칸, 정확한 슈퍼무브 용량 계산 및 교대 색상 내림차순 이동.\n- **스파이더**: 1·2수트 104장 덱, 10열 스톡 분배, 동수트 `K..A` 완성 런 자동 제거.\n- **블랙잭 AI**: 소프트 17 히트·하드 17 스탠드 딜러, `$1,000` 뱅크롤, `$25/$50/$100` 베팅, 더블 다운, `3:2` 배당.\n\n## 제어 · 영구 저장\n- **도구**: 힌트(`H`), 24단계 무르기(`U`), 새 패(`N`), 자동(`A`), 40+ `ui-act` 제어.\n- **저장**: 전적·뱅크롤(`stats.json`) 및 진행 게임(`save.json`) 저장.\n\n## 설치\n- `pkg install cardtable` 후 **CardTable 4-in-1** 실행."
+  },
+  "en": {
+    "name": "CardTable 4-in-1",
+    "summary": "Native 4-in-1 classic card games suite on an emerald felt tabletop: Klondike Solitaire, FreeCell, Spider (1/2-Suit), and Blackjack AI with custom cards, hints, 24-level undo, and save/load",
+    "description": "CardTable 4-in-1 is an MIT-licensed native FreeModOS `uitk` Rust card suite. Built in pure integer Rust with custom vector-suit cards on emerald felt, it opens on a live Klondike deal with instant tabs for four classics.\n\n## Four Real-Rules Games\n- **Klondike**: Draw-1/Draw-3, 7 columns, 4 foundations, stock recycle, double-click/Auto (`A`), Auto-Complete.\n- **FreeCell**: 52 face-up cards in 8 cascades, 4 free cells, exact supermove math, legal alternating stacks.\n- **Spider**: 1-Suit & 2-Suit 104-card deck, 10 columns, stock deal-10, automatic `K..A` run removal.\n- **Blackjack AI**: Dealer hits soft 17 / stands hard 17, `$1,000` bankroll, `$25/$50/$100` bets, Double Down, 3:2 payout.\n\n## Controls & Save\n- **Tools**: Hint (`H`), 24-level Undo (`U`), New (`N`), Auto (`A`), `stats.json` & `save.json`, 40+ `ui-act` nodes.\n\n## Install\n- Run `pkg install cardtable` and launch **CardTable 4-in-1**."
+  }
+}

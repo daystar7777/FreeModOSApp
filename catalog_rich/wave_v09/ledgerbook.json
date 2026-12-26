@@ -1,0 +1,18 @@
+{
+  "app_id": "ledgerbook",
+  "category": "office",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — December 2026 Personal & Studio Budget 4계좌·6예산봉투·14거래·6정기결제 쇼케이스, 복식부기 시산표(Dr=Cr), 도넛·6개월 추이 차트, USD/KRW/EUR 통화 전환, Bank CSV·OFX/QIF·A4 PDF 1.4·.ledger.json 최초 릴리스",
+  "ko": {
+    "name": "LedgerBook",
+    "summary": "Actual Budget·GnuCash 스타일 네이티브 제로베이스 예산 봉투 및 복식부기 가계부·스튜디오 원장",
+    "description": "LedgerBook은 FreeModOS `uitk` 순수 정수(i64) Rust로 제작된 MIT 개인·스튜디오 예산·복식부기 원장입니다. **December 2026 Personal & Studio Budget** 4계좌·6봉투·14거래 쇼케이스를 즉시 엽니다.\n\n## 주요 기능\n- **Overview & Budget**: Net Worth·Income·Expense·Savings Rate KPI, 6예산 봉투 초과 경고(`OVER`)·`-$50/+$50` 조정, 도넛·6개월 추이 차트.\n- **Double-Entry Ledger**: `Checking/Savings/Credit Card/Business Cash` 차변·대변(`Dr=Cr`) 원장, 계좌·분류·검색 필터, 추가(`Ctrl+N`)·복제·삭제·대사.\n- **Recurring & Currency**: 정기결제 월/연 고정비, 원클릭 `Post Due Bills`, `USD/KRW/EUR` 전환, 24단계 Undo/Redo.\n\n## 형식 · 제어\n- **호환**: RFC 4180 CSV(`/home/ledger_export.csv`), OFX(`<STMTTRN>`)/QIF(`!Type:Bank`), A4 PDF 1.4(`/home/monthly_statement.pdf`), `.ledger.json`.\n- **단축키·AI**: `1-3`, `Ctrl+N/Z/Y/S/P`, `Alt+F4`, 58+ `ui-act` 제어.\n\n## 설치\n- `pkg install ledgerbook` 후 **LedgerBook** 실행."
+  },
+  "en": {
+    "name": "LedgerBook",
+    "summary": "Actual Budget & GnuCash-style native zero-based envelope budgeting and double-entry ledger with CSV, OFX/QIF, and A4 PDF statements",
+    "description": "LedgerBook is an MIT-licensed native FreeModOS `uitk` pure-integer Rust envelope budgeting & double-entry ledger. It opens with **December 2026 Personal & Studio Budget** (4 accounts, 6 envelopes, 14 transactions).\n\n## Key Features\n- **Overview & Budget**: Net Worth, Income, Expense & Savings Rate KPIs, 6 envelopes with fill bars & `OVER` badges, Donut & 6-month trend charts.\n- **Double-Entry Ledger**: Balanced `Dr=Cr` journal across 4 accounts with filters, add (`Ctrl+N`), edit, delete & Reconcile.\n- **Recurring & Currency**: Monthly burn schedule, `Post Due Bills`, `USD/KRW/EUR` switcher, 24-level Undo/Redo.\n\n## Formats & Controls\n- **Interop**: CSV (`/home/ledger_export.csv`), OFX/QIF import, A4 PDF 1.4 (`/home/monthly_statement.pdf`), `.ledger.json`.\n- **Keys & AI**: `1-3`, `Ctrl+N/Z/Y/S/P`, `Alt+F4`, 58+ `ui-act` controls.\n\n## Install\n- Run `pkg install ledgerbook` and open **LedgerBook**."
+  }
+}

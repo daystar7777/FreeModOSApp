@@ -70,14 +70,14 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn catalog_has_exact_52_valid_https_recipes_and_valid_sha256_pins() {
-        assert_eq!(RECIPES.len(), 52);
-        assert_eq!(RECIPE_COUNT, 52);
-        assert_eq!(category_count(Category::All), 52);
+    fn catalog_has_exact_64_valid_https_recipes_and_valid_sha256_pins() {
+        assert_eq!(RECIPES.len(), 64);
+        assert_eq!(RECIPE_COUNT, 64);
+        assert_eq!(category_count(Category::All), 64);
         assert_eq!(category_count(Category::LlmAi), 10);
-        assert_eq!(category_count(Category::Dev3d), 17);
-        assert_eq!(category_count(Category::Creator), 16);
-        assert_eq!(category_count(Category::Browsers), 6);
+        assert_eq!(category_count(Category::Dev3d), 25);
+        assert_eq!(category_count(Category::Creator), 18);
+        assert_eq!(category_count(Category::Browsers), 8);
         assert_eq!(category_count(Category::Runtimes), 3);
         assert_eq!(Category::Dev3d.label(), "Dev/Tools");
         assert!(
@@ -123,7 +123,7 @@ mod tests {
         assert!(find_recipe("up-egolite").is_some());
         assert!(!find_recipe("up-runtime-python").unwrap().secondary_url.is_empty());
 
-        // All 16 Creator recipes present and categorized under Category::Creator
+        // All 18 Creator recipes present and categorized under Category::Creator
         for id in [
             "up-ffmpeg",
             "up-obs",
@@ -141,12 +141,14 @@ mod tests {
             "up-tic80",
             "up-love2d",
             "up-musescore",
+            "up-kicad",
+            "up-gimp",
         ] {
             let r = find_recipe(id).unwrap_or_else(|| panic!("missing creator recipe {id}"));
             assert_eq!(r.category, Category::Creator);
         }
 
-        // All 11 new v0.5.0 Dev/Tools recipes present with pinned SHA-256
+        // All 11 v0.5.0 Dev/Tools recipes present with pinned SHA-256
         for id in [
             "up-keepassxc",
             "up-dbeaver",
@@ -162,13 +164,33 @@ mod tests {
         ] {
             let r = find_recipe(id).unwrap_or_else(|| panic!("missing dev/tools recipe {id}"));
             assert_eq!(r.category, Category::Dev3d);
-            assert_eq!(r.sha256.len(), 64, "new recipe {id} must pin official 64-hex SHA-256");
+            assert_eq!(r.sha256.len(), 64, "recipe {id} must pin official 64-hex SHA-256");
         }
         assert_eq!(
             find_recipe("up-musescore").unwrap().sha256.len(),
             64,
             "up-musescore must pin official 64-hex SHA-256"
         );
+
+        // All 12 new v0.6.0 global open-source recipes present with exact category & 64-hex SHA-256
+        for (id, expected_cat) in [
+            ("up-bitwarden", Category::Dev3d),
+            ("up-brave", Category::Browsers),
+            ("up-thunderbird", Category::Browsers),
+            ("up-localsend", Category::Dev3d),
+            ("up-syncthing", Category::Dev3d),
+            ("up-onlyoffice", Category::Dev3d),
+            ("up-logseq", Category::Dev3d),
+            ("up-joplin", Category::Dev3d),
+            ("up-zotero", Category::Dev3d),
+            ("up-gnucash", Category::Dev3d),
+            ("up-kicad", Category::Creator),
+            ("up-gimp", Category::Creator),
+        ] {
+            let r = find_recipe(id).unwrap_or_else(|| panic!("missing v0.6.0 recipe {id}"));
+            assert_eq!(r.category, expected_cat, "wrong category for {id}");
+            assert_eq!(r.sha256.len(), 64, "v0.6.0 recipe {id} must pin official 64-hex SHA-256");
+        }
 
         // Validate 7z magic guard
         assert!(validate_magic(PackageKind::SevenZ, &crate::sevenz::SEVENZ_MAGIC).is_ok());
@@ -431,14 +453,20 @@ mod tests {
         assert_eq!(out, SemanticOutcome::Ok);
         assert_eq!(eff, SemanticEffect::None);
         assert_eq!(st.category, Category::Dev3d);
-        assert_eq!(st.filtered_indices().len(), 17);
+        assert_eq!(st.filtered_indices().len(), 25);
 
         let (out, eff) = handle_semantic_act(&mut st, NID_CAT_BASE + 3, SemanticAction::Invoke);
         assert_eq!(out, SemanticOutcome::Ok);
         assert_eq!(eff, SemanticEffect::None);
         assert_eq!(st.category, Category::Creator);
-        assert_eq!(st.filtered_indices().len(), 16);
+        assert_eq!(st.filtered_indices().len(), 18);
         assert_eq!(st.selected_recipe().id, "up-ffmpeg");
+
+        let (out, eff) = handle_semantic_act(&mut st, NID_CAT_BASE + 4, SemanticAction::Invoke);
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(eff, SemanticEffect::None);
+        assert_eq!(st.category, Category::Browsers);
+        assert_eq!(st.filtered_indices().len(), 8);
 
         // Search for blender and verify dependency check
         let (out, _) = handle_semantic_act(&mut st, NID_CAT_BASE, SemanticAction::Invoke);
@@ -506,7 +534,7 @@ mod tests {
         let dir = Path::new("/tmp/fmos_interop_v06/upget");
         fs::create_dir_all(dir).expect("create interop dir");
 
-        // 1. Write full 25-recipe official catalog JSON
+        // 1. Write full 64-recipe official catalog JSON
         let catalog_json = catalog_to_json();
         fs::write(dir.join("recipes_catalog.json"), catalog_json.as_bytes())
             .expect("write recipes_catalog.json");
@@ -552,8 +580,8 @@ mod tests {
             .expect("interop targz");
 
         let proof = format!(
-            "UpGet v0.5.0 Streaming Extraction & SHA-256 Interop Proof\n\
-             recipes_count=52\n\
+            "UpGet v0.6.0 Streaming Extraction & SHA-256 Interop Proof\n\
+             recipes_count=64\n\
              zip_sha256={zhex}\n\
              zip_files={} zip_bytes={}\n\
              crx3_sha256={chex}\n\
@@ -573,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn all_52_recipes_serialize_valid_info_json_and_pax_long_tar_extracts() {
+    fn all_64_recipes_serialize_valid_info_json_and_pax_long_tar_extracts() {
         for r in &RECIPES {
             let js = UpgetState::format_cli_info(r.id).expect("info json");
             assert!(js.contains(r.id));
@@ -633,7 +661,7 @@ mod tests {
     }
 
     #[test]
-    fn text_layout_helpers_fit_all_52_recipes_without_overflow_or_utf8_panic() {
+    fn text_layout_helpers_fit_all_64_recipes_without_overflow_or_utf8_panic() {
         let mono_w = |s: &str| (s.chars().count() as i32) * 7;
 
         // 1. UTF-8 safety with multi-byte chars (em-dash, middot, Hangul)
@@ -655,7 +683,7 @@ mod tests {
         assert!(fit_url.ends_with(".crx3"));
         assert!(fit_url.contains("..."));
 
-        // 3. Every one of all 25 recipes fits sidebar, meta_line, URL, notes, consent, and status
+        // 3. Every one of all 64 recipes fits sidebar, meta_line, URL, notes, consent, and status
         for r in &RECIPES {
             let sub = format_sidebar_subtitle(r.publisher, r.version);
             assert!(

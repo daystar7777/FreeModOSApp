@@ -1,0 +1,18 @@
+{
+  "app_id": "upget",
+  "category": "system",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.6.0 — 64종 공식 업스트림 설치기: 글로벌 오픈소스 12종(Bitwarden·Brave·Thunderbird·LocalSend·Syncthing·ONLYOFFICE·Logseq·Joplin·Zotero·GnuCash·KiCad·GIMP, 전 12종 공식 SHA-256 핀) 추가",
+  "ko": {
+    "name": "UpGet 업스트림 설치기",
+    "summary": "64종 공식 업스트림 Win64 개발·보안·오피스·노트·브라우저·크리에이터·AI 앱을 벤더 HTTPS에서 직접 검증·설치하는 관리자",
+    "description": "UpGet은 FreeModOS `uitk` 네이티브 Rust(`no_std + alloc`, 제로 플로트) 기반 MIT 라이선스 공식 업스트림 설치기입니다. 제3자 바이너리를 호스팅하지 않으며, 사용자 동의 후 벤더 공식 HTTPS에서 직접 스트리밍 다운로드·SHA-256 검증·추출해 `/home/apps-upstream/`에 설치합니다.\n\n## 주요 기능\n- **64종 공식 업스트림 레시피**: `Dev/Tools`(25: VS Code·Bitwarden·LocalSend·Syncthing·ONLYOFFICE·Logseq·Joplin·Zotero·GnuCash·KeePassXC·DBeaver·LibreOffice·Obsidian·Git 등), `Creator`(18: FFmpeg·OBS·Krita·Inkscape·KiCad·GIMP·MuseScore 등), `LLM/AI`(10), `Browsers`(8: Brave·Thunderbird·Chrome·Firefox·Aside·Ego Lite 등), `Runtimes`(3: Node·Python+uv·Mesa+DXVK).\n- **상수 RAM 스트리밍 & 듀얼 모드**: 약 256 KiB RAM으로 ZIP/7z/CRX3/TAR.GZ/MSI/EXE를 검증·설치하며 CLI(`list`/`info`/`install`/`verify`/`launch`/`remove`)와 `900x600` 시멘틱 GUI를 지원합니다.\n\n## 설치 및 실행\n- `pkg install upget` 후 런처 **UpGet**(`bin/upget.elf`) 또는 `upget list` 실행."
+  },
+  "en": {
+    "name": "UpGet Upstream Installer",
+    "summary": "Native FreeModOS installer and runtime manager for 64 official upstream Win64 dev, security, office, sync, browser, creator, AI apps, and runtimes via direct vendor HTTPS",
+    "description": "UpGet is an MIT-licensed native FreeModOS `uitk` Rust (`no_std + alloc`, zero-float) upstream app installer and runtime manager. It never hosts third-party binaries; after consent, it streams official vendor HTTPS packages with SHA-256 checks into `/home/apps-upstream/`.\n\n## Key Features\n- **64 Official Upstream Recipes**: `Dev/Tools` (25: VS Code, Bitwarden, LocalSend, Syncthing, ONLYOFFICE, Logseq, Joplin, Zotero, GnuCash, KeePassXC, DBeaver, LibreOffice, Git), `Creator` (18: FFmpeg, OBS, Krita, Inkscape, KiCad, GIMP, MuseScore), `LLM/AI` (10), `Browsers` (8: Brave, Thunderbird, Chrome, Firefox, Aside, Ego Lite), `Runtimes` (3: Node, Python+uv, Mesa+DXVK).\n- **Constant-RAM Streaming & Dual Mode**: Extracts ZIP/7z/CRX3/TAR.GZ in ~256 KiB RAM; CLI (`list`/`install`/`verify`/`launch`/`remove`) & `900x600` Semantic GUI.\n\n## Install & Launch\n- Run `pkg install upget`, then launch **UpGet** (`bin/upget.elf`) or `upget list`."
+  }
+}
