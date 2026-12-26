@@ -1,0 +1,38 @@
+[package]
+name = "agentherd"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "AgentHerd — Native FreeModOS Multi-Agent Harness Cockpit (OmO DAG + Orca Diff/Worktree + Herdr Panes + fmos-bus + fmonto Time-Machine)"
+
+[lib]
+name = "agentherd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agentherd"
+path = "src/main.rs"
+
+[dependencies]
+fmonto = { path = "../../shared/fmonto" }
+fmonto-onto = { path = "../../shared/fmonto-onto" }
+gui-core = { path = "../../../appstore-sdk/user/gui-core" }
+app-semantic = { path = "../../shared/app-semantic" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+abi = { path = "../../../appstore-sdk/shared/abi" }
+winproto = { path = "../../../appstore-sdk/shared/winproto" }
+uitk = { path = "../../../appstore-sdk/user/uitk" }
+userlib = { path = "../../../appstore-sdk/user/userlib", features = ["alloc", "verbose-panic"] }
+
+[dev-dependencies]
+fmonto = { path = "../../shared/fmonto", features = ["std"] }
+fmonto-onto = { path = "../../shared/fmonto-onto", features = ["std"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = "symbols"

@@ -687,6 +687,27 @@ def render_icon(kind: str, primary: str, accent: str, badge: str) -> Image.Image
         # Glowing entity nodes
         for (cx, cy), fill_c in ((n_top, (56, 189, 248, 255)), (n_left, (52, 211, 153, 255)), (n_right, (167, 139, 250, 255))):
             d.ellipse([cx - 20, cy - 20, cx + 20, cy + 20], fill=fill_c, outline=white, width=5)
+    elif kind == "agentherd":
+        # Mission Control multi-agent swarm cockpit: central orchestrator hub + 4 colored lane rings + bus rails
+        d.rounded_rectangle([32, 32, 224, 224], radius=28, fill=panel, outline=soft, width=7)
+        # Bus rail lines radiating from central hub to 4 satellite worker lanes
+        hub = (128, 128)
+        sats = [
+            ((72, 76), (56, 189, 248, 255)),    # Sky: Done / Planner
+            ((184, 76), (167, 139, 250, 255)),  # Violet: Architect / DAG
+            ((72, 180), (251, 191, 36, 255)),   # Amber: Working / Coder
+            ((184, 180), (52, 211, 153, 255)),  # Emerald: Ready / fmonto
+        ]
+        # Outer ring connecting lanes (AgentBus loop)
+        d.rounded_rectangle([68, 72, 188, 184], radius=22, outline=(71, 85, 105, 210), width=5)
+        for pos, col in sats:
+            d.line([hub, pos], fill=col, width=7)
+        # Satellite worker nodes
+        for (sx, sy), col in sats:
+            d.ellipse([sx - 20, sy - 20, sx + 20, sy + 20], fill=col, outline=white, width=5)
+        # Central golden-cyan orchestrator core
+        d.ellipse([100, 100, 156, 156], fill=(15, 23, 42, 255), outline=(56, 189, 248, 255), width=7)
+        d.ellipse([113, 113, 143, 143], fill=(250, 204, 21, 255))
     else:
         d.rounded_rectangle([44, 44, 212, 212], radius=24, fill=panel, outline=soft, width=8)
 

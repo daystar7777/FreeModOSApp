@@ -1,0 +1,18 @@
+{
+  "app_id": "agentherd",
+  "category": "ai",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v1.0.0 — OmO 멀티모델 UltraWork DAG·Orca 워크스페이스 Diff 인라인 리뷰·Herdr 멀티레인 상태 콕핏·실제 fmos-bus/fmmux/sh 연동·fmonto v1.0 CRC32C 정전 안전 체크포인트·브랜치 분기·휴대용 번들·호스트 .fmsave 브리지 및 OS 네이티브 시맨틱 UI/CLI 최초 릴리스",
+  "ko": {
+    "name": "AgentHerd 하네스 콕핏",
+    "summary": "OmO·Orca·Herdr 통합 네이티브 멀티에이전트 하네스 콕핏 — UltraWork DAG, fmos-bus 양방향 제어, Diff 리뷰, fmonto v1.0 체크포인트 저장·복원·분기",
+    "description": "AgentHerd는 OmO(멀티모델 DAG 오케스트레이션), Orca(격리 워크트리·Diff 인라인 리뷰), Herdr(멀티에이전트 터미널·생명주기 콕핏)의 핵심 워크플로를 FreeModOS 네이티브 `uitk` 순수 정수 Rust(`no_std + alloc`, MIT)로 통합한 멀티에이전트 하네스 콕핏입니다. 게스트 내부에 API 키를 0개 유지하는 Zero-Secret 원칙(`X-FMOS-Profile`)과 OS 네이티브 `app-semantic` UI 및 헤드리스 CLI를 동시에 제공합니다.\n\n## 주요 기능\n- **Herdr · Orca 멀티레인 콕핏**: 워커별 실시간 시맨틱 상태(`WORK / HITL / DONE / IDLE`), `X-FMOS-Profile` 모델 라우팅, 격리 워크트리, 실시간 터미널 캡처(`!셸명령` 직접 실행), 원클릭 HITL 승인·완료 확인.\n- **OmO UltraWork 병렬 DAG**: 3단계 의존성 그래프와 벡터 연결선, 스테이지별 검증 게이트, LoopGuard(3회 반복 실패 자동 차단)·토큰 예산 상한 보호.\n- **fmos-bus 양방향 컨트롤**: `/bin/fmos-bus.elf` 실시간 탐지(`whoami`/`peers`/`tmux ls`), 피어 메시지 송수신, 에이전트·호스트 MCP의 CLI(`agentherd lane/dag/bus/checkpoint`) 및 `OP_SEMANTIC_ACT` 원격 제어.\n- **Orca Diff 리뷰 루프**: 구문 색상 Diff 뷰어에서 라인별 리뷰 메모를 달고 클릭 한 번으로 담당 워커 에이전트에 피드백을 재투입.\n- **2단계 저장·복원 타임머신**: **Tier 1** — 내장 `fmonto` v1.0(`.FM0/.FM1` CRC32C) 정전 안전 체크포인트 저장·즉시 복원·브랜치 분기(`herd:forkedFrom`)·휴대용 `.herd` 번들 입출력 / **Tier 2** — `fmos-bus`를 통한 호스트 Player `.fmsave` VM 냉동 스냅샷 요청 연동.\n\n## 설치 및 실행\n- `pkg install agentherd` · 데스크톱에서 GUI 실행 또는 셸에서 `agentherd --help`."
+  },
+  "en": {
+    "name": "AgentHerd Harness Cockpit",
+    "summary": "Native FreeModOS multi-agent harness cockpit (OmO UltraWork DAG + Orca Diff Review + Herdr Panes + fmos-bus + fmonto v1.0 Checkpoints & Forking)",
+    "description": "AgentHerd unites the strongest workflows of OmO (multi-model UltraWork DAG orchestration), Orca (isolated worktree diff review with inline send-to-agent notes), and Herdr (multi-agent lifecycle cockpit & terminal control) into a single zero-float, `no_std + alloc` MIT native Rust app tailored specifically for FreeModOS.\n\n## Key Features\n- **Herdr & Orca Multi-Lane Cockpit**: Live semantic worker states (`WORK / HITL / DONE / IDLE`), Zero-Secret `X-FMOS-Profile` multi-model routing, live terminal capture (`!cmd` real guest shell execution), and one-click HITL approval.\n- **OmO UltraWork DAG Orchestrator**: Visual multi-stage dependency graph with vector connectors, verifiable stop-condition gates, LoopGuard strike escalation, and hard token budget caps.\n- **Bidirectional `fmos-bus` Control**: Live `/bin/fmos-bus.elf` probing (`whoami`, `peers`, `tmux ls`), peer messaging console, plus full headless CLI (`agentherd status/lane/dag/bus/checkpoint/export/import`) and OS-native `app-semantic` (`OP_SEMANTIC_ACT`) control.\n- **Orca Inline Diff Review**: Syntax-tinted patch viewer with per-line annotations and one-click `Send Review -> Agent` feedback dispatch.\n- **2-Tier Save / Restore / Fork Time-Machine**: **Tier 1** — embedded crash-safe `fmonto` v1.0 (`.FM0/.FM1`, CRC32C verified) instant checkpoints, `herd:forkedFrom` experiment branching, and portable `.herd` bundles; **Tier 2** — `fmos-bus` wire bridge to request host `.fmsave` VM freeze snapshots.\n\n## Install & Usage\n- `pkg install agentherd` · Launch GUI from Start Menu or drive headlessly via `agentherd --help`."
+  }
+}
