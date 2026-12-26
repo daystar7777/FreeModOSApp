@@ -1,0 +1,18 @@
+{
+  "app_id": "particlestudio",
+  "category": "graphics",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 6종 2D 게임 VFX 프리셋(Fire & Embers·Spark Burst·Magic Portal·Snowfall·Rain Splash·Heal Aura), Q8 고정소수점 물리·3-스톱 컬러 램프·가산/알파 블렌딩, 24프레임 스크러버, Animated GIF89a·6×4 PNG 스프라이트시트·.emitter.json 왕복 저장 최초 릴리스",
+  "ko": {
+    "name": "ParticleStudio",
+    "summary": "네이티브 2D 파티클·VFX 스프라이트시트 에디터 — 6종 게임 VFX 프리셋·고정소수점 물리·3-스톱 컬러 램프·GIF/6×4 시트 내보내기",
+    "description": "ParticleStudio는 FreeModOS `uitk` 네이티브 Rust로 만든 100% 오리지널 MIT 2D 파티클·VFX 스프라이트시트 스튜디오입니다. 순수 Q8 고정소수점 엔진으로 `Fire & Embers`의 절정 프레임(Frame 12/24)을 일시정지 상태로 즉시 표시합니다.\n\n## 주요 기능\n- **6종 프리셋**: `Fire & Embers`, `Spark Burst`, `Magic Portal`, `Snowfall`, `Rain Splash`, `Heal Aura`를 1클릭 전환합니다.\n- **이미터 제어**: 생성률·수명·속도·확산각·방향·중력(`-40..+40`)·항력·크기, `Point/Ring/Line`, `Soft Glow/Spark/Star/Square`, `Additive/Alpha`, 6종 3-스톱 램프를 지원합니다.\n- **24프레임 타임라인**: 결정론적 시드, 24개 프레임 도트, `12/24 FPS`, 루프, 시드 재생성, 24단계 Undo/Redo, 클릭 원점 이동.\n\n## 출력 · 설치\n- **출력**: `vfx_preview.gif`(GIF89a), `vfx_sheet.png`(6×4 64px RGBA), `vfx_frame.png`, `.emitter.json`.\n- **설치·실행**: `pkg install particlestudio` / `bin/particlestudio.elf`."
+  },
+  "en": {
+    "name": "ParticleStudio",
+    "summary": "Native 2D particle & VFX spritesheet editor with 6 game VFX presets, fixed-point physics, 3-stop color ramps, and GIF/6x4 sheet export",
+    "description": "ParticleStudio is an MIT-licensed native FreeModOS `uitk` Rust 2D particle and VFX spritesheet editor. Its pure-integer Q8 fixed-point engine opens paused at peak Frame 12 of 24 on the `Fire & Embers` showcase.\n\n## Key Features\n- **6 VFX Presets**: `Fire & Embers`, `Spark Burst`, `Magic Portal`, `Snowfall`, `Rain Splash`, and `Heal Aura`.\n- **Emitter Controls**: Spawn Rate, Lifetime, Speed, Spread, Direction, Gravity Y (`-40..+40`), Drag, Size Start/End, `Point/Ring/Line`, `Soft Glow/Spark/Star/Square`, `Additive/Alpha`, and 6 curated 3-stop color ramps.\n- **24-Frame Scrubber**: Deterministic seed simulation with 24 frame dots, `12/24 FPS`, Loop, Reseed, 24-level Undo/Redo, and click-to-move emitter origin.\n\n## Exports & Install\n- **Formats**: Looping GIF89a (`vfx_preview.gif`), 6x4 64px RGBA PNG Spritesheet (`vfx_sheet.png`), frame PNG (`vfx_frame.png`), and `.emitter.json`.\n- **Install**: `pkg install particlestudio` / `bin/particlestudio.elf`."
+  }
+}

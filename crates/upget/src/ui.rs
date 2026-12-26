@@ -21,7 +21,8 @@ use winproto::{
 };
 
 use crate::catalog::{
-    category_count, find_recipe, Category, CompatTier, PackageKind, RunnerKind, TierFilter, RECIPES,
+    category_count, find_recipe, Category, CompatTier, PackageKind, RunnerKind, TierFilter,
+    RECIPES, RECIPE_COUNT,
 };
 use crate::engine::{
     format_bytes_human, format_meta_line_with, format_sidebar_subtitle, middle_ellipsis_with,
@@ -94,7 +95,7 @@ impl GuiApp {
         scan_installed_state(&mut state);
         if state.installed_count() > 0 {
             let n = state.installed_count();
-            state.push_log(format!("[scan] Found {n}/25 upstream apps installed in {UPSTREAM_ROOT}"));
+            state.push_log(format!("[scan] Found {n}/{RECIPE_COUNT} upstream apps installed in {UPSTREAM_ROOT}"));
         }
 
         Self {
@@ -256,7 +257,8 @@ impl GuiApp {
         );
         let search_max_w = (layout::SEARCH_INPUT.width() - 16).max(32);
         let search_disp = if self.state.search.is_empty() {
-            truncate_ellipsis(Weight::Regular, 12, "Search 25 upstream apps...", search_max_w)
+            let ph = format!("Search {RECIPE_COUNT} upstream apps...");
+            truncate_ellipsis(Weight::Regular, 12, &ph, search_max_w)
         } else if search_focused {
             tail_fit_with(&self.state.search, search_max_w, |s| {
                 fonts::text_width(Weight::Regular, 12, s)
@@ -963,7 +965,7 @@ impl GuiApp {
         let left_max_w = (left_bound_x - 10).max(40);
 
         let left_raw = format!(
-            "UpGet ({}/25) · {}",
+            "UpGet ({}/{RECIPE_COUNT}) · {}",
             self.state.installed_count(),
             self.state.status_line
         );
@@ -1081,8 +1083,8 @@ impl GuiApp {
             SemanticEffect::RefreshInstalled => {
                 scan_installed_state(&mut self.state);
                 let n = self.state.installed_count();
-                self.state.status_line = format!("Scanned {UPSTREAM_ROOT}: {n}/25 installed");
-                self.state.push_log(format!("[scan] Refreshed installed apps ({n}/25)"));
+                self.state.status_line = format!("Scanned {UPSTREAM_ROOT}: {n}/{RECIPE_COUNT} installed");
+                self.state.push_log(format!("[scan] Refreshed installed apps ({n}/{RECIPE_COUNT})"));
             }
             SemanticEffect::InstallOfficial { id } => {
                 self.run_install(&id, None, client, win);

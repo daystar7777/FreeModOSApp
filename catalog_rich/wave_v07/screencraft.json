@@ -1,0 +1,18 @@
+{
+  "app_id": "screencraft",
+  "category": "media",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 10프레임 FreeModOS 데모 쇼케이스(Frame 4·1.6x 줌·클릭 리플·Ctrl+S HUD), 6종 배경·프레임 스타일링, 자동 커서 줌·트림 타임라인, GIF89a·PNG·필름스트립·FFmpeg MP4 스크립트·.scraft.json 내보내기 최초 릴리스",
+  "ko": {
+    "name": "ScreenCraft",
+    "summary": "Screen Studio·ScreenToGif 스타일 화면 데모 클립·커서 줌 스튜디오 — 6종 배경·자동 이징 줌·키 HUD·GIF/PNG/MP4 내보내기",
+    "description": "ScreenCraft는 FreeModOS `uitk` 순수 정수 Rust로 제작된 MIT 라이선스 화면 데모·커서 줌 스튜디오입니다. 실행 시 10프레임 **FreeModOS Demo Capture**의 Frame 4(일시정지, `1.6x` 줌·클릭 리플·`Ctrl+S` HUD)가 바로 열립니다.\n\n## 주요 기능\n- **프레젠테이션**: 6종 배경(`Midnight Mesh`, `Sunset Coral`, `Emerald Glass`, `Slate Minimal`, `Cyber Indigo`, `None`), 여백(`0/16/32/48px`), 모서리(`0/10/18px`), 그림자·크롬.\n- **커서 줌·HUD**: 스테이지 클릭 포커스, 클릭 리플, `100–220%` 및 정수 `Auto Ease` 줌, 키 HUD(`Ctrl+S`, `Ctrl+K`, `Enter`, 사용자 입력).\n- **타임라인**: `/home` PNG 가져오기·캡처·복제·삭제·트림, `8/12/15 FPS`, `0.5x/1x/2x`, 24단계 Undo/Redo.\n\n## 내보내기 · 시멘틱 · 설치\n- **출력**: `screencraft_demo.gif`, `screencraft_frame.png`, `screencraft_strip.png`, `screencraft_mp4.sh`, `.scraft.json`.\n- **제어**: `Space`, `←`/`→`, `R`, `1–4`/`A`, `Ctrl+Z/Y/S/E`, `Alt+F4`; `fmos-bus` 70개 시멘틱 컨트롤.\n- **설치**: `pkg install screencraft` 후 **ScreenCraft**(`bin/screencraft.elf`) 실행."
+  },
+  "en": {
+    "name": "ScreenCraft",
+    "summary": "Native Screen Studio & ScreenToGif-style screen-demo clip & cursor-zoom animator with 6 wallpapers, eased zoom, key HUD, and GIF/PNG/MP4 export",
+    "description": "ScreenCraft is an MIT-licensed native FreeModOS `uitk` Rust screen-demo clip and cursor-zoom studio. Its zero-float engine opens paused on Frame 4 of a 10-frame **FreeModOS Demo Capture** with `1.6x` eased zoom, click-ripple halo, and a `Ctrl+S` Keystroke HUD pill.\n\n## Key Features\n- **Presentation**: 6 wallpapers (`Midnight Mesh`, `Sunset Coral`, `Emerald Glass`, `Slate Minimal`, `Cyber Indigo`, `None`), padding (`0/16/32/48px`), radius (`0/10/18px`), shadow, and chrome.\n- **Cursor Zoom & HUD**: Click stage to aim focus, click-ripple toggle, `100–220%` + smoothstep `Auto Ease`, and custom Keystroke HUD pills.\n- **Timeline**: Import `/home` PNG, Capture, Dup/Del/Move, Trim In/Out, `8/12/15 FPS`, `0.5x/1x/2x`, 24-level Undo/Redo.\n\n## Exports & Install\n- **Formats**: `screencraft_demo.gif`, `screencraft_frame.png`, `screencraft_strip.png`, `screencraft_mp4.sh`, `.scraft.json`.\n- **Install**: `pkg install screencraft` · 70 `fmos-bus` controls · `bin/screencraft.elf`."
+  }
+}

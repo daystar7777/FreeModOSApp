@@ -1403,6 +1403,13 @@ pub fn validate_magic(kind: crate::catalog::PackageKind, header: &[u8]) -> Resul
                 Err(String::from("downloaded file is not a valid ZIP (missing PK header)"))
             }
         }
+        PackageKind::SevenZ => {
+            if header.len() >= 6 && header[0..6] == crate::sevenz::SEVENZ_MAGIC {
+                Ok(())
+            } else {
+                Err(String::from("downloaded file is not a valid 7z archive (missing 7z header)"))
+            }
+        }
         PackageKind::TarGz => {
             if header.len() >= 2 && header[0] == 0x1F && header[1] == 0x8B {
                 Ok(())

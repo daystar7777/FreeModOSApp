@@ -332,6 +332,116 @@ def render_icon(kind: str, primary: str, accent: str, badge: str) -> Image.Image
         d.ellipse([178, 104, 202, 128], fill=soft, outline=white, width=4)
         d.rectangle([116, 64, 140, 88], fill=(251, 191, 36, 255), outline=white, width=4)
         d.polygon([(128, 124), (104, 186), (128, 172), (152, 186)], fill=white)
+    elif kind == "subtitle":
+        # Video frame with bold CC / kinetic subtitle bars & waveform ticks
+        d.rounded_rectangle([38, 48, 218, 176], radius=20, fill=panel, outline=soft, width=7)
+        d.rounded_rectangle([62, 118, 134, 138], radius=7, fill=(250, 204, 21, 255))
+        d.rounded_rectangle([144, 118, 194, 138], radius=7, fill=white)
+        d.rounded_rectangle([78, 148, 178, 162], radius=6, fill=soft)
+        for i, h in enumerate([14, 26, 20, 32, 18, 28, 16]):
+            x = 58 + i * 22
+            d.rounded_rectangle([x, 206 - h, x + 10, 206], radius=4, fill=soft if i % 2 == 0 else white)
+    elif kind == "reel":
+        # 9:16 vertical shorts phone frame with framing brackets & play triangle
+        d.rounded_rectangle([72, 34, 184, 222], radius=24, fill=panel, outline=soft, width=8)
+        d.polygon([(108, 92), (108, 148), (156, 120)], fill=white)
+        d.rounded_rectangle([92, 168, 164, 184], radius=6, fill=(250, 204, 21, 255))
+        d.rounded_rectangle([104, 192, 152, 202], radius=5, fill=soft)
+        d.line([(44, 72), (44, 48), (64, 48)], fill=white, width=8)
+        d.line([(212, 184), (212, 208), (192, 208)], fill=white, width=8)
+    elif kind == "screencast":
+        # Studio window with concentric click-ripple halo + crisp cursor arrow
+        d.rounded_rectangle([38, 46, 218, 206], radius=22, fill=panel, outline=soft, width=7)
+        d.ellipse([58, 66, 158, 166], outline=(250, 204, 21, 230), width=7)
+        d.ellipse([80, 88, 136, 144], outline=soft, width=6)
+        d.polygon([(112, 112), (112, 194), (138, 168), (162, 196), (176, 184), (152, 156), (186, 154)], fill=white, outline=panel, width=4)
+    elif kind == "colorwheel":
+        # DaVinci-style 3-way color grading wheels triad
+        d.rounded_rectangle([38, 44, 218, 212], radius=22, fill=panel, outline=soft, width=6)
+        d.ellipse([96, 56, 160, 120], outline=(56, 189, 248, 255), width=12)
+        d.ellipse([54, 128, 118, 192], outline=(251, 146, 60, 255), width=12)
+        d.ellipse([138, 128, 202, 192], outline=(244, 114, 182, 255), width=12)
+        for cx, cy in ((128, 88), (86, 160), (170, 160)):
+            d.ellipse([cx - 8, cy - 8, cx + 8, cy + 8], fill=white)
+    elif kind == "storyboard":
+        # 2x2 storyboard panels with bold camera pan arrow
+        d.rounded_rectangle([38, 44, 218, 212], radius=20, fill=panel, outline=soft, width=7)
+        for bx, by in ((52, 60), (134, 60), (52, 134), (134, 134)):
+            d.rounded_rectangle([bx, by, bx + 70, by + 54], radius=8, fill=(30, 41, 59, 240), outline=white, width=4)
+        d.line([(66, 87), (108, 87)], fill=(250, 204, 21, 255), width=8)
+        d.polygon([(114, 87), (98, 76), (98, 98)], fill=(250, 204, 21, 255))
+        d.ellipse([156, 74, 182, 100], fill=soft)
+        d.polygon([(64, 178), (86, 150), (110, 178)], fill=soft)
+        d.rectangle([148, 152, 190, 172], fill=white)
+    elif kind == "tilemap":
+        # 3x3 crisp RPG pixel tilemap grid
+        d.rounded_rectangle([42, 42, 214, 214], radius=20, fill=panel, outline=soft, width=7)
+        colors = [
+            (74, 222, 128, 245), (74, 222, 128, 245), (56, 189, 248, 245),
+            (251, 191, 36, 245), (148, 163, 184, 245), (56, 189, 248, 245),
+            (74, 222, 128, 245), (251, 191, 36, 245), (244, 114, 182, 245),
+        ]
+        for idx, col in enumerate(colors):
+            r, col_i = divmod(idx, 3)
+            x = 58 + col_i * 48
+            y = 58 + r * 48
+            d.rounded_rectangle([x, y, x + 42, y + 42], radius=8, fill=col)
+    elif kind == "voxel":
+        # Shaded 3D isometric voxel cube cluster
+        top = [(128, 46), (196, 84), (128, 122), (60, 84)]
+        left = [(60, 84), (128, 122), (128, 202), (60, 164)]
+        right = [(196, 84), (196, 164), (128, 202), (128, 122)]
+        d.polygon(top, fill=white, outline=panel, width=5)
+        d.polygon(left, fill=soft, outline=panel, width=5)
+        d.polygon(right, fill=(*c1, 245), outline=panel, width=5)
+        # Mini stacked voxel highlight
+        d.polygon([(128, 46), (162, 65), (128, 84), (94, 65)], fill=(250, 204, 21, 255))
+    elif kind == "retrosfx":
+        # Glowing retro square-wave chiptune synth pulse
+        d.rounded_rectangle([38, 48, 218, 208], radius=22, fill=panel, outline=soft, width=7)
+        pts = [(54, 148), (80, 148), (80, 84), (118, 84), (118, 172), (156, 172), (156, 98), (186, 98), (186, 148), (202, 148)]
+        d.line(pts, fill=soft, width=12, joint="curve")
+        d.line([(54, 128), (202, 128)], fill=(255, 255, 255, 90), width=4)
+    elif kind == "particles":
+        # Radial glowing VFX burst + spark trails
+        d.rounded_rectangle([38, 44, 218, 212], radius=22, fill=panel, outline=soft, width=7)
+        d.ellipse([96, 96, 160, 160], fill=(251, 146, 60, 240))
+        d.ellipse([110, 110, 146, 146], fill=white)
+        for sx, sy, sr, sc in [
+            (72, 76, 12, soft), (182, 74, 10, (250, 204, 21, 255)),
+            (66, 152, 9, white), (188, 148, 13, soft),
+            (128, 58, 10, white), (104, 186, 8, (251, 146, 60, 255)), (164, 186, 9, white),
+        ]:
+            d.ellipse([sx - sr, sy - sr, sx + sr, sy + sr], fill=sc)
+    elif kind == "inkpen":
+        # Manga G-Pen nib + sweeping tapered ink stroke & halftone dots
+        d.rounded_rectangle([40, 44, 216, 212], radius=22, fill=panel, outline=soft, width=7)
+        d.polygon([(128, 52), (170, 138), (142, 198), (114, 198), (86, 138)], fill=white, outline=soft, width=6)
+        d.line([(128, 56), (128, 132)], fill=panel, width=7)
+        d.ellipse([118, 124, 138, 144], fill=panel)
+        for dx in (62, 194):
+            for dy in (78, 104, 130):
+                d.ellipse([dx - 6, dy - 6, dx + 6, dy + 6], fill=soft)
+    elif kind == "moodboard":
+        # Overlapping pinned reference cards + color swatch dots
+        d.rounded_rectangle([38, 44, 218, 212], radius=20, fill=panel, outline=soft, width=7)
+        d.rounded_rectangle([54, 58, 134, 128], radius=10, fill=soft, outline=white, width=4)
+        d.rounded_rectangle([118, 78, 202, 154], radius=10, fill=white, outline=soft, width=5)
+        d.rounded_rectangle([62, 138, 138, 182], radius=8, fill=(250, 204, 21, 240))
+        for i, col in enumerate([(56, 189, 248, 255), (244, 114, 182, 255), (74, 222, 128, 255)]):
+            cx = 152 + i * 20
+            d.ellipse([cx - 7, 174, cx + 7, 188], fill=col)
+    elif kind == "mannequin":
+        # Articulated 3D artist pose figure with glowing joints
+        d.rounded_rectangle([40, 44, 216, 212], radius=22, fill=panel, outline=soft, width=7)
+        d.ellipse([110, 56, 146, 92], fill=white)
+        d.line([(128, 92), (128, 144)], fill=white, width=14)
+        d.line([(128, 106), (82, 122)], fill=soft, width=11)
+        d.line([(128, 106), (176, 90)], fill=soft, width=11)
+        d.line([(128, 144), (96, 194)], fill=white, width=12)
+        d.line([(128, 144), (164, 192)], fill=white, width=12)
+        for cx, cy in ((128, 106), (128, 144), (82, 122), (176, 90), (96, 194), (164, 192)):
+            d.ellipse([cx - 8, cy - 8, cx + 8, cy + 8], fill=(250, 204, 21, 255))
     else:
         d.rounded_rectangle([44, 44, 212, 212], radius=24, fill=panel, outline=soft, width=8)
 

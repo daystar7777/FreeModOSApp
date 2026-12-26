@@ -1,0 +1,18 @@
+{
+  "app_id": "reelstudio",
+  "category": "media",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — FreeModOS 60s Launch Reel 4씬 쇼케이스, 16:9→9:16 스마트 리프레임, Shorts/Reels/TikTok 세이프존, 훅/자막 템플릿 4종, 컬러 룩 5종, 비트 싱크 3트랙 타임라인, GIF89a·PNG·SRT·FFmpeg·.reel.json 내보내기 최초 릴리스",
+  "ko": {
+    "name": "ReelStudio",
+    "summary": "네이티브 9:16 세로 숏폼 영상 제작 스튜디오 — 스마트 리프레임·Shorts/Reels/TikTok 세이프존·비트 싱크 타임라인·GIF/PNG/SRT/FFmpeg 내보내기",
+    "description": "ReelStudio는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 9:16 세로 숏폼 영상 크리에이터입니다. 순수 정수 엔진으로 4씬 **FreeModOS 60s Launch Reel** 쇼케이스를 Shorts 세이프존과 128 BPM 마커가 켜진 상태로 즉시 엽니다.\n\n## 주요 기능\n- **9:16 스마트 리프레임**: 16:9 소스를 Pan X(`-100..+100`), Pan Y(`-50..+50`), Zoom(`100..200%`), `Auto-Center`/`Pan-Track` 프리셋과 16:9 크롭 트래커로 정밀 크롭합니다.\n- **세이프존 & 훅/컬러 룩**: `Shorts`/`Reels`/`TikTok`/`Off` 오버레이, 훅·자막 편집, 템플릿 4종(`Impact Yellow`, `Neon Pill`, `Minimal Glass`, `Game Badge`), 위치 3종, 컬러 룩 5종(`Vivid`, `Cyber`, `Warm Film`, `High-Contrast B&W`, `Natural`).\n- **비트 싱크 타임라인**: 3트랙(`Video`, `Captions`, `Audio Beats`), `110/128/140 BPM`, Beat-Snap, 클립 추가·복제·삭제·트림, 24단계 Undo/Redo.\n\n## 내보내기 & 설치\n- **출력**: **GIF89a**, **PNG 커버**, **`.srt`**, **FFmpeg 1080x1920 `.sh`**, **`.reel.json`** 왕복 저장.\n- **설치**: `pkg install reelstudio` · `fmos-bus ui-tree`/`ui-act` 완전 지원."
+  },
+  "en": {
+    "name": "ReelStudio",
+    "summary": "Native 9:16 vertical short-form video creator with smart reframe, Shorts/Reels/TikTok safe zones, beat-sync timeline, and GIF/PNG/SRT/FFmpeg export",
+    "description": "ReelStudio is an original MIT-licensed native FreeModOS `uitk` Rust 9:16 vertical video creator. Its pure-integer engine opens paused on the 4-scene **FreeModOS 60s Launch Reel** with Shorts safe-zone guides and 128 BPM markers.\n\n## Key Features\n- **9:16 Smart Reframe**: Pan X (`-100..+100`), Pan Y (`-50..+50`), Zoom (`100..200%`), `Auto-Center`/`Pan-Track` presets, and 16:9 crop tracker.\n- **Safe Zones, Titles & Looks**: `Shorts`/`Reels`/`TikTok`/`Off` guides, Hook/Caption editor with 4 templates (`Impact Yellow`, `Neon Pill`, `Minimal Glass`, `Game Badge`), 3 positions, and 5 looks (`Vivid`, `Cyber`, `Warm Film`, `B&W`, `Natural`).\n- **Beat-Sync Timeline**: 3 tracks (`Video`, `Captions`, `Audio Beats`), `110/128/140 BPM`, Beat-Snap, clip trim/CRUD, 24-level Undo/Redo.\n\n## Exports & Install\n- **Outputs**: **GIF89a**, **PNG**, **`.srt`**, **FFmpeg 1080x1920 `.sh`**, **`.reel.json`**.\n- **Install**: `pkg install reelstudio` · Full `fmos-bus` AI semantic control."
+  }
+}

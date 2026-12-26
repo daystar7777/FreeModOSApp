@@ -1,0 +1,18 @@
+{
+  "app_id": "retrosfx",
+  "category": "media",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 6종 게임 효과음 뱅크(Plasma Laser 프리로드), 8종 절차적 Bfxr 생성기, 5종 신스 파형, 12종 정수 DSP 파라미터, 오실로스코프·ADSR·8밴드 스펙트럼 미터, 16-bit WAV·일괄 WAV·.sfx.json 내보내기 최초 릴리스",
+  "ko": {
+    "name": "RetroSFX",
+    "summary": "네이티브 레트로 게임 효과음 신시사이저 — 8종 Bfxr 절차적 생성기·5종 파형·오실로스코프·ADSR·8밴드 스펙트럼·WAV 일괄 출력",
+    "description": "RetroSFX는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 레트로 게임 효과음(SFX) 신시사이저입니다. 순수 정수 22,050Hz 16-bit PCM 엔진으로 동작하며 `Coin Sparkle`·`Plasma Laser`·`Boss Explosion`·`Hero Jump`·`Level Up`·`Shield Hit` 6종 뱅크를 열어 즉시 편집·청취합니다.\n\n## 주요 기능\n- **8종 절차적 생성기**: `Pickup/Coin`, `Laser/Shoot`, `Explosion`, `PowerUp`, `Hit/Hurt`, `Jump`, `Blip/Select`, `Mutate`로 시드 기반 효과음을 생성합니다.\n- **5종 파형 & 12종 DSP**: `Square/Pulse`·`Sawtooth`·`Triangle`·`Sine`·`Noise(LFSR)` 파형과 ADSR(Attack/Sustain/Punch/Decay), Pitch(Base Freq/Slide/Vibrato/Arp), Tone(Duty/LP/Bitcrush 16·8·4-bit/Gain)을 제어합니다.\n- **실시간 분석기**: 네온 오실로스코프, ADSR 오버레이, 8밴드 정수 DFT 스펙트럼, 24단계 Undo/Redo를 제공합니다.\n\n## 내보내기 · 단축키 · 설치\n- **출력**: `/home/sfx_<name>.wav` 단일·일괄 WAV 및 `.sfx.json` 뱅크 왕복 저장을 지원합니다.\n- **단축키**: `Space` 청취, `1-5` 파형, `M` 변이, `Ctrl+Z`/`Y`/`S`/`E`, `Alt+F4` 종료 (`pkg install retrosfx`)."
+  },
+  "en": {
+    "name": "RetroSFX",
+    "summary": "Native retro game sound-effect synthesizer (Bfxr/ChipTone style) with 8 procedural generators, 5 waveforms, oscilloscope, ADSR, 8-band spectrum, and WAV export",
+    "description": "RetroSFX is an MIT-licensed native FreeModOS `uitk` Rust retro game SFX synthesizer (Bfxr / ChipTone style). Its pure-integer 22,050 Hz 16-bit PCM engine opens with a 6-patch bank (`Coin Sparkle`, `Plasma Laser`, `Boss Explosion`, `Hero Jump`, `Level Up`, `Shield Hit`) with `Plasma Laser` live on the oscilloscope.\n\n## Key Features\n- **8 Generators**: Deterministic `Pickup/Coin`, `Laser/Shoot`, `Explosion`, `PowerUp`, `Hit/Hurt`, `Jump`, `Blip/Select`, and `Mutate`.\n- **5 Waveforms & 12 DSP Params**: `Square/Pulse`, `Sawtooth`, `Triangle`, `Sine`, and `Noise (LFSR)` with ADSR (`Attack/Sustain/Punch/Decay`), Pitch (`Base Freq/Slide/Vibrato/Arp`), and Tone (`Duty/LP Cutoff/Bitcrush 16/8/4-bit/Gain`).\n- **Live Meters**: Neon oscilloscope, ADSR overlay, 8-band integer spectrum, and 24-level Undo/Redo.\n\n## Exports & Install\n- **Formats**: `/home/sfx_<name>.wav`, batch WAVs, and `.sfx.json`.\n- **Keys**: `Space`, `1-5`, `M`, `Ctrl+Z/Y/S/E`, `Alt+F4` (`pkg install retrosfx`)."
+  }
+}

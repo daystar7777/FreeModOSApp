@@ -1,0 +1,18 @@
+{
+  "app_id": "subcraft",
+  "category": "media",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 한/영 10큐 쇼츠 쇼케이스, 16:9·9:16 실시간 스테이지, 4종 스타일 프리셋, PCM 파형 타임라인, SRT·ASS·WebVTT·.sub.json·FFmpeg 번인 스크립트 최초 릴리스",
+  "ko": {
+    "name": "SubCraft",
+    "summary": "네이티브 자막·캡션·쇼츠 키네틱 텍스트 에디터 — 16:9/9:16 프리뷰·파형 타임라인·CPS 배지·SRT/ASS/WebVTT/FFmpeg 출력",
+    "description": "SubCraft는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 자막·쇼츠 키네틱 캡션 에디터입니다. 한/영 10큐 쇼케이스(`00:00:00,000`–`00:00:32,000`)를 Cue #3에 일시정지로 열어 즉시 편집합니다.\n\n## 주요 기능\n- **실시간 스테이지**: `16:9`/`9:16` 전환, 외곽선·섀도·박스·카라오케 강조, 상/중/하 정렬.\n- **프리셋 4종**: `Shorts Bold Pop`, `Netflix Clean`, `Cinema Yellow`, `Karaoke Cyan`.\n- **파형·타이밍**: PCM 파형 스크럽, 추가·복제·삭제·분할·병합, `±500ms` 시프트, `±100ms` 조정, CPS 배지, 검색, 24단계 Undo/Redo.\n\n## 지원 형식 · 단축키\n- **호환 포맷**: **SRT**, **ASS**, **WebVTT**, `.sub.json` 왕복 저장, `/home/subtitles_burnin.sh` FFmpeg 스크립트.\n- **단축키·AI**: `Space`, `1–4`, `A`, `K`, `Ctrl+Z/Y/S`, `Alt+F4`, 55+ `ui-act` 제어.\n\n## 설치 및 실행\n- `pkg install subcraft` 후 런처에서 **SubCraft** 실행."
+  },
+  "en": {
+    "name": "SubCraft",
+    "summary": "Native subtitle, caption, and short-form kinetic text editor with 16:9/9:16 preview, waveform timeline, CPS badge, and SRT/ASS/WebVTT/FFmpeg export",
+    "description": "SubCraft is an MIT-licensed native FreeModOS `uitk` Rust subtitle and kinetic caption editor. Built in pure integer Rust, it opens paused on Cue #3 of a 10-cue Korean+English showcase (`00:00:00,000`–`00:00:32,000`).\n\n## Key Features\n- **Live Stage Preview**: `16:9` widescreen and `9:16` Shorts toggle with outlines, drop shadows, translucent boxes, karaoke word highlights, and Top/Center/Bottom alignment.\n- **4 Style Presets**: `Shorts Bold Pop`, `Netflix Clean`, `Cinema Yellow`, and `Karaoke Cyan`.\n- **Waveform & Timing**: PCM energy bar scrubbing, Add/Dup/Del/Split/Merge cues, `±500ms` shift, `±100ms` nudges, CPS badge, search filter, and 24-level Undo/Redo.\n\n## Formats & Controls\n- **Interop**: Round-trip **SRT**, **ASS**, **WebVTT**, `.sub.json`, plus `/home/subtitles_burnin.sh` FFmpeg script.\n- **Keys & AI**: `Space`, `1-4`, `A`, `K`, `Ctrl+Z/Y/S`, `Alt+F4`, and 55+ `ui-act` nodes.\n\n## Install\n- Run `pkg install subcraft` and launch **SubCraft**."
+  }
+}

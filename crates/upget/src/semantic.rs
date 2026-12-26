@@ -11,7 +11,7 @@ use crate::catalog::{category_count, Category, PackageKind, RunnerKind, TierFilt
 use crate::engine::{FocusField, UpgetState, DOWNLOADS_DIR, UPSTREAM_ROOT, VISIBLE_LIST_ROWS};
 use crate::layout;
 
-pub const NID_CAT_BASE: u32 = 100; // 100..104 (5)
+pub const NID_CAT_BASE: u32 = 100; // 100..105 (6)
 pub const NID_RUNTIME_JUMP_BASE: u32 = 110; // 110..112 (3)
 pub const NID_REFRESH: u32 = 120;
 pub const NID_CLEAR_LOG: u32 = 121;
@@ -70,7 +70,7 @@ pub enum SemanticEffect {
 pub fn build_semantic_tree(state: &UpgetState) -> SemanticTree {
     let mut tree = SemanticTree::new();
 
-    // 1. Category tabs (5 interactive)
+    // 1. Category tabs (6 interactive)
     for (i, &cat) in Category::ALL_TABS.iter().enumerate() {
         let lbl = format!("{} ({})", cat.label(), category_count(cat));
         tree.tab(
@@ -355,7 +355,7 @@ pub fn handle_semantic_act(
     action: SemanticAction<'_>,
 ) -> (SemanticOutcome, SemanticEffect) {
     // Category tabs
-    if (NID_CAT_BASE..NID_CAT_BASE + 5).contains(&node_id) {
+    if (NID_CAT_BASE..NID_CAT_BASE + Category::ALL_TABS.len() as u32).contains(&node_id) {
         if matches!(action, SemanticAction::Invoke | SemanticAction::Select) {
             let idx = (node_id - NID_CAT_BASE) as usize;
             state.set_category(Category::ALL_TABS[idx]);

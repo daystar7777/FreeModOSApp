@@ -1,6 +1,6 @@
 [package]
 name = "upget"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 description = "UpGet — MIT-licensed native FreeModOS Official Upstream App Installer & Runtime Manager"

@@ -1,0 +1,18 @@
+{
+  "app_id": "tileforge",
+  "category": "graphics",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 24×16 판타지 던전-마을 쇼케이스, 24종 16×16 타일셋, 4레이어·4비트 NESW 오토타일, Tiled .tmx 왕복·LDtk .ldtk·PNG·.tileforge.json 내보내기 최초 릴리스",
+  "ko": {
+    "name": "TileForge",
+    "summary": "네이티브 2D 타일맵·게임 레벨 에디터 — 24종 16×16 타일셋·4레이어·4비트 오토타일·Tiled(.tmx)/LDtk(.ldtk)/PNG 지원",
+    "description": "TileForge는 FreeModOS `uitk` 네이티브 Rust 기반 MIT 라이선스 2D 타일맵·레벨 에디터입니다. 24x16 판타지 던전-마을 쇼케이스(`PlayerSpawn`, `Chest`, `Slime`, `Portal`)를 즉시 열어 편집합니다.\n\n## 주요 기능\n- **24종 16x16 타일셋**: 잔디, 꽃, 흙길, 석재 도로, 강물, 목교, 성벽, 소나무, 덤불, 바닥, 문, 상자, 횃불, 계단, 가시, 용암, 절벽, 울타리, 크리스탈, 지붕 내장 및 PNG 입출력.\n- **4레이어 & 7종 도구**: `Ground`, `Walls/Decor`, `Collision`, `Entities`(6종)와 브러시(`B`), 4비트 오토타일(`A`), 사각형(`R`), 채우기(`G`), 지우개(`E`), 스포이드(`I`), 엔티티(`T`), 24단계 Undo/Redo, `16x12/24x16/32x24` 프리셋.\n\n## 지원 형식 및 실행\n- **포맷**: Tiled 1.10 `.tmx` XML 왕복, LDtk `.ldtk` JSON, 맵/타일셋 PNG, `.tileforge.json`.\n- **실행**: `pkg install tileforge` 후 **TileForge** 실행 (70개 AI 시멘틱 컨트롤, `Alt+F4`)."
+  },
+  "en": {
+    "name": "TileForge",
+    "summary": "Native 2D tilemap and game level editor with 24 pixel tiles, 4 layers, 4-bit NESW auto-tiling, and Tiled .tmx / LDtk .ldtk / PNG interop",
+    "description": "TileForge is an original MIT-licensed native FreeModOS `uitk` Rust 2D tilemap and level editor. Its pure-integer engine opens a 24x16 Fantasy Dungeon-Village showcase with collision data and entities (`PlayerSpawn`, `Chest`, `Slime`, `Portal`).\n\n## Key Features\n- **24x 16x16 Tileset**: Grass, flowers, dirt, cobble, river water, bridge, castle walls, pine trees, bush, wood floor, door, chest, torches, stairs, spikes, lava, cliff, fence, crystal, crate, and roofs, plus PNG export/import.\n- **4 Layers & 7 Tools**: `Ground`, `Walls/Decor`, `Collision`, `Entities` (6 kinds) with Brush (`B`), 4-bit Auto-Tile (`A`), Rect (`R`), Fill (`G`), Eraser (`E`), Picker (`I`), Entity (`T`), Grid (`#`), Collision (`C`), `1x/2x`, and 24-level Undo/Redo.\n\n## Formats & Launch\n- **Interop**: Tiled 1.10 `.tmx` XML round-trip, LDtk `.ldtk` JSON, map/tileset PNG, `.tileforge.json`.\n- **Run**: `pkg install tileforge`, launch **TileForge** (70 AI Semantic controls)."
+  }
+}

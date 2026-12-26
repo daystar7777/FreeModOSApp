@@ -1,0 +1,18 @@
+{
+  "app_id": "storyboard",
+  "category": "media",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 6보드 'Ep01 — Dawn Signal' 프리로드 쇼케이스, 7종 벡터 스케치·카메라 화살표 도구, 16:9/2.39:1/9:16 레터박스, 3분할 그리드·어니언 스킨, 실시간 애니매틱 재생, PDF 1.4 2×3 시트·GIF89a·CMX 3600 EDL·PNG 컨택트 시트·.sboard.json 왕복 저장 최초 릴리스",
+  "ko": {
+    "name": "StoryBoard Pro",
+    "summary": "네이티브 스토리보드·카메라 블로킹·애니매틱 스튜디오 — 벡터 스케치, 카메라 화살표, 실시간 재생 및 PDF/GIF/EDL 출력",
+    "description": "StoryBoard Pro는 영상·애니·게임 트레일러 기획용 FreeModOS `uitk` 네이티브 Rust 스토리보드·애니매틱 스튜디오입니다. 순수 정수 엔진으로 6보드 SF 쇼케이스(`Ep01 - Dawn Signal`)의 Board #2를 3분할 그리드·카메라 화살표와 함께 열어 즉시 연출할 수 있습니다.\n\n## 주요 기능\n- **벡터 스케치 7종**: 연필(`B`), 마커(`M`), 직선(`L`), 사각형(`R`), 타원(`C`), 카메라 화살표(`A`), 지우개(`E`), 8색 잉크·워시, `2/4/8px` 굵기, 24단계 Undo/Redo.\n- **화면비 & 오버레이**: `16:9`/`2.39:1`/`9:16` 마스크, 3분할 그리드(`G`), 어니언 스킨(`O`).\n- **샷 연출 & 타임라인**: `WS/MS/CU/ECU/OTS`, 카메라 무브, `0.5s-10.0s` 길이, 대사·액션 노트, 썸네일 스트립, 실시간 애니매틱(`Space`).\n\n## 지원 형식\n- A4 2×3 **PDF 1.4**, **GIF89a**, **CMX 3600 EDL**, **PNG** 시트, `.sboard.json`.\n\n## 설치 및 실행\n- `pkg install storyboard` 후 **StoryBoard Pro**(`bin/storyboard.elf`) 실행."
+  },
+  "en": {
+    "name": "StoryBoard Pro",
+    "summary": "Native storyboard, camera-blocking, and animatic studio with vector sketching, camera arrows, real-time playback, and PDF/GIF/EDL export",
+    "description": "StoryBoard Pro is an MIT-licensed native FreeModOS `uitk` Rust storyboard, camera-blocking, and animatic studio for film, animation, and game trailers. Its pure-integer engine opens paused on Board #2 of a 6-board sci-fi showcase (`Ep01 - Dawn Signal`) with Rule-of-Thirds and camera arrows.\n\n## Key Features\n- **7 Sketch Tools**: Pencil (`B`), Marker wash (`M`), Line (`L`), Rect (`R`), Ellipse (`C`), Camera Arrow (`A`), Eraser (`E`), 8 ink swatches, `2/4/8px` sizes, 24-level Undo/Redo.\n- **Masks & Overlays**: `16:9`, `2.39:1` letterbox, `9:16` pillarbox masks, Rule-of-Thirds (`G`), Onion Skin (`O`).\n- **Directing & Animatic**: `WS/MS/CU/ECU/OTS`, camera moves, `0.5s-10.0s` timing (`MM:SS.d`), Action/Dialogue notes, live thumbnail strip, real-time playback (`Space`).\n\n## Exports & Install\n- **Formats**: A4 2x3 **PDF 1.4**, **GIF89a**, 24fps **CMX 3600 EDL**, **PNG** sheet, `.sboard.json`.\n- **Install**: `pkg install storyboard` -> **StoryBoard Pro** (`bin/storyboard.elf`)."
+  }
+}

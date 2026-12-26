@@ -46,7 +46,8 @@ mod tests {
     };
     use crate::aside_unpack::BufferedSliceReader;
     use crate::catalog::{
-        catalog_to_json, find_recipe, Category, PackageKind, TierFilter, RECIPES, RECIPE_COUNT,
+        catalog_to_json, category_count, find_recipe, Category, PackageKind, TierFilter, RECIPES,
+        RECIPE_COUNT,
     };
     use crate::engine::{
         build_egolite_omaha4_request, calc_pct, format_bytes_human, format_meta_line_with,
@@ -69,9 +70,15 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn catalog_has_exact_25_valid_https_recipes_and_valid_sha256_pins() {
-        assert_eq!(RECIPES.len(), 25);
-        assert_eq!(RECIPE_COUNT, 25);
+    fn catalog_has_exact_40_valid_https_recipes_and_valid_sha256_pins() {
+        assert_eq!(RECIPES.len(), 40);
+        assert_eq!(RECIPE_COUNT, 40);
+        assert_eq!(category_count(Category::All), 40);
+        assert_eq!(category_count(Category::LlmAi), 10);
+        assert_eq!(category_count(Category::Dev3d), 6);
+        assert_eq!(category_count(Category::Creator), 15);
+        assert_eq!(category_count(Category::Browsers), 6);
+        assert_eq!(category_count(Category::Runtimes), 3);
         let mut seen = std::collections::HashSet::new();
         for r in &RECIPES {
             assert!(seen.insert(r.id), "duplicate recipe id {}", r.id);
@@ -102,12 +109,39 @@ mod tests {
                 assert!(find_recipe(dep).is_some(), "missing dependency {dep} for {}", r.id);
             }
         }
+        // Existing core recipes preserved
         assert!(find_recipe("up-vscode").is_some());
         assert!(find_recipe("up-runtime-python").is_some());
         assert!(find_recipe("up-runtime-mesa").is_some());
         assert!(find_recipe("up-aside").is_some());
         assert!(find_recipe("up-egolite").is_some());
         assert!(!find_recipe("up-runtime-python").unwrap().secondary_url.is_empty());
+
+        // All 15 new Creator recipes present and categorized under Category::Creator
+        for id in [
+            "up-ffmpeg",
+            "up-obs",
+            "up-losslesscut",
+            "up-handbrake",
+            "up-shotcut",
+            "up-vlc",
+            "up-audacity",
+            "up-krita",
+            "up-inkscape",
+            "up-tiled",
+            "up-ldtk",
+            "up-blockbench",
+            "up-pixelorama",
+            "up-tic80",
+            "up-love2d",
+        ] {
+            let r = find_recipe(id).unwrap_or_else(|| panic!("missing creator recipe {id}"));
+            assert_eq!(r.category, Category::Creator);
+        }
+
+        // Validate 7z magic guard
+        assert!(validate_magic(PackageKind::SevenZ, &crate::sevenz::SEVENZ_MAGIC).is_ok());
+        assert!(validate_magic(PackageKind::SevenZ, b"PK\x03\x04bad").is_err());
     }
 
     #[test]
@@ -346,8 +380,8 @@ mod tests {
             .filter(|n| (n.states & ST_INTERACTIVE) != 0)
             .count();
         assert!(
-            tree.len() >= 40 && tree.len() <= 70,
-            "expected 40..=70 semantic nodes, got {}",
+            tree.len() >= 40 && tree.len() <= 96,
+            "expected 40..=96 semantic nodes, got {}",
             tree.len()
         );
         assert!(
@@ -356,11 +390,18 @@ mod tests {
             interactive
         );
 
-        // Toggle category to LLM/AI
+        // Toggle category to LLM/AI, then Creator (tab 3)
         let (out, eff) = handle_semantic_act(&mut st, NID_CAT_BASE + 1, SemanticAction::Invoke);
         assert_eq!(out, SemanticOutcome::Ok);
         assert_eq!(eff, SemanticEffect::None);
         assert_eq!(st.category, Category::LlmAi);
+
+        let (out, eff) = handle_semantic_act(&mut st, NID_CAT_BASE + 3, SemanticAction::Invoke);
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(eff, SemanticEffect::None);
+        assert_eq!(st.category, Category::Creator);
+        assert_eq!(st.filtered_indices().len(), 15);
+        assert_eq!(st.selected_recipe().id, "up-ffmpeg");
 
         // Search for blender and verify dependency check
         let (out, _) = handle_semantic_act(&mut st, NID_CAT_BASE, SemanticAction::Invoke);
@@ -474,8 +515,8 @@ mod tests {
             .expect("interop targz");
 
         let proof = format!(
-            "UpGet v0.2.0 Streaming Extraction & SHA-256 Interop Proof\n\
-             recipes_count=25\n\
+            "UpGet v0.4.0 Streaming Extraction & SHA-256 Interop Proof\n\
+             recipes_count=40\n\
              zip_sha256={zhex}\n\
              zip_files={} zip_bytes={}\n\
              crx3_sha256={chex}\n\
@@ -495,7 +536,7 @@ mod tests {
     }
 
     #[test]
-    fn all_25_recipes_serialize_valid_info_json_and_pax_long_tar_extracts() {
+    fn all_40_recipes_serialize_valid_info_json_and_pax_long_tar_extracts() {
         for r in &RECIPES {
             let js = UpgetState::format_cli_info(r.id).expect("info json");
             assert!(js.contains(r.id));
@@ -555,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn text_layout_helpers_fit_all_25_recipes_without_overflow_or_utf8_panic() {
+    fn text_layout_helpers_fit_all_40_recipes_without_overflow_or_utf8_panic() {
         let mono_w = |s: &str| (s.chars().count() as i32) * 7;
 
         // 1. UTF-8 safety with multi-byte chars (em-dash, middot, Hangul)
@@ -678,5 +719,48 @@ mod tests {
             log_clip_bottom - last_log_cell_bottom >= 3,
             "last log line must clear log_clip bottom by >=3px"
         );
+    }
+
+    #[test]
+    fn header_bar_pills_have_zero_overlap_and_fit_all_labels() {
+        use crate::layout::*;
+        assert_eq!(CAT_PILLS.len(), Category::ALL_TABS.len());
+
+        // Collect all 11 top-bar interactive pills in left-to-right order with their widest label
+        let mut pills: Vec<(gui_core::Rect, String)> = Vec::new();
+        for (i, &cat) in Category::ALL_TABS.iter().enumerate() {
+            pills.push((CAT_PILLS[i], format!("{} {}", cat.label(), category_count(cat))));
+        }
+        for (i, rt) in ["* Node", "* Python", "* Mesa"].iter().enumerate() {
+            pills.push((RUNTIME_JUMP_PILLS[i], String::from(*rt)));
+        }
+        pills.push((BTN_REFRESH, String::from("Refresh")));
+        pills.push((BTN_CLEAR_LOG, String::from("Clear Log")));
+
+        let mut prev_right = HEADER_BAR.left;
+        for (rect, label) in &pills {
+            assert!(
+                rect.top >= HEADER_BAR.top && rect.bottom <= HEADER_BAR.bottom,
+                "pill '{label}' vertically out of HEADER_BAR"
+            );
+            assert!(
+                rect.left >= prev_right + 4,
+                "pill '{label}' overlaps or crowds previous pill (left={}, prev_right={prev_right})",
+                rect.left
+            );
+            assert!(
+                rect.right <= WIN_W - 12,
+                "pill '{label}' exceeds right margin (right={})",
+                rect.right
+            );
+            // Worst-case 8px/char bitmap fallback + 8px horizontal padding must fit inside rect
+            let worst_text_w = (label.chars().count() as i32) * 8;
+            assert!(
+                worst_text_w <= rect.width() - 8,
+                "pill '{label}' text ({worst_text_w}px) overflows inner rect width ({}px)",
+                rect.width() - 8
+            );
+            prev_right = rect.right;
+        }
     }
 }

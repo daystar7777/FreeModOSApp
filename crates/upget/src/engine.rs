@@ -478,7 +478,7 @@ impl UpgetState {
         let status_line = if launched_default_id != "upget" {
             format!("Official upstream installer ready for {title} — check consent to download directly from vendor")
         } else {
-            String::from("UpGet Ready — 25 official upstream recipes (direct vendor HTTPS, zero rehosting)")
+            format!("UpGet Ready — {RECIPE_COUNT} official upstream recipes (direct vendor HTTPS, zero rehosting)")
         };
 
         let mut logs = Vec::with_capacity(16);

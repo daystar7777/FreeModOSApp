@@ -15,23 +15,24 @@ pub const HEADER_BAR: Rect = Rect::from_xywh(0, 32, WIN_W, 38);
 pub const LEFT_PANE: Rect = Rect::from_xywh(12, 74, 332, 494);
 pub const STATUS_BAR: Rect = Rect::from_xywh(0, 572, WIN_W, 28);
 
-// Top bar category pills (5)
-pub const CAT_PILLS: [Rect; 5] = [
-    Rect::from_xywh(12, 38, 70, 26),
-    Rect::from_xywh(86, 38, 78, 26),
-    Rect::from_xywh(168, 38, 76, 26),
-    Rect::from_xywh(248, 38, 86, 26),
-    Rect::from_xywh(338, 38, 86, 26),
+// Top bar category pills (6)
+pub const CAT_PILLS: [Rect; 6] = [
+    Rect::from_xywh(12, 38, 56, 26),
+    Rect::from_xywh(72, 38, 80, 26),
+    Rect::from_xywh(156, 38, 72, 26),
+    Rect::from_xywh(232, 38, 88, 26),
+    Rect::from_xywh(324, 38, 88, 26),
+    Rect::from_xywh(416, 38, 88, 26),
 ];
 
 // Quick runtime jump pills (Node, Python, Mesa)
 pub const RUNTIME_JUMP_PILLS: [Rect; 3] = [
-    Rect::from_xywh(444, 38, 66, 26),
-    Rect::from_xywh(514, 38, 74, 26),
-    Rect::from_xywh(592, 38, 66, 26),
+    Rect::from_xywh(514, 38, 58, 26),
+    Rect::from_xywh(576, 38, 72, 26),
+    Rect::from_xywh(652, 38, 58, 26),
 ];
 
-pub const BTN_REFRESH: Rect = Rect::from_xywh(714, 38, 82, 26);
+pub const BTN_REFRESH: Rect = Rect::from_xywh(722, 38, 76, 26);
 pub const BTN_CLEAR_LOG: Rect = Rect::from_xywh(802, 38, 86, 26);
 
 // Left pane controls

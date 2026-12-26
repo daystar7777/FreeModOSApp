@@ -1,0 +1,18 @@
+{
+  "app_id": "refboard",
+  "category": "graphics",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 5카드 Sci-Fi 캐릭터·라이팅 쇼케이스 보드, 무한 팬/줌(50–150%), 카드 이동·스케일·H/V 반전·명도 그레이스케일 체크·잠금·자동 정렬, 스포이드·8색 팔레트 자동 추출, PNG/.gpl/.hex/.refboard.json 입출력 최초 릴리스",
+  "ko": {
+    "name": "RefBoard",
+    "summary": "PureRef 스타일 네이티브 무한 아티스트 레퍼런스·무드보드 캔버스 — 명도 체크·자동 정렬·스포이드·8색 팔레트 추출·PNG/GPL 내보내기",
+    "description": "RefBoard는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 무한 아티스트 레퍼런스·무드보드 캔버스입니다. 순수 정수 엔진으로 5카드 쇼케이스(`Rim Lighting Sphere`, `Sunset Sky Palette`, `Mech Silhouette`, `Material Roughness`, 편집 가능한 스티키 노트)와 8색 자동 추출 팔레트를 즉시 엽니다.\n\n## 주요 기능\n- **무한 보드 & 카드 조작**: 드래그·방향키 팬, `50–150%` 줌, 이동·스케일(`-`/`+`)·H/V 반전, 개별(`G`)/전체(`Shift+G`) 그레이스케일 명도 체크, 맨 앞으로(`B`), 잠금(`L`), 24단계 Undo/Redo.\n- **자동 정렬 & 스포이드**: `Pack Grid`, `Row Strip`, `Focus` 정렬, `/home` PNG/BMP/PPM/JPEG 가져오기, 스포이드(`I`) RGB/HEX 샘플링 및 8색 팔레트 추출.\n\n## 형식 호환성 및 설치\n- **출력**: 통합 무드보드 PNG, GIMP `.gpl`, `.hex` 팔레트, `.refboard.json` 왕복 저장.\n- **설치**: `pkg install refboard` 후 런처에서 **RefBoard** 실행."
+  },
+  "en": {
+    "name": "RefBoard",
+    "summary": "PureRef-style native infinite artist reference and moodboard canvas with grayscale value-check, auto-arrange, eyedropper, and PNG/GPL/HEX export",
+    "description": "RefBoard is an original MIT-licensed native FreeModOS `uitk` Rust infinite artist reference and moodboard canvas. Built on a pure-integer engine, it opens with a 5-card Sci-Fi Character & Lighting Board (`Rim Lighting Sphere`, `Sunset Sky Palette`, `Mech Silhouette`, `Material Roughness`, and an editable critique note) plus an auto-extracted 8-color palette bar.\n\n## Key Features\n- **Board & Cards**: Arrow/drag pan, `50%–150%` zoom, drag-move, scale (`-`/`+`), Flip H/V, per-card (`G`) and global (`Shift+G`) grayscale value-check, Front (`B`), Lock (`L`), and 24-level Undo/Redo.\n- **Layouts & Color**: `Pack Grid`, `Row Strip`, `Focus`, `/home` PNG/BMP/PPM/JPEG import, sticky notes, Eyedropper (`I`) RGB/HEX pinning, and 8-slot palette extraction.\n\n## Exports & Install\n- **Formats**: Moodboard PNG, GIMP `.gpl`, `.hex`, and `.refboard.json` save/load.\n- **Install**: `pkg install refboard`, then launch **RefBoard**."
+  }
+}

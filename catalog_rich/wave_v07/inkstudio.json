@@ -1,0 +1,18 @@
+{
+  "app_id": "inkstudio",
+  "category": "graphics",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 4레이어 'Skyward Ch.01' 만화 쇼케이스, 6종 일러스트·잉킹 브러시(G-Pen·에어브러시·마커·수채·스크린톤·지우개), 스트로크 스태빌라이저(0–5), 수직/방사형 대칭 자, 만화 컷 프리셋, PNG·BMP·인쇄용 PDF 1.4·.ink.json 입출력 최초 릴리스",
+  "ko": {
+    "name": "InkStudio Pro",
+    "summary": "네이티브 디지털 일러스트·잉킹·만화 스튜디오 — 6종 브러시·스태빌라이저·대칭 자·4레이어 블렌드·스크린톤·인쇄용 PDF 내보내기",
+    "description": "InkStudio Pro는 FreeModOS `uitk` 네이티브 Rust로 만든 MIT 라이선스 일러스트·잉킹·만화 스튜디오입니다. 순수 정수 엔진과 캐시 합성으로 4레이어 **Skyward Ch.01** 쇼케이스를 즉시 열어 작업합니다.\n\n## 주요 기능\n- **6종 브러시**: `G-Pen`(`B`), `Soft Airbrush`(`A`), `Flat Marker`(`M`), `Watercolor`(`W`), `Screentone`(`T`), `Eraser`(`E`)와 크기(`1–24px`)·투명도(`15–100%`)·스태빌라이저(`0–5`).\n- **대칭·컷·레이어**: 수직 미러·4방향 방사 대칭, `Single`/`2-Panel`/`Action 3-Panel`/`4-Koma` 컷, 16색 스와치, 좌우 반전(`H`), 16단계 Undo/Redo, 4레이어 `Normal`/`Multiply`/`Screen` 합성.\n\n## 출력 및 시멘틱 제어\n- **표준 입출력**: PNG(`illustration.png`), BMP(`illustration.bmp`), 재단선 포함 PDF 1.4(`manga_page.pdf`), `.ink.json` 저장·로드, PNG 가져오기.\n- **AI 시멘틱**: `fmos-bus ui-tree`/`ui-act`로 71개 컨트롤과 `stroke` 명령 지원. (`pkg install inkstudio`)"
+  },
+  "en": {
+    "name": "InkStudio Pro",
+    "summary": "Native digital illustration, inking, and manga studio with 6 expressive brushes, stroke stabilizer, symmetry ruler, 4 blend layers, and PDF/PNG export",
+    "description": "InkStudio Pro is a 100% original MIT-licensed native FreeModOS `uitk` Rust digital illustration, inking, and manga studio. Its pure-integer engine with cached compositing opens the 4-layer **Skyward Ch.01** manga showcase ready to draw.\n\n## Key Features\n- **6 Brushes**: Tapered `G-Pen` (`B`), `Soft Airbrush` (`A`), `Flat Marker` (`M`), wet `Watercolor` (`W`), halftone `Screentone` (`T`), and `Eraser` (`E`) with `1-24px` size, `15-100%` opacity, and `0-5` Stroke Stabilizer.\n- **Rulers, Panels & Layers**: Vertical Mirror / Radial 4-Way symmetry, 4 manga panel presets (`Single`, `2-Panel`, `Action 3-Panel`, `4-Koma`), 16 swatches, Flip H (`H`), 16-level Undo/Redo, and 4 `Normal`/`Multiply`/`Screen` layers.\n\n## Exports & Semantic UI\n- **Formats**: PNG, BMP, print-ready PDF 1.4 (`manga_page.pdf`), `.ink.json`, and PNG import.\n- **AI Control**: 71 semantic controls + `stroke` commands via `fmos-bus`. Install: `pkg install inkstudio`."
+  }
+}

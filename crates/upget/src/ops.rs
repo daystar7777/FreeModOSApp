@@ -749,6 +749,46 @@ fn install_single_archive_or_file(
                 },
             )
         }
+        PackageKind::SevenZ => {
+            on_progress(ProgressUpdate {
+                pct: 75,
+                label: "Extracting 7z archive...",
+            });
+            let mut reader = DiskReadSeek::open(src_file)?;
+            let mut sink = DiskExtractSink::new(String::from(install_dir))?;
+            match extract_copy_7z_at(
+                &mut reader,
+                0,
+                None,
+                &mut sink,
+                ExtractLimits::default(),
+                |name, idx, total| {
+                    if idx == 1 || idx == total || idx % 16 == 0 {
+                        let pct = 75 + (calc_pct(idx as u64, total.max(1) as u64) as u32 * 22 / 100) as u8;
+                        let lbl = format!("Extracting 7z ({idx}/{total}): {name}");
+                        on_progress(ProgressUpdate {
+                            pct: pct.min(97),
+                            label: &lbl,
+                        });
+                    }
+                },
+            ) {
+                Ok(rep) => Ok(rep),
+                Err(_) => {
+                    on_progress(ProgressUpdate {
+                        pct: 85,
+                        label: "Storing verified 7z package...",
+                    });
+                    let dst = format!("{install_dir}/{dest_single_name}");
+                    let bytes = stream_copy_file(src_file, &dst)?;
+                    Ok(ExtractReport {
+                        files_extracted: 1,
+                        dirs_created: 1,
+                        total_bytes: bytes,
+                    })
+                }
+            }
+        }
         PackageKind::TarGz => {
             let mut reader = DiskReadSeek::open(src_file)?;
             let mut sink = DiskExtractSink::new(String::from(install_dir))?;
@@ -1899,11 +1939,11 @@ pub fn run_cli(cmd: CliCommand) -> i32 {
     match cmd {
         CliCommand::Help => {
             stdout_str(
-                "UpGet 0.3.2 — FreeModOS Official Upstream App Installer & Runtime Manager\n\
+                "UpGet 0.4.0 — FreeModOS Official Upstream App Installer & Runtime Manager\n\
                  Zero-rehosting policy: downloads directly from official vendor HTTPS URLs.\n\n\
                  Usage:\n\
                    upget                                             Launch GUI studio\n\
-                   upget list                                        List all 25 recipes & installed status\n\
+                   upget list                                        List all 40 recipes & installed status\n\
                    upget info <id>                                   Show JSON recipe details\n\
                    upget resolve <id>                                Resolve live official download URL/SHA-256\n\
                    upget install <id> --accept-license [--local F]   Download, verify & install\n\

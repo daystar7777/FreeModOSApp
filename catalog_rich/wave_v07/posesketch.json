@@ -1,0 +1,18 @@
+{
+  "app_id": "posesketch",
+  "category": "graphics",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 순수 Q12 정수 3D 18관절 FK 마네킹, 8종 아티스트 포즈 프리셋, 오빗 카메라·3D 키 라이트·접지 그림자, 4종 표시 모드(클레이/와이어/실루엣/7.5등신 가이드), PNG·SVG·.pose.json 내보내기 최초 릴리스",
+  "ko": {
+    "name": "PoseSketch",
+    "summary": "네이티브 3D 관절 인체 마네킹·조명 레퍼런스 스튜디오 — 18관절 FK·8포즈·7.5등신 가이드·PNG/SVG 내보내기",
+    "description": "PoseSketch는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 3D 관절 인체 마네킹·조명 레퍼런스 스튜디오입니다. 순수 Q12 정수 3D 엔진으로 `Hero Action` 3/4 앵글 클레이 피겨와 키 라이트 그림자를 즉시 렌더링합니다.\n\n## 주요 기능\n- **18관절 3D FK**: `Root/Twist`, `Pelvis`, `Spine`, `Chest`, `Neck`, `Head` 및 좌우 팔·다리 관절의 Pitch(X)/Yaw(Y)/Roll(Z)을 `±15°`/`±5°`·드래그로 조작하며 좌우 미러(`M`)·24단계 Undo/Redo를 지원합니다.\n- **8종 포즈·조명·4표시 모드**: `Hero Action`, `Standing`, `Running`, `Sword Slash`, `Sitting`, `Crouch`, `Jump`, `T-Pose`, 오빗 카메라·3D 키 라이트 음영, `Shaded Clay`/`Wire`/`Silhouette`/`Anatomy 7.5H` 모드를 제공합니다.\n\n## 내보내기 및 실행\n- **형식**: 레퍼런스 **PNG**(`/home/pose_ref.png`), 벡터 라인아트 **SVG**(`/home/pose_guide.svg`), `.pose.json` 왕복 저장.\n- **실행**: `pkg install posesketch` 후 **PoseSketch**(`bin/posesketch.elf`) 실행 (`fmos-bus ui-tree`/`ui-act` 67개 컨트롤)."
+  },
+  "en": {
+    "name": "PoseSketch",
+    "summary": "Native 3D articulated artist mannequin and lighting studio with 18-joint FK, 8 poses, 7.5-head guide, and PNG/SVG export",
+    "description": "PoseSketch is a 100% original MIT-licensed native FreeModOS `uitk` Rust 3D artist mannequin and lighting studio. Its pure Q12 integer 3D engine opens on a dramatic 3/4 `Hero Action` clay figure with key lighting and cast floor shadows.\n\n## Key Features\n- **18-Joint 3D FK**: Click joints on stage or in the inspector to adjust Pitch (X), Yaw (Y), and Roll (Z) (`±15°`/`±5°` or drag), plus L/R Mirror (`M`), Reset, and 24-level Undo/Redo.\n- **8 Poses, Camera & Light**: `Hero Action`, `Standing`, `Running`, `Sword Slash`, `Sitting`, `Crouch`, `Jump`, `T-Pose`, orbit/zoom/4 camera presets, live key-light azimuth/elevation, and 4 modes (`Shaded Clay`, `Wire`, `Silhouette`, `Anatomy 7.5H`).\n\n## Exports & Launch\n- **Exports**: Studio **PNG** (`/home/pose_ref.png`), vector **SVG** (`/home/pose_guide.svg`), and `.pose.json` round-trip.\n- **Launch**: `pkg install posesketch`, run **PoseSketch** (`bin/posesketch.elf`); 67 semantic controls."
+  }
+}

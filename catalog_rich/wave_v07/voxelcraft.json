@@ -1,0 +1,18 @@
+{
+  "app_id": "voxelcraft",
+  "category": "graphics",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 16×16×16 판타지 감시탑 아일랜드 쇼케이스, 순수 정수 3D 오빗·AO 렌더러, 6종 복셀 도구·대칭·Y-슬라이스, MagicaVoxel .vox v150 왕복·Wavefront .obj+.mtl·PNG·.voxel.json 최초 릴리스",
+  "ko": {
+    "name": "VoxelCraft",
+    "summary": "네이티브 3D 복셀 모델링 스튜디오 — 순수 정수 오빗·AO 렌더러·6종 복셀 도구·.vox/.obj/PNG 내보내기",
+    "description": "VoxelCraft는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 3D 복셀 모델링 스튜디오입니다. 순수 정수(Q10) 렌더러와 캐시 프레임버퍼로 16×16×16 판타지 감시탑 아일랜드를 즉시 표시하고 정밀 피킹으로 쾌적하게 편집합니다.\n\n## 주요 기능\n- **순수 정수 3D 오빗·AO**: 8방향 45° 회전(`Q`/`E`), 3단 피치(`Low`/`Iso`/`Top`), `1x/2x` 줌, 바닥 그리드, Y-슬라이스 가이드, 태양광·정점별 AO 토글.\n- **복셀 도구·프리셋**: 부착(`A`), 지우기(`X`), 페인트(`P`), 박스(`B`), 레이어(`L`), 스포이드(`I`), `Mirror X/Z`, Y-슬라이스(`0..15`), 16색 팔레트, 4종 3D 프리셋, 24단계 Undo/Redo.\n\n## 형식 호환성\n- **MagicaVoxel `.vox` v150**: `SIZE`/`XYZI`/`RGBA` 무손실 내보내기·불러오기(`/home/model.vox`).\n- **메시·렌더**: 노출면 컬링 Wavefront `.obj`+`.mtl`, 3D 렌더 PNG(`/home/voxel_render.png`), `.voxel.json` 왕복 저장.\n\n## 설치 및 실행\n- `pkg install voxelcraft` 설치 후 **VoxelCraft**(`bin/voxelcraft.elf`) 실행 (`fmos-bus` 60개 컨트롤 지원)."
+  },
+  "en": {
+    "name": "VoxelCraft",
+    "summary": "Native 3D voxel modeling studio with pure-integer orbit and AO renderer, 6 sculpting tools, and .vox/.obj/PNG export",
+    "description": "VoxelCraft is an MIT-licensed native FreeModOS `uitk` Rust 3D voxel modeling studio. Its zero-float Q10 engine with cached framebuffer and exact picking opens on a 16x16x16 Fantasy Watchtower Island.\n\n## Key Features\n- **Pure-Integer 3D Renderer**: 8 yaw angles (`Q`/`E` 45 deg), 3 pitches (`Low`/`Iso`/`Top`), `1x/2x` zoom, ground grid, Y-slice guide, and directional sunlight with vertex AO.\n- **Sculpting & Presets**: `Attach` (`A`), `Erase` (`X`), `Paint` (`P`), `Box` (`B`), `Layer` (`L`), `Pick` (`I`), `Mirror X/Z`, Y-slice (`0..15`), 16-color palette, 4 presets, and 24-level Undo/Redo.\n\n## Format Interop\n- **MagicaVoxel `.vox` v150**: Lossless `SIZE`/`XYZI`/`RGBA` export and import (`/home/model.vox`).\n- **Mesh & Render**: Exposed-face culled `.obj` + `.mtl`, 3D PNG render (`/home/voxel_render.png`), and `.voxel.json`.\n\n## Install & Launch\n- Run `pkg install voxelcraft`, then launch **VoxelCraft** (`bin/voxelcraft.elf`; 60 semantic controls)."
+  }
+}

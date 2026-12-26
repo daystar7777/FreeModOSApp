@@ -1,0 +1,18 @@
+{
+  "app_id": "colorgrade",
+  "category": "media",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 3-Way 컬러 휠(Lift/Gamma/Gain), 7종 프라이머리·5포인트 톤 커브, 6종 프리셋, 실시간 RGB Parade·히스토그램·Vectorscope, .cube 3D LUT(17³) 입출력 및 PNG 내보내기 최초 릴리스",
+  "ko": {
+    "name": "ColorGrade",
+    "summary": "네이티브 시네마 컬러 그레이딩·비디오 스코프·.cube 3D LUT 워크스테이션 — 3-Way 휠·톤 커브·RGB Parade·Vectorscope",
+    "description": "ColorGrade는 FreeModOS `uitk` 네이티브 Rust 기반 MIT 라이선스 시네마 컬러 그레이딩·비디오 스코프·3D LUT 워크스테이션입니다. 순수 Q12 정수 엔진으로 동작하며 HDR 석양·스킨톤·Macbeth 24패치 쇼케이스를 **Teal & Orange**와 실시간 스코프로 즉시 엽니다.\n\n## 주요 기능\n- **3-Way 컬러 휠 & 프라이머리**: 드래그 `Lift/Gamma/Gain` 휠 + 마스터 루마, `Exposure/Contrast/Saturation/Temp/Tint/Highlights/Shadows` 7종 슬라이더.\n- **톤 커브 & 프리셋 6종**: 5포인트 커브(`Black/Shadow/Mid/High/White`), `Neutral/Teal & Orange/Kodak 2383/Cyber Neon/Nordic Cool/Noir B&W`, 분할 와이프(`W`), 24단계 Undo/Redo.\n- **실시간 비디오 스코프**: **RGB Parade**, **Luma+RGB Histogram**, 스킨톤 I-라인 **Cb/Cr Vectorscope**.\n\n## 호환 형식 및 실행\n- **I/O**: `17×17×17`(4,913) `.cube` 3D LUT 입출력, PNG/BMP/PPM/JPEG 불러오기, PNG 내보내기(`/home/graded_output.png`), `.grade.json` 저장.\n- **설치/실행**: `pkg install colorgrade` 후 **ColorGrade**(`bin/colorgrade.elf`) 실행."
+  },
+  "en": {
+    "name": "ColorGrade",
+    "summary": "Native cinema color grading, live video scopes, and .cube 3D LUT workstation with 3-way wheels, tone curve, RGB Parade, and Vectorscope",
+    "description": "ColorGrade is an MIT-licensed native FreeModOS `uitk` Rust color grading, scopes, and 3D LUT workstation on a pure Q12 integer engine. It opens on an HDR sunset, skin-tone, and Macbeth 24-patch showcase with **Teal & Orange** grading and live RGB Parade + Histogram scopes.\n\n## Key Features\n- **3-Way Wheels & Primaries**: Draggable `Lift`, `Gamma`, and `Gain` hue wheels with master luma bars plus 7 sliders (`Exposure/Contrast/Saturation/Temp/Tint/Highlights/Shadows`).\n- **Curve & 6 Presets**: 5-point Hermite tone curve, `Neutral`, `Teal & Orange`, `Kodak 2383`, `Cyber Neon`, `Nordic Cool`, `Noir B&W`, Split Wipe (`W`), and 24-level Undo/Redo.\n- **Live Scopes & I/O**: **RGB Parade**, **Histogram**, **Cb/Cr Vectorscope** (Skin I-line), `17^3` `.cube` 3D LUT I/O, PNG/BMP/PPM/JPEG import, `/home/graded_output.png` export, and `.grade.json`.\n\n## Install & Launch\n- `pkg install colorgrade`, then launch **ColorGrade** (`bin/colorgrade.elf`)."
+  }
+}

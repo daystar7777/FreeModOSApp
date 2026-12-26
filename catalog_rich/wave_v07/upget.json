@@ -1,0 +1,18 @@
+{
+  "app_id": "upget",
+  "category": "system",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.4.0 — 40종 공식 업스트림 설치기: Creator 탭 신설(FFmpeg·OBS·LosslessCut·HandBrake·Shotcut·VLC·Audacity·Krita·Inkscape·Tiled·LDtk·Blockbench·Pixelorama·TIC-80·LÖVE 15종 추가), 6탭 헤더 무겹침 재배치, 상수 메모리 ZIP/7z/CRX3/TAR.GZ 검증·추출",
+  "ko": {
+    "name": "UpGet 업스트림 설치기",
+    "summary": "40종 공식 업스트림 Win64 앱·크리에이터 도구·AI 브라우저·LLM CLI·런타임을 벤더 공식 HTTPS에서 직접 검증·설치하는 FreeModOS 네이티브 관리자",
+    "description": "UpGet은 FreeModOS `uitk` 네이티브 Rust(`no_std + alloc`, 제로 플로트)로 제작된 MIT 라이선스 공식 업스트림 앱 설치기입니다. 제3자 바이너리를 재배포·호스팅하지 않으며, 사용자 동의 후 각 벤더 공식 HTTPS URL에서 직접 스트리밍 다운로드·SHA-256/매직 검증·추출하여 `/home/apps-upstream/`에 설치합니다.\n\n## 주요 기능\n- **40종 공식 업스트림 레시피 & Creator 탭**: `Creator`(15: FFmpeg·OBS Studio·LosslessCut·HandBrake·Shotcut·VLC·Audacity·Krita·Inkscape·Tiled·LDtk·Blockbench·Pixelorama·TIC-80·LÖVE), `LLM/AI`(10), `Dev/3D`(6), `Browsers`(6: Aside·Ego Lite·Chrome 등), `Runtimes`(3: Node·Python+uv·Mesa+DXVK)를 원클릭 의존성 설치와 함께 관리합니다.\n- **상수 메모리 스트리밍 & 듀얼 모드**: 약 256 KiB RAM으로 ZIP/7z/CRX3/TAR.GZ/MSI/EXE를 검증·설치하며 CLI(`list`/`info`/`install`/`verify`/`launch`/`remove`)와 `900x600` 시멘틱 GUI를 지원합니다.\n\n## 설치 및 실행\n- `pkg install upget` 후 런처에서 **UpGet**(`bin/upget.elf`) 또는 터미널 `upget list` 실행."
+  },
+  "en": {
+    "name": "UpGet Upstream Installer",
+    "summary": "Native FreeModOS installer and runtime manager for 40 official upstream Win64 apps, creator tools, AI browsers, AI CLIs, and runtimes via direct vendor HTTPS",
+    "description": "UpGet is an MIT-licensed native FreeModOS `uitk` Rust (`no_std + alloc`, zero-float) upstream app installer and runtime manager. It never hosts or redistributes third-party binaries; after explicit user consent, it streams official packages directly from each vendor's HTTPS URL into `/home/apps-upstream/`.\n\n## Key Features\n- **40 Official Upstream Recipes & Creator Tab**: Filter `Creator` (15: FFmpeg, OBS Studio, LosslessCut, HandBrake, Shotcut, VLC, Audacity, Krita, Inkscape, Tiled, LDtk, Blockbench, Pixelorama, TIC-80, LÖVE), `LLM/AI` (10), `Dev/3D` (6), `Browsers` (6), and `Runtimes` (3: Node, Python+uv, Mesa+DXVK).\n- **Constant-RAM Streaming & Dual Mode**: Verifies SHA-256/magic and extracts ZIP, 7z, CRX3, and TAR.GZ in ~256 KiB RAM; supports headless CLI (`list`/`install`/`verify`/`launch`/`remove`) and `900x600` Semantic GUI.\n\n## Install & Launch\n- Run `pkg install upget`, then launch **UpGet** (`bin/upget.elf`) or `upget list`."
+  }
+}
