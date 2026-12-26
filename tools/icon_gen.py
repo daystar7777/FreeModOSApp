@@ -669,6 +669,24 @@ def render_icon(kind: str, primary: str, accent: str, badge: str) -> Image.Image
                     if (r, col) in ((0, 0), (3, 3)):
                         d.line([(x + 8, y + 8), (x + 22, y + 22)], fill=(250, 204, 21, 240), width=4)
                         d.line([(x + 22, y + 8), (x + 8, y + 22)], fill=(250, 204, 21, 240), width=4)
+    elif kind == "ontology":
+        # Crash-safe dual-file storage base + glowing 3-node directed ontology knowledge graph
+        d.rounded_rectangle([36, 36, 220, 220], radius=24, fill=panel, outline=soft, width=7)
+        # Dual-file vault cylinder discs at bottom (.FM0 / .FM1)
+        d.rounded_rectangle([62, 162, 194, 196], radius=14, fill=(16, 56, 46, 240), outline=(52, 211, 153, 255), width=5)
+        d.line([(78, 179), (178, 179)], fill=(56, 189, 248, 220), width=4)
+        # Ontology graph edges (directed + golden transitive inference arc)
+        n_top = (128, 72)
+        n_left = (78, 130)
+        n_right = (178, 130)
+        d.line([n_left, n_top], fill=soft, width=7)
+        d.line([n_top, n_right], fill=soft, width=7)
+        d.line([n_left, n_right], fill=(250, 204, 21, 255), width=7)
+        d.line([n_left, (96, 162)], fill=(52, 211, 153, 200), width=5)
+        d.line([n_right, (160, 162)], fill=(52, 211, 153, 200), width=5)
+        # Glowing entity nodes
+        for (cx, cy), fill_c in ((n_top, (56, 189, 248, 255)), (n_left, (52, 211, 153, 255)), (n_right, (167, 139, 250, 255))):
+            d.ellipse([cx - 20, cy - 20, cx + 20, cy + 20], fill=fill_c, outline=white, width=5)
     else:
         d.rounded_rectangle([44, 44, 212, 212], radius=24, fill=panel, outline=soft, width=8)
 

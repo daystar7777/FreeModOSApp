@@ -1,0 +1,12 @@
+[package]
+name = "fmonto"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Crash-safe embedded storage engine with dual-file log/image rotation and partial-resident 16 KiB block cache."
+
+[features]
+default = []
+std = []
+
+[dependencies]

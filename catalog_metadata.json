@@ -719,6 +719,24 @@
       "description": "FilmStudio Pro is an MIT-licensed native FreeModOS `uitk` Rust nonlinear video editor.\n\n## Key Features\n- **Multi-Track Timeline**: `V1` (Video), `V2` (Title/PiP), and `A1` (Synth Audio), up to 32 clips, Hide/Mute toggles, live waveform bars, and VU meter.\n- **Editing & History**: Scrubbing, frame step, Razor Split, Trim In/Out, delete, 6 clip types (`Color`, `Gradient`, `Title`, `Shape`, `Overlay`, `Audio`), loop toggle, and 16-level Undo/Redo.\n- **5 Transitions**: Real-time `Cut`, `Crossfade`, `Wipe Left`, `Wipe Right`, and `Dip-to-Black`.\n\n## Supported Formats & Compatibility\n- **Exports (`/home`)**: Graded **Animated GIF89a** (`.gif`, NETSCAPE2.0 loop), `22050 Hz` 16-bit PCM **WAV** (`.wav`), **PNG** frame (`.png`), and A4 **Storyboard PDF 1.4** (`.pdf`) with 4 keyframe thumbnails.\n- **Projects**: JSON `.fproj` (`filmstudio-proj-v1`) under `/home/.appdata/filmstudio` (`/home` fallback).\n\n## Shortcuts, Usability & AI Semantic Support\n- **Keys**: `Space` Play/Pause, `,`/`.`/Arrows step, `0` Start, `S` Split, `[`/`]` Trim, `Delete` Del, `Ctrl+Z`/`Y` Undo/Redo, `Ctrl+S`/`O` Save/Load, `Ctrl+G`/`W`/`E`/`P` Export, `Alt+F4` Exit.\n- **AI Semantic**: `home-files` only; 50+ controls via `fmos-bus ui-tree`/`ui-act` plus `scrub`/`split`/`title`/`grade`.\n\n## Installation & Launch\n- **Install**: `pkg install filmstudio`."
     }
   },
+  "fmonto": {
+    "app_id": "fmonto",
+    "category": "ai",
+    "target_scope": "common",
+    "languages": "common,ko,en",
+    "featured": true,
+    "notes_ko": "v1.0.0 — Format v1.0 정전 안전 이중 파일(.FM0/.FM1) 저장 엔진, 지연 추론·증분 검사 온톨로지 층, 추론 근거(Proof Tree)·도달 탐색(Reach) GUI, OS 네이티브 시맨틱 UI 및 헤드리스 CLI / AI 에이전트 작업 메모리 최초 릴리스",
+    "ko": {
+      "name": "fmonto 온톨로지 DB",
+      "summary": "정전 안전 임베디드 온톨로지 DB, 추론 근거 탐색기 및 AI 에이전트 작업 메모리 (GUI + CLI)",
+      "description": "fmonto는 FreeModOS 자체 순수 정수 `no_std + alloc` Rust 저장 엔진(Format v1.0)과 지연 추론·증분 검사 온톨로지 층을 하나의 듀얼 모드 앱으로 통합한 공식 네이티브 온톨로지 DB·AI 에이전트 작업 메모리입니다. 외부 크레이트 0개·부동소수점 0개로 설계되었으며, 데스크톱 실행 시 추론 근거(Proof Tree)와 도달성(Reachability)을 탐색하는 다크글래스 GUI를, 셸에서는 AI 에이전트용 헤드리스 CLI를 제공합니다.\n\n## 주요 기능\n- **정전 안전 이중 파일 엔진 (`.FM0`/`.FM1`)**: 16 KiB 부분 상주 블록 캐시, 256 KiB 슬랩 풀, CRC32C 블록 무결성 검증(`verify`), 커밋 로그·이미지 교체로 정전이나 비정상 종료 시에도 커밋 손실 0건을 보장합니다.\n- **온톨로지 추론 & 근거 설명 (`explain`)**: 클래스 계층(`subClassOf`), 추이 관계(`mem:supersedes`, `kg:dependsOn`), 역관계(`mem:supersededBy`, `kg:requiredBy`), 비순환 제약을 지연 추론하고 다단계 증명 트리를 시각화합니다.\n- **AI 에이전트 작업 메모리 & OS 시맨틱 UI**: GUI의 `+ 결정 기록` 버튼·시맨틱 UI(`app-semantic`)와 CLI의 `agent-remember` / `agent-recall` / `search` / `scan` / `reach` / `explain` / `import` / `export` 명령으로 사람과 LLM 에이전트가 동일한 지식 그래프를 공유합니다.\n\n## 내보내기 · 설치\n- **표준 직렬화**: JSONL 및 N-Quads 왕복 가져오기·내보내기 (`/home/.appdata/fmonto/export.jsonl`)\n- **설치 및 실행**: `pkg install fmonto` · GUI 실행 또는 셸에서 `fmonto --help`"
+    },
+    "en": {
+      "name": "fmonto Ontology DB",
+      "summary": "Crash-safe embedded ontology DB, proof explorer & AI agent working memory (GUI + CLI)",
+      "description": "fmonto is FreeModOS's zero-dependency, pure-integer `no_std + alloc` crash-safe embedded ontology database and AI agent working memory engine (Format v1.0). Packaged as a single dual-mode native binary (`bin/fmonto.elf`), it opens a full dark-glass semantic GUI when launched from the desktop and provides a scriptable headless CLI when invoked with subcommands from the shell.\n\n## Key Features\n- **Crash-Safe Dual-File Engine (`.FM0`/`.FM1`)**: Partial-resident 16 KiB block cache with 256 KiB slabs, CRC32C whole-store integrity verification (`verify`), and atomic log/image rotation engineered for zero lost commits across sudden power loss.\n- **Lazy Ontology Reasoner & Proof Explorer (`explain`)**: Evaluates subclass hierarchies, transitive relations (`mem:supersedes`, `kg:dependsOn`), inverse properties (`mem:supersededBy`, `kg:requiredBy`), and acyclic constraints on demand, rendering step-by-step derivation proof trees and multi-hop reachability (`reach`).\n- **AI Agent Working Memory & OS Semantic UI**: Full `app-semantic` UI tree and `OP_SEMANTIC_ACT` dispatch alongside CLI `agent-remember`, `agent-recall`, `assert`, `retract`, `invalidate`, `purge`, `search`, `scan`, `reach`, `explain`, and `stats` commands.\n\n## Serialization & Install\n- **Interchange**: Lossless JSONL and N-Quads import/export (`/home/.appdata/fmonto/export.jsonl`)\n- **Install**: `pkg install fmonto` · Launch from Start Menu for GUI or run `fmonto --help` in `sh`."
+    }
+  },
   "focustimer": {
     "app_id": "focustimer",
     "category": "productivity",
