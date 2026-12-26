@@ -1,0 +1,7 @@
+[target.x86_64-unknown-none]
+rustflags = [
+    "-C", "relocation-model=pic",
+    "-C", "relro-level=off",
+    "-C", "link-arg=--no-pie",
+    "-C", "link-arg=-T../../shared/linker.ld",
+]

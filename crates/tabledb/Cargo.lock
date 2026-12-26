@@ -26,14 +26,39 @@ name = "audioproto"
 version = "0.1.0"
 
 [[package]]
+name = "fmbt"
+version = "0.1.0"
+dependencies = [
+ "mcrypto",
+]
+
+[[package]]
 name = "fmclip"
 version = "0.1.0"
+
+[[package]]
+name = "fmnet"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "fmbt",
+ "fmwifi",
+ "netproto",
+ "userlib",
+]
 
 [[package]]
 name = "fmtime"
 version = "0.1.0"
 dependencies = [
  "i18n",
+]
+
+[[package]]
+name = "fmwifi"
+version = "0.1.0"
+dependencies = [
+ "mcrypto",
 ]
 
 [[package]]
@@ -62,12 +87,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "netproto"
+version = "0.1.0"
+
+[[package]]
 name = "tabledb"
-version = "0.1.1"
+version = "1.0.0"
 dependencies = [
  "abi",
  "app-semantic",
+ "fmnet",
  "gui-core",
+ "netproto",
  "uitk",
  "userlib",
  "winproto",

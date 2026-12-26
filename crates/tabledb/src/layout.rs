@@ -1,36 +1,51 @@
-//! Pure integer layout geometry and hit-testing for TableDB SQL Studio (`840x580`).
+//! Pure integer layout geometry and hit-testing for TableDB v1.0.0 (`960x620`, 5 tabs).
 //! Compiles on both host (`cargo test`) and bare-metal FreeModOS (`x86_64-unknown-none`).
+
+#![deny(clippy::float_arithmetic)]
 
 use gui_core::Rect;
 
-pub const WIN_W: u32 = 840;
-pub const WIN_H: u32 = 580;
-pub const WIN_X: i32 = 92;
-pub const WIN_Y: i32 = 48;
+pub const WIN_W: u32 = 960;
+pub const WIN_H: u32 = 620;
+pub const WIN_X: i32 = 32;
+pub const WIN_Y: i32 = 28;
 
 pub const VISIBLE_TABLES: usize = 5;
-pub const VISIBLE_SIDE_COLS: usize = 7;
-pub const PRESET_COUNT: usize = 4;
-pub const BROWSE_VISIBLE_ROWS: usize = 12;
-pub const SQL_VISIBLE_ROWS: usize = 9;
+pub const VISIBLE_SIDE_COLS: usize = 6;
+pub const PRESET_COUNT: usize = 5;
+pub const BROWSE_VISIBLE_ROWS: usize = 13;
+pub const SQL_VISIBLE_ROWS: usize = 10;
 pub const SCHEMA_VISIBLE_COLS: usize = 7;
 pub const VISIBLE_FILES: usize = 9;
+pub const VISIBLE_SESSIONS: usize = 5;
+pub const VISIBLE_LOCKS: usize = 6;
+pub const VISIBLE_WIRE_LOGS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
     BrowseData,
     ExecuteSql,
+    SessionsLocks,
+    MysqlServer,
     TableSchema,
 }
 
 impl ViewMode {
-    pub const ALL: [Self; 3] = [Self::BrowseData, Self::ExecuteSql, Self::TableSchema];
+    pub const ALL: [Self; 5] = [
+        Self::BrowseData,
+        Self::ExecuteSql,
+        Self::SessionsLocks,
+        Self::MysqlServer,
+        Self::TableSchema,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::BrowseData => "Browse Data",
-            Self::ExecuteSql => "Execute SQL",
-            Self::TableSchema => "Table Schema",
+            Self::BrowseData => "1. Browse",
+            Self::ExecuteSql => "2. SQL Console",
+            Self::SessionsLocks => "3. Locks & TX",
+            Self::MysqlServer => "4. MySQL :3306",
+            Self::TableSchema => "5. Schema/DB",
         }
     }
 }
@@ -46,6 +61,7 @@ pub enum Hit {
     TabMode(ViewMode),
     BtnRunSql,
     BtnAddRow,
+    BtnSaveDb,
     BtnExportCsv,
     BtnOpenDb,
     BtnClearSql,
@@ -54,6 +70,21 @@ pub enum Hit {
     BtnScrollDown,
     BtnFileRescan,
     BtnFileClose,
+    // Session / TX / Lock actions
+    BtnNewSession,
+    BtnBeginTx,
+    BtnCommitTx,
+    BtnRollbackTx,
+    BtnDemoLocks,
+    BtnKillSession,
+    SessionRow(usize),
+    // MySQL :3306 server actions
+    BtnToggleMysql,
+    BtnMysqlSelfTest,
+    // Schema / WAL actions
+    BtnCheckpointWal,
+    BtnExportSql,
+    // Sidebar & Main items
     TableItem(usize),
     PresetBtn(usize),
     SqlInput,
@@ -67,12 +98,15 @@ pub struct Layout {
     pub mode_bar: Rect,
     pub tab_browse: Rect,
     pub tab_sql: Rect,
+    pub tab_locks: Rect,
+    pub tab_mysql: Rect,
     pub tab_schema: Rect,
     pub workspace_badge: Rect,
 
     pub toolbar: Rect,
     pub btn_run_sql: Rect,
     pub btn_add_row: Rect,
+    pub btn_save_db: Rect,
     pub btn_export_csv: Rect,
     pub btn_open_db: Rect,
     pub btn_clear_sql: Rect,
@@ -92,7 +126,7 @@ pub struct Layout {
 
     pub main_pane: Rect,
 
-    // Browse Data mode rects
+    // Tab 1: Browse Data
     pub browse_sql_card: Rect,
     pub browse_sql_input: Rect,
     pub browse_grid_card: Rect,
@@ -103,7 +137,7 @@ pub struct Layout {
     pub browse_col_hdr: Rect,
     pub browse_rows: [Rect; BROWSE_VISIBLE_ROWS],
 
-    // Execute SQL mode rects
+    // Tab 2: Execute SQL Console
     pub sql_editor_card: Rect,
     pub sql_editor_box: Rect,
     pub sql_grid_card: Rect,
@@ -113,7 +147,28 @@ pub struct Layout {
     pub sql_col_hdr: Rect,
     pub sql_rows: [Rect; SQL_VISIBLE_ROWS],
 
-    // Table Schema mode rects
+    // Tab 3: Sessions & Locks (MVCC Multi-Connection Cockpit)
+    pub locks_ctrl_card: Rect,
+    pub btn_new_session: Rect,
+    pub btn_begin_tx: Rect,
+    pub btn_commit_tx: Rect,
+    pub btn_rollback_tx: Rect,
+    pub btn_demo_locks: Rect,
+    pub btn_kill_session: Rect,
+    pub locks_sessions_card: Rect,
+    pub session_rows: [Rect; VISIBLE_SESSIONS],
+    pub locks_matrix_card: Rect,
+    pub lock_rows: [Rect; VISIBLE_LOCKS],
+
+    // Tab 4: MySQL :3306 Wire Protocol Server
+    pub mysql_hero_card: Rect,
+    pub btn_toggle_mysql: Rect,
+    pub btn_mysql_selftest: Rect,
+    pub mysql_metrics_card: Rect,
+    pub mysql_log_card: Rect,
+    pub mysql_log_rows: [Rect; VISIBLE_WIRE_LOGS],
+
+    // Tab 5: Schema & SQLite3 / WAL Inspector
     pub schema_cols_card: Rect,
     pub schema_summary: Rect,
     pub schema_col_hdr: Rect,
@@ -122,8 +177,10 @@ pub struct Layout {
     pub schema_ddl_box: Rect,
     pub sqlite_info_card: Rect,
     pub sqlite_info_box: Rect,
+    pub btn_checkpoint_wal: Rect,
+    pub btn_export_sql: Rect,
 
-    // /home File Picker overlay rects (within main_pane)
+    // /home File Picker overlay (within main_pane)
     pub file_hdr: Rect,
     pub btn_file_rescan: Rect,
     pub btn_file_close: Rect,
@@ -139,104 +196,149 @@ impl Layout {
     pub fn compute() -> Self {
         let mut table_rows = [Rect::default(); VISIBLE_TABLES];
         for (i, slot) in table_rows.iter_mut().enumerate() {
-            *slot = Rect::from_xywh(12, 124 + (i as i32) * 22, 210, 21);
+            *slot = Rect::from_xywh(12, 124 + (i as i32) * 23, 214, 22);
         }
 
         let mut side_col_rows = [Rect::default(); VISIBLE_SIDE_COLS];
         for (i, slot) in side_col_rows.iter_mut().enumerate() {
-            *slot = Rect::from_xywh(12, 266 + (i as i32) * 17, 210, 17);
+            *slot = Rect::from_xywh(12, 268 + (i as i32) * 18, 214, 17);
         }
 
         let mut preset_btns = [Rect::default(); PRESET_COUNT];
         for (i, slot) in preset_btns.iter_mut().enumerate() {
-            *slot = Rect::from_xywh(14, 428 + (i as i32) * 29, 206, 24);
+            *slot = Rect::from_xywh(14, 418 + (i as i32) * 32, 210, 26);
         }
 
         let mut browse_rows = [Rect::default(); BROWSE_VISIBLE_ROWS];
         for (i, slot) in browse_rows.iter_mut().enumerate() {
-            *slot = Rect::from_xywh(236, 212 + (i as i32) * 27, 594, 27);
+            *slot = Rect::from_xywh(240, 212 + (i as i32) * 28, 708, 27);
         }
 
         let mut sql_rows = [Rect::default(); SQL_VISIBLE_ROWS];
         for (i, slot) in sql_rows.iter_mut().enumerate() {
-            *slot = Rect::from_xywh(236, 287 + (i as i32) * 28, 594, 28);
+            *slot = Rect::from_xywh(240, 294 + (i as i32) * 28, 708, 27);
+        }
+
+        let mut session_rows = [Rect::default(); VISIBLE_SESSIONS];
+        for (i, slot) in session_rows.iter_mut().enumerate() {
+            *slot = Rect::from_xywh(246, 200 + (i as i32) * 27, 696, 25);
+        }
+
+        let mut lock_rows = [Rect::default(); VISIBLE_LOCKS];
+        for (i, slot) in lock_rows.iter_mut().enumerate() {
+            *slot = Rect::from_xywh(246, 396 + (i as i32) * 28, 696, 26);
+        }
+
+        let mut mysql_log_rows = [Rect::default(); VISIBLE_WIRE_LOGS];
+        for (i, slot) in mysql_log_rows.iter_mut().enumerate() {
+            *slot = Rect::from_xywh(246, 354 + (i as i32) * 26, 696, 24);
         }
 
         let mut schema_col_rows = [Rect::default(); SCHEMA_VISIBLE_COLS];
         for (i, slot) in schema_col_rows.iter_mut().enumerate() {
-            *slot = Rect::from_xywh(236, 156 + (i as i32) * 22, 594, 22);
+            *slot = Rect::from_xywh(240, 156 + (i as i32) * 23, 708, 22);
         }
 
         let mut file_rows = [Rect::default(); VISIBLE_FILES];
         for (i, slot) in file_rows.iter_mut().enumerate() {
-            *slot = Rect::from_xywh(242, 176 + (i as i32) * 38, 582, 34);
+            *slot = Rect::from_xywh(246, 174 + (i as i32) * 44, 696, 38);
         }
 
         Self {
-            mode_bar: Rect::from_xywh(1, 32, 838, 32),
-            tab_browse: Rect::from_xywh(10, 36, 114, 24),
-            tab_sql: Rect::from_xywh(130, 36, 114, 24),
-            tab_schema: Rect::from_xywh(250, 36, 120, 24),
-            workspace_badge: Rect::from_xywh(384, 36, 446, 24),
+            mode_bar: Rect::from_xywh(1, 32, 958, 34),
+            tab_browse: Rect::from_xywh(10, 37, 108, 24),
+            tab_sql: Rect::from_xywh(124, 37, 134, 24),
+            tab_locks: Rect::from_xywh(264, 37, 128, 24),
+            tab_mysql: Rect::from_xywh(398, 37, 134, 24),
+            tab_schema: Rect::from_xywh(538, 37, 128, 24),
+            workspace_badge: Rect::from_xywh(674, 37, 276, 24),
 
-            toolbar: Rect::from_xywh(1, 64, 838, 34),
-            btn_run_sql: Rect::from_xywh(10, 69, 108, 24),
-            btn_add_row: Rect::from_xywh(124, 69, 82, 24),
-            btn_export_csv: Rect::from_xywh(212, 69, 98, 24),
-            btn_open_db: Rect::from_xywh(316, 69, 124, 24),
-            btn_clear_sql: Rect::from_xywh(446, 69, 98, 24),
-            exec_badge: Rect::from_xywh(554, 69, 276, 24),
+            toolbar: Rect::from_xywh(1, 66, 958, 34),
+            btn_run_sql: Rect::from_xywh(10, 71, 96, 24),
+            btn_add_row: Rect::from_xywh(112, 71, 82, 24),
+            btn_save_db: Rect::from_xywh(200, 71, 92, 24),
+            btn_export_csv: Rect::from_xywh(298, 71, 94, 24),
+            btn_open_db: Rect::from_xywh(398, 71, 114, 24),
+            btn_clear_sql: Rect::from_xywh(518, 71, 84, 24),
+            exec_badge: Rect::from_xywh(610, 71, 340, 24),
 
-            sidebar_tables_card: Rect::from_xywh(8, 102, 218, 136),
-            sidebar_tables_hdr: Rect::from_xywh(14, 106, 204, 16),
+            sidebar_tables_card: Rect::from_xywh(8, 104, 222, 138),
+            sidebar_tables_hdr: Rect::from_xywh(14, 108, 210, 16),
             table_rows,
 
-            sidebar_schema_card: Rect::from_xywh(8, 244, 218, 156),
-            sidebar_schema_hdr: Rect::from_xywh(14, 248, 204, 16),
+            sidebar_schema_card: Rect::from_xywh(8, 248, 222, 142),
+            sidebar_schema_hdr: Rect::from_xywh(14, 252, 210, 16),
             side_col_rows,
 
-            sidebar_presets_card: Rect::from_xywh(8, 406, 218, 140),
-            sidebar_presets_hdr: Rect::from_xywh(14, 410, 204, 16),
+            sidebar_presets_card: Rect::from_xywh(8, 396, 222, 188),
+            sidebar_presets_hdr: Rect::from_xywh(14, 400, 210, 16),
             preset_btns,
 
-            main_pane: Rect::from_xywh(234, 104, 598, 442),
+            main_pane: Rect::from_xywh(238, 104, 712, 480),
 
-            browse_sql_card: Rect::from_xywh(234, 104, 598, 44),
-            browse_sql_input: Rect::from_xywh(282, 111, 542, 30),
-            browse_grid_card: Rect::from_xywh(234, 154, 598, 392),
-            browse_summary: Rect::from_xywh(242, 159, 430, 20),
-            btn_delete_row: Rect::from_xywh(680, 157, 74, 22),
-            browse_scroll_up: Rect::from_xywh(760, 157, 30, 22),
-            browse_scroll_down: Rect::from_xywh(794, 157, 30, 22),
-            browse_col_hdr: Rect::from_xywh(235, 185, 596, 26),
+            // Tab 1: Browse Data
+            browse_sql_card: Rect::from_xywh(238, 104, 712, 44),
+            browse_sql_input: Rect::from_xywh(288, 111, 654, 30),
+            browse_grid_card: Rect::from_xywh(238, 154, 712, 430),
+            browse_summary: Rect::from_xywh(246, 159, 514, 20),
+            btn_delete_row: Rect::from_xywh(770, 157, 84, 22),
+            browse_scroll_up: Rect::from_xywh(862, 157, 36, 22),
+            browse_scroll_down: Rect::from_xywh(904, 157, 36, 22),
+            browse_col_hdr: Rect::from_xywh(239, 185, 710, 26),
             browse_rows,
 
-            sql_editor_card: Rect::from_xywh(234, 104, 598, 122),
-            sql_editor_box: Rect::from_xywh(242, 130, 582, 88),
-            sql_grid_card: Rect::from_xywh(234, 232, 598, 314),
-            sql_summary: Rect::from_xywh(242, 236, 506, 20),
-            sql_scroll_up: Rect::from_xywh(760, 235, 30, 22),
-            sql_scroll_down: Rect::from_xywh(794, 235, 30, 22),
-            sql_col_hdr: Rect::from_xywh(235, 261, 596, 25),
+            // Tab 2: Execute SQL Console
+            sql_editor_card: Rect::from_xywh(238, 104, 712, 128),
+            sql_editor_box: Rect::from_xywh(246, 132, 696, 92),
+            sql_grid_card: Rect::from_xywh(238, 238, 712, 346),
+            sql_summary: Rect::from_xywh(246, 242, 606, 20),
+            sql_scroll_up: Rect::from_xywh(862, 241, 36, 22),
+            sql_scroll_down: Rect::from_xywh(904, 241, 36, 22),
+            sql_col_hdr: Rect::from_xywh(239, 267, 710, 26),
             sql_rows,
 
-            schema_cols_card: Rect::from_xywh(234, 104, 598, 222),
-            schema_summary: Rect::from_xywh(242, 108, 582, 22),
-            schema_col_hdr: Rect::from_xywh(235, 132, 596, 23),
-            schema_col_rows,
-            schema_ddl_card: Rect::from_xywh(234, 332, 296, 214),
-            schema_ddl_box: Rect::from_xywh(242, 356, 280, 182),
-            sqlite_info_card: Rect::from_xywh(536, 332, 296, 214),
-            sqlite_info_box: Rect::from_xywh(544, 356, 280, 182),
+            // Tab 3: Sessions & Locks
+            locks_ctrl_card: Rect::from_xywh(238, 104, 712, 48),
+            btn_new_session: Rect::from_xywh(246, 115, 110, 26),
+            btn_begin_tx: Rect::from_xywh(362, 115, 86, 26),
+            btn_commit_tx: Rect::from_xywh(454, 115, 92, 26),
+            btn_rollback_tx: Rect::from_xywh(552, 115, 98, 26),
+            btn_demo_locks: Rect::from_xywh(656, 115, 174, 26),
+            btn_kill_session: Rect::from_xywh(836, 115, 106, 26),
+            locks_sessions_card: Rect::from_xywh(238, 158, 712, 188),
+            session_rows,
+            locks_matrix_card: Rect::from_xywh(238, 352, 712, 232),
+            lock_rows,
 
-            file_hdr: Rect::from_xywh(242, 110, 368, 28),
-            btn_file_rescan: Rect::from_xywh(618, 112, 92, 24),
-            btn_file_close: Rect::from_xywh(716, 112, 108, 24),
+            // Tab 4: MySQL :3306 Server
+            mysql_hero_card: Rect::from_xywh(238, 104, 712, 118),
+            btn_toggle_mysql: Rect::from_xywh(252, 176, 198, 32),
+            btn_mysql_selftest: Rect::from_xywh(460, 176, 210, 32),
+            mysql_metrics_card: Rect::from_xywh(238, 228, 712, 82),
+            mysql_log_card: Rect::from_xywh(238, 316, 712, 268),
+            mysql_log_rows,
+
+            // Tab 5: Schema & SQLite3 / WAL
+            schema_cols_card: Rect::from_xywh(238, 104, 712, 226),
+            schema_summary: Rect::from_xywh(246, 108, 696, 22),
+            schema_col_hdr: Rect::from_xywh(239, 132, 710, 23),
+            schema_col_rows,
+            schema_ddl_card: Rect::from_xywh(238, 336, 352, 248),
+            schema_ddl_box: Rect::from_xywh(246, 360, 336, 216),
+            sqlite_info_card: Rect::from_xywh(596, 336, 354, 248),
+            sqlite_info_box: Rect::from_xywh(604, 360, 338, 180),
+            btn_checkpoint_wal: Rect::from_xywh(604, 548, 164, 28),
+            btn_export_sql: Rect::from_xywh(776, 548, 166, 28),
+
+            // /home File Picker overlay
+            file_hdr: Rect::from_xywh(246, 110, 444, 28),
+            btn_file_rescan: Rect::from_xywh(702, 112, 114, 26),
+            btn_file_close: Rect::from_xywh(824, 112, 118, 26),
             file_rows,
 
-            status_bar: Rect::from_xywh(1, 552, 838, 27),
-            status_left: Rect::from_xywh(10, 555, 530, 21),
-            status_right: Rect::from_xywh(548, 555, 282, 21),
+            status_bar: Rect::from_xywh(1, 590, 958, 29),
+            status_left: Rect::from_xywh(10, 594, 620, 21),
+            status_right: Rect::from_xywh(638, 594, 312, 21),
         }
     }
 
@@ -251,14 +353,21 @@ impl Layout {
         visible_grid_count: usize,
         visible_schema_cols: usize,
         visible_files: usize,
+        visible_sessions: usize,
         can_delete_row: bool,
     ) -> Option<Hit> {
-        // Mode tabs
+        // 5 Mode Tabs
         if self.tab_browse.contains_point(x, y) {
             return Some(Hit::TabMode(ViewMode::BrowseData));
         }
         if self.tab_sql.contains_point(x, y) {
             return Some(Hit::TabMode(ViewMode::ExecuteSql));
+        }
+        if self.tab_locks.contains_point(x, y) {
+            return Some(Hit::TabMode(ViewMode::SessionsLocks));
+        }
+        if self.tab_mysql.contains_point(x, y) {
+            return Some(Hit::TabMode(ViewMode::MysqlServer));
         }
         if self.tab_schema.contains_point(x, y) {
             return Some(Hit::TabMode(ViewMode::TableSchema));
@@ -270,6 +379,9 @@ impl Layout {
         }
         if self.btn_add_row.contains_point(x, y) {
             return Some(Hit::BtnAddRow);
+        }
+        if self.btn_save_db.contains_point(x, y) {
+            return Some(Hit::BtnSaveDb);
         }
         if self.btn_export_csv.contains_point(x, y) {
             return Some(Hit::BtnExportCsv);
@@ -367,7 +479,51 @@ impl Layout {
                     }
                 }
             }
+            ViewMode::SessionsLocks => {
+                if self.btn_new_session.contains_point(x, y) {
+                    return Some(Hit::BtnNewSession);
+                }
+                if self.btn_begin_tx.contains_point(x, y) {
+                    return Some(Hit::BtnBeginTx);
+                }
+                if self.btn_commit_tx.contains_point(x, y) {
+                    return Some(Hit::BtnCommitTx);
+                }
+                if self.btn_rollback_tx.contains_point(x, y) {
+                    return Some(Hit::BtnRollbackTx);
+                }
+                if self.btn_demo_locks.contains_point(x, y) {
+                    return Some(Hit::BtnDemoLocks);
+                }
+                if self.btn_kill_session.contains_point(x, y) {
+                    return Some(Hit::BtnKillSession);
+                }
+                for (i, r) in self
+                    .session_rows
+                    .iter()
+                    .take(visible_sessions.min(VISIBLE_SESSIONS))
+                    .enumerate()
+                {
+                    if r.contains_point(x, y) {
+                        return Some(Hit::SessionRow(i));
+                    }
+                }
+            }
+            ViewMode::MysqlServer => {
+                if self.btn_toggle_mysql.contains_point(x, y) {
+                    return Some(Hit::BtnToggleMysql);
+                }
+                if self.btn_mysql_selftest.contains_point(x, y) {
+                    return Some(Hit::BtnMysqlSelfTest);
+                }
+            }
             ViewMode::TableSchema => {
+                if self.btn_checkpoint_wal.contains_point(x, y) {
+                    return Some(Hit::BtnCheckpointWal);
+                }
+                if self.btn_export_sql.contains_point(x, y) {
+                    return Some(Hit::BtnExportSql);
+                }
                 for (i, r) in self
                     .schema_col_rows
                     .iter()

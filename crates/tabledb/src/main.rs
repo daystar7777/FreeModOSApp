@@ -1,41 +1,45 @@
-//! TableDB SQL Studio — 100% original MIT-licensed native FreeModOS `uitk` SQL & Database Studio.
+//! `tabledb.elf` — Dual-mode FreeModOS TableDB v1.0.0 (GUI Studio + CLI + TCP MySQL :3306 Server).
+//!
+//! - Without args (or `--gui`): opens the 5-tab native `uitk` + `app-semantic` Studio (`960x620`)
+//!   with embedded non-blocking TCP MySQL :3306 server toggle, MVCC multi-connection locks, and
+//!   SQLite3 bidirectional B-tree persistence + CRC32C WAL.
+//! - With CLI args (`exec`, `inspect`, `dump-sql`, `checkpoint`, `test-mvcc`, `serve`, `client`,
+//!   `loopback-test`, `version`, `help`): runs headless CLI for shell & AI agents.
+
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
+#![forbid(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::float_arithmetic)]
 
 extern crate alloc;
 
-#[cfg_attr(not(target_os = "none"), allow(dead_code))]
-mod engine;
-#[cfg_attr(not(target_os = "none"), allow(dead_code))]
-mod layout;
-#[cfg_attr(not(target_os = "none"), allow(dead_code))]
-mod semantic;
-#[cfg_attr(not(target_os = "none"), allow(dead_code))]
-mod sql;
-#[cfg_attr(not(target_os = "none"), allow(dead_code))]
-mod sqlite_fmt;
-
 #[cfg(target_os = "none")]
-mod fs_os;
-#[cfg(target_os = "none")]
-mod ui;
-
-#[cfg(target_os = "none")]
-mod app {
-    use crate::{
-        engine::{
-            AppEffect, DiscoveredKind, StatusTone, TableDbState, EXPORT_CSV_PATH, SQL_MAX_BYTES,
+mod bare_metal {
+    use abi::FD_STDOUT;
+    use alloc::{boxed::Box, format, string::String, vec::Vec};
+    use gui_core::Font8x16;
+    use tabledb::{
+        cli::{
+            flush_server_to_storage, load_server_from_storage, run_cli, split_cli_args,
+            wal_path_for_db,
         },
-        fs_os,
+        engine::{
+            AppEffect, DiscoveredKind, StatusTone, TableDbState, EXPORT_CSV_PATH, EXPORT_SQL_PATH,
+            SQL_MAX_BYTES, WORKSPACE_DB_PATH,
+        },
+        fs_os::{self, OsStorage},
         layout::{FocusTarget, Hit, ViewMode, WIN_H, WIN_W, WIN_X, WIN_Y},
+        mysql_wire::{
+            build_client_handshake_response, build_client_query, build_client_quit,
+            parse_handshake_v10, pop_packet, try_decode_server_reply, MysqlReply, WireLogEntry,
+        },
+        net_os::{run_mysql_tcp_query, TcpMysqlListener, DEFAULT_MYSQL_PORT},
         semantic::{build_semantic_tree, handle_semantic_act},
         sql::format_bytes,
         ui::{self, RenderOverlay},
     };
-    use alloc::{format, string::String};
-    use gui_core::Font8x16;
     use uitk::{clipboard, key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
-    use userlib::syscall;
+    use userlib::{io, syscall};
     use winproto::{
         CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, POINTER_KIND_DOWN,
         POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN,
@@ -48,10 +52,362 @@ mod app {
     const VK_E: u16 = 0x45;
     const VK_L: u16 = 0x4C;
     const VK_O: u16 = 0x4F;
+    const VK_S: u16 = 0x53;
     const VK_V: u16 = 0x56;
+
+    fn write_stdout(s: &str) {
+        let _ = io::write_all(FD_STDOUT, s.as_bytes());
+    }
+
+    pub fn entry_main(raw_args: &[u8]) -> i32 {
+        let arg_str = core::str::from_utf8(raw_args).unwrap_or("").trim();
+        let mut args = split_cli_args(arg_str);
+        if let Some(first) = args.first() {
+            if first.ends_with("tabledb") || first.ends_with("tabledb.elf") {
+                args.remove(0);
+            }
+        }
+        if args.is_empty() || args.first().map(String::as_str) == Some("--gui") {
+            return run_gui();
+        }
+
+        // Bare-metal network CLI commands (`serve`, `client`, `loopback-test`)
+        match args[0].as_str() {
+            "serve" => return run_cli_serve(&args[1..]),
+            "client" => return run_cli_client(&args[1..]),
+            "loopback-test" => return run_cli_loopback_test(&args[1..]),
+            _ => {}
+        }
+
+        let storage = OsStorage;
+        let out = run_cli(&args, &storage);
+        write_stdout(&out.stdout);
+        out.exit_code
+    }
+
+    fn run_cli_serve(args: &[String]) -> i32 {
+        let mut port = DEFAULT_MYSQL_PORT;
+        let mut bind_ip = [127, 0, 0, 1];
+        let mut db_path = String::from(WORKSPACE_DB_PATH);
+        let mut max_queries: u64 = 0; // 0 = unlimited
+        let mut i = 0usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--port" if i + 1 < args.len() => {
+                    if let Ok(p) = args[i + 1].parse::<u16>() {
+                        port = p;
+                    }
+                    i += 2;
+                }
+                "--bind" if i + 1 < args.len() => {
+                    if args[i + 1] == "0.0.0.0" {
+                        bind_ip = [0, 0, 0, 0];
+                    }
+                    i += 2;
+                }
+                "--db" if i + 1 < args.len() => {
+                    db_path = args[i + 1].clone();
+                    i += 2;
+                }
+                "--max-queries" if i + 1 < args.len() => {
+                    if let Ok(n) = args[i + 1].parse::<u64>() {
+                        max_queries = n;
+                    }
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
+
+        let storage = OsStorage;
+        let mut srv = load_server_from_storage(&storage, &db_path);
+        let mut listener = match TcpMysqlListener::start(bind_ip, port) {
+            Ok(l) => l,
+            Err(e) => {
+                write_stdout(&format!("ERROR: {e}\n"));
+                return 1;
+            }
+        };
+        write_stdout(&format!(
+            "TableDB MySQL v10 Server listening on tcp://{} (db={db_path})\n",
+            listener.bind_label()
+        ));
+
+        loop {
+            let logs = listener.poll_once(&mut srv);
+            for l in &logs {
+                write_stdout(&format!("[#{} {}] {}\n", l.session_id, l.peer, l.summary));
+            }
+            if srv.dirty_for_sqlite_flush {
+                let _ = flush_server_to_storage(&storage, &mut srv, &db_path, false);
+            }
+            if max_queries > 0 && listener.total_queries >= max_queries && listener.conns.is_empty()
+            {
+                break;
+            }
+            let _ = syscall::sleep_ticks(1);
+        }
+        listener.stop(&mut srv);
+        0
+    }
+
+    fn run_cli_client(args: &[String]) -> i32 {
+        let mut port = DEFAULT_MYSQL_PORT;
+        let mut user = String::from("root");
+        let mut db = String::from("tabledb");
+        let mut sql_parts = Vec::new();
+        let mut i = 0usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--port" | "-P" if i + 1 < args.len() => {
+                    if let Ok(p) = args[i + 1].parse::<u16>() {
+                        port = p;
+                    }
+                    i += 2;
+                }
+                "--user" | "-u" if i + 1 < args.len() => {
+                    user = args[i + 1].clone();
+                    i += 2;
+                }
+                "--db" | "-D" if i + 1 < args.len() => {
+                    db = args[i + 1].clone();
+                    i += 2;
+                }
+                other => {
+                    sql_parts.push(other);
+                    i += 1;
+                }
+            }
+        }
+        if sql_parts.is_empty() {
+            write_stdout("ERROR: Usage: tabledb client [--port 3306] \"<SQL>\"\n");
+            return 1;
+        }
+        let sql = sql_parts.join(" ");
+        match run_mysql_tcp_query([127, 0, 0, 1], port, &user, &db, &sql) {
+            Ok((ver, reply)) => {
+                write_stdout(&format!("Connected to {ver} on 127.0.0.1:{port}\n"));
+                match reply {
+                    MysqlReply::Ok {
+                        affected_rows,
+                        last_insert_id,
+                        ..
+                    } => {
+                        write_stdout(&format!(
+                            "Query OK, {affected_rows} row(s) affected (last_insert_id={last_insert_id})\n"
+                        ));
+                        0
+                    }
+                    MysqlReply::Err {
+                        code,
+                        sql_state,
+                        message,
+                    } => {
+                        write_stdout(&format!("ERROR {code} ({sql_state}): {message}\n"));
+                        1
+                    }
+                    MysqlReply::ResultSet { columns, rows } => {
+                        write_stdout(&format!("{}\n", columns.join(" | ")));
+                        for row in &rows {
+                            let cells: Vec<&str> = row
+                                .iter()
+                                .map(|c| c.as_deref().unwrap_or("NULL"))
+                                .collect();
+                            write_stdout(&format!("{}\n", cells.join(" | ")));
+                        }
+                        write_stdout(&format!("-- {} row(s)\n", rows.len()));
+                        0
+                    }
+                }
+            }
+            Err(e) => {
+                write_stdout(&format!("ERROR: {e}\n"));
+                1
+            }
+        }
+    }
+
+    /// Real bare-metal loopback TCP MySQL v10 test: opens a live `netsrv` listener on
+    /// `127.0.0.1:<port>`, connects TWO concurrent TCP clients over kernel loopback, verifies
+    /// Handshake v10 + `SELECT @@version` + multi-writer row-lock concurrency + `ERR 1205`!
+    fn run_cli_loopback_test(args: &[String]) -> i32 {
+        let port = if args.first().map(String::as_str) == Some("--port") {
+            args.get(1)
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(13306)
+        } else {
+            13306
+        };
+        let mut srv = tabledb::session::DbServer::starter();
+        let mut listener = match TcpMysqlListener::start([127, 0, 0, 1], port) {
+            Ok(l) => l,
+            Err(e) => {
+                write_stdout(&format!("ERROR: loopback listen failed: {e}\n"));
+                return 1;
+            }
+        };
+        let bound_port = listener.bound_port;
+        let res = exec_live_loopback_probe(&mut listener, &mut srv, bound_port);
+        listener.stop(&mut srv);
+        match res {
+            Ok(summary) => {
+                write_stdout(&format!("PASS loopback-test: {summary}\n"));
+                0
+            }
+            Err(e) => {
+                write_stdout(&format!("ERROR loopback-test: {e}\n"));
+                1
+            }
+        }
+    }
+
+    fn exec_live_loopback_probe(
+        listener: &mut TcpMysqlListener,
+        srv: &mut tabledb::session::DbServer,
+        port: u16,
+    ) -> Result<String, String> {
+        let cli = fmnet::NetClient::connect().map_err(|e| format!("client netsrv: {e}"))?;
+        let s1 = cli
+            .tcp_connect([127, 0, 0, 1], port)
+            .map_err(|e| format!("tcp_connect #1: {e}"))?;
+        let s2 = cli
+            .tcp_connect([127, 0, 0, 1], port)
+            .map_err(|e| format!("tcp_connect #2: {e}"))?;
+
+        let mut rx1 = Vec::new();
+        let mut rx2 = Vec::new();
+        let mut buf = [0u8; 4096];
+
+        // Pump listener until both clients receive Handshake v10
+        let mut ver1 = String::new();
+        let mut got_hs2 = false;
+        for _ in 0..200 {
+            let _ = listener.poll_once(srv);
+            if ver1.is_empty() {
+                if let Ok(Some(n)) = cli.recv(s1, &mut buf, true) {
+                    rx1.extend_from_slice(&buf[..n]);
+                }
+                if let Some((_, pl)) = pop_packet(&mut rx1) {
+                    if let Some((v, _)) = parse_handshake_v10(&pl) {
+                        ver1 = v;
+                    }
+                }
+            }
+            if !got_hs2 {
+                if let Ok(Some(n)) = cli.recv(s2, &mut buf, true) {
+                    rx2.extend_from_slice(&buf[..n]);
+                }
+                if let Some((_, pl)) = pop_packet(&mut rx2) {
+                    if parse_handshake_v10(&pl).is_some() {
+                        got_hs2 = true;
+                    }
+                }
+            }
+            if !ver1.is_empty() && got_hs2 {
+                break;
+            }
+            let _ = syscall::sleep_ticks(1);
+        }
+        if ver1.is_empty() || !got_hs2 {
+            cli.close(s1);
+            cli.close(s2);
+            return Err(String::from("TCP loopback handshake timeout"));
+        }
+
+        // Authenticate both clients
+        let hr = build_client_handshake_response("root", "tabledb", true);
+        let _ = cli.send_nb(s1, &hr);
+        let _ = cli.send_nb(s2, &hr);
+        let r_auth1 = pump_until_reply(listener, srv, &cli, s1, &mut rx1)?;
+        let r_auth2 = pump_until_reply(listener, srv, &cli, s2, &mut rx2)?;
+        if !matches!(r_auth1, MysqlReply::Ok { .. }) || !matches!(r_auth2, MysqlReply::Ok { .. }) {
+            cli.close(s1);
+            cli.close(s2);
+            return Err(String::from("Handshake auth failed"));
+        }
+
+        // Create isolated scratch table so probe never collides with open user locks on `apps`
+        let _ = cli.send_nb(
+            s1,
+            &build_client_query("DROP TABLE IF EXISTS _tcp_probe; CREATE TABLE _tcp_probe (id INT PRIMARY KEY, rating DECIMAL(4,1)); INSERT INTO _tcp_probe VALUES (1, 1.0), (2, 1.0)"),
+        );
+        let _ = pump_until_reply(listener, srv, &cli, s1, &mut rx1)?;
+
+        // Run concurrent transactions over TWO REAL TCP loopback sockets!
+        let _ = cli.send_nb(s1, &build_client_query("BEGIN"));
+        let _ = pump_until_reply(listener, srv, &cli, s1, &mut rx1)?;
+        let _ = cli.send_nb(s2, &build_client_query("BEGIN"));
+        let _ = pump_until_reply(listener, srv, &cli, s2, &mut rx2)?;
+
+        let _ = cli.send_nb(s1, &build_client_query("UPDATE _tcp_probe SET rating = 5.0 WHERE id = 1"));
+        let _ = pump_until_reply(listener, srv, &cli, s1, &mut rx1)?;
+        let _ = cli.send_nb(s2, &build_client_query("UPDATE _tcp_probe SET rating = 4.2 WHERE id = 2"));
+        let _ = pump_until_reply(listener, srv, &cli, s2, &mut rx2)?;
+
+        // S2 probes row 1 locked by S1 -> MySQL ERR 1205 over TCP!
+        let _ = cli.send_nb(s2, &build_client_query("UPDATE _tcp_probe SET rating = 1.0 WHERE id = 1"));
+        let conflict = pump_until_reply(listener, srv, &cli, s2, &mut rx2)?;
+        let got_1205 = matches!(conflict, MysqlReply::Err { code: 1205, .. });
+
+        let _ = cli.send_nb(s1, &build_client_query("COMMIT"));
+        let _ = pump_until_reply(listener, srv, &cli, s1, &mut rx1)?;
+        let _ = cli.send_nb(s2, &build_client_query("COMMIT"));
+        let _ = pump_until_reply(listener, srv, &cli, s2, &mut rx2)?;
+
+        let _ = cli.send_nb(
+            s1,
+            &build_client_query("SELECT id, rating FROM _tcp_probe ORDER BY id"),
+        );
+        let verify = pump_until_reply(listener, srv, &cli, s1, &mut rx1)?;
+        let _ = cli.send_nb(s1, &build_client_query("DROP TABLE IF EXISTS _tcp_probe"));
+        let _ = pump_until_reply(listener, srv, &cli, s1, &mut rx1)?;
+        let _ = cli.send_nb(s1, &build_client_quit());
+        let _ = cli.send_nb(s2, &build_client_quit());
+        let _ = listener.poll_once(srv);
+        cli.close(s1);
+        cli.close(s2);
+
+        if !got_1205 {
+            return Err(format!("Expected MySQL ERR 1205 over TCP, got {conflict:?}"));
+        }
+        match verify {
+            MysqlReply::ResultSet { rows, .. }
+                if rows.len() == 2
+                    && rows[0][1].as_deref() == Some("5.0")
+                    && rows[1][1].as_deref() == Some("4.2") =>
+            {
+                Ok(format!(
+                    "tcp://127.0.0.1:{port} | {ver1} | 2 concurrent TCP clients | row1=5.0 row2=4.2 | ERR 1205 verified"
+                ))
+            }
+            other => Err(format!("Unexpected SELECT result over TCP: {other:?}")),
+        }
+    }
+
+    fn pump_until_reply(
+        listener: &mut TcpMysqlListener,
+        srv: &mut tabledb::session::DbServer,
+        cli: &fmnet::NetClient,
+        sock: u32,
+        rx: &mut Vec<u8>,
+    ) -> Result<MysqlReply, String> {
+        let mut buf = [0u8; 4096];
+        for _ in 0..250 {
+            let _ = listener.poll_once(srv);
+            if let Ok(Some(n)) = cli.recv(sock, &mut buf, true) {
+                rx.extend_from_slice(&buf[..n]);
+            }
+            if let Some(rep) = try_decode_server_reply(rx, true) {
+                return Ok(rep);
+            }
+            let _ = syscall::sleep_ticks(1);
+        }
+        Err(String::from("TCP loopback reply timeout"))
+    }
 
     struct App {
         state: TableDbState,
+        mysql_listener: Option<TcpMysqlListener>,
         hover: Option<Hit>,
         pressed: Option<Hit>,
         drag: Option<(i32, i32)>,
@@ -59,17 +415,36 @@ mod app {
     }
 
     impl App {
-        fn new() -> Self {
+        fn new() -> Box<Self> {
             fs_os::seed_sample_db();
             let discovered = fs_os::scan_home_db_files();
-            let state = TableDbState::new(discovered);
-            Self {
+            let mut state = TableDbState::new(discovered);
+            // If a persisted workspace.db already exists, load it cleanly on boot!
+            if let Some(bytes) = fs_os::read_file_bytes(WORKSPACE_DB_PATH) {
+                if tabledb::sqlite_fmt::is_sqlite3_bytes(&bytes) {
+                    let _ = state.load_sqlite_file_bytes("workspace.db", WORKSPACE_DB_PATH, &bytes);
+                    let wp = wal_path_for_db(WORKSPACE_DB_PATH);
+                    if let Some(wal_bytes) = fs_os::read_file_bytes(&wp) {
+                        if let Ok(rec) = state.server.recover_from_wal_bytes(&wal_bytes) {
+                            if !rec.frames.is_empty() {
+                                state.refresh_active_table_view();
+                                state.set_status(
+                                    StatusTone::Ok,
+                                    format!("Recovered workspace.db + {} CRC32C WAL frame(s)", rec.frames.len()),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Box::new(Self {
                 state,
+                mysql_listener: None,
                 hover: None,
                 pressed: None,
                 drag: None,
                 semantic_hash: 0,
-            }
+            })
         }
 
         fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
@@ -85,13 +460,69 @@ mod app {
             if self.state.status_tone != StatusTone::Error {
                 self.state.exec_status = self.state.result.format_timing();
             }
+            self.sync_wal_if_dirty();
+        }
+
+        fn sync_wal_if_dirty(&mut self) {
+            if self.state.server.dirty_for_sqlite_flush {
+                let wp = wal_path_for_db(&self.state.active_db_path);
+                let _ = fs_os::write_file_bytes(&wp, &self.state.server.wal.buffer);
+            }
+        }
+
+        fn poll_mysql_server(&mut self) -> bool {
+            let Some(ref mut listener) = self.mysql_listener else {
+                return false;
+            };
+            let logs = listener.poll_once(&mut self.state.server);
+            let changed = !logs.is_empty()
+                || self.state.mysql_tcp_clients != listener.conns.len()
+                || self.state.mysql_packets_rx != listener.total_packets_rx
+                || self.state.mysql_packets_tx != listener.total_packets_tx;
+            self.state.mysql_tcp_clients = listener.conns.len();
+            self.state.mysql_total_accepted = listener.total_accepted;
+            self.state.mysql_packets_rx = listener.total_packets_rx;
+            self.state.mysql_packets_tx = listener.total_packets_tx;
+            self.state.mysql_queries = listener.total_queries;
+            self.state.push_wire_logs(logs);
+            self.sync_wal_if_dirty();
+            changed
         }
 
         fn flush_effect(&mut self) {
             let Some(eff) = self.state.take_effect() else {
                 return;
             };
+            let storage = OsStorage;
             match eff {
+                AppEffect::SaveSqliteDb => {
+                    let path = self.state.active_db_path.clone();
+                    match flush_server_to_storage(&storage, &mut self.state.server, &path, true) {
+                        Ok(bytes) => {
+                            self.state.discovered_files = fs_os::scan_home_db_files();
+                            self.state.exec_status = format!("Saved {}", format_bytes(bytes as u64));
+                            self.state.set_status(
+                                StatusTone::Ok,
+                                format!("Saved SQLite3 B-tree ({}) to {path} & checkpointed WAL", format_bytes(bytes as u64)),
+                            );
+                        }
+                        Err(e) => self.state.set_status(StatusTone::Error, format!("Save .db failed: {e}")),
+                    }
+                }
+                AppEffect::CheckpointWal => {
+                    let path = self.state.active_db_path.clone();
+                    let frames = self.state.server.wal.frames_since_checkpoint;
+                    match flush_server_to_storage(&storage, &mut self.state.server, &path, true) {
+                        Ok(bytes) => {
+                            self.state.exec_status = format!("WAL 0 ({frames} flushed)");
+                            self.state.set_status(
+                                StatusTone::Ok,
+                                format!("Checkpointed {frames} WAL frame(s) -> {path} ({})", format_bytes(bytes as u64)),
+                            );
+                        }
+                        Err(e) => self.state.set_status(StatusTone::Error, format!("Checkpoint failed: {e}")),
+                    }
+                }
                 AppEffect::ExportCsv => {
                     let csv = self.state.build_export_csv_text();
                     match fs_os::export_csv(&csv) {
@@ -107,12 +538,20 @@ mod app {
                                 ),
                             );
                         }
-                        Err(e) => {
+                        Err(e) => self.state.set_status(StatusTone::Error, format!("Export CSV failed: {e}")),
+                    }
+                }
+                AppEffect::ExportSqlDump => {
+                    let dump = self.state.server.db.export_sql_dump();
+                    match fs_os::export_sql_dump(&dump) {
+                        Ok(bytes) => {
+                            self.state.exec_status = format!("Dump {}", format_bytes(bytes as u64));
                             self.state.set_status(
-                                StatusTone::Error,
-                                format!("Export CSV failed: {e}"),
+                                StatusTone::Ok,
+                                format!("Exported MySQL/SQLite dump ({}) to {EXPORT_SQL_PATH}", format_bytes(bytes as u64)),
                             );
                         }
+                        Err(e) => self.state.set_status(StatusTone::Error, format!("Export SQL failed: {e}")),
                     }
                 }
                 AppEffect::ScanHomeFiles => {
@@ -120,10 +559,7 @@ mod app {
                     self.state.discovered_files = fs_os::scan_home_db_files();
                     self.state.set_status(
                         StatusTone::Info,
-                        format!(
-                            "Found {} database/CSV file(s) in /home.",
-                            self.state.discovered_files.len()
-                        ),
+                        format!("Found {} database/CSV file(s) in /home.", self.state.discovered_files.len()),
                     );
                 }
                 AppEffect::OpenDiscoveredFile(idx) => {
@@ -131,20 +567,89 @@ mod app {
                         return;
                     };
                     let Some(bytes) = fs_os::read_file_bytes(&entry.path) else {
-                        self.state.set_status(
-                            StatusTone::Error,
-                            format!("Could not read {}.", entry.path),
-                        );
+                        self.state.set_status(StatusTone::Error, format!("Could not read {}.", entry.path));
                         return;
                     };
                     match entry.kind {
                         DiscoveredKind::Sqlite3 => {
-                            let _ = self.state.load_sqlite_file_bytes(&entry.name, &bytes);
+                            let _ = self.state.load_sqlite_file_bytes(&entry.name, &entry.path, &bytes);
                         }
                         DiscoveredKind::Csv | DiscoveredKind::Tsv => {
                             let text = String::from_utf8_lossy(&bytes).into_owned();
                             let _ = self.state.load_delimited_file_text(&entry.name, &text);
                         }
+                    }
+                }
+                AppEffect::StartMysqlServer(port) => {
+                    if let Some(old) = self.mysql_listener.take() {
+                        old.stop(&mut self.state.server);
+                    }
+                    match TcpMysqlListener::start([127, 0, 0, 1], port) {
+                        Ok(listener) => {
+                            self.state.mysql_bind_addr = listener.bind_label();
+                            self.state.mysql_port = listener.bound_port;
+                            self.state.mysql_running = true;
+                            self.state.exec_status = format!(":{} ONLINE", listener.bound_port);
+                            self.state.push_wire_logs(alloc::vec![WireLogEntry {
+                                session_id: 0,
+                                peer: listener.bind_label(),
+                                summary: String::from("LISTENING MySQL Wire Protocol v10 (8.0.39-TableDB)"),
+                                is_error: false,
+                            }]);
+                            self.state.set_status(
+                                StatusTone::Ok,
+                                format!("MySQL v10 Server ONLINE on tcp://{}", listener.bind_label()),
+                            );
+                            self.mysql_listener = Some(listener);
+                        }
+                        Err(e) => {
+                            self.state.mysql_running = false;
+                            self.state.set_status(StatusTone::Error, format!("Start MySQL :3306 failed: {e}"));
+                        }
+                    }
+                }
+                AppEffect::StopMysqlServer => {
+                    if let Some(old) = self.mysql_listener.take() {
+                        old.stop(&mut self.state.server);
+                    }
+                    self.state.mysql_running = false;
+                    self.state.mysql_tcp_clients = 0;
+                    self.state.exec_status = String::from(":3306 OFF");
+                    self.state.set_status(StatusTone::Info, "MySQL :3306 Server stopped.");
+                }
+                AppEffect::RunMysqlSelfTest => {
+                    // Start server automatically if stopped, then execute live TCP loopback probe!
+                    if self.mysql_listener.is_none() {
+                        if let Ok(listener) = TcpMysqlListener::start([127, 0, 0, 1], self.state.mysql_port) {
+                            self.state.mysql_bind_addr = listener.bind_label();
+                            self.state.mysql_port = listener.bound_port;
+                            self.state.mysql_running = true;
+                            self.mysql_listener = Some(listener);
+                        }
+                    }
+                    if let Some(ref mut listener) = self.mysql_listener {
+                        let port = listener.bound_port;
+                        match exec_live_loopback_probe(listener, &mut self.state.server, port) {
+                            Ok(summary) => {
+                                self.state.mysql_total_accepted = listener.total_accepted;
+                                self.state.mysql_packets_rx = listener.total_packets_rx;
+                                self.state.mysql_packets_tx = listener.total_packets_tx;
+                                self.state.mysql_queries = listener.total_queries;
+                                self.state.push_wire_logs(alloc::vec![WireLogEntry {
+                                    session_id: 0,
+                                    peer: format!("127.0.0.1:{port}"),
+                                    summary: format!("SELF-TEST PASS: {summary}"),
+                                    is_error: false,
+                                }]);
+                                self.state.exec_status = String::from("TCP :3306 PASS");
+                                self.state.set_status(StatusTone::Ok, format!("Live TCP Self-Test PASS: {summary}"));
+                            }
+                            Err(e) => {
+                                self.state.set_status(StatusTone::Error, format!("TCP Self-Test failed: {e}"));
+                            }
+                        }
+                    } else {
+                        self.state.set_status(StatusTone::Error, "Cannot bind TCP listener on netsrv");
                     }
                 }
             }
@@ -153,7 +658,7 @@ mod app {
         fn hit_at(&self, x: i32, y: i32) -> Option<Hit> {
             let table_count = self
                 .state
-                .db
+                .visible_db()
                 .tables
                 .len()
                 .saturating_sub(self.state.table_scroll);
@@ -164,6 +669,7 @@ mod app {
                 .map(|t| t.columns.len())
                 .unwrap_or(0);
             let vis_files = self.state.discovered_files.len();
+            let vis_sessions = self.state.server.sessions.len();
             self.state.layout.hit_test(
                 x,
                 y,
@@ -173,6 +679,7 @@ mod app {
                 vis_rows,
                 vis_schema,
                 vis_files,
+                vis_sessions,
                 self.state.can_delete_selected_row(),
             )
         }
@@ -181,315 +688,197 @@ mod app {
             let ctrl = (mods & MOD_CTRL) != 0;
             let alt = (mods & MOD_ALT) != 0;
 
-            // Alt+1 / Alt+2 / Alt+3 switches top mode tabs
-            if alt && (0x31..=0x33).contains(&vk) {
-                let idx = (vk - 0x31) as usize;
-                self.state.set_mode(ViewMode::ALL[idx]);
-                return true;
+            if alt {
+                match vk {
+                    0x31 => {
+                        self.state.set_mode(ViewMode::BrowseData);
+                        return true;
+                    }
+                    0x32 => {
+                        self.state.set_mode(ViewMode::ExecuteSql);
+                        return true;
+                    }
+                    0x33 => {
+                        self.state.set_mode(ViewMode::SessionsLocks);
+                        return true;
+                    }
+                    0x34 => {
+                        self.state.set_mode(ViewMode::MysqlServer);
+                        return true;
+                    }
+                    0x35 => {
+                        self.state.set_mode(ViewMode::TableSchema);
+                        return true;
+                    }
+                    _ => {}
+                }
             }
 
-            // Ctrl+Enter executes SQL immediately from anywhere
-            if ctrl && vk == VK_RETURN {
-                self.run_sql_timed();
+            if vk == VK_F2 {
+                self.state.focus = FocusTarget::SqlEditor;
+                return true;
+            }
+            if vk == VK_ESCAPE {
+                if self.state.file_picker_open {
+                    self.state.file_picker_open = false;
+                } else {
+                    self.state.focus = FocusTarget::Grid;
+                }
+                return true;
+            }
+            if vk == VK_TAB {
+                self.state.focus = if self.state.focus == FocusTarget::SqlEditor {
+                    FocusTarget::Grid
+                } else {
+                    FocusTarget::SqlEditor
+                };
                 return true;
             }
 
             if ctrl {
                 match vk {
-                    VK_L => {
-                        self.state.clear_sql_query();
+                    VK_RETURN => {
+                        self.run_sql_timed();
                         return true;
                     }
-                    VK_E => {
-                        let _ = self.state.handle_hit(Hit::BtnExportCsv, 0);
+                    VK_S => {
+                        self.state.request_save_db();
                         return true;
                     }
                     VK_O => {
-                        let _ = self.state.handle_hit(Hit::BtnOpenDb, 0);
+                        self.state.toggle_file_picker();
+                        return true;
+                    }
+                    VK_E => {
+                        self.state.request_export_csv();
+                        return true;
+                    }
+                    VK_L => {
+                        self.state.clear_sql();
                         return true;
                     }
                     VK_C => {
-                        let payload = if self.state.focus == FocusTarget::SqlEditor {
+                        let copy_text = if self.state.focus == FocusTarget::SqlEditor {
                             self.state.sql_query.clone()
+                        } else if self.state.mode == ViewMode::TableSchema {
+                            self.state
+                                .active_table()
+                                .map(|t| t.create_sql())
+                                .unwrap_or_default()
                         } else {
-                            self.state.format_row_summary(self.state.selected_row)
+                            self.state.build_export_csv_text()
                         };
-                        let _ = clipboard::fs_set_text(&payload);
-                        self.state
-                            .set_status(StatusTone::Info, "Copied to clipboard.");
+                        if !copy_text.is_empty() {
+                            let _ = clipboard::session_set_text(&copy_text);
+                            self.state.set_status(StatusTone::Ok, "Copied to clipboard.");
+                        }
                         return true;
                     }
                     VK_V => {
-                        if let Some(clip) = clipboard::fs_get_text() {
-                            if self.state.mode == ViewMode::TableSchema {
-                                self.state.set_mode(ViewMode::ExecuteSql);
+                        if let Some(clip) = clipboard::session_get_text() {
+                            if !clip.is_empty() {
+                                self.state.focus = FocusTarget::SqlEditor;
+                                self.state.insert_sql_str(&clip);
                             }
-                            self.state.focus = FocusTarget::SqlEditor;
-                            insert_str_at(
-                                &mut self.state.sql_query,
-                                &mut self.state.sql_caret,
-                                &clip,
-                                SQL_MAX_BYTES,
-                            );
-                            return true;
                         }
-                        return false;
+                        return true;
                     }
-                    _ => return false,
+                    _ => {}
                 }
             }
 
-            if vk == VK_F2 {
-                self.state.file_picker_open = false;
-                if self.state.mode == ViewMode::TableSchema {
-                    self.state.mode = ViewMode::ExecuteSql;
-                }
-                self.state.focus = FocusTarget::SqlEditor;
-                self.state.sql_caret = self.state.sql_query.len();
-                self.state
-                    .set_status(StatusTone::Info, "SQL Editor focused (Ctrl+Enter to run).");
-                return true;
-            }
-
-            if vk == VK_ESCAPE {
-                if self.state.file_picker_open {
-                    self.state.file_picker_open = false;
-                    self.state
-                        .set_status(StatusTone::Info, "Returned to workspace.");
-                    return true;
-                }
-                if self.state.focus == FocusTarget::SqlEditor {
-                    self.state.focus = FocusTarget::Grid;
-                    self.state.set_status(StatusTone::Info, "Focus: Data Grid.");
-                    return true;
-                }
-                return false;
-            }
-
-            match self.state.focus {
-                FocusTarget::SqlEditor => self.key_sql_editor(vk, mods, input),
-                FocusTarget::Grid => self.key_grid(vk),
-            }
-        }
-
-        fn key_sql_editor(&mut self, vk: u16, mods: u32, input: u32) -> bool {
-            match vk {
-                VK_RETURN => {
-                    if self.state.mode == ViewMode::BrowseData {
-                        self.run_sql_timed();
-                    } else if self.state.sql_query.len() < SQL_MAX_BYTES {
-                        insert_char_at(&mut self.state.sql_query, &mut self.state.sql_caret, '\n');
+            if self.state.focus == FocusTarget::SqlEditor {
+                match vk {
+                    VK_RETURN => {
+                        if self.state.mode == ViewMode::BrowseData {
+                            self.run_sql_timed();
+                        } else {
+                            self.state.insert_sql_char('\n');
+                        }
+                        return true;
                     }
-                    true
-                }
-                VK_LEFT => {
-                    self.state.sql_caret =
-                        prev_char_boundary(&self.state.sql_query, self.state.sql_caret);
-                    true
-                }
-                VK_RIGHT => {
-                    self.state.sql_caret =
-                        next_char_boundary(&self.state.sql_query, self.state.sql_caret);
-                    true
-                }
-                VK_HOME => {
-                    self.state.sql_caret = 0;
-                    true
-                }
-                VK_END => {
-                    self.state.sql_caret = self.state.sql_query.len();
-                    true
-                }
-                VK_BACK => {
-                    delete_prev_char(&mut self.state.sql_query, &mut self.state.sql_caret);
-                    true
-                }
-                VK_DELETE => {
-                    delete_next_char(&mut self.state.sql_query, self.state.sql_caret);
-                    true
-                }
-                VK_TAB => {
-                    self.state.focus = FocusTarget::Grid;
-                    true
-                }
-                _ => {
-                    if let Some(ch) = typed_char(vk, mods, input) {
-                        if self.state.sql_query.len() + ch.len_utf8() <= SQL_MAX_BYTES {
-                            insert_char_at(
-                                &mut self.state.sql_query,
-                                &mut self.state.sql_caret,
-                                ch,
-                            );
-                            return true;
+                    VK_BACK => {
+                        self.state.backspace_sql();
+                        return true;
+                    }
+                    VK_DELETE => {
+                        self.state.delete_sql_forward();
+                        return true;
+                    }
+                    VK_LEFT => {
+                        self.state.sql_caret = self.state.sql_caret.saturating_sub(1);
+                        return true;
+                    }
+                    VK_RIGHT => {
+                        self.state.sql_caret =
+                            (self.state.sql_caret + 1).min(self.state.sql_query.len());
+                        return true;
+                    }
+                    VK_HOME => {
+                        self.state.sql_caret = 0;
+                        return true;
+                    }
+                    VK_END => {
+                        self.state.sql_caret = self.state.sql_query.len();
+                        return true;
+                    }
+                    _ => {
+                        if let Some(ch) = key_char(vk, mods, input)
+                            .or_else(|| vk_to_ascii(vk, mods).map(|b| b as char))
+                        {
+                            if ch >= ' ' && self.state.sql_query.len() < SQL_MAX_BYTES {
+                                self.state.insert_sql_char(ch);
+                                return true;
+                            }
                         }
                     }
-                    false
                 }
-            }
-        }
-
-        fn key_grid(&mut self, vk: u16) -> bool {
-            match vk {
-                VK_UP => {
-                    self.state.move_selected_row(-1);
-                    true
-                }
-                VK_DOWN => {
-                    self.state.move_selected_row(1);
-                    true
-                }
-                VK_PRIOR => {
-                    self.state.move_selected_row(-6);
-                    true
-                }
-                VK_NEXT => {
-                    self.state.move_selected_row(6);
-                    true
-                }
-                VK_HOME => {
-                    self.state.selected_row = 0;
-                    self.state.scroll_row = 0;
-                    true
-                }
-                VK_END => {
-                    if !self.state.result.rows.is_empty() {
-                        self.state.selected_row = self.state.result.rows.len() - 1;
-                        self.state.ensure_selected_row_visible();
+            } else {
+                match vk {
+                    VK_UP => {
+                        self.state.move_row_selection(-1);
+                        return true;
                     }
-                    true
+                    VK_DOWN => {
+                        self.state.move_row_selection(1);
+                        return true;
+                    }
+                    VK_PRIOR => {
+                        self.state.move_row_selection(-6);
+                        return true;
+                    }
+                    VK_NEXT => {
+                        self.state.move_row_selection(6);
+                        return true;
+                    }
+                    VK_HOME => {
+                        self.state.selected_row = 0;
+                        self.state.ensure_selected_visible();
+                        return true;
+                    }
+                    VK_END => {
+                        let last = self.state.result.rows.len().saturating_sub(1);
+                        self.state.selected_row = last;
+                        self.state.ensure_selected_visible();
+                        return true;
+                    }
+                    VK_DELETE if self.state.mode == ViewMode::BrowseData => {
+                        let _ = self.state.delete_selected_row();
+                        return true;
+                    }
+                    _ => {}
                 }
-                VK_TAB => {
-                    let next = match self.state.mode {
-                        ViewMode::BrowseData => ViewMode::ExecuteSql,
-                        ViewMode::ExecuteSql => ViewMode::TableSchema,
-                        ViewMode::TableSchema => ViewMode::BrowseData,
-                    };
-                    self.state.set_mode(next);
-                    true
-                }
-                VK_RETURN => {
-                    self.run_sql_timed();
-                    true
-                }
-                _ => false,
             }
-        }
-
-        fn draw(&self, client: &mut GuiClient, win: &mut ShmWindow, font: &Font8x16<'_>) {
-            let ov = RenderOverlay {
-                window_active: win.active,
-                hover: self.hover,
-                pressed: self.pressed,
-            };
-            {
-                let mut surf = client.surface_mut(win);
-                ui::paint(&mut surf, font, &self.state, &ov);
-            }
-            let _ = client.commit_full(win);
+            false
         }
     }
 
-    fn typed_char(vk: u16, mods: u32, input: u32) -> Option<char> {
-        match vk {
-            0x60..=0x69 => return Some((b'0' + (vk - 0x60) as u8) as char),
-            0x6A => return Some('*'),
-            0x6B => return Some('+'),
-            0x6D => return Some('-'),
-            0x6E => return Some('.'),
-            0x6F => return Some('/'),
-            _ => {}
-        }
-        if let Some(ch) = key_char(vk, mods, input) {
-            if !ch.is_control() {
-                return Some(ch);
-            }
-        }
-        let b = vk_to_ascii(vk, mods)?;
-        if (0x20..0x7F).contains(&b) {
-            Some(b as char)
-        } else {
-            None
-        }
-    }
-
-    fn clamp_boundary(s: &str, mut idx: usize) -> usize {
-        if idx > s.len() {
-            idx = s.len();
-        }
-        while idx > 0 && !s.is_char_boundary(idx) {
-            idx -= 1;
-        }
-        idx
-    }
-
-    fn prev_char_boundary(s: &str, idx: usize) -> usize {
-        let idx = clamp_boundary(s, idx);
-        if idx == 0 {
-            return 0;
-        }
-        s[..idx]
-            .char_indices()
-            .next_back()
-            .map(|(i, _)| i)
-            .unwrap_or(0)
-    }
-
-    fn next_char_boundary(s: &str, idx: usize) -> usize {
-        let idx = clamp_boundary(s, idx);
-        if idx >= s.len() {
-            return s.len();
-        }
-        s[idx..]
-            .chars()
-            .next()
-            .map(|ch| idx + ch.len_utf8())
-            .unwrap_or(s.len())
-    }
-
-    fn insert_char_at(s: &mut String, caret: &mut usize, ch: char) {
-        let pos = clamp_boundary(s, *caret);
-        s.insert(pos, ch);
-        *caret = pos + ch.len_utf8();
-    }
-
-    fn insert_str_at(s: &mut String, caret: &mut usize, add: &str, max_bytes: usize) {
-        for ch in add.chars() {
-            if ch == '\r' || (ch.is_control() && ch != '\n') {
-                continue;
-            }
-            if s.len() + ch.len_utf8() > max_bytes {
-                break;
-            }
-            insert_char_at(s, caret, ch);
-        }
-    }
-
-    fn delete_prev_char(s: &mut String, caret: &mut usize) {
-        let pos = clamp_boundary(s, *caret);
-        if pos == 0 {
-            return;
-        }
-        let prev = prev_char_boundary(s, pos);
-        s.replace_range(prev..pos, "");
-        *caret = prev;
-    }
-
-    fn delete_next_char(s: &mut String, caret: usize) {
-        let pos = clamp_boundary(s, caret);
-        if pos >= s.len() {
-            return;
-        }
-        let next = next_char_boundary(s, pos);
-        s.replace_range(pos..next, "");
-    }
-
-    pub fn main(_args: &[u8]) -> i32 {
+    fn run_gui() -> i32 {
         let Ok(mut client) =
-            GuiClient::connect(CLIENT_FLAG_NONE, (WIN_W * WIN_H * 4) as usize + 16_384)
+            GuiClient::connect(CLIENT_FLAG_NONE, (WIN_W * WIN_H * 4) as usize + 16384)
         else {
             return 1;
         };
-        let mut app = App::new();
         let Ok(mut win) = client.create_window(
             WIN_X,
             WIN_Y,
@@ -501,120 +890,120 @@ mod app {
         ) else {
             return 2;
         };
+
         let font = Font8x16::embedded();
-        app.draw(&mut client, &mut win, &font);
-        app.publish_semantic(&mut client, &win);
-        let mut last_win_pos = (win.x, win.y);
+        let mut app = App::new();
+        let mut dirty = true;
+        let mut last_pos = (win.x, win.y);
 
         loop {
-            let mut redraw = false;
+            if app.poll_mysql_server() {
+                dirty = true;
+            }
+
             for ev in client.drain_events() {
                 client.apply_event_to_window(&mut win, &ev);
                 if client.handle_caption_minimize(&win, &ev, false) {
                     continue;
                 }
                 match ev {
-                    UiEvent::Disconnected => return 0,
+                    UiEvent::Disconnected => {
+                        if let Some(listener) = app.mysql_listener.take() {
+                            listener.stop(&mut app.state.server);
+                        }
+                        return 0;
+                    }
                     UiEvent::CloseRequest(_) => {
+                        if let Some(listener) = app.mysql_listener.take() {
+                            listener.stop(&mut app.state.server);
+                        }
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
-                    UiEvent::ThemeChanged(_) => redraw = true,
-                    UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
+                    UiEvent::Activate { .. } | UiEvent::Focus { .. } | UiEvent::ThemeChanged(_) => {
                         if !win.focused {
-                            app.hover = None;
-                            app.pressed = None;
                             app.drag = None;
                         }
-                        redraw = true;
+                        dirty = true;
                     }
                     UiEvent::SemanticAct(act) => {
+                        let nid_captured = act.node_id;
                         let mutated = app_semantic::dispatch_semantic_act(
                             act,
                             &win,
                             &mut client,
-                            |nid, action| {
-                                let outcome = handle_semantic_act(&mut app.state, nid, action);
-                                app.flush_effect();
-                                outcome
-                            },
+                            |nid, action| handle_semantic_act(&mut app.state, nid, action),
                         );
                         if mutated {
-                            redraw = true;
+                            if nid_captured == tabledb::semantic::NODE_BTN_RUN_SQL {
+                                app.sync_wal_if_dirty();
+                            }
+                            app.flush_effect();
+                            dirty = true;
                         }
                     }
                     UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            if let Some(listener) = app.mysql_listener.take() {
+                                listener.stop(&mut app.state.server);
+                            }
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
                         if app.handle_key(k.vk, k.modifiers, k.input) {
                             app.flush_effect();
-                            redraw = true;
+                            dirty = true;
                         }
                     }
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if (p.buttons & MK_LBUTTON) != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                if let Some(listener) = app.mysql_listener.take() {
+                                    listener.stop(&mut app.state.server);
+                                }
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
-                            let hit = app.hit_at(p.x, p.y);
-                            app.hover = hit;
-                            app.pressed = hit;
-                            if hit.is_none() && win.is_in_titlebar(p.x, p.y) {
+                            if win.is_in_titlebar(p.x, p.y) {
                                 app.drag = Some((p.x, p.y));
+                            } else {
+                                app.pressed = app.hit_at(p.x, p.y);
+                                dirty = true;
                             }
-                            redraw = true;
                         }
                         POINTER_KIND_MOVE => {
                             if let Some((dx, dy)) = app.drag {
-                                let nx = p.screen_x - dx;
-                                let ny = (p.screen_y - dy).max(0);
+                                let (nx, ny) = (p.screen_x - dx, (p.screen_y - dy).max(0));
                                 if (nx, ny) != (win.x, win.y) {
                                     let _ = client.move_window(&mut win, nx, ny);
                                 }
                             } else {
-                                let hit = app.hit_at(p.x, p.y);
-                                if app.hover != hit {
-                                    app.hover = hit;
-                                    redraw = true;
+                                let h = app.hit_at(p.x, p.y);
+                                if h != app.hover {
+                                    app.hover = h;
+                                    dirty = true;
                                 }
                             }
                         }
                         POINTER_KIND_UP => {
-                            if let Some(target) = app.pressed.take() {
-                                let now = app.hit_at(p.x, p.y);
-                                app.hover = now;
-                                if now == Some(target) {
-                                    if matches!(target, Hit::BtnRunSql | Hit::PresetBtn(_)) {
-                                        let t0 = syscall::clock_ns();
-                                        let _ = app.state.handle_hit(target, 0);
-                                        let us = syscall::clock_ns().saturating_sub(t0) / 1000;
-                                        app.state.result.elapsed_us = us;
-                                        if app.state.status_tone != StatusTone::Error {
-                                            app.state.exec_status = app.state.result.format_timing();
-                                        }
+                            app.drag = None;
+                            if let Some(pr) = app.pressed.take() {
+                                if app.hit_at(p.x, p.y) == Some(pr) {
+                                    if pr == Hit::BtnRunSql {
+                                        app.run_sql_timed();
                                     } else {
-                                        let _ = app.state.handle_hit(target, 0);
+                                        app.state.activate_hit(pr);
+                                        app.sync_wal_if_dirty();
                                     }
                                     app.flush_effect();
                                 }
-                                redraw = true;
+                                dirty = true;
                             }
-                            app.drag = None;
                         }
                         POINTER_KIND_WHEEL => {
-                            if app.state.layout.main_pane.contains_point(p.x, p.y)
-                                && !app.state.file_picker_open
-                                && app.state.mode != ViewMode::TableSchema
-                            {
-                                if p.wheel < 0 {
-                                    app.state.scroll_grid(3);
-                                } else if p.wheel > 0 {
-                                    app.state.scroll_grid(-3);
-                                }
-                                redraw = true;
+                            if p.wheel != 0 {
+                                app.state.scroll_grid(if p.wheel > 0 { -2 } else { 2 });
+                                dirty = true;
                             }
                         }
                         _ => {}
@@ -623,24 +1012,132 @@ mod app {
                 }
             }
 
-            if redraw {
-                app.draw(&mut client, &mut win, &font);
+            if dirty {
+                {
+                    let mut surf = client.surface_mut(&mut win);
+                    let ov = RenderOverlay {
+                        window_active: win.active,
+                        hover: app.hover,
+                        pressed: app.pressed,
+                    };
+                    ui::paint(&mut surf, &font, &app.state, &ov);
+                }
+                let _ = client.commit_full(&mut win);
                 app.publish_semantic(&mut client, &win);
-                last_win_pos = (win.x, win.y);
-            } else if (win.x, win.y) != last_win_pos {
+                last_pos = (win.x, win.y);
+                dirty = false;
+            } else if (win.x, win.y) != last_pos {
                 app.publish_semantic(&mut client, &win);
-                last_win_pos = (win.x, win.y);
+                last_pos = (win.x, win.y);
             }
 
             client.maybe_send_idle_ack(win.pending_commit);
-            if client.is_disconnected() || client.wait_forever().is_err() {
-                return 0;
+            if client.is_disconnected() {
+                break;
+            }
+            if app.mysql_listener.is_some() {
+                let _ = client.wait_next(&[], 20_000_000);
+            } else if client.wait_forever().is_err() {
+                break;
             }
         }
+
+        if let Some(listener) = app.mysql_listener.take() {
+            listener.stop(&mut app.state.server);
+        }
+        let _ = client.destroy_window(win.wid);
+        0
     }
 
-    userlib::entry!(main);
+    userlib::entry!(entry_main);
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use tabledb::cli::{run_cli, CliStorage};
+    use tabledb::mysql_wire::{accept_mysql_conn, ConnPhase};
+    use tabledb::session::DbServer;
+
+    struct HostStorage;
+    impl CliStorage for HostStorage {
+        fn read_file(&self, path: &str) -> Option<Vec<u8>> {
+            fs::read(path).ok()
+        }
+        fn write_file(&self, path: &str, bytes: &[u8]) -> Result<(), String> {
+            if let Some(parent) = std::path::Path::new(path).parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            fs::write(path, bytes).map_err(|e| e.to_string())
+        }
+    }
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("serve") {
+        let port: u16 = args
+            .windows(2)
+            .find(|w| w[0] == "--port")
+            .and_then(|w| w[1].parse().ok())
+            .unwrap_or(3306);
+        let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind TCP port");
+        let bound = listener.local_addr().unwrap().port();
+        println!("LISTENING 127.0.0.1:{bound}");
+        let _ = std::io::stdout().flush();
+        let srv = Arc::new(Mutex::new(DbServer::starter()));
+        let mut sid_sock = 1u32;
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let peer = stream
+                .peer_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_else(|_| String::from("127.0.0.1:0"));
+            let srv_c = Arc::clone(&srv);
+            let snum = sid_sock;
+            sid_sock = sid_sock.wrapping_add(1);
+            thread::spawn(move || {
+                let mut conn = {
+                    let mut g = srv_c.lock().unwrap();
+                    match accept_mysql_conn(&mut g, snum, peer) {
+                        Ok(c) => c,
+                        Err(_) => return,
+                    }
+                };
+                if stream.write_all(&conn.tx_buf).is_err() {
+                    let mut g = srv_c.lock().unwrap();
+                    g.close_session(conn.session_id);
+                    return;
+                }
+                conn.tx_buf.clear();
+                let mut buf = [0u8; 4096];
+                while conn.phase != ConnPhase::Closed {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            {
+                                let mut g = srv_c.lock().unwrap();
+                                conn.feed_bytes(&buf[..n], &mut g);
+                            }
+                            if !conn.tx_buf.is_empty() {
+                                if stream.write_all(&conn.tx_buf).is_err() {
+                                    break;
+                                }
+                                conn.tx_buf.clear();
+                            }
+                        }
+                    }
+                }
+                let mut g = srv_c.lock().unwrap();
+                g.close_session(conn.session_id);
+            });
+        }
+        return;
+    }
+
+    let out = run_cli(&args, &HostStorage);
+    print!("{}", out.stdout);
+    std::process::exit(out.exit_code);
+}

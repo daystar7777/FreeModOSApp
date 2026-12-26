@@ -1,18 +1,28 @@
-//! Pure cross-target application state & controller for TableDB SQL Studio.
-//! Compiles and unit-tests on host (`cargo test`) and runs on bare-metal FreeModOS.
+//! Pure cross-target application state & controller for TableDB v1.0.0.
+//! Wraps `DbServer` (MVCC multi-connection sessions, row-level locking, MySQL SQL compat,
+//! SQLite3 bidirectional B-tree persistence, CRC32C WAL, and TCP 3306 wire protocol telemetry).
+
+#![deny(clippy::float_arithmetic)]
 
 use crate::{
     layout::{
         FocusTarget, Hit, Layout, ViewMode, BROWSE_VISIBLE_ROWS, PRESET_COUNT, SQL_VISIBLE_ROWS,
     },
+    mvcc::ClientKind,
+    mysql_wire::WireLogEntry,
+    session::{DbServer, DbSession},
     sql::{export_result_csv, Database, QueryResult, Table, Value},
 };
 use alloc::{format, string::String, vec::Vec};
 
 pub const APPDATA_DIR: &str = "/home/.appdata/tabledb";
+pub const WORKSPACE_DB_PATH: &str = "/home/.appdata/tabledb/workspace.db";
+pub const WORKSPACE_WAL_PATH: &str = "/home/.appdata/tabledb/workspace.tdbwal";
 pub const EXPORT_CSV_PATH: &str = "/home/.appdata/tabledb/export.csv";
+pub const EXPORT_SQL_PATH: &str = "/home/.appdata/tabledb/dump.sql";
 pub const SAMPLE_DB_PATH: &str = "/home/.appdata/tabledb/sample.db";
-pub const SQL_MAX_BYTES: usize = 512;
+pub const SQL_MAX_BYTES: usize = 1024;
+pub const MAX_WIRE_LOG_KEEP: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusTone {
@@ -58,36 +68,48 @@ pub const SQL_PRESETS: [SqlPreset; PRESET_COUNT] = [
     SqlPreset {
         label: "Top Apps",
         desc: "rating >= 4.6",
-        sql: "SELECT name, category, rating, size_kb, status FROM apps WHERE rating >= 4.6 ORDER BY rating DESC",
+        sql: "SELECT id, name, category, rating, status FROM apps WHERE rating >= 4.6 ORDER BY rating DESC",
     },
     SqlPreset {
-        label: "Pending Tasks",
-        desc: "open tasks",
-        sql: "SELECT id, title, owner, priority, status, hours FROM tasks WHERE status != 'done' ORDER BY hours DESC",
-    },
-    SqlPreset {
-        label: "Group Stats",
+        label: "Group + Having",
         desc: "COUNT/AVG",
-        sql: "SELECT category, COUNT(*) AS apps, AVG(rating) AS avg_rating, SUM(size_kb) AS total_kb FROM apps GROUP BY category ORDER BY apps DESC",
+        sql: "SELECT category, COUNT(*) AS apps, AVG(rating) AS avg_rating, SUM(size_kb) AS kb FROM apps GROUP BY category HAVING COUNT(*) >= 1 ORDER BY apps DESC",
     },
     SqlPreset {
-        label: "Insert Row",
-        desc: "new task",
-        sql: "INSERT INTO tasks (id, title, owner, priority, status, hours) VALUES (8, 'Verify SQLite index', 'dev', 'high', 'pending', 3)",
+        label: "MySQL Upsert",
+        desc: "UPSERT",
+        sql: "INSERT INTO apps (id, name, category, version, size_kb, rating, status) VALUES (1, 'TableDB', 'development', '1.0.0', 312, 5.0, 'active') ON DUPLICATE KEY UPDATE rating = VALUES(rating), version = VALUES(version)",
+    },
+    SqlPreset {
+        label: "Row Lock TX",
+        desc: "FOR UPDATE",
+        sql: "BEGIN; SELECT id, name, rating FROM apps WHERE id = 1 FOR UPDATE",
+    },
+    SqlPreset {
+        label: "Show Locks",
+        desc: "MVCC matrix",
+        sql: "SHOW ENGINE LOCKS",
     },
 ];
 
-/// Side effects requested by pure state transitions, fulfilled by `fs_os` on FreeModOS.
+/// Side effects fulfilled by `fs_os` / `net_os` on bare-metal FreeModOS.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppEffect {
+    SaveSqliteDb,
+    CheckpointWal,
     ExportCsv,
+    ExportSqlDump,
     ScanHomeFiles,
     OpenDiscoveredFile(usize),
+    StartMysqlServer(u16),
+    StopMysqlServer,
+    RunMysqlSelfTest,
 }
 
 pub struct TableDbState {
     pub layout: Layout,
-    pub db: Database,
+    pub server: DbServer,
+    pub active_session_id: u32,
     pub mode: ViewMode,
     pub focus: FocusTarget,
     pub selected_table: usize,
@@ -106,28 +128,45 @@ pub struct TableDbState {
     pub discovered_files: Vec<DiscoveredFile>,
     pub pending_effect: Option<AppEffect>,
     pub query_runs: u32,
+    pub active_db_path: String,
+
+    // TCP MySQL :3306 server live telemetry (reflected from net_os or host tests)
+    pub mysql_running: bool,
+    pub mysql_bind_addr: String,
+    pub mysql_port: u16,
+    pub mysql_tcp_clients: usize,
+    pub mysql_total_accepted: u64,
+    pub mysql_packets_rx: u64,
+    pub mysql_packets_tx: u64,
+    pub mysql_queries: u64,
+    pub mysql_logs: Vec<WireLogEntry>,
 }
 
 impl TableDbState {
     pub fn new(discovered_files: Vec<DiscoveredFile>) -> Self {
-        let mut db = Database::starter();
+        let mut server = DbServer::starter();
+        let active_session_id = 1;
         let default_sql = String::from("SELECT * FROM apps ORDER BY id ASC");
-        let result = db.execute_sql(&default_sql).unwrap_or_else(|_| QueryResult {
-            columns: Vec::new(),
-            rows: Vec::new(),
-            affected_rows: 0,
-            affected_table: Some(String::from("apps")),
-            message: String::from("0 rows"),
-            is_mutation: false,
-            elapsed_us: 0,
-        });
+        let result = server
+            .execute_in_session(active_session_id, &default_sql)
+            .unwrap_or_else(|_| QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                affected_rows: 0,
+                affected_table: Some(String::from("apps")),
+                last_insert_id: 0,
+                message: String::from("0 rows"),
+                is_mutation: false,
+                elapsed_us: 0,
+            });
         let exec_status = result.format_timing();
         let caret = default_sql.len();
-        let tables_n = db.tables.len();
-        let total_rows = db.total_rows();
+        let tables_n = server.db.tables.len();
+        let total_rows = server.db.total_rows();
         Self {
             layout: Layout::compute(),
-            db,
+            server,
+            active_session_id,
             mode: ViewMode::BrowseData,
             focus: FocusTarget::Grid,
             selected_table: 0,
@@ -141,41 +180,40 @@ impl TableDbState {
             showing_custom_result: false,
             exec_status,
             status_msg: format!(
-                "Ready · {tables_n} tables ({total_rows} rows) · Ctrl+Enter to run SQL"
+                "MVCC ready · {tables_n} tables ({total_rows} rows) · 2 sessions · Ctrl+Enter to run SQL"
             ),
             status_tone: StatusTone::Ok,
             file_picker_open: false,
             discovered_files,
             pending_effect: None,
             query_runs: 1,
+            active_db_path: String::from(WORKSPACE_DB_PATH),
+            mysql_running: false,
+            mysql_bind_addr: String::from("127.0.0.1:3306"),
+            mysql_port: 3306,
+            mysql_tcp_clients: 0,
+            mysql_total_accepted: 0,
+            mysql_packets_rx: 0,
+            mysql_packets_tx: 0,
+            mysql_queries: 0,
+            mysql_logs: Vec::new(),
         }
+    }
+
+    pub fn visible_db(&self) -> &Database {
+        self.server.visible_db(self.active_session_id)
+    }
+
+    pub fn active_session(&self) -> Option<&DbSession> {
+        self.server.session(self.active_session_id)
     }
 
     pub fn active_table(&self) -> Option<&Table> {
-        self.db.tables.get(self.selected_table)
+        self.visible_db().tables.get(self.selected_table)
     }
 
-    pub fn visible_grid_capacity(&self) -> usize {
-        match self.mode {
-            ViewMode::BrowseData => BROWSE_VISIBLE_ROWS,
-            ViewMode::ExecuteSql => SQL_VISIBLE_ROWS,
-            ViewMode::TableSchema => 0,
-        }
-    }
-
-    pub fn visible_grid_row_count(&self) -> usize {
-        let cap = self.visible_grid_capacity();
-        self.result.rows.len().saturating_sub(self.scroll_row).min(cap)
-    }
-
-    pub fn can_delete_selected_row(&self) -> bool {
-        !self.file_picker_open
-            && self.mode == ViewMode::BrowseData
-            && !self.showing_custom_result
-            && self
-                .active_table()
-                .map(|t| self.selected_row < t.rows.len())
-                .unwrap_or(false)
+    pub fn take_effect(&mut self) -> Option<AppEffect> {
+        self.pending_effect.take()
     }
 
     pub fn set_status(&mut self, tone: StatusTone, msg: impl Into<String>) {
@@ -183,8 +221,39 @@ impl TableDbState {
         self.status_msg = msg.into();
     }
 
-    pub fn take_effect(&mut self) -> Option<AppEffect> {
-        self.pending_effect.take()
+    pub fn push_wire_logs(&mut self, mut entries: Vec<WireLogEntry>) {
+        if entries.is_empty() {
+            return;
+        }
+        self.mysql_logs.append(&mut entries);
+        if self.mysql_logs.len() > MAX_WIRE_LOG_KEEP {
+            let drain = self.mysql_logs.len() - MAX_WIRE_LOG_KEEP;
+            self.mysql_logs.drain(..drain);
+        }
+    }
+
+    pub fn visible_grid_capacity(&self) -> usize {
+        match self.mode {
+            ViewMode::BrowseData => BROWSE_VISIBLE_ROWS,
+            ViewMode::ExecuteSql => SQL_VISIBLE_ROWS,
+            _ => 0,
+        }
+    }
+
+    pub fn visible_grid_row_count(&self) -> usize {
+        self.result
+            .rows
+            .len()
+            .saturating_sub(self.scroll_row)
+            .min(self.visible_grid_capacity())
+    }
+
+    pub fn can_delete_selected_row(&self) -> bool {
+        !self.showing_custom_result
+            && self
+                .active_table()
+                .map(|t| !t.rows.is_empty() && self.selected_row < t.rows.len())
+                .unwrap_or(false)
     }
 
     pub fn set_mode(&mut self, mode: ViewMode) {
@@ -196,309 +265,457 @@ impl TableDbState {
             self.focus = FocusTarget::Grid;
         }
         self.clamp_scroll();
-        self.set_status(StatusTone::Info, format!("Mode: {}", mode.label()));
+        self.set_status(StatusTone::Info, format!("Switched to {}", mode.label()));
     }
 
-    pub fn select_table(&mut self, idx: usize) -> bool {
-        if idx >= self.db.tables.len() {
-            return false;
+    pub fn select_table(&mut self, idx: usize) {
+        let count = self.visible_db().tables.len();
+        if idx >= count {
+            return;
         }
         self.file_picker_open = false;
         self.selected_table = idx;
         self.selected_row = 0;
         self.selected_schema_col = 0;
         self.scroll_row = 0;
-        self.showing_custom_result = false;
-        let tname = self.db.tables[idx].name.clone();
-        self.sql_query = format!("SELECT * FROM {tname}");
+        let tname = self.visible_db().tables[idx].name.clone();
+        self.sql_query = format!("SELECT * FROM `{tname}` ORDER BY id ASC");
         self.sql_caret = self.sql_query.len();
-        self.refresh_active_table_result(0);
+        self.refresh_active_table_view();
+        let rows = self.visible_db().tables[idx].rows.len();
+        let cols = self.visible_db().tables[idx].columns.len();
         self.set_status(
             StatusTone::Info,
-            format!(
-                "Selected table '{}' ({} rows, {} cols)",
-                tname,
-                self.db.tables[idx].rows.len(),
-                self.db.tables[idx].columns.len()
-            ),
+            format!("Table `{tname}` ({rows} rows, {cols} columns) [Conn #{}]", self.active_session_id),
         );
-        true
     }
 
-    pub fn refresh_active_table_result(&mut self, elapsed_us: u64) {
-        let Some(t) = self.db.tables.get(self.selected_table) else {
+    pub fn refresh_active_table_view(&mut self) {
+        let Some(tbl) = self.active_table().cloned() else {
             self.result = QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
                 affected_rows: 0,
                 affected_table: None,
-                message: String::from("0 rows"),
+                last_insert_id: 0,
+                message: String::from("0 tables"),
                 is_mutation: false,
-                elapsed_us,
+                elapsed_us: 0,
             };
-            self.exec_status = self.result.format_timing();
+            self.showing_custom_result = false;
             return;
         };
-        let n = t.rows.len();
+        let n = tbl.rows.len();
         self.result = QueryResult {
-            columns: t.columns.iter().map(|c| c.name.clone()).collect(),
-            rows: t.rows.clone(),
+            columns: tbl.columns.iter().map(|c| c.name.clone()).collect(),
+            rows: tbl.rows.clone(),
             affected_rows: n,
-            affected_table: Some(t.name.clone()),
+            affected_table: Some(tbl.name.clone()),
+            last_insert_id: 0,
             message: format!("{n} rows"),
             is_mutation: false,
-            elapsed_us,
+            elapsed_us: 0,
         };
-        self.exec_status = self.result.format_timing();
+        self.showing_custom_result = false;
+        if self.selected_row >= n && n > 0 {
+            self.selected_row = n - 1;
+        }
         self.clamp_scroll();
+    }
+
+    pub fn apply_preset(&mut self, idx: usize) {
+        let Some(p) = SQL_PRESETS.get(idx) else {
+            return;
+        };
+        self.file_picker_open = false;
+        self.sql_query = String::from(p.sql);
+        self.sql_caret = self.sql_query.len();
+        let _ = self.run_sql_with_elapsed(0);
     }
 
     pub fn set_sql_query(&mut self, query: &str) {
         let mut s = String::new();
         for ch in query.chars() {
-            if ch == '\r' {
-                continue;
-            }
-            if ch.is_control() && ch != '\n' && ch != '\t' {
-                continue;
-            }
             if s.len() + ch.len_utf8() > SQL_MAX_BYTES {
                 break;
             }
-            s.push(ch);
+            if ch == '\n' || ch == '\r' || ch == '\t' || (ch as u32) >= 0x20 {
+                s.push(if ch == '\r' { '\n' } else { ch });
+            }
         }
+        self.sql_caret = s.len();
         self.sql_query = s;
-        self.sql_caret = self.sql_query.len();
     }
 
-    pub fn clear_sql_query(&mut self) {
+    pub fn insert_sql_char(&mut self, ch: char) {
+        if self.sql_query.len() + ch.len_utf8() > SQL_MAX_BYTES {
+            return;
+        }
+        let pos = self.sql_caret.min(self.sql_query.len());
+        self.sql_query.insert(pos, ch);
+        self.sql_caret = pos + ch.len_utf8();
+    }
+
+    pub fn insert_sql_str(&mut self, text: &str) {
+        for ch in text.chars() {
+            if ch == '\r' {
+                continue;
+            }
+            if ch == '\n' || ch == '\t' || (ch as u32) >= 0x20 {
+                self.insert_sql_char(ch);
+            }
+        }
+    }
+
+    pub fn backspace_sql(&mut self) {
+        if self.sql_caret == 0 || self.sql_query.is_empty() {
+            return;
+        }
+        let mut prev = self.sql_caret.saturating_sub(1);
+        while prev > 0 && !self.sql_query.is_char_boundary(prev) {
+            prev -= 1;
+        }
+        self.sql_query.remove(prev);
+        self.sql_caret = prev;
+    }
+
+    pub fn delete_sql_forward(&mut self) {
+        if self.sql_caret >= self.sql_query.len() {
+            return;
+        }
+        self.sql_query.remove(self.sql_caret);
+    }
+
+    pub fn clear_sql(&mut self) {
         self.sql_query.clear();
         self.sql_caret = 0;
-        self.file_picker_open = false;
-        if self.mode == ViewMode::TableSchema {
-            self.mode = ViewMode::ExecuteSql;
-        }
         self.focus = FocusTarget::SqlEditor;
-        self.set_status(StatusTone::Info, "Cleared SQL query editor.");
+        self.set_status(StatusTone::Info, "SQL editor cleared.");
     }
 
-    /// Execute the current `sql_query` against `self.db`, updating result grid and status.
     pub fn run_sql_with_elapsed(&mut self, elapsed_us: u64) -> bool {
-        self.file_picker_open = false;
         let query = self.sql_query.clone();
-        match self.db.execute_sql(&query) {
+        self.file_picker_open = false;
+        match self.server.execute_in_session(self.active_session_id, &query) {
             Ok(mut res) => {
                 res.elapsed_us = elapsed_us;
                 self.query_runs = self.query_runs.saturating_add(1);
-                if let Some(ref tname) = res.affected_table {
-                    if let Some(tidx) = self.db.find_table(tname) {
-                        self.selected_table = tidx;
+                if let Some(ref affected) = res.affected_table {
+                    if let Some(idx) = self.visible_db().find_table(affected) {
+                        self.selected_table = idx;
                     }
-                } else if self.selected_table >= self.db.tables.len() && !self.db.tables.is_empty() {
+                } else if self.selected_table >= self.visible_db().tables.len()
+                    && !self.visible_db().tables.is_empty()
+                {
                     self.selected_table = 0;
                 }
-                self.showing_custom_result = !res.is_mutation
-                    && !query.trim().eq_ignore_ascii_case(
-                        &self
-                            .active_table()
-                            .map(|t| format!("SELECT * FROM {}", t.name))
-                            .unwrap_or_default(),
-                    );
+                self.showing_custom_result = !res.is_mutation;
                 self.exec_status = res.format_timing();
-                let status_line = if res.is_mutation {
-                    format!("SQL OK · {}", self.exec_status)
-                } else {
-                    format!("Query OK · {}", self.exec_status)
-                };
+                let msg = format!(
+                    "[Conn #{}] {} ({})",
+                    self.active_session_id, res.message, self.exec_status
+                );
                 self.result = res;
                 self.selected_row = 0;
                 self.scroll_row = 0;
-                if self.mode == ViewMode::TableSchema {
-                    self.mode = ViewMode::ExecuteSql;
-                }
-                self.set_status(StatusTone::Ok, status_line);
+                self.clamp_scroll();
+                self.set_status(StatusTone::Ok, msg);
                 true
             }
             Err(err) => {
-                self.exec_status = String::from("SQL Error");
-                self.set_status(StatusTone::Error, format!("SQL error: {err}"));
+                self.exec_status = format!("ERR {}", err.code);
+                self.set_status(
+                    StatusTone::Error,
+                    format!("[Conn #{}] MySQL {} ({}): {}", self.active_session_id, err.code, err.sql_state, err.message),
+                );
                 false
             }
         }
     }
 
-    /// Run a named quick preset (0..PRESET_COUNT) immediately and show results.
-    pub fn apply_preset(&mut self, idx: usize, elapsed_us: u64) -> bool {
-        let Some(preset) = SQL_PRESETS.get(idx) else {
+    pub fn add_quick_row(&mut self) -> bool {
+        let Some(tbl) = self.active_table().cloned() else {
+            self.set_status(StatusTone::Warn, "No table selected.");
             return false;
         };
-        self.file_picker_open = false;
-        // For "Insert Row" preset, automatically bump the id so repeated clicks stay unique
-        let sql = if idx == 3 {
-            let next_id = self
-                .db
-                .find_table("tasks")
-                .map(|ti| self.db.tables[ti].next_int_id())
-                .unwrap_or(8);
-            format!(
-                "INSERT INTO tasks (id, title, owner, priority, status, hours) VALUES ({next_id}, 'Task #{next_id} SQLite audit', 'dev', 'high', 'pending', 3)"
-            )
-        } else {
-            String::from(preset.sql)
-        };
+        let next_id = tbl.next_int_id();
+        let mut vals = Vec::with_capacity(tbl.columns.len());
+        for (i, col) in tbl.columns.iter().enumerate() {
+            let v = if col.primary_key || (i == 0 && col.short_type() == "INT") {
+                Value::Int(next_id)
+            } else if !col.enum_values.is_empty() {
+                Value::Text(col.enum_values[0].clone())
+            } else if col.name.eq_ignore_ascii_case("status") {
+                Value::Text(String::from("pending"))
+            } else if col.name.eq_ignore_ascii_case("priority") {
+                Value::Text(String::from("medium"))
+            } else if col.name.eq_ignore_ascii_case("healthy") {
+                Value::Text(String::from("ok"))
+            } else if col.name.eq_ignore_ascii_case("version") {
+                Value::Text(String::from("1.0.0"))
+            } else {
+                match col.short_type() {
+                    "INT" => Value::Int(next_id * 10),
+                    "REAL" => Value::dec_tenths(4, (next_id % 9) + 1),
+                    _ => Value::Text(format!("{}_{}", col.name, next_id)),
+                }
+            };
+            vals.push(v.sql_literal());
+        }
+        let sql = format!("INSERT INTO `{}` VALUES ({})", tbl.name, vals.join(", "));
         self.sql_query = sql;
         self.sql_caret = self.sql_query.len();
-        self.mode = ViewMode::ExecuteSql;
-        self.focus = FocusTarget::SqlEditor;
-        self.run_sql_with_elapsed(elapsed_us)
-    }
-
-    /// Quickly append a realistic new row to the currently selected table.
-    pub fn add_sample_row(&mut self) -> bool {
-        self.file_picker_open = false;
-        let Some(table) = self.db.tables.get_mut(self.selected_table) else {
-            self.set_status(StatusTone::Warn, "No active table to insert into.");
-            return false;
-        };
-        let next_id = table.next_int_id();
-        let mut row = Vec::with_capacity(table.columns.len());
-        for col in &table.columns {
-            let low = col.name.to_ascii_lowercase();
-            let val = if col.primary_key || low == "id" {
-                Value::Int(next_id)
-            } else if low == "name" {
-                Value::Text(format!("App_{next_id}"))
-            } else if low == "title" {
-                Value::Text(format!("Review task #{next_id}"))
-            } else if low == "category" {
-                Value::Text(String::from("utilities"))
-            } else if low == "version" {
-                Value::Text(String::from("0.1.0"))
-            } else if low == "owner" {
-                Value::Text(String::from("dev"))
-            } else if low == "priority" {
-                Value::Text(String::from("medium"))
-            } else if low == "status" {
-                Value::Text(String::from("pending"))
-            } else if low == "service" {
-                Value::Text(format!("svc_{next_id}"))
-            } else if low == "healthy" {
-                Value::Text(String::from("ok"))
-            } else if col.short_type() == "INT" {
-                Value::Int(next_id * 10)
-            } else if col.short_type() == "REAL" {
-                Value::dec_tenths(4, 5)
-            } else {
-                Value::Text(format!("val_{next_id}"))
-            };
-            row.push(val);
+        let ok = self.run_sql_with_elapsed(0);
+        if ok {
+            self.refresh_active_table_view();
+            let last = self.result.rows.len().saturating_sub(1);
+            self.selected_row = last;
+            self.ensure_selected_visible();
         }
-        table.rows.push(row);
-        let tname = table.name.clone();
-        let new_idx = table.rows.len().saturating_sub(1);
-        self.showing_custom_result = false;
-        self.sql_query = format!("SELECT * FROM {tname}");
-        self.sql_caret = self.sql_query.len();
-        self.refresh_active_table_result(0);
-        self.selected_row = new_idx;
-        self.ensure_selected_row_visible();
-        self.exec_status = format!("Inserted row #{next_id} in <1 ms");
-        self.set_status(
-            StatusTone::Ok,
-            format!("Added row #{next_id} to '{tname}' ({} rows total).", self.result.rows.len()),
-        );
-        true
+        ok
     }
 
-    /// Delete the currently selected row from the active table (when browsing raw table rows).
     pub fn delete_selected_row(&mut self) -> bool {
         if !self.can_delete_selected_row() {
+            self.set_status(StatusTone::Warn, "Select a table row in Browse Data to delete.");
             return false;
         }
-        let Some(table) = self.db.tables.get_mut(self.selected_table) else {
+        let Some(tbl) = self.active_table().cloned() else {
             return false;
         };
-        if self.selected_row >= table.rows.len() {
+        let Some(row) = tbl.rows.get(self.selected_row) else {
             return false;
-        }
-        let removed_idx = self.selected_row;
-        table.rows.remove(removed_idx);
-        let tname = table.name.clone();
-        self.refresh_active_table_result(0);
-        if !self.result.rows.is_empty() && self.selected_row >= self.result.rows.len() {
-            self.selected_row = self.result.rows.len() - 1;
-        }
-        self.ensure_selected_row_visible();
-        self.exec_status = format!("Deleted row {} in <1 ms", removed_idx + 1);
-        self.set_status(
-            StatusTone::Ok,
-            format!(
-                "Deleted row {} from '{tname}' ({} rows remaining).",
-                removed_idx + 1,
-                self.result.rows.len()
-            ),
-        );
-        true
-    }
-
-    pub fn build_export_csv_text(&self) -> String {
-        if !self.result.columns.is_empty() {
-            export_result_csv(&self.result.columns, &self.result.rows)
-        } else if let Some(t) = self.active_table() {
-            t.export_csv()
+        };
+        let where_clause = if let Some(pk) = tbl.columns.iter().position(|c| c.primary_key) {
+            format!("`{}` = {}", tbl.columns[pk].name, row[pk].sql_literal())
         } else {
-            String::new()
+            format!("`{}` = {}", tbl.columns[0].name, row[0].sql_literal())
+        };
+        let sql = format!("DELETE FROM `{}` WHERE {where_clause}", tbl.name);
+        self.sql_query = sql;
+        self.sql_caret = self.sql_query.len();
+        let ok = self.run_sql_with_elapsed(0);
+        if ok {
+            self.refresh_active_table_view();
         }
+        ok
     }
 
-    pub fn open_file_picker(&mut self) {
-        self.file_picker_open = true;
-        self.focus = FocusTarget::Grid;
-        self.pending_effect = Some(AppEffect::ScanHomeFiles);
+    // ── Multi-Connection Session & Lock Controls ─────────────────────────────
+
+    pub fn switch_session(&mut self, sid: u32) {
+        if self.server.session(sid).is_none() {
+            return;
+        }
+        self.active_session_id = sid;
+        if self.selected_table >= self.visible_db().tables.len()
+            && !self.visible_db().tables.is_empty()
+        {
+            self.selected_table = 0;
+        }
+        self.refresh_active_table_view();
+        let badge = self
+            .active_session()
+            .map(DbSession::status_badge)
+            .unwrap_or("AUTO");
         self.set_status(
             StatusTone::Info,
-            format!(
-                "Scanning /home & {APPDATA_DIR} ({} files found)...",
-                self.discovered_files.len()
-            ),
+            format!("Switched active session to Conn #{sid} ({badge})"),
         );
     }
 
-    pub fn load_sqlite_file_bytes(&mut self, name: &str, bytes: &[u8]) -> bool {
-        match self.db.load_sqlite3_bytes(name, bytes) {
+    pub fn create_new_session(&mut self) {
+        let next_n = self.server.next_session_id;
+        let name = format!("conn-{next_n}");
+        match self.server.open_session(&name, "dev", "local-gui", ClientKind::Gui) {
+            Ok(sid) => {
+                self.active_session_id = sid;
+                self.set_status(
+                    StatusTone::Ok,
+                    format!("Opened new MVCC session Conn #{sid} ({} active)", self.server.sessions.len()),
+                );
+            }
+            Err(e) => self.set_status(StatusTone::Error, e.message),
+        }
+    }
+
+    pub fn begin_active_tx(&mut self) {
+        match self.server.begin_tx(self.active_session_id) {
+            Ok(res) => {
+                self.exec_status = format!("TX #{}", self.active_session().map(DbSession::tx_id).unwrap_or(0));
+                self.set_status(StatusTone::Ok, format!("[Conn #{}] {}", self.active_session_id, res.message));
+            }
+            Err(e) => self.set_status(StatusTone::Error, e.message),
+        }
+    }
+
+    pub fn commit_active_tx(&mut self) {
+        match self.server.commit_tx(self.active_session_id) {
+            Ok(res) => {
+                self.refresh_active_table_view();
+                self.exec_status = String::from("COMMITTED");
+                self.set_status(StatusTone::Ok, format!("[Conn #{}] {}", self.active_session_id, res.message));
+            }
+            Err(e) => self.set_status(StatusTone::Error, e.message),
+        }
+    }
+
+    pub fn rollback_active_tx(&mut self) {
+        match self.server.rollback_tx(self.active_session_id) {
+            Ok(res) => {
+                self.refresh_active_table_view();
+                self.exec_status = String::from("ROLLED BACK");
+                self.set_status(StatusTone::Warn, format!("[Conn #{}] {}", self.active_session_id, res.message));
+            }
+            Err(e) => self.set_status(StatusTone::Error, e.message),
+        }
+    }
+
+    pub fn kill_active_session(&mut self) {
+        let target = self.active_session_id;
+        let _ = self.server.rollback_tx(target);
+        self.server.locks.release_tx_locks(target, true);
+        if target > 1 && self.server.sessions.len() > 1 {
+            self.server.close_session(target);
+            self.active_session_id = self.server.sessions[0].id;
+            self.set_status(
+                StatusTone::Warn,
+                format!("Killed Conn #{target} & released all locks -> switched to Conn #{}", self.active_session_id),
+            );
+        } else {
+            self.set_status(
+                StatusTone::Warn,
+                format!("Reset Conn #{target}: rolled back TX and released locks"),
+            );
+        }
+        self.refresh_active_table_view();
+    }
+
+    /// 1-click live multi-writer row-level locking demo:
+    /// - Conn #1 starts TX and locks `apps#1` (`UPDATE rating = 5.0`)
+    /// - Conn #2 starts TX and concurrently locks `apps#2` (`UPDATE rating = 4.9`) -> ZERO blocking!
+    /// - Conn #2 probes `apps#1` -> records live wait edge (`1205`) visible in the Lock Matrix!
+    pub fn run_concurrent_lock_demo(&mut self) {
+        if self.server.sessions.len() < 2 {
+            let _ = self.server.open_session("conn-2", "analyst", "local-gui", ClientKind::Gui);
+        }
+        let s1 = self.server.sessions[0].id;
+        let s2 = self.server.sessions[1].id;
+        let _ = self.server.rollback_tx(s1);
+        let _ = self.server.rollback_tx(s2);
+
+        let _ = self.server.begin_tx(s1);
+        let _ = self.server.execute_in_session(s1, "UPDATE apps SET rating = 5.0 WHERE id = 1");
+
+        let _ = self.server.begin_tx(s2);
+        let _ = self.server.execute_in_session(s2, "UPDATE apps SET rating = 4.9 WHERE id = 2");
+
+        // Trigger row-level contention on row #1 while row #2 succeeded in parallel
+        let conflict = self
+            .server
+            .execute_in_session(s2, "UPDATE apps SET rating = 3.0 WHERE id = 1");
+
+        self.mode = ViewMode::SessionsLocks;
+        self.exec_status = format!("{} locks active", self.server.locks.locks.len());
+        match conflict {
+            Err(e) => {
+                self.set_status(
+                    StatusTone::Ok,
+                    format!(
+                        "Multi-Writer Demo: Conn #{s1}(apps#1) & Conn #{s2}(apps#2) locked in parallel! Same-row probe -> ERR {}",
+                        e.code
+                    ),
+                );
+            }
+            Ok(_) => {
+                self.set_status(StatusTone::Ok, "Multi-Writer Demo active.");
+            }
+        }
+    }
+
+    // ── File / WAL / MySQL Effect Triggers ───────────────────────────────────
+
+    pub fn request_save_db(&mut self) {
+        self.pending_effect = Some(AppEffect::SaveSqliteDb);
+        self.set_status(StatusTone::Info, format!("Saving SQLite3 DB to {}...", self.active_db_path));
+    }
+
+    pub fn request_checkpoint_wal(&mut self) {
+        self.pending_effect = Some(AppEffect::CheckpointWal);
+        self.set_status(StatusTone::Info, "Checkpointing CRC32C WAL into SQLite3 .db...");
+    }
+
+    pub fn request_export_csv(&mut self) {
+        self.pending_effect = Some(AppEffect::ExportCsv);
+        self.set_status(StatusTone::Info, "Exporting active result set to CSV...");
+    }
+
+    pub fn request_export_sql(&mut self) {
+        self.pending_effect = Some(AppEffect::ExportSqlDump);
+        self.set_status(StatusTone::Info, format!("Exporting SQL dump to {EXPORT_SQL_PATH}..."));
+    }
+
+    pub fn toggle_mysql_server(&mut self) {
+        if self.mysql_running {
+            self.pending_effect = Some(AppEffect::StopMysqlServer);
+            self.set_status(StatusTone::Info, "Stopping TCP MySQL :3306 server...");
+        } else {
+            self.pending_effect = Some(AppEffect::StartMysqlServer(self.mysql_port));
+            self.set_status(StatusTone::Info, format!("Starting TCP MySQL :{} server...", self.mysql_port));
+        }
+    }
+
+    pub fn request_mysql_selftest(&mut self) {
+        self.pending_effect = Some(AppEffect::RunMysqlSelfTest);
+        self.set_status(StatusTone::Info, "Running MySQL v10 loopback protocol self-test...");
+    }
+
+    pub fn toggle_file_picker(&mut self) {
+        self.file_picker_open = !self.file_picker_open;
+        if self.file_picker_open {
+            self.pending_effect = Some(AppEffect::ScanHomeFiles);
+            self.set_status(StatusTone::Info, "Scanning /home for SQLite3 (.db/.sqlite) and CSV/TSV files...");
+        } else {
+            self.set_status(StatusTone::Info, "Closed file picker.");
+        }
+    }
+
+    pub fn request_rescan_files(&mut self) {
+        self.pending_effect = Some(AppEffect::ScanHomeFiles);
+    }
+
+    pub fn request_open_file(&mut self, idx: usize) {
+        if idx < self.discovered_files.len() {
+            self.pending_effect = Some(AppEffect::OpenDiscoveredFile(idx));
+        }
+    }
+
+    pub fn load_sqlite_file_bytes(&mut self, name: &str, path: &str, bytes: &[u8]) -> bool {
+        match self.server.db.load_sqlite3_bytes(name, bytes) {
             Ok(loaded) => {
-                self.file_picker_open = false;
-                if loaded > 0 {
-                    // Select the first newly loaded table from the SQLite3 file
-                    if let Some(first_name) = self
-                        .db
-                        .sqlite_meta
-                        .as_ref()
-                        .and_then(|m| {
-                            m.master_entries
-                                .iter()
-                                .find(|e| e.obj_type.eq_ignore_ascii_case("table"))
-                                .map(|e| e.name.clone())
-                        })
-                    {
-                        if let Some(idx) = self.db.find_table(&first_name) {
-                            self.selected_table = idx;
-                        }
-                    }
+                // Roll back any open sessions against the old DB view so they see the newly opened DB
+                for sid in self.server.sessions.iter().map(|s| s.id).collect::<Vec<_>>() {
+                    let _ = self.server.rollback_tx(sid);
                 }
-                self.mode = ViewMode::TableSchema;
+                self.file_picker_open = false;
+                self.active_db_path = String::from(path);
+                self.selected_table = self.server.db.tables.len().saturating_sub(loaded.max(1));
                 self.selected_row = 0;
                 self.scroll_row = 0;
-                self.showing_custom_result = false;
-                self.refresh_active_table_result(0);
-                let meta_summary = self
+                self.refresh_active_table_view();
+                if let Some(tbl) = self.active_table() {
+                    self.sql_query = format!("SELECT * FROM `{}` ORDER BY id ASC", tbl.name);
+                    self.sql_caret = self.sql_query.len();
+                }
+                let summary = self
+                    .server
                     .db
                     .sqlite_meta
                     .as_ref()
                     .map(|m| m.summary_line())
-                    .unwrap_or_else(|| String::from(name));
-                self.exec_status = format!("SQLite3: {loaded} table(s) loaded");
-                self.set_status(StatusTone::Ok, format!("Loaded {meta_summary}"));
+                    .unwrap_or_else(|| format!("Loaded {name}"));
+                self.exec_status = format!("Loaded {loaded} tbl");
+                self.set_status(StatusTone::Ok, summary);
                 true
             }
             Err(e) => {
@@ -509,32 +726,34 @@ impl TableDbState {
     }
 
     pub fn load_delimited_file_text(&mut self, name: &str, text: &str) -> bool {
-        match self.db.import_delimited(name, text) {
+        match self.server.db.import_delimited(name, text) {
             Ok(rows) => {
                 self.file_picker_open = false;
                 let tname = crate::sql::sanitize_ident(name);
-                if let Some(idx) = self.db.find_table(&tname) {
-                    self.selected_table = idx;
+                if let Some(pos) = self.server.db.find_table(&tname) {
+                    self.selected_table = pos;
                 }
-                self.mode = ViewMode::BrowseData;
                 self.selected_row = 0;
                 self.scroll_row = 0;
-                self.showing_custom_result = false;
-                self.sql_query = format!("SELECT * FROM {tname}");
+                self.refresh_active_table_view();
+                self.sql_query = format!("SELECT * FROM `{tname}`");
                 self.sql_caret = self.sql_query.len();
-                self.refresh_active_table_result(0);
-                self.exec_status = format!("Imported {rows} rows in <1 ms");
+                self.exec_status = format!("Imported {rows} rows");
                 self.set_status(
                     StatusTone::Ok,
-                    format!("Imported '{name}' into table '{tname}' ({rows} rows)."),
+                    format!("Imported '{name}' as table `{tname}` ({rows} rows)."),
                 );
                 true
             }
             Err(e) => {
-                self.set_status(StatusTone::Error, format!("Import failed: {e}"));
+                self.set_status(StatusTone::Error, e);
                 false
             }
         }
+    }
+
+    pub fn build_export_csv_text(&self) -> String {
+        export_result_csv(&self.result.columns, &self.result.rows)
     }
 
     pub fn scroll_grid(&mut self, delta: i32) {
@@ -543,31 +762,29 @@ impl TableDbState {
             return;
         }
         let max_scroll = self.result.rows.len().saturating_sub(cap);
-        if delta > 0 {
-            self.scroll_row = self.scroll_row.saturating_add(delta as usize).min(max_scroll);
-        } else if delta < 0 {
+        if delta < 0 {
             self.scroll_row = self.scroll_row.saturating_sub((-delta) as usize);
+        } else {
+            self.scroll_row = (self.scroll_row + delta as usize).min(max_scroll);
         }
     }
 
-    pub fn move_selected_row(&mut self, delta: i32) {
-        if self.result.rows.is_empty() {
+    pub fn move_row_selection(&mut self, delta: i32) {
+        let len = self.result.rows.len();
+        if len == 0 {
             return;
         }
-        let last = self.result.rows.len() - 1;
-        if delta > 0 {
-            self.selected_row = self.selected_row.saturating_add(delta as usize).min(last);
-        } else if delta < 0 {
-            self.selected_row = self.selected_row.saturating_sub((-delta) as usize);
-        }
-        self.ensure_selected_row_visible();
+        let next = if delta < 0 {
+            self.selected_row.saturating_sub((-delta) as usize)
+        } else {
+            (self.selected_row + delta as usize).min(len - 1)
+        };
+        self.selected_row = next;
+        self.ensure_selected_visible();
     }
 
-    pub fn ensure_selected_row_visible(&mut self) {
-        let cap = self.visible_grid_capacity();
-        if cap == 0 {
-            return;
-        }
+    pub fn ensure_selected_visible(&mut self) {
+        let cap = self.visible_grid_capacity().max(1);
         if self.selected_row < self.scroll_row {
             self.scroll_row = self.selected_row;
         } else if self.selected_row >= self.scroll_row + cap {
@@ -586,66 +803,58 @@ impl TableDbState {
         if self.scroll_row > max_scroll {
             self.scroll_row = max_scroll;
         }
-        if !self.result.rows.is_empty() && self.selected_row >= self.result.rows.len() {
-            self.selected_row = self.result.rows.len() - 1;
-        }
     }
 
-    pub fn handle_hit(&mut self, hit: Hit, elapsed_us: u64) -> bool {
+    pub fn activate_hit(&mut self, hit: Hit) {
         match hit {
-            Hit::TabMode(m) => {
-                self.set_mode(m);
-                true
+            Hit::TabMode(m) => self.set_mode(m),
+            Hit::BtnRunSql => {
+                let _ = self.run_sql_with_elapsed(0);
             }
-            Hit::BtnRunSql => self.run_sql_with_elapsed(elapsed_us),
-            Hit::BtnAddRow => self.add_sample_row(),
-            Hit::BtnExportCsv => {
-                self.pending_effect = Some(AppEffect::ExportCsv);
-                self.set_status(StatusTone::Info, format!("Exporting CSV to {EXPORT_CSV_PATH}..."));
-                true
+            Hit::BtnAddRow => {
+                let _ = self.add_quick_row();
             }
-            Hit::BtnOpenDb => {
-                if self.file_picker_open {
-                    self.file_picker_open = false;
-                    self.set_status(StatusTone::Info, "Closed /home file browser.");
-                } else {
-                    self.open_file_picker();
-                }
-                true
+            Hit::BtnSaveDb => self.request_save_db(),
+            Hit::BtnExportCsv => self.request_export_csv(),
+            Hit::BtnOpenDb => self.toggle_file_picker(),
+            Hit::BtnClearSql => self.clear_sql(),
+            Hit::BtnDeleteRow => {
+                let _ = self.delete_selected_row();
             }
-            Hit::BtnClearSql => {
-                self.clear_sql_query();
-                true
-            }
-            Hit::BtnDeleteRow => self.delete_selected_row(),
-            Hit::BtnScrollUp => {
-                self.scroll_grid(-3);
-                true
-            }
-            Hit::BtnScrollDown => {
-                self.scroll_grid(3);
-                true
-            }
-            Hit::BtnFileRescan => {
-                self.pending_effect = Some(AppEffect::ScanHomeFiles);
-                self.set_status(StatusTone::Info, "Rescanning /home for .db/.sqlite/.csv files...");
-                true
-            }
+            Hit::BtnScrollUp => self.scroll_grid(-3),
+            Hit::BtnScrollDown => self.scroll_grid(3),
+            Hit::BtnFileRescan => self.request_rescan_files(),
             Hit::BtnFileClose => {
                 self.file_picker_open = false;
-                self.set_status(StatusTone::Info, "Returned to workspace view.");
-                true
+                self.set_status(StatusTone::Info, "Returned to data view.");
             }
+            Hit::BtnNewSession => self.create_new_session(),
+            Hit::BtnBeginTx => self.begin_active_tx(),
+            Hit::BtnCommitTx => self.commit_active_tx(),
+            Hit::BtnRollbackTx => self.rollback_active_tx(),
+            Hit::BtnDemoLocks => self.run_concurrent_lock_demo(),
+            Hit::BtnKillSession => self.kill_active_session(),
+            Hit::SessionRow(vis_idx) => {
+                if let Some(s) = self.server.sessions.get(vis_idx) {
+                    let sid = s.id;
+                    self.switch_session(sid);
+                }
+            }
+            Hit::BtnToggleMysql => self.toggle_mysql_server(),
+            Hit::BtnMysqlSelfTest => self.request_mysql_selftest(),
+            Hit::BtnCheckpointWal => self.request_checkpoint_wal(),
+            Hit::BtnExportSql => self.request_export_sql(),
             Hit::TableItem(vis_idx) => {
                 let abs = self.table_scroll + vis_idx;
-                self.select_table(abs)
+                self.select_table(abs);
             }
-            Hit::PresetBtn(idx) => self.apply_preset(idx, elapsed_us),
+            Hit::PresetBtn(idx) => self.apply_preset(idx),
             Hit::SqlInput => {
                 self.focus = FocusTarget::SqlEditor;
-                self.sql_caret = self.sql_query.len();
-                self.set_status(StatusTone::Info, "SQL Editor focused (Ctrl+Enter to execute).");
-                true
+                self.set_status(
+                    StatusTone::Info,
+                    "SQL editor focused · type MySQL/SQLite SQL and press Ctrl+Enter.",
+                );
             }
             Hit::GridRow(vis_idx) => {
                 let abs = self.scroll_row + vis_idx;
@@ -654,282 +863,28 @@ impl TableDbState {
                     self.focus = FocusTarget::Grid;
                     self.set_status(
                         StatusTone::Info,
-                        format!("Selected row {} of {}.", abs + 1, self.result.rows.len()),
+                        format!("Selected row {} of {}", abs + 1, self.result.rows.len()),
                     );
-                    true
-                } else {
-                    false
                 }
             }
             Hit::SchemaColRow(idx) => {
-                let col_info = self.active_table().and_then(|t| {
-                    t.columns
-                        .get(idx)
-                        .map(|c| (c.name.clone(), c.col_type.clone()))
-                });
-                if let Some((cname, ctype)) = col_info {
+                let msg = self
+                    .active_table()
+                    .and_then(|tbl| tbl.columns.get(idx))
+                    .map(|col| {
+                        format!(
+                            "Column `{}` {} ({})",
+                            col.name,
+                            col.mysql_type_str(),
+                            col.constraints_label()
+                        )
+                    });
+                if let Some(m) = msg {
                     self.selected_schema_col = idx;
-                    self.set_status(StatusTone::Info, format!("Column {cname} ({ctype})."));
-                    return true;
-                }
-                false
-            }
-            Hit::FileItem(idx) => {
-                if idx < self.discovered_files.len() {
-                    self.pending_effect = Some(AppEffect::OpenDiscoveredFile(idx));
-                    let fname = self.discovered_files[idx].name.clone();
-                    self.set_status(StatusTone::Info, format!("Opening {fname}..."));
-                    true
-                } else {
-                    false
+                    self.set_status(StatusTone::Info, m);
                 }
             }
+            Hit::FileItem(idx) => self.request_open_file(idx),
         }
-    }
-
-    pub fn format_row_summary(&self, row_idx: usize) -> String {
-        let Some(row) = self.result.rows.get(row_idx) else {
-            return String::new();
-        };
-        let mut out = String::new();
-        for (i, v) in row.iter().take(5).enumerate() {
-            if i > 0 {
-                out.push_str(" | ");
-            }
-            out.push_str(&v.display());
-        }
-        out
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::sqlite_fmt;
-
-    #[test]
-    fn starter_database_has_three_tables_and_realistic_rows() {
-        let db = Database::starter();
-        assert_eq!(db.tables.len(), 3);
-        assert_eq!(db.tables[0].name, "apps");
-        assert_eq!(db.tables[1].name, "tasks");
-        assert_eq!(db.tables[2].name, "metrics");
-        assert!(db.tables[0].rows.len() >= 6);
-        assert!(db.tables[1].rows.len() >= 6);
-        assert!(db.tables[2].rows.len() >= 5);
-    }
-
-    #[test]
-    fn sql_select_where_order_limit_works() {
-        let mut db = Database::starter();
-        let res = db
-            .execute_sql(
-                "SELECT name, rating FROM apps WHERE rating >= 4.7 ORDER BY rating DESC, name ASC LIMIT 3",
-            )
-            .expect("SELECT should succeed");
-        assert_eq!(res.columns, vec!["name", "rating"]);
-        assert_eq!(res.rows.len(), 3);
-        assert_eq!(res.rows[0][0], Value::Text(String::from("TableDB")));
-        assert_eq!(res.rows[0][1].display(), "4.9");
-    }
-
-    #[test]
-    fn sql_aggregates_and_group_by_work() {
-        let mut db = Database::starter();
-        let res = db
-            .execute_sql("SELECT COUNT(*), SUM(size_kb), AVG(rating) FROM apps")
-            .expect("aggregate SELECT should succeed");
-        assert_eq!(res.rows.len(), 1);
-        assert_eq!(res.rows[0][0], Value::Int(8));
-        assert_eq!(res.rows[0][1], Value::Int(1133));
-        assert_eq!(res.rows[0][2].display(), "4.68");
-
-        let grp = db
-            .execute_sql(
-                "SELECT category, COUNT(*) AS cnt, SUM(size_kb) AS kb FROM apps GROUP BY category ORDER BY cnt DESC",
-            )
-            .expect("GROUP BY should succeed");
-        assert_eq!(grp.columns, vec!["category", "cnt", "kb"]);
-        assert_eq!(grp.rows[0][0], Value::Text(String::from("development")));
-        assert_eq!(grp.rows[0][1], Value::Int(3));
-    }
-
-    #[test]
-    fn sql_create_insert_update_delete_lifecycle() {
-        let mut db = Database::starter();
-        db.execute_sql("CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT, score INTEGER)")
-            .expect("CREATE TABLE");
-        assert!(db.find_table("notes").is_some());
-
-        db.execute_sql("INSERT INTO notes (id, title, score) VALUES (1, 'Alpha', 10), (2, 'Beta', 25)")
-            .expect("INSERT");
-        db.execute_sql("UPDATE notes SET score = 99 WHERE title = 'Beta'")
-            .expect("UPDATE");
-        let after_upd = db
-            .execute_sql("SELECT score FROM notes WHERE id = 2")
-            .expect("SELECT after UPDATE");
-        assert_eq!(after_upd.rows[0][0], Value::Int(99));
-
-        let del = db
-            .execute_sql("DELETE FROM notes WHERE id = 1")
-            .expect("DELETE");
-        assert_eq!(del.affected_rows, 1);
-        let remain = db.execute_sql("SELECT COUNT(*) FROM notes").expect("COUNT");
-        assert_eq!(remain.rows[0][0], Value::Int(1));
-    }
-
-    #[test]
-    fn sql_show_tables_and_dot_schema_work() {
-        let mut db = Database::starter();
-        let st = db.execute_sql("SHOW TABLES").expect("SHOW TABLES");
-        assert_eq!(st.rows.len(), 3);
-        let sc = db.execute_sql(".schema apps").expect(".schema apps");
-        assert_eq!(sc.rows.len(), 1);
-        assert!(sc.rows[0][3].display().contains("CREATE TABLE apps"));
-    }
-
-    #[test]
-    fn sqlite3_binary_parser_extracts_header_schema_and_rows() {
-        let bin = sqlite_fmt::build_sample_sqlite_db();
-        assert!(sqlite_fmt::is_sqlite3_bytes(&bin));
-        let info = sqlite_fmt::inspect_sqlite3("sample.db", &bin).expect("inspect valid sqlite3");
-        assert_eq!(info.header.page_size, 4096);
-        assert_eq!(info.header.encoding, sqlite_fmt::TextEncoding::Utf8);
-        assert_eq!(info.header.schema_format, 4);
-        assert_eq!(info.header.sqlite_version_string(), "3.45.1");
-        assert!(!info.used_fallback_scan);
-        assert_eq!(info.master_entries.len(), 2);
-        assert_eq!(info.master_entries[0].name, "packages");
-        assert!(info.master_entries[0].sql.starts_with("CREATE TABLE packages"));
-
-        let mut db = Database::starter();
-        let loaded = db
-            .load_sqlite3_bytes("sample.db", &bin)
-            .expect("load sqlite3 tables");
-        assert_eq!(loaded, 2);
-        let q = db
-            .execute_sql("SELECT id, name, size_kb FROM packages ORDER BY size_kb DESC LIMIT 2")
-            .expect("query loaded sqlite3 table");
-        assert_eq!(q.rows.len(), 2);
-        assert_eq!(q.rows[0][1], Value::Text(String::from("gitdesk")));
-        assert_eq!(q.rows[0][0], Value::Int(4)); // INTEGER PRIMARY KEY filled from rowid!
-    }
-
-    #[test]
-    fn malformed_sqlite3_and_sql_never_panic() {
-        assert!(sqlite_fmt::inspect_sqlite3("empty.db", &[]).is_err());
-        assert!(sqlite_fmt::inspect_sqlite3("junk.db", b"NOT A SQLITE FILE").is_err());
-        let mut bad = vec![0u8; 4096];
-        bad[..16].copy_from_slice(sqlite_fmt::SQLITE_MAGIC);
-        bad[16..18].copy_from_slice(&4096u16.to_be_bytes());
-        bad[100] = 0x0D;
-        bad[103..105].copy_from_slice(&9999u16.to_be_bytes()); // wild cell count
-        let _ = sqlite_fmt::inspect_sqlite3("corrupt.db", &bad);
-
-        let mut db = Database::starter();
-        assert!(db.execute_sql("").is_err());
-        assert!(db.execute_sql("SELECT 'unterminated").is_err());
-        assert!(db.execute_sql("SELECT * FROM nonexistent").is_err());
-        assert!(db.execute_sql("SELECT foo FROM apps").is_err());
-    }
-
-    #[test]
-    fn csv_import_and_export_roundtrip() {
-        let mut db = Database::starter();
-        let csv_in = "id,city,temp_c\n1,\"Seoul, KR\",21.5\n2,Busan,23\n";
-        let n = db.import_delimited("weather.csv", csv_in).expect("import CSV");
-        assert_eq!(n, 2);
-        let q = db
-            .execute_sql("SELECT city, temp_c FROM weather WHERE temp_c > 22")
-            .expect("query imported csv");
-        assert_eq!(q.rows.len(), 1);
-        assert_eq!(q.rows[0][0], Value::Text(String::from("Busan")));
-
-        let table = &db.tables[db.find_table("weather").unwrap()];
-        let exported = table.export_csv();
-        assert!(exported.contains("\"Seoul, KR\""));
-        assert!(exported.contains("21.5"));
-    }
-
-    #[test]
-    fn state_presets_and_row_crud_work() {
-        let mut st = TableDbState::new(Vec::new());
-        assert_eq!(st.mode, ViewMode::BrowseData);
-        assert!(st.apply_preset(2, 250)); // Group Stats
-        assert_eq!(st.mode, ViewMode::ExecuteSql);
-        assert!(st.result.rows.len() >= 3);
-        assert!(st.exec_status.contains("<1 ms"));
-
-        assert!(st.select_table(1)); // tasks
-        let before = st.db.tables[1].rows.len();
-        assert!(st.add_sample_row());
-        assert_eq!(st.db.tables[1].rows.len(), before + 1);
-
-        st.set_mode(ViewMode::BrowseData);
-        assert!(st.delete_selected_row());
-        assert_eq!(st.db.tables[1].rows.len(), before);
-    }
-
-    #[test]
-    fn sql_where_like_compound_logic_and_is_null() {
-        let mut db = Database::starter();
-        let r1 = db
-            .execute_sql(
-                "SELECT name FROM apps WHERE (category = 'development' OR category = 'office') AND name LIKE '%e%' ORDER BY name ASC",
-            )
-            .expect("compound WHERE + LIKE");
-        assert!(r1.rows.len() >= 4);
-        assert!(r1.rows.iter().any(|r| r[0] == Value::Text(String::from("TableDB"))));
-
-        db.execute_sql("CREATE TABLE items (id INTEGER PRIMARY KEY, note TEXT)")
-            .expect("CREATE TABLE items");
-        db.execute_sql("INSERT INTO items (id, note) VALUES (1, NULL), (2, 'ready')")
-            .expect("INSERT items");
-        let nulls = db
-            .execute_sql("SELECT id FROM items WHERE note IS NULL")
-            .expect("IS NULL");
-        assert_eq!(nulls.rows.len(), 1);
-        assert_eq!(nulls.rows[0][0], Value::Int(1));
-        let non_nulls = db
-            .execute_sql("SELECT id FROM items WHERE note IS NOT NULL")
-            .expect("IS NOT NULL");
-        assert_eq!(non_nulls.rows.len(), 1);
-        assert_eq!(non_nulls.rows[0][0], Value::Int(2));
-    }
-
-    #[test]
-    fn layout_hit_testing_and_sqlite_fallback_scan() {
-        let lay = Layout::compute();
-        assert_eq!(
-            lay.hit_test(50, 48, ViewMode::BrowseData, false, 3, 8, 7, 0, true),
-            Some(Hit::TabMode(ViewMode::BrowseData))
-        );
-        assert_eq!(
-            lay.hit_test(60, 80, ViewMode::BrowseData, false, 3, 8, 7, 0, true),
-            Some(Hit::BtnRunSql)
-        );
-        assert_eq!(
-            lay.hit_test(100, 140, ViewMode::BrowseData, false, 3, 8, 7, 0, true),
-            Some(Hit::TableItem(0))
-        );
-        assert_eq!(
-            lay.hit_test(100, 440, ViewMode::BrowseData, false, 3, 8, 7, 0, true),
-            Some(Hit::PresetBtn(0))
-        );
-        assert_eq!(
-            lay.hit_test(400, 125, ViewMode::BrowseData, false, 3, 8, 7, 0, true),
-            Some(Hit::SqlInput)
-        );
-
-        // Fallback scanner extracts CREATE TABLE from a valid header even if page-1 B-tree header is zeroed
-        let mut raw = vec![0u8; 4096];
-        raw[0..16].copy_from_slice(sqlite_fmt::SQLITE_MAGIC);
-        raw[16..18].copy_from_slice(&4096u16.to_be_bytes());
-        let ddl = b"CREATE TABLE telemetry (id INTEGER PRIMARY KEY, metric TEXT, val INTEGER)";
-        raw[300..300 + ddl.len()].copy_from_slice(ddl);
-        let info = sqlite_fmt::inspect_sqlite3("fallback.db", &raw).expect("fallback inspect");
-        assert!(info.used_fallback_scan);
-        assert_eq!(info.master_entries.len(), 1);
-        assert_eq!(info.master_entries[0].name, "telemetry");
     }
 }

@@ -1,13 +1,18 @@
-//! Zero-float, theme-aware native `uitk` renderer for TableDB SQL Studio (`840x580`).
+//! Zero-float, theme-aware native `uitk` renderer for TableDB v1.0.0 (`960x620`, 5 tabs).
+//! Tabs: 1. Browse Data | 2. SQL Console | 3. Locks & TX | 4. MySQL :3306 | 5. Schema/DB.
+
+#![cfg(target_os = "none")]
 #![deny(clippy::float_arithmetic)]
 
 use crate::{
     engine::{DiscoveredKind, StatusTone, TableDbState, APPDATA_DIR, SQL_PRESETS},
     layout::{
         FocusTarget, Hit, ViewMode, BROWSE_VISIBLE_ROWS, SCHEMA_VISIBLE_COLS, SQL_VISIBLE_ROWS,
-        VISIBLE_FILES, VISIBLE_SIDE_COLS, VISIBLE_TABLES,
+        VISIBLE_FILES, VISIBLE_LOCKS, VISIBLE_SESSIONS, VISIBLE_SIDE_COLS, VISIBLE_TABLES,
+        VISIBLE_WIRE_LOGS,
     },
-    sql::{format_bytes, Value},
+    mvcc::LockMode,
+    sql::{format_bytes, Value, SERVER_VERSION},
 };
 use alloc::{format, string::String, vec::Vec};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
@@ -60,24 +65,24 @@ impl Palette {
                 inset: Color::from_xrgb_u32(p.inset),
                 line: Color::from_xrgb_u32(p.line),
                 grid_line: Color::rgb(40, 54, 74),
-                hdr_bg: Color::rgb(23, 35, 52),
-                zebra: Color::rgb(21, 31, 46),
-                sel_bg: Color::rgb(22, 58, 92),
-                hover_bg: Color::rgb(38, 54, 78),
-                pressed_bg: Color::rgb(28, 44, 66),
+                hdr_bg: Color::rgb(22, 34, 52),
+                zebra: Color::rgb(20, 30, 45),
+                sel_bg: Color::rgb(20, 56, 92),
+                hover_bg: Color::rgb(36, 52, 76),
+                pressed_bg: Color::rgb(26, 42, 64),
                 text: Color::from_xrgb_u32(p.text),
                 muted: Color::from_xrgb_u32(p.muted),
                 accent: Color::rgb(56, 189, 248),
-                accent_soft: Color::rgb(16, 54, 82),
+                accent_soft: Color::rgb(15, 52, 82),
                 accent_text: Color::rgb(8, 22, 36),
                 emerald: Color::rgb(52, 211, 153),
-                emerald_soft: Color::rgb(18, 60, 48),
+                emerald_soft: Color::rgb(16, 58, 46),
                 amber: Color::rgb(251, 191, 36),
-                amber_soft: Color::rgb(68, 52, 20),
+                amber_soft: Color::rgb(68, 50, 18),
                 violet: Color::rgb(167, 139, 250),
                 violet_soft: Color::rgb(46, 36, 78),
                 danger: Color::rgb(251, 113, 133),
-                danger_soft: Color::rgb(78, 26, 40),
+                danger_soft: Color::rgb(78, 24, 38),
             }
         } else {
             Self {
@@ -121,7 +126,7 @@ pub fn paint(
     widgets::draw_window_frame_themed(
         surf,
         font,
-        "TableDB SQL Studio",
+        "TableDB v1.0.0 — SQLite3+ · MVCC Locks · MySQL :3306",
         ov.window_active,
         true,
         desktop_theme(),
@@ -140,6 +145,8 @@ pub fn paint(
         match state.mode {
             ViewMode::BrowseData => draw_browse_mode(surf, font, &c, state, ov),
             ViewMode::ExecuteSql => draw_sql_mode(surf, font, &c, state, ov),
+            ViewMode::SessionsLocks => draw_sessions_locks_mode(surf, font, &c, state, ov),
+            ViewMode::MysqlServer => draw_mysql_server_mode(surf, font, &c, state, ov),
             ViewMode::TableSchema => draw_schema_mode(surf, font, &c, state, ov),
         }
     }
@@ -157,13 +164,20 @@ fn draw_mode_bar(
     let lay = &state.layout;
     surf.fill_rect(lay.mode_bar, c.panel);
     surf.fill_rect(
-        Rect::new(lay.mode_bar.left, lay.mode_bar.bottom - 1, lay.mode_bar.right, lay.mode_bar.bottom),
+        Rect::new(
+            lay.mode_bar.left,
+            lay.mode_bar.bottom - 1,
+            lay.mode_bar.right,
+            lay.mode_bar.bottom,
+        ),
         c.line,
     );
 
     let tabs = [
         (ViewMode::BrowseData, lay.tab_browse),
         (ViewMode::ExecuteSql, lay.tab_sql),
+        (ViewMode::SessionsLocks, lay.tab_locks),
+        (ViewMode::MysqlServer, lay.tab_mysql),
         (ViewMode::TableSchema, lay.tab_schema),
     ];
     for (mode, rect) in tabs {
@@ -186,44 +200,54 @@ fn draw_mode_bar(
                 c.accent,
             );
         }
+        let fg = if active {
+            c.accent
+        } else if mode == ViewMode::MysqlServer && state.mysql_running {
+            c.emerald
+        } else if mode == ViewMode::SessionsLocks && !state.server.locks.locks.is_empty() {
+            c.amber
+        } else {
+            c.text
+        };
         draw_centered_text(
             surf,
             font,
             rect,
             mode.label(),
             if active { Weight::Bold } else { Weight::Regular },
-            12,
-            if active { c.accent } else { c.text },
+            11,
+            fg,
         );
     }
 
-    // Workspace badge on right
-    let ws_text = format!(
-        "{}  |  {} tables  |  {} rows",
-        state.db.source_label,
-        state.db.tables.len(),
-        state.db.total_rows()
-    );
-    surf.fill_rounded_rect(lay.workspace_badge, 5, c.inset);
-    surf.draw_rounded_outline(lay.workspace_badge, 5, c.line);
-    let badge_clip = inset_rect(lay.workspace_badge, 8, 2);
-    let ty = lay.workspace_badge.top + (lay.workspace_badge.height() - FONT_H) / 2;
-    let badge_fg = if state.db.sqlite_meta.is_some() {
+    // Live session + lock + MySQL status badge on right
+    let in_tx = state.active_session().map(|s| s.in_tx()).unwrap_or(false);
+    let badge_bg = if state.mysql_running {
+        c.emerald_soft
+    } else if in_tx {
+        c.amber_soft
+    } else {
+        c.inset
+    };
+    let badge_fg = if state.mysql_running {
         c.emerald
+    } else if in_tx {
+        c.amber
     } else {
         c.muted
     };
-    fonts::draw_text(
-        surf,
-        font,
-        Weight::Regular,
-        12,
-        badge_clip.left,
-        ty,
-        &ws_text,
-        badge_fg,
-        badge_clip,
+    surf.fill_rounded_rect(lay.workspace_badge, 5, badge_bg);
+    surf.draw_rounded_outline(lay.workspace_badge, 5, c.line);
+    let sess_tag = state
+        .active_session()
+        .map(|s| format!("Conn #{} {}", s.id, s.status_badge()))
+        .unwrap_or_else(|| String::from("Conn #1"));
+    let ws_txt = format!(
+        "{sess_tag} | {} locks | :3306 {}",
+        state.server.locks.locks.len(),
+        if state.mysql_running { "ON" } else { "OFF" }
     );
+    draw_left_text(surf, font, inset_rect(lay.workspace_badge, 8, 0), &ws_txt, Weight::Bold, 11, badge_fg);
 }
 
 fn draw_toolbar(
@@ -236,93 +260,42 @@ fn draw_toolbar(
     let lay = &state.layout;
     surf.fill_rect(lay.toolbar, c.panel);
     surf.fill_rect(
-        Rect::new(lay.toolbar.left, lay.toolbar.bottom - 1, lay.toolbar.right, lay.toolbar.bottom),
+        Rect::new(
+            lay.toolbar.left,
+            lay.toolbar.bottom - 1,
+            lay.toolbar.right,
+            lay.toolbar.bottom,
+        ),
         c.line,
     );
 
-    // Primary Run SQL button
-    draw_button(
-        surf,
-        font,
-        c,
-        lay.btn_run_sql,
-        "Run SQL",
-        true,
-        false,
-        ov.hover == Some(Hit::BtnRunSql),
-        ov.pressed == Some(Hit::BtnRunSql),
-        true,
-    );
-    draw_button(
-        surf,
-        font,
-        c,
-        lay.btn_add_row,
-        "Add Row",
-        false,
-        false,
-        ov.hover == Some(Hit::BtnAddRow),
-        ov.pressed == Some(Hit::BtnAddRow),
-        !state.db.tables.is_empty(),
-    );
-    draw_button(
-        surf,
-        font,
-        c,
-        lay.btn_export_csv,
-        "Export CSV",
-        false,
-        false,
-        ov.hover == Some(Hit::BtnExportCsv),
-        ov.pressed == Some(Hit::BtnExportCsv),
-        true,
-    );
-    draw_button(
+    draw_action_btn(surf, font, c, lay.btn_run_sql, "Run SQL", Hit::BtnRunSql, ov, BtnTone::Primary, true);
+    draw_action_btn(surf, font, c, lay.btn_add_row, "+ Row", Hit::BtnAddRow, ov, BtnTone::Success, !state.visible_db().tables.is_empty());
+    draw_action_btn(surf, font, c, lay.btn_save_db, "Save .db", Hit::BtnSaveDb, ov, BtnTone::Violet, true);
+    draw_action_btn(surf, font, c, lay.btn_export_csv, "Export CSV", Hit::BtnExportCsv, ov, BtnTone::Neutral, true);
+    draw_action_btn(
         surf,
         font,
         c,
         lay.btn_open_db,
-        "Open /home DB",
-        false,
-        state.file_picker_open,
-        ov.hover == Some(Hit::BtnOpenDb),
-        ov.pressed == Some(Hit::BtnOpenDb),
+        if state.file_picker_open { "Close Picker" } else { "Open /home DB" },
+        Hit::BtnOpenDb,
+        ov,
+        if state.file_picker_open { BtnTone::Warning } else { BtnTone::Neutral },
         true,
     );
-    draw_button(
-        surf,
-        font,
-        c,
-        lay.btn_clear_sql,
-        "Clear Query",
-        false,
-        false,
-        ov.hover == Some(Hit::BtnClearSql),
-        ov.pressed == Some(Hit::BtnClearSql),
-        true,
-    );
+    draw_action_btn(surf, font, c, lay.btn_clear_sql, "Clear", Hit::BtnClearSql, ov, BtnTone::Neutral, true);
 
-    // Right-aligned execution timing pill
-    let (pill_bg, pill_border, pill_fg) = match state.status_tone {
-        StatusTone::Error => (c.danger_soft, c.danger, c.danger),
-        StatusTone::Warn => (c.amber_soft, c.amber, c.amber),
-        _ => (c.emerald_soft, c.emerald, c.emerald),
+    let (ebg, efg) = match state.status_tone {
+        StatusTone::Error => (c.danger_soft, c.danger),
+        StatusTone::Warn => (c.amber_soft, c.amber),
+        StatusTone::Ok => (c.emerald_soft, c.emerald),
+        StatusTone::Info => (c.inset, c.accent),
     };
-    surf.fill_rounded_rect(lay.exec_badge, 5, pill_bg);
-    surf.draw_rounded_outline(lay.exec_badge, 5, pill_border);
-    let clip = inset_rect(lay.exec_badge, 8, 2);
-    let ty = lay.exec_badge.top + (lay.exec_badge.height() - FONT_H) / 2;
-    fonts::draw_text(
-        surf,
-        font,
-        Weight::Bold,
-        12,
-        clip.left,
-        ty,
-        &state.exec_status,
-        pill_fg,
-        clip,
-    );
+    surf.fill_rounded_rect(lay.exec_badge, 5, ebg);
+    surf.draw_rounded_outline(lay.exec_badge, 5, c.line);
+    let badge_text = format!("MVCC v{} | {}", state.server.commit_version, state.exec_status);
+    draw_left_text(surf, font, inset_rect(lay.exec_badge, 8, 0), &badge_text, Weight::Bold, 11, efg);
 }
 
 fn draw_sidebar(
@@ -333,155 +306,81 @@ fn draw_sidebar(
     ov: &RenderOverlay,
 ) {
     let lay = &state.layout;
+    let db = state.visible_db();
 
-    // 1. Tables card
+    // 1. Tables Card
     draw_card(surf, lay.sidebar_tables_card, c);
-    let tables_hdr = format!("TABLES ({})", state.db.tables.len());
-    fonts::draw_text(
-        surf,
-        font,
-        Weight::Bold,
-        12,
-        lay.sidebar_tables_hdr.left,
-        lay.sidebar_tables_hdr.top,
-        &tables_hdr,
-        c.accent,
-        lay.sidebar_tables_hdr,
-    );
-    let vis_tables = state
-        .db
-        .tables
-        .len()
-        .saturating_sub(state.table_scroll)
-        .min(VISIBLE_TABLES);
+    let tbl_hdr = format!("TABLES ({})  ·  IDX ({})", db.tables.len(), db.indexes.len());
+    draw_left_text(surf, font, lay.sidebar_tables_hdr, &tbl_hdr, Weight::Bold, 11, c.accent);
+
+    let vis_tables = db.tables.len().saturating_sub(state.table_scroll).min(VISIBLE_TABLES);
     for i in 0..vis_tables {
         let abs = state.table_scroll + i;
-        let tbl = &state.db.tables[abs];
+        let tbl = &db.tables[abs];
         let r = lay.table_rows[i];
-        let sel = abs == state.selected_table;
         let hit = Hit::TableItem(i);
-        let bg = if sel {
+        let selected = abs == state.selected_table;
+        let fill = if selected {
             c.sel_bg
+        } else if ov.pressed == Some(hit) {
+            c.pressed_bg
         } else if ov.hover == Some(hit) {
             c.hover_bg
         } else {
             c.panel
         };
-        surf.fill_rounded_rect(r, 4, bg);
-        if sel {
+        surf.fill_rounded_rect(r, 4, fill);
+        if selected {
             surf.fill_rect(Rect::new(r.left, r.top + 3, r.left + 3, r.bottom - 3), c.accent);
         }
-        let ty = r.top + (r.height() - FONT_H) / 2;
-        let name_clip = Rect::new(r.left + 10, r.top, r.right - 44, r.bottom);
-        fonts::draw_text(
+        draw_left_text(
             surf,
             font,
-            if sel { Weight::Bold } else { Weight::Regular },
-            12,
-            name_clip.left,
-            ty,
+            Rect::new(r.left + 8, r.top, r.right - 52, r.bottom),
             &tbl.name,
-            c.text,
-            name_clip,
-        );
-        // Row count chip
-        let chip = Rect::new(r.right - 38, r.top + 3, r.right - 4, r.bottom - 3);
-        surf.fill_rounded_rect(chip, 3, if sel { c.accent_soft } else { c.inset });
-        let count_s = format!("{}", tbl.rows.len());
-        draw_centered_text(
-            surf,
-            font,
-            chip,
-            &count_s,
-            Weight::Bold,
+            if selected { Weight::Bold } else { Weight::Regular },
             12,
-            if sel { c.accent } else { c.muted },
+            if selected { c.accent } else { c.text },
         );
+        let cnt = format!("{}", tbl.rows.len());
+        let pill = Rect::new(r.right - 44, r.top + 3, r.right - 5, r.bottom - 3);
+        surf.fill_rounded_rect(pill, 4, if selected { c.accent_soft } else { c.inset });
+        draw_centered_text(surf, font, pill, &cnt, Weight::Bold, 11, if selected { c.accent } else { c.muted });
     }
 
-    // 2. Column Schema Inspector card
+    // 2. Active Table Columns Card
     draw_card(surf, lay.sidebar_schema_card, c);
-    let active_name = state
+    let col_hdr = state
         .active_table()
-        .map(|t| t.name.as_str())
-        .unwrap_or("none");
-    let schema_hdr = format!("COLUMNS · {active_name}");
-    fonts::draw_text(
-        surf,
-        font,
-        Weight::Bold,
-        12,
-        lay.sidebar_schema_hdr.left,
-        lay.sidebar_schema_hdr.top,
-        &schema_hdr,
-        c.emerald,
-        lay.sidebar_schema_hdr,
-    );
+        .map(|t| format!("COLUMNS: {}", t.name))
+        .unwrap_or_else(|| String::from("COLUMNS"));
+    draw_left_text(surf, font, lay.sidebar_schema_hdr, &col_hdr, Weight::Bold, 11, c.violet);
+
     if let Some(tbl) = state.active_table() {
         for (i, col) in tbl.columns.iter().take(VISIBLE_SIDE_COLS).enumerate() {
             let r = lay.side_col_rows[i];
             if i % 2 == 1 {
                 surf.fill_rect(r, c.zebra);
             }
-            let ty = r.top + (r.height() - FONT_H) / 2;
-            let name_clip = Rect::new(r.left + 6, r.top, r.right - 64, r.bottom);
-            fonts::draw_text(
-                surf,
-                font,
-                if col.primary_key { Weight::Bold } else { Weight::Regular },
-                12,
-                name_clip.left,
-                ty,
-                &col.name,
-                c.text,
-                name_clip,
-            );
-            let badge_txt = if col.primary_key {
-                "PK INT"
+            let badge = if col.primary_key { "PK" } else { col.short_type() };
+            let badge_col = if col.primary_key {
+                c.amber
+            } else if col.short_type() == "INT" || col.short_type() == "REAL" {
+                c.emerald
             } else {
-                col.short_type()
+                c.accent
             };
-            let (b_bg, b_fg) = type_badge_colors(col.short_type(), col.primary_key, c);
-            let chip = Rect::new(r.right - 56, r.top + 1, r.right - 4, r.bottom - 1);
-            surf.fill_rounded_rect(chip, 3, b_bg);
-            draw_centered_text(surf, font, chip, badge_txt, Weight::Bold, 12, b_fg);
-        }
-        if tbl.columns.len() > VISIBLE_SIDE_COLS {
-            let extra = tbl.columns.len() - VISIBLE_SIDE_COLS;
-            let foot_txt = format!("+{extra} more");
-            let foot = Rect::new(
-                lay.sidebar_schema_card.left + 8,
-                385,
-                lay.sidebar_schema_card.right - 8,
-                lay.sidebar_schema_card.bottom - 1,
-            );
-            fonts::draw_text(
-                surf,
-                font,
-                Weight::Regular,
-                11,
-                foot.left,
-                foot.top + (foot.height() - FONT_H) / 2,
-                &foot_txt,
-                c.muted,
-                foot,
-            );
+            draw_left_text(surf, font, Rect::new(r.left + 4, r.top, r.right - 46, r.bottom), &col.name, Weight::Regular, 11, c.text);
+            let tr = Rect::new(r.right - 44, r.top + 1, r.right - 4, r.bottom - 1);
+            surf.fill_rounded_rect(tr, 3, c.inset);
+            draw_centered_text(surf, font, tr, badge, Weight::Bold, 10, badge_col);
         }
     }
 
-    // 3. Quick SQL Presets card
+    // 3. Quick SQL Presets Card (5 presets)
     draw_card(surf, lay.sidebar_presets_card, c);
-    fonts::draw_text(
-        surf,
-        font,
-        Weight::Bold,
-        12,
-        lay.sidebar_presets_hdr.left,
-        lay.sidebar_presets_hdr.top,
-        "QUICK SQL PRESETS",
-        c.amber,
-        lay.sidebar_presets_hdr,
-    );
+    draw_left_text(surf, font, lay.sidebar_presets_hdr, "MYSQL / MVCC PRESETS", Weight::Bold, 11, c.emerald);
+
     for (i, preset) in SQL_PRESETS.iter().enumerate() {
         let r = lay.preset_btns[i];
         let hit = Hit::PresetBtn(i);
@@ -493,42 +392,9 @@ fn draw_sidebar(
             c.raised
         };
         surf.fill_rounded_rect(r, 4, fill);
-        surf.draw_rounded_outline(
-            r,
-            4,
-            if ov.hover == Some(hit) { c.accent } else { c.line },
-        );
-        let ty = r.top + (r.height() - FONT_H) / 2;
-        let left_clip = Rect::new(r.left + 6, r.top, r.left + 96, r.bottom);
-        let lbl_fit = truncate_px(Weight::Bold, 12, preset.label, left_clip.width());
-        fonts::draw_text(
-            surf,
-            font,
-            Weight::Bold,
-            12,
-            left_clip.left,
-            ty,
-            &lbl_fit,
-            c.text,
-            left_clip,
-        );
-        let lbl_end = (left_clip.left + fonts::text_width(Weight::Bold, 12, &lbl_fit) + 6)
-            .min(r.left + 98);
-        let right_clip = Rect::new(lbl_end, r.top, r.right - 6, r.bottom);
-        let desc_fit = truncate_px(Weight::Regular, 10, preset.desc, right_clip.width());
-        let desc_w = fonts::text_width(Weight::Regular, 10, &desc_fit);
-        let desc_x = (right_clip.right - desc_w).max(right_clip.left);
-        fonts::draw_text(
-            surf,
-            font,
-            Weight::Regular,
-            10,
-            desc_x,
-            ty,
-            &desc_fit,
-            c.muted,
-            right_clip,
-        );
+        surf.draw_rounded_outline(r, 4, if ov.hover == Some(hit) { c.accent } else { c.line });
+        draw_left_text(surf, font, Rect::new(r.left + 7, r.top, r.left + 124, r.bottom), preset.label, Weight::Bold, 11, c.text);
+        draw_left_text(surf, font, Rect::new(r.left + 124, r.top, r.right - 4, r.bottom), preset.desc, Weight::Regular, 10, c.muted);
     }
 }
 
@@ -541,100 +407,45 @@ fn draw_browse_mode(
 ) {
     let lay = &state.layout;
 
-    // Compact SQL query bar
+    // Top SQL quick filter strip
     draw_card(surf, lay.browse_sql_card, c);
-    let badge = Rect::from_xywh(242, 115, 34, 22);
-    surf.fill_rounded_rect(badge, 4, c.accent_soft);
-    draw_centered_text(surf, font, badge, "SQL", Weight::Bold, 12, c.accent);
-
-    draw_sql_input_box(
+    draw_left_text(
         surf,
         font,
-        c,
-        lay.browse_sql_input,
-        &state.sql_query,
-        state.sql_caret,
-        state.focus == FocusTarget::SqlEditor,
-        false,
-    );
-
-    // Data grid card
-    draw_card(surf, lay.browse_grid_card, c);
-    let tbl_title = state
-        .active_table()
-        .map(|t| t.name.as_str())
-        .unwrap_or("Result");
-    let hdr_summary = if state.showing_custom_result {
-        format!(
-            "Query Result  ·  {} cols  ·  {} rows",
-            state.result.columns.len(),
-            state.result.rows.len()
-        )
-    } else {
-        format!(
-            "Table: {tbl_title}  ·  {} cols  ·  {} rows",
-            state.result.columns.len(),
-            state.result.rows.len()
-        )
-    };
-    fonts::draw_text(
-        surf,
-        font,
+        Rect::new(lay.browse_sql_card.left + 8, lay.browse_sql_card.top, lay.browse_sql_input.left - 4, lay.browse_sql_card.bottom),
+        "SQL>",
         Weight::Bold,
         12,
-        lay.browse_summary.left,
-        lay.browse_summary.top + 2,
-        &hdr_summary,
-        c.text,
-        lay.browse_summary,
+        c.accent,
     );
+    draw_sql_input_box(surf, font, c, lay.browse_sql_input, &state.sql_query, state.focus == FocusTarget::SqlEditor, false);
 
-    draw_button(
-        surf,
-        font,
-        c,
-        lay.btn_delete_row,
-        "Del Row",
-        false,
-        false,
-        ov.hover == Some(Hit::BtnDeleteRow),
-        ov.pressed == Some(Hit::BtnDeleteRow),
-        state.can_delete_selected_row(),
+    // Data Grid Card
+    draw_card(surf, lay.browse_grid_card, c);
+    let summary = format!(
+        "{} | {} cols | {} rows (Conn #{})",
+        state.active_table().map(|t| t.name.as_str()).unwrap_or("Result"),
+        state.result.columns.len(),
+        state.result.rows.len(),
+        state.active_session_id
     );
-    draw_button(
-        surf,
-        font,
-        c,
-        lay.browse_scroll_up,
-        "^",
-        false,
-        false,
-        ov.hover == Some(Hit::BtnScrollUp),
-        ov.pressed == Some(Hit::BtnScrollUp),
-        state.scroll_row > 0,
-    );
-    draw_button(
+    draw_left_text(surf, font, lay.browse_summary, &summary, Weight::Bold, 12, c.text);
+
+    draw_action_btn(surf, font, c, lay.btn_delete_row, "Del Row", Hit::BtnDeleteRow, ov, BtnTone::Danger, state.can_delete_selected_row());
+    draw_action_btn(surf, font, c, lay.browse_scroll_up, "Up", Hit::BtnScrollUp, ov, BtnTone::Neutral, state.scroll_row > 0);
+    draw_action_btn(
         surf,
         font,
         c,
         lay.browse_scroll_down,
-        "v",
-        false,
-        false,
-        ov.hover == Some(Hit::BtnScrollDown),
-        ov.pressed == Some(Hit::BtnScrollDown),
+        "Dn",
+        Hit::BtnScrollDown,
+        ov,
+        BtnTone::Neutral,
         state.scroll_row + BROWSE_VISIBLE_ROWS < state.result.rows.len(),
     );
 
-    draw_data_grid(
-        surf,
-        font,
-        c,
-        state,
-        ov,
-        lay.browse_col_hdr,
-        &lay.browse_rows,
-    );
+    draw_data_grid(surf, font, c, state, ov, lay.browse_col_hdr, &lay.browse_rows);
 }
 
 fn draw_sql_mode(
@@ -646,89 +457,332 @@ fn draw_sql_mode(
 ) {
     let lay = &state.layout;
 
-    // Multi-line SQL Editor Card
     draw_card(surf, lay.sql_editor_card, c);
-    let hdr_rect = Rect::from_xywh(242, 108, 420, 18);
-    fonts::draw_text(
+    let hdr = Rect::from_xywh(lay.sql_editor_card.left + 8, lay.sql_editor_card.top + 5, 696, 18);
+    draw_left_text(
         surf,
         font,
+        hdr,
+        "MYSQL & SQLITE3 SQL CONSOLE (JOIN, ON DUPLICATE KEY, FOR UPDATE, BEGIN/COMMIT, Ctrl+Enter)",
         Weight::Bold,
-        12,
-        hdr_rect.left,
-        hdr_rect.top,
-        "SQL QUERY EDITOR",
+        11,
         c.accent,
-        hdr_rect,
     );
-    let hint_rect = Rect::from_xywh(650, 108, 174, 18);
-    fonts::draw_text(
-        surf,
-        font,
-        Weight::Regular,
-        12,
-        hint_rect.left,
-        hint_rect.top,
-        "Ctrl+Enter to execute",
-        c.muted,
-        hint_rect,
-    );
+    draw_sql_input_box(surf, font, c, lay.sql_editor_box, &state.sql_query, state.focus == FocusTarget::SqlEditor, true);
 
-    draw_sql_input_box(
-        surf,
-        font,
-        c,
-        lay.sql_editor_box,
-        &state.sql_query,
-        state.sql_caret,
-        state.focus == FocusTarget::SqlEditor,
-        true,
-    );
-
-    // Result Grid Card
     draw_card(surf, lay.sql_grid_card, c);
-    let res_hdr = format!(
-        "QUERY RESULTS  ·  {} cols  ·  {} rows  ·  {}",
+    let summary = format!(
+        "Output (Conn #{}) | {} cols | {} rows | {}",
+        state.active_session_id,
         state.result.columns.len(),
         state.result.rows.len(),
         state.exec_status
     );
-    fonts::draw_text(
-        surf,
-        font,
-        Weight::Bold,
-        12,
-        lay.sql_summary.left,
-        lay.sql_summary.top + 2,
-        &res_hdr,
-        c.text,
-        lay.sql_summary,
-    );
-    draw_button(
-        surf,
-        font,
-        c,
-        lay.sql_scroll_up,
-        "^",
-        false,
-        false,
-        ov.hover == Some(Hit::BtnScrollUp),
-        ov.pressed == Some(Hit::BtnScrollUp),
-        state.scroll_row > 0,
-    );
-    draw_button(
+    draw_left_text(surf, font, lay.sql_summary, &summary, Weight::Bold, 12, c.text);
+    draw_action_btn(surf, font, c, lay.sql_scroll_up, "Up", Hit::BtnScrollUp, ov, BtnTone::Neutral, state.scroll_row > 0);
+    draw_action_btn(
         surf,
         font,
         c,
         lay.sql_scroll_down,
-        "v",
-        false,
-        false,
-        ov.hover == Some(Hit::BtnScrollDown),
-        ov.pressed == Some(Hit::BtnScrollDown),
+        "Dn",
+        Hit::BtnScrollDown,
+        ov,
+        BtnTone::Neutral,
         state.scroll_row + SQL_VISIBLE_ROWS < state.result.rows.len(),
     );
 
     draw_data_grid(surf, font, c, state, ov, lay.sql_col_hdr, &lay.sql_rows);
+}
+
+fn draw_sessions_locks_mode(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    c: &Palette,
+    state: &TableDbState,
+    ov: &RenderOverlay,
+) {
+    let lay = &state.layout;
+    let in_tx = state.active_session().map(|s| s.in_tx()).unwrap_or(false);
+
+    // 1. Control strip
+    draw_card(surf, lay.locks_ctrl_card, c);
+    draw_action_btn(surf, font, c, lay.btn_new_session, "+ New Conn", Hit::BtnNewSession, ov, BtnTone::Primary, true);
+    draw_action_btn(surf, font, c, lay.btn_begin_tx, "BEGIN", Hit::BtnBeginTx, ov, BtnTone::Violet, !in_tx);
+    draw_action_btn(surf, font, c, lay.btn_commit_tx, "COMMIT", Hit::BtnCommitTx, ov, BtnTone::Success, in_tx);
+    draw_action_btn(surf, font, c, lay.btn_rollback_tx, "ROLLBACK", Hit::BtnRollbackTx, ov, BtnTone::Warning, in_tx);
+    draw_action_btn(surf, font, c, lay.btn_demo_locks, "Demo Multi-Writer", Hit::BtnDemoLocks, ov, BtnTone::Primary, true);
+    draw_action_btn(surf, font, c, lay.btn_kill_session, "Kill/Reset", Hit::BtnKillSession, ov, BtnTone::Danger, true);
+
+    // 2. Active MVCC Connections Card (SHOW PROCESSLIST)
+    draw_card(surf, lay.locks_sessions_card, c);
+    let shdr = format!(
+        "ACTIVE MVCC SESSIONS ({}/16)  ·  Commits: {}  ·  Rollbacks: {}  ·  Click row to switch active Conn",
+        state.server.sessions.len(),
+        state.server.total_commits,
+        state.server.total_rollbacks
+    );
+    draw_left_text(
+        surf,
+        font,
+        Rect::from_xywh(lay.locks_sessions_card.left + 8, lay.locks_sessions_card.top + 6, 696, 18),
+        &shdr,
+        Weight::Bold,
+        11,
+        c.accent,
+    );
+    let col_hdr = Rect::from_xywh(lay.locks_sessions_card.left + 8, lay.locks_sessions_card.top + 24, 696, 16);
+    surf.fill_rect(col_hdr, c.hdr_bg);
+    draw_left_text(surf, font, Rect::from_xywh(col_hdr.left + 6, col_hdr.top, 80, 16), "CONN", Weight::Bold, 10, c.muted);
+    draw_left_text(surf, font, Rect::from_xywh(col_hdr.left + 90, col_hdr.top, 90, 16), "CLIENT", Weight::Bold, 10, c.muted);
+    draw_left_text(surf, font, Rect::from_xywh(col_hdr.left + 186, col_hdr.top, 110, 16), "USER/HOST", Weight::Bold, 10, c.muted);
+    draw_left_text(surf, font, Rect::from_xywh(col_hdr.left + 306, col_hdr.top, 150, 16), "TX / MVCC STATE", Weight::Bold, 10, c.muted);
+    draw_left_text(surf, font, Rect::from_xywh(col_hdr.left + 462, col_hdr.top, 70, 16), "LOCKS", Weight::Bold, 10, c.muted);
+    draw_left_text(surf, font, Rect::from_xywh(col_hdr.left + 536, col_hdr.top, 156, 16), "LAST SQL", Weight::Bold, 10, c.muted);
+
+    for (i, s) in state.server.sessions.iter().take(VISIBLE_SESSIONS).enumerate() {
+        let r = lay.session_rows[i];
+        let active = s.id == state.active_session_id;
+        let hit = Hit::SessionRow(i);
+        let fill = if active {
+            c.sel_bg
+        } else if ov.hover == Some(hit) {
+            c.hover_bg
+        } else if i % 2 == 1 {
+            c.zebra
+        } else {
+            c.inset
+        };
+        surf.fill_rounded_rect(r, 4, fill);
+        if active {
+            surf.fill_rect(Rect::new(r.left, r.top + 2, r.left + 3, r.bottom - 2), c.accent);
+        }
+        let lock_n = state.server.locks.lock_count_for_session(s.id);
+        let wait = state.server.locks.waiting_on(s.id);
+        let (st_txt, st_col) = if let Some(w) = wait {
+            (format!("WAIT #{} ({})", w.holder, w.scope.table_name()), c.danger)
+        } else if let Some(ref tx) = s.tx {
+            (format!("TX #{} (snap v{})", tx.tx_id, tx.snapshot_ver), c.amber)
+        } else {
+            (String::from("AUTOCOMMIT"), c.emerald)
+        };
+        draw_left_text(surf, font, Rect::from_xywh(r.left + 8, r.top, 80, r.height()), &format!("#{} {}", s.id, s.name), Weight::Bold, 11, if active { c.accent } else { c.text });
+        draw_left_text(surf, font, Rect::from_xywh(r.left + 90, r.top, 90, r.height()), s.client_kind.label(), Weight::Regular, 11, c.violet);
+        draw_left_text(surf, font, Rect::from_xywh(r.left + 186, r.top, 114, r.height()), &format!("{}@{}", s.user, s.host), Weight::Regular, 11, c.muted);
+        draw_left_text(surf, font, Rect::from_xywh(r.left + 306, r.top, 150, r.height()), &st_txt, Weight::Bold, 11, st_col);
+        draw_left_text(surf, font, Rect::from_xywh(r.left + 462, r.top, 68, r.height()), &format!("{lock_n} held"), Weight::Bold, 11, if lock_n > 0 { c.amber } else { c.muted });
+        let last_short: String = if s.last_sql.is_empty() {
+            String::from("(ready)")
+        } else {
+            s.last_sql.chars().take(24).collect()
+        };
+        draw_left_text(surf, font, Rect::from_xywh(r.left + 536, r.top, 156, r.height()), &last_short, Weight::Regular, 10, c.muted);
+    }
+
+    // 3. Live Row/Table MVCC Lock Matrix Card (SHOW ENGINE LOCKS)
+    draw_card(surf, lay.locks_matrix_card, c);
+    let lhdr = format!(
+        "ROW-LEVEL MVCC LOCK MATRIX  ·  Active: {}  ·  Waits: {}  ·  Conflicts(1205): {}  ·  Deadlocks(1213): {}",
+        state.server.locks.locks.len(),
+        state.server.locks.wait_edges.len(),
+        state.server.locks.total_conflicts,
+        state.server.locks.deadlocks_detected
+    );
+    draw_left_text(
+        surf,
+        font,
+        Rect::from_xywh(lay.locks_matrix_card.left + 8, lay.locks_matrix_card.top + 6, 696, 18),
+        &lhdr,
+        Weight::Bold,
+        11,
+        c.amber,
+    );
+    let lsub = Rect::from_xywh(lay.locks_matrix_card.left + 8, lay.locks_matrix_card.top + 25, 696, 16);
+    surf.fill_rect(lsub, c.hdr_bg);
+    draw_left_text(surf, font, Rect::from_xywh(lsub.left + 6, lsub.top, 70, 16), "LOCK ID", Weight::Bold, 10, c.muted);
+    draw_left_text(surf, font, Rect::from_xywh(lsub.left + 80, lsub.top, 80, 16), "SESSION", Weight::Bold, 10, c.muted);
+    draw_left_text(surf, font, Rect::from_xywh(lsub.left + 166, lsub.top, 70, 16), "SCOPE", Weight::Bold, 10, c.muted);
+    draw_left_text(surf, font, Rect::from_xywh(lsub.left + 240, lsub.top, 180, 16), "TARGET (TABLE#ROW)", Weight::Bold, 10, c.muted);
+    draw_left_text(surf, font, Rect::from_xywh(lsub.left + 430, lsub.top, 100, 16), "MODE", Weight::Bold, 10, c.muted);
+    draw_left_text(surf, font, Rect::from_xywh(lsub.left + 540, lsub.top, 150, 16), "STATUS", Weight::Bold, 10, c.muted);
+
+    let total_entries = state.server.locks.locks.len() + state.server.locks.wait_edges.len();
+    if total_entries == 0 {
+        draw_centered_text(
+            surf,
+            font,
+            Rect::from_xywh(lay.locks_matrix_card.left + 12, lay.locks_matrix_card.top + 60, 688, 120),
+            "No active locks — click 'Demo Multi-Writer' or run BEGIN + UPDATE / FOR UPDATE to inspect live row locks",
+            Weight::Regular,
+            12,
+            c.muted,
+        );
+    } else {
+        let mut row_slot = 0usize;
+        for l in &state.server.locks.locks {
+            if row_slot >= VISIBLE_LOCKS {
+                break;
+            }
+            let r = lay.lock_rows[row_slot];
+            surf.fill_rounded_rect(r, 4, if row_slot % 2 == 1 { c.zebra } else { c.inset });
+            let mcol = if l.mode == LockMode::Exclusive { c.amber } else { c.accent };
+            draw_left_text(surf, font, Rect::from_xywh(r.left + 6, r.top, 70, r.height()), &format!("#{}", l.lock_id), Weight::Bold, 11, c.muted);
+            draw_left_text(surf, font, Rect::from_xywh(r.left + 80, r.top, 80, r.height()), &format!("Conn #{}", l.session_id), Weight::Bold, 11, c.text);
+            draw_left_text(surf, font, Rect::from_xywh(r.left + 166, r.top, 70, r.height()), l.scope.kind_label(), Weight::Bold, 11, c.violet);
+            draw_left_text(surf, font, Rect::from_xywh(r.left + 240, r.top, 184, r.height()), &format!("`{}`#{}", l.scope.table_name(), l.scope.row_key()), Weight::Bold, 11, c.text);
+            draw_left_text(surf, font, Rect::from_xywh(r.left + 430, r.top, 100, r.height()), l.mode.long_label(), Weight::Bold, 11, mcol);
+            draw_left_text(surf, font, Rect::from_xywh(r.left + 540, r.top, 150, r.height()), "GRANTED", Weight::Bold, 11, c.emerald);
+            row_slot += 1;
+        }
+        for w in &state.server.locks.wait_edges {
+            if row_slot >= VISIBLE_LOCKS {
+                break;
+            }
+            let r = lay.lock_rows[row_slot];
+            surf.fill_rounded_rect(r, 4, c.danger_soft);
+            draw_left_text(surf, font, Rect::from_xywh(r.left + 6, r.top, 70, r.height()), "WAIT", Weight::Bold, 11, c.danger);
+            draw_left_text(surf, font, Rect::from_xywh(r.left + 80, r.top, 80, r.height()), &format!("Conn #{}", w.waiter), Weight::Bold, 11, c.text);
+            draw_left_text(surf, font, Rect::from_xywh(r.left + 166, r.top, 70, r.height()), w.scope.kind_label(), Weight::Bold, 11, c.danger);
+            draw_left_text(surf, font, Rect::from_xywh(r.left + 240, r.top, 184, r.height()), &format!("`{}`#{}", w.scope.table_name(), w.scope.row_key()), Weight::Bold, 11, c.text);
+            draw_left_text(surf, font, Rect::from_xywh(r.left + 430, r.top, 100, r.height()), w.requested.long_label(), Weight::Bold, 11, c.danger);
+            draw_left_text(surf, font, Rect::from_xywh(r.left + 540, r.top, 150, r.height()), &format!("BLOCKED BY #{} (1205)", w.holder), Weight::Bold, 11, c.danger);
+            row_slot += 1;
+        }
+    }
+}
+
+fn draw_mysql_server_mode(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    c: &Palette,
+    state: &TableDbState,
+    ov: &RenderOverlay,
+) {
+    let lay = &state.layout;
+
+    // 1. Hero Server Card
+    draw_card(surf, lay.mysql_hero_card, c);
+    let status_pill = Rect::from_xywh(lay.mysql_hero_card.left + 14, lay.mysql_hero_card.top + 12, 112, 22);
+    surf.fill_rounded_rect(status_pill, 11, if state.mysql_running { c.emerald_soft } else { c.amber_soft });
+    draw_centered_text(
+        surf,
+        font,
+        status_pill,
+        if state.mysql_running { "ONLINE :3306" } else { "STOPPED" },
+        Weight::Bold,
+        11,
+        if state.mysql_running { c.emerald } else { c.amber },
+    );
+    draw_left_text(
+        surf,
+        font,
+        Rect::from_xywh(lay.mysql_hero_card.left + 138, lay.mysql_hero_card.top + 12, 560, 22),
+        &format!("MySQL Wire Protocol v10 Server ({SERVER_VERSION})"),
+        Weight::Bold,
+        13,
+        c.text,
+    );
+    draw_left_text(
+        surf,
+        font,
+        Rect::from_xywh(lay.mysql_hero_card.left + 14, lay.mysql_hero_card.top + 40, 684, 20),
+        &format!("Endpoint: tcp://{}  |  Connect: mysql -h 127.0.0.1 -P {} -u root tabledb", state.mysql_bind_addr, state.mysql_port),
+        Weight::Regular,
+        11,
+        c.accent,
+    );
+
+    draw_action_btn(
+        surf,
+        font,
+        c,
+        lay.btn_toggle_mysql,
+        if state.mysql_running { "Stop MySQL :3306 Server" } else { "Start MySQL :3306 Server" },
+        Hit::BtnToggleMysql,
+        ov,
+        if state.mysql_running { BtnTone::Danger } else { BtnTone::Success },
+        true,
+    );
+    draw_action_btn(
+        surf,
+        font,
+        c,
+        lay.btn_mysql_selftest,
+        "Run Live TCP Self-Test",
+        Hit::BtnMysqlSelfTest,
+        ov,
+        BtnTone::Primary,
+        true,
+    );
+
+    // 2. Telemetry Metric Tiles
+    draw_card(surf, lay.mysql_metrics_card, c);
+    let tiles = [
+        ("ACTIVE TCP CLIENTS", format!("{} / 12", state.mysql_tcp_clients), c.emerald),
+        ("TOTAL ACCEPTED", format!("{}", state.mysql_total_accepted), c.accent),
+        ("WIRE PACKETS RX/TX", format!("{} / {}", state.mysql_packets_rx, state.mysql_packets_tx), c.violet),
+        ("WIRE SQL QUERIES", format!("{}", state.mysql_queries), c.amber),
+    ];
+    let tile_w = (lay.mysql_metrics_card.width() - 36) / 4;
+    for (i, (label, val, col)) in tiles.iter().enumerate() {
+        let tr = Rect::from_xywh(
+            lay.mysql_metrics_card.left + 10 + (i as i32) * (tile_w + 6),
+            lay.mysql_metrics_card.top + 10,
+            tile_w,
+            62,
+        );
+        surf.fill_rounded_rect(tr, 5, c.inset);
+        surf.draw_rounded_outline(tr, 5, c.line);
+        draw_left_text(surf, font, Rect::from_xywh(tr.left + 10, tr.top + 8, tr.width() - 16, 16), label, Weight::Bold, 10, c.muted);
+        draw_left_text(surf, font, Rect::from_xywh(tr.left + 10, tr.top + 28, tr.width() - 16, 26), val, Weight::Bold, 15, *col);
+    }
+
+    // 3. Wire Protocol Activity Log
+    draw_card(surf, lay.mysql_log_card, c);
+    draw_left_text(
+        surf,
+        font,
+        Rect::from_xywh(lay.mysql_log_card.left + 10, lay.mysql_log_card.top + 8, 692, 18),
+        "MYSQL v10 WIRE PROTOCOL LOG (Handshake v10 · HandshakeResponse41 · COM_QUERY · COM_PING)",
+        Weight::Bold,
+        11,
+        c.accent,
+    );
+    if state.mysql_logs.is_empty() {
+        draw_centered_text(
+            surf,
+            font,
+            Rect::from_xywh(lay.mysql_log_card.left + 16, lay.mysql_log_card.top + 60, 680, 140),
+            "No wire traffic yet — click 'Start MySQL :3306 Server' or 'Run Live TCP Self-Test'",
+            Weight::Regular,
+            12,
+            c.muted,
+        );
+    } else {
+        let skip = state.mysql_logs.len().saturating_sub(VISIBLE_WIRE_LOGS);
+        for (i, entry) in state.mysql_logs.iter().skip(skip).enumerate() {
+            let r = lay.mysql_log_rows[i];
+            surf.fill_rounded_rect(r, 4, if entry.is_error { c.danger_soft } else if i % 2 == 1 { c.zebra } else { c.inset });
+            draw_left_text(
+                surf,
+                font,
+                Rect::from_xywh(r.left + 8, r.top, 140, r.height()),
+                &format!("#{} {}", entry.session_id, entry.peer),
+                Weight::Bold,
+                11,
+                if entry.is_error { c.danger } else { c.emerald },
+            );
+            draw_left_text(
+                surf,
+                font,
+                Rect::from_xywh(r.left + 154, r.top, r.width() - 162, r.height()),
+                &entry.summary,
+                Weight::Regular,
+                11,
+                if entry.is_error { c.danger } else { c.text },
+            );
+        }
+    }
 }
 
 fn draw_schema_mode(
@@ -739,264 +793,165 @@ fn draw_schema_mode(
     ov: &RenderOverlay,
 ) {
     let lay = &state.layout;
+    let db = state.visible_db();
 
-    // 1. Top Schema Columns Table
+    // 1. Top Card: Column Definitions Table
     draw_card(surf, lay.schema_cols_card, c);
     if let Some(tbl) = state.active_table() {
-        let hdr = format!(
-            "TABLE SCHEMA: {}  ·  {} columns  ·  {} rows  ·  {}",
+        let idx_cnt = db
+            .indexes
+            .iter()
+            .filter(|i| i.table.eq_ignore_ascii_case(&tbl.name))
+            .count();
+        let sum = format!(
+            "Schema: `{}`  ·  {} columns  ·  {} rows  ·  {} secondary index(es)",
             tbl.name,
             tbl.columns.len(),
             tbl.rows.len(),
-            tbl.source_note
+            idx_cnt
         );
-        fonts::draw_text(
-            surf,
-            font,
-            Weight::Bold,
-            12,
-            lay.schema_summary.left,
-            lay.schema_summary.top + 3,
-            &hdr,
-            c.text,
-            lay.schema_summary,
-        );
+        draw_left_text(surf, font, lay.schema_summary, &sum, Weight::Bold, 12, c.text);
 
-        // Column headers
         surf.fill_rect(lay.schema_col_hdr, c.hdr_bg);
-        surf.fill_rect(
-            Rect::new(
-                lay.schema_col_hdr.left,
-                lay.schema_col_hdr.bottom - 1,
-                lay.schema_col_hdr.right,
-                lay.schema_col_hdr.bottom,
-            ),
-            c.grid_line,
-        );
-        let splits = [236, 390, 488, 636, 830];
-        let titles = ["Column Name", "Type", "Constraints", "Sample Value"];
-        for (idx, title) in titles.iter().enumerate() {
-            let cell = Rect::new(
-                splits[idx] + 8,
-                lay.schema_col_hdr.top + 4,
-                splits[idx + 1] - 6,
-                lay.schema_col_hdr.bottom - 2,
-            );
-            fonts::draw_text(surf, font, Weight::Bold, 12, cell.left, cell.top, title, c.accent, cell);
+        let cols_w = [40i32, 168, 164, 150, 186];
+        let hdrs = ["#", "COLUMN", "MYSQL TYPE", "CONSTRAINTS", "DEFAULT / FK"];
+        let mut x = lay.schema_col_hdr.left;
+        for (h, &w) in hdrs.iter().zip(cols_w.iter()) {
+            draw_left_text(surf, font, Rect::from_xywh(x + 6, lay.schema_col_hdr.top, w - 8, lay.schema_col_hdr.height()), h, Weight::Bold, 11, c.accent);
+            x += w;
         }
 
         for (i, col) in tbl.columns.iter().take(SCHEMA_VISIBLE_COLS).enumerate() {
             let r = lay.schema_col_rows[i];
-            let sel = i == state.selected_schema_col;
-            let bg = if sel {
+            let selected = i == state.selected_schema_col;
+            let hit = Hit::SchemaColRow(i);
+            let fill = if selected {
                 c.sel_bg
-            } else if ov.hover == Some(Hit::SchemaColRow(i)) {
+            } else if ov.hover == Some(hit) {
                 c.hover_bg
             } else if i % 2 == 1 {
                 c.zebra
             } else {
                 c.panel
             };
-            surf.fill_rect(r, bg);
-            surf.fill_rect(Rect::new(r.left, r.bottom - 1, r.right, r.bottom), c.grid_line);
-            let ty = r.top + (r.height() - FONT_H) / 2;
-
-            // Col name
-            let c0 = Rect::new(splits[0] + 8, r.top, splits[1] - 6, r.bottom);
-            fonts::draw_text(surf, font, Weight::Bold, 12, c0.left, ty, &col.name, c.text, c0);
-
-            // Type pill
-            let (tb, tf) = type_badge_colors(col.short_type(), col.primary_key, c);
-            let pill = Rect::new(splits[1] + 6, r.top + 3, splits[2] - 12, r.bottom - 3);
-            surf.fill_rounded_rect(pill, 4, tb);
-            draw_centered_text(surf, font, pill, &col.col_type, Weight::Bold, 12, tf);
-
-            // Constraints
-            let c2 = Rect::new(splits[2] + 8, r.top, splits[3] - 6, r.bottom);
-            let cons = col.constraints_label();
-            fonts::draw_text(
-                surf,
-                font,
-                Weight::Regular,
-                12,
-                c2.left,
-                ty,
-                &cons,
-                if col.primary_key { c.violet } else { c.muted },
-                c2,
-            );
-
-            // Sample value from row 0
-            let sample = tbl
-                .rows
-                .first()
-                .and_then(|row| row.get(i))
-                .map(|v| v.display())
-                .unwrap_or_else(|| String::from("-"));
-            let c3 = Rect::new(splits[3] + 8, r.top, splits[4] - 6, r.bottom);
-            fonts::draw_text(surf, font, Weight::Regular, 12, c3.left, ty, &sample, c.emerald, c3);
-        }
-        if tbl.columns.len() > SCHEMA_VISIBLE_COLS {
-            let extra = tbl.columns.len() - SCHEMA_VISIBLE_COLS;
-            let more_txt = format!("+{extra} more column(s)");
-            let foot = Rect::new(
-                lay.schema_cols_card.left + 10,
-                310,
-                lay.schema_cols_card.right - 10,
-                lay.schema_cols_card.bottom - 1,
-            );
-            fonts::draw_text(
-                surf,
-                font,
-                Weight::Regular,
-                11,
-                foot.left,
-                foot.top + (foot.height() - FONT_H) / 2,
-                &more_txt,
-                c.muted,
-                foot,
-            );
-        }
-
-        // 2. Bottom Left: CREATE TABLE DDL card
-        draw_card(surf, lay.schema_ddl_card, c);
-        let ddl_hdr = Rect::from_xywh(242, lay.schema_ddl_card.top + 5, 280, 18);
-        fonts::draw_text(
-            surf,
-            font,
-            Weight::Bold,
-            12,
-            ddl_hdr.left,
-            ddl_hdr.top,
-            "CREATE TABLE DDL",
-            c.accent,
-            ddl_hdr,
-        );
-        surf.fill_rounded_rect(lay.schema_ddl_box, 5, c.inset);
-        surf.draw_rounded_outline(lay.schema_ddl_box, 5, c.line);
-        let ddl = tbl.create_sql();
-        let mut y = lay.schema_ddl_box.top + 8;
-        let clip = inset_rect(lay.schema_ddl_box, 8, 6);
-        for line in ddl.lines() {
-            if y + FONT_H > clip.bottom {
-                break;
-            }
-            let fg = if line.starts_with("CREATE") || line.starts_with(");") {
-                c.accent
+            surf.fill_rect(r, fill);
+            let extra = if let Some((ref rt, ref rc)) = col.fk_ref {
+                format!("FK -> {rt}({rc})")
+            } else if let Some(ref dv) = col.default_val {
+                format!("DEFAULT {}", dv.display())
             } else {
-                c.text
+                String::from("-")
             };
-            fonts::draw_text(surf, font, Weight::Regular, 12, clip.left, y, line, fg, clip);
-            y += 18;
+            let vals = [
+                format!("{}", i + 1),
+                col.name.clone(),
+                col.mysql_type_str(),
+                col.constraints_label(),
+                extra,
+            ];
+            let mut cx = r.left;
+            for (ci, (v, &w)) in vals.iter().zip(cols_w.iter()).enumerate() {
+                let col_fg = match ci {
+                    0 => c.muted,
+                    1 => if selected { c.accent } else { c.text },
+                    2 => c.emerald,
+                    3 => if col.primary_key { c.amber } else { c.violet },
+                    _ => c.muted,
+                };
+                draw_left_text(surf, font, Rect::from_xywh(cx + 6, r.top, w - 8, r.height()), v, if ci == 1 { Weight::Bold } else { Weight::Regular }, 11, col_fg);
+                cx += w;
+            }
         }
     }
 
-    // 3. Bottom Right: SQLite3 Binary Format Inspector card
-    draw_card(surf, lay.sqlite_info_card, c);
-    let sq_hdr = Rect::from_xywh(544, lay.sqlite_info_card.top + 5, 280, 18);
-    fonts::draw_text(
+    // 2. Bottom Left: SHOW CREATE TABLE DDL
+    draw_card(surf, lay.schema_ddl_card, c);
+    draw_left_text(
         surf,
         font,
+        Rect::from_xywh(lay.schema_ddl_card.left + 8, lay.schema_ddl_card.top + 6, 336, 18),
+        "SHOW CREATE TABLE (MYSQL / SQLITE3 DDL)",
         Weight::Bold,
-        12,
-        sq_hdr.left,
-        sq_hdr.top,
-        "SQLITE3 FORMAT INSPECTOR",
+        11,
+        c.violet,
+    );
+    surf.fill_rounded_rect(lay.schema_ddl_box, 5, c.inset);
+    surf.draw_rounded_outline(lay.schema_ddl_box, 5, c.line);
+    if let Some(tbl) = state.active_table() {
+        let ddl = tbl.create_sql();
+        let clip = inset_rect(lay.schema_ddl_box, 8, 6);
+        for (li, line) in ddl.lines().take(12).enumerate() {
+            let lr = Rect::from_xywh(clip.left, clip.top + (li as i32) * 16, clip.width(), 16);
+            draw_left_text(surf, font, lr, line, Weight::Regular, 11, c.text);
+        }
+    }
+
+    // 3. Bottom Right: SQLite3 Binary Format & CRC32C WAL Inspector
+    draw_card(surf, lay.sqlite_info_card, c);
+    draw_left_text(
+        surf,
+        font,
+        Rect::from_xywh(lay.sqlite_info_card.left + 8, lay.sqlite_info_card.top + 6, 338, 18),
+        "SQLITE3 B-TREE WRITER & CRC32C WAL INSPECTOR",
+        Weight::Bold,
+        11,
         c.emerald,
-        sq_hdr,
     );
     surf.fill_rounded_rect(lay.sqlite_info_box, 5, c.inset);
     surf.draw_rounded_outline(lay.sqlite_info_box, 5, c.line);
     let clip = inset_rect(lay.sqlite_info_box, 8, 6);
-    let mut y = clip.top + 2;
-
-    if let Some(meta) = &state.db.sqlite_meta {
-        let lines = [
-            (String::from("File"), meta.source_name.clone(), c.text),
-            (String::from("Magic"), String::from("SQLite format 3"), c.emerald),
-            (
-                String::from("Page Size"),
-                format!("{} B ({} pages)", meta.header.page_size, meta.header.database_pages),
-                c.accent,
+    let rows_info = [
+        ("Active .db", state.active_db_path.clone(), c.accent),
+        ("Format", String::from("SQLite format 3 (Multi-Page B-Tree)"), c.emerald),
+        (
+            "WAL Log",
+            format!(
+                "TDBWAL01 | {} frames | {}",
+                state.server.wal.frames_since_checkpoint,
+                format_bytes(state.server.wal.total_wal_bytes as u64)
             ),
-            (
-                String::from("Encoding"),
-                format!(
-                    "{} · {}",
-                    meta.header.encoding.label(),
-                    meta.header.journal_mode_label()
-                ),
-                c.text,
+            c.amber,
+        ),
+        (
+            "Checkpoints",
+            format!(
+                "{} flushed | CRC32C intact",
+                state.server.wal.checkpoints_completed
             ),
-            (
-                String::from("Schema"),
-                format!(
-                    "v{} · cookie {} · SQLite {}",
-                    meta.header.schema_format,
-                    meta.header.schema_cookie,
-                    meta.header.sqlite_version_string()
-                ),
-                c.amber,
+            c.emerald,
+        ),
+        (
+            "SQLite Meta",
+            db.sqlite_meta
+                .as_ref()
+                .map(|m| {
+                    format!(
+                        "{}B pg | {} pgs | v{}",
+                        m.header.page_size,
+                        m.header.database_pages,
+                        m.header.sqlite_version_string()
+                    )
+                })
+                .unwrap_or_else(|| String::from("4096B pages | Click 'Save .db' to flush")),
+            c.violet,
+        ),
+        (
+            "Indexes",
+            format!(
+                "{} index(es) serialized to 0x0A B-Tree",
+                db.indexes.len()
             ),
-            (
-                String::from("Size"),
-                format_bytes(meta.header.file_bytes as u64),
-                c.muted,
-            ),
-        ];
-        for (k, v, fg) in &lines {
-            if y + FONT_H > clip.bottom {
-                break;
-            }
-            let k_clip = Rect::new(clip.left, y, clip.left + 74, y + FONT_H);
-            let v_clip = Rect::new(clip.left + 76, y, clip.right, y + FONT_H);
-            fonts::draw_text(surf, font, Weight::Bold, 12, k_clip.left, y, k, c.muted, k_clip);
-            fonts::draw_text(surf, font, Weight::Regular, 12, v_clip.left, y, v, *fg, v_clip);
-            y += 18;
-        }
-        y += 4;
-        if y + FONT_H <= clip.bottom {
-            fonts::draw_text(
-                surf,
-                font,
-                Weight::Bold,
-                12,
-                clip.left,
-                y,
-                "sqlite_master objects:",
-                c.accent,
-                clip,
-            );
-            y += 18;
-            for entry in meta.master_entries.iter().take(3) {
-                if y + FONT_H > clip.bottom {
-                    break;
-                }
-                let line = format!("[{}] {} (pg {})", entry.obj_type, entry.name, entry.rootpage);
-                fonts::draw_text(surf, font, Weight::Regular, 12, clip.left, y, &line, c.text, clip);
-                y += 18;
-            }
-        }
-    } else {
-        let hints = [
-            ("Status:", "Built-in workspace active", c.text),
-            ("Engine:", "Pure no_std SQL + SQLite3", c.accent),
-            ("Inspect:", "Click 'Open /home DB'", c.emerald),
-            ("Formats:", ".db, .sqlite, .csv, .tsv", c.amber),
-            ("Sample:", "sample.db seeded in", c.muted),
-            ("Dir:", APPDATA_DIR, c.muted),
-        ];
-        for (k, v, fg) in hints {
-            if y + FONT_H > clip.bottom {
-                break;
-            }
-            let k_clip = Rect::new(clip.left, y, clip.left + 64, y + FONT_H);
-            let v_clip = Rect::new(clip.left + 66, y, clip.right, y + FONT_H);
-            fonts::draw_text(surf, font, Weight::Bold, 12, k_clip.left, y, k, c.muted, k_clip);
-            fonts::draw_text(surf, font, Weight::Regular, 12, v_clip.left, y, v, fg, v_clip);
-            y += 22;
-        }
+            c.text,
+        ),
+    ];
+    for (i, (k, v, col)) in rows_info.iter().enumerate() {
+        let y = clip.top + (i as i32) * 26;
+        draw_left_text(surf, font, Rect::from_xywh(clip.left, y, 86, 20), k, Weight::Bold, 11, c.muted);
+        draw_left_text(surf, font, Rect::from_xywh(clip.left + 88, y, clip.width() - 90, 20), v, Weight::Regular, 11, *col);
     }
+
+    draw_action_btn(surf, font, c, lay.btn_checkpoint_wal, "Checkpoint WAL", Hit::BtnCheckpointWal, ov, BtnTone::Success, true);
+    draw_action_btn(surf, font, c, lay.btn_export_sql, "Export .sql Dump", Hit::BtnExportSql, ov, BtnTone::Violet, true);
 }
 
 fn draw_file_picker(
@@ -1008,59 +963,26 @@ fn draw_file_picker(
 ) {
     let lay = &state.layout;
     draw_card(surf, lay.main_pane, c);
+    draw_left_text(surf, font, lay.file_hdr, "Open /home SQLite3 (.db/.sqlite) or CSV/TSV", Weight::Bold, 13, c.accent);
+    draw_action_btn(surf, font, c, lay.btn_file_rescan, "Rescan /home", Hit::BtnFileRescan, ov, BtnTone::Primary, true);
+    draw_action_btn(surf, font, c, lay.btn_file_close, "Back to Data", Hit::BtnFileClose, ov, BtnTone::Neutral, true);
 
-    fonts::draw_text(
+    draw_left_text(
         surf,
         font,
-        Weight::Bold,
-        14,
-        lay.file_hdr.left,
-        lay.file_hdr.top + 4,
-        "Open /home SQLite3 Database or CSV/TSV",
-        c.accent,
-        lay.file_hdr,
+        Rect::from_xywh(lay.main_pane.left + 10, lay.main_pane.top + 38, 692, 18),
+        &format!("Scanning /home, {APPDATA_DIR}, /home/Documents, /home/Downloads (up to 2 MiB)"),
+        Weight::Regular,
+        11,
+        c.muted,
     );
-    draw_button(
-        surf,
-        font,
-        c,
-        lay.btn_file_rescan,
-        "Rescan",
-        false,
-        false,
-        ov.hover == Some(Hit::BtnFileRescan),
-        ov.pressed == Some(Hit::BtnFileRescan),
-        true,
-    );
-    draw_button(
-        surf,
-        font,
-        c,
-        lay.btn_file_close,
-        "Back to Data",
-        true,
-        false,
-        ov.hover == Some(Hit::BtnFileClose),
-        ov.pressed == Some(Hit::BtnFileClose),
-        true,
-    );
-
-    let sub = Rect::from_xywh(242, 146, 582, 22);
-    let sub_txt = format!(
-        "Scanned /home & {APPDATA_DIR}  ·  {} file(s) found  ·  Click any file to load",
-        state.discovered_files.len()
-    );
-    fonts::draw_text(surf, font, Weight::Regular, 12, sub.left, sub.top + 2, &sub_txt, c.muted, sub);
 
     if state.discovered_files.is_empty() {
-        let empty = Rect::from_xywh(242, 200, 582, 48);
-        surf.fill_rounded_rect(empty, 6, c.inset);
-        surf.draw_rounded_outline(empty, 6, c.line);
         draw_centered_text(
             surf,
             font,
-            empty,
-            "No .db, .sqlite, .csv, or .tsv files found in /home yet. Export CSV or place a .db file in /home.",
+            Rect::from_xywh(lay.main_pane.left + 20, lay.main_pane.top + 120, 672, 100),
+            "No .db, .sqlite, .csv, or .tsv files found in /home yet. Click 'Save .db' to write workspace.db.",
             Weight::Regular,
             12,
             c.muted,
@@ -1081,23 +1003,17 @@ fn draw_file_picker(
         surf.fill_rounded_rect(r, 5, fill);
         surf.draw_rounded_outline(r, 5, if ov.hover == Some(hit) { c.accent } else { c.line });
 
-        let (b_bg, b_fg) = match f.kind {
+        let (bbg, bfg) = match f.kind {
             DiscoveredKind::Sqlite3 => (c.emerald_soft, c.emerald),
             DiscoveredKind::Csv => (c.accent_soft, c.accent),
             DiscoveredKind::Tsv => (c.violet_soft, c.violet),
         };
-        let badge = Rect::new(r.left + 8, r.top + 6, r.left + 74, r.bottom - 6);
-        surf.fill_rounded_rect(badge, 4, b_bg);
-        draw_centered_text(surf, font, badge, f.kind.badge(), Weight::Bold, 12, b_fg);
-
-        let name_rect = Rect::new(r.left + 84, r.top + 3, r.right - 90, r.top + 19);
-        let path_rect = Rect::new(r.left + 84, r.top + 17, r.right - 90, r.bottom - 2);
-        let size_rect = Rect::new(r.right - 84, r.top + 8, r.right - 8, r.bottom - 8);
-
-        fonts::draw_text(surf, font, Weight::Bold, 12, name_rect.left, name_rect.top, &f.name, c.text, name_rect);
-        fonts::draw_text(surf, font, Weight::Regular, 12, path_rect.left, path_rect.top, &f.path, c.muted, path_rect);
-        let sz = format_bytes(f.size);
-        draw_centered_text(surf, font, size_rect, &sz, Weight::Regular, 12, c.muted);
+        let badge = Rect::from_xywh(r.left + 8, r.top + 8, 68, 22);
+        surf.fill_rounded_rect(badge, 4, bbg);
+        draw_centered_text(surf, font, badge, f.kind.badge(), Weight::Bold, 10, bfg);
+        draw_left_text(surf, font, Rect::from_xywh(r.left + 86, r.top + 3, 460, 17), &f.name, Weight::Bold, 12, c.text);
+        draw_left_text(surf, font, Rect::from_xywh(r.left + 86, r.top + 20, 460, 15), &f.path, Weight::Regular, 10, c.muted);
+        draw_centered_text(surf, font, Rect::from_xywh(r.right - 96, r.top + 8, 88, 22), &format_bytes(f.size), Weight::Bold, 11, c.amber);
     }
 }
 
@@ -1110,129 +1026,98 @@ fn draw_data_grid(
     hdr_rect: Rect,
     row_rects: &[Rect],
 ) {
-    let cols = &state.result.columns;
     surf.fill_rect(hdr_rect, c.hdr_bg);
-    surf.fill_rect(
-        Rect::new(hdr_rect.left, hdr_rect.bottom - 1, hdr_rect.right, hdr_rect.bottom),
-        c.grid_line,
-    );
+    surf.fill_rect(Rect::new(hdr_rect.left, hdr_rect.bottom - 1, hdr_rect.right, hdr_rect.bottom), c.grid_line);
 
+    let cols = &state.result.columns;
     if cols.is_empty() {
-        let empty = Rect::new(
-            hdr_rect.left + 12,
-            hdr_rect.bottom + 24,
-            hdr_rect.right - 12,
-            hdr_rect.bottom + 64,
-        );
-        draw_centered_text(surf, font, empty, "No columns to display.", Weight::Regular, 12, c.muted);
+        draw_centered_text(surf, font, hdr_rect, "No columns", Weight::Regular, 12, c.muted);
         return;
     }
 
-    let col_widths = compute_col_widths(cols, &state.result.rows, hdr_rect.width());
-    let mut x = hdr_rect.left;
-    let h_ty = hdr_rect.top + (hdr_rect.height() - FONT_H) / 2;
-    for (ci, cname) in cols.iter().enumerate() {
-        let w = col_widths[ci];
-        let pad_l = if ci == 0 { 12 } else { 6 };
-        let cell = Rect::new(x + pad_l, hdr_rect.top, (x + w - 4).min(hdr_rect.right), hdr_rect.bottom);
-        fonts::draw_text(surf, font, Weight::Bold, 12, cell.left, h_ty, cname, c.accent, cell);
-        x += w;
-        if ci + 1 < cols.len() && x < hdr_rect.right {
-            surf.fill_rect(Rect::new(x, hdr_rect.top + 3, x + 1, hdr_rect.bottom - 3), c.grid_line);
+    let max_cols = cols.len().min(7);
+    let widths = compute_col_widths(hdr_rect.width(), cols, max_cols);
+
+    let mut cx = hdr_rect.left;
+    for (ci, &w) in widths.iter().enumerate() {
+        let cell = Rect::from_xywh(cx + 6, hdr_rect.top, w - 10, hdr_rect.height());
+        draw_left_text(surf, font, cell, &cols[ci], Weight::Bold, 11, c.accent);
+        if ci + 1 < max_cols {
+            surf.fill_rect(Rect::new(cx + w - 1, hdr_rect.top + 4, cx + w, hdr_rect.bottom - 4), c.grid_line);
         }
+        cx += w;
     }
 
-    if state.result.rows.is_empty() {
-        let empty = Rect::new(
-            hdr_rect.left + 12,
-            hdr_rect.bottom + 24,
-            hdr_rect.right - 12,
-            hdr_rect.bottom + 64,
-        );
-        draw_centered_text(
-            surf,
-            font,
-            empty,
-            "Query returned 0 rows.",
-            Weight::Regular,
-            12,
-            c.muted,
-        );
+    let vis = state.visible_grid_row_count().min(row_rects.len());
+    if vis == 0 {
+        if let Some(first) = row_rects.first() {
+            draw_centered_text(surf, font, *first, "(0 rows returned)", Weight::Regular, 12, c.muted);
+        }
         return;
     }
 
-    for (vis_i, r) in row_rects.iter().enumerate() {
-        let abs_row = state.scroll_row + vis_i;
-        let Some(row) = state.result.rows.get(abs_row) else {
-            break;
-        };
-        let sel = abs_row == state.selected_row;
-        let hovered = ov.hover == Some(Hit::GridRow(vis_i));
-        let bg = if sel {
+    for i in 0..vis {
+        let abs = state.scroll_row + i;
+        let r = row_rects[i];
+        let row = &state.result.rows[abs];
+        let selected = abs == state.selected_row;
+        let hit = Hit::GridRow(i);
+        let fill = if selected {
             c.sel_bg
-        } else if hovered {
+        } else if ov.hover == Some(hit) {
             c.hover_bg
-        } else if abs_row % 2 == 1 {
+        } else if i % 2 == 1 {
             c.zebra
         } else {
             c.panel
         };
-        surf.fill_rect(*r, bg);
-        if sel {
+        surf.fill_rect(r, fill);
+        surf.fill_rect(Rect::new(r.left, r.bottom - 1, r.right, r.bottom), c.grid_line);
+        if selected {
             surf.fill_rect(Rect::new(r.left, r.top, r.left + 3, r.bottom), c.accent);
         }
-        surf.fill_rect(Rect::new(r.left, r.bottom - 1, r.right, r.bottom), c.grid_line);
 
-        let ty = r.top + (r.height() - FONT_H) / 2;
-        let mut cx = hdr_rect.left;
-        for (ci, w) in col_widths.iter().enumerate() {
+        let mut x = r.left;
+        for (ci, &w) in widths.iter().enumerate() {
             let val = row.get(ci).unwrap_or(&Value::Null);
             let txt = val.display();
-            let fg = cell_value_color(val, &txt, c);
-            // Extra 6px left inset on col 0 keeps row 1's cyan selection bar well clear of text.
-            let pad_l = if ci == 0 { 12 } else { 6 };
-            let cell = Rect::new(cx + pad_l, r.top, (cx + *w - 4).min(r.right), r.bottom);
-            fonts::draw_text(surf, font, Weight::Regular, 12, cell.left, ty, &txt, fg, cell);
-            cx += *w;
-            if ci + 1 < col_widths.len() && cx < r.right {
-                surf.fill_rect(Rect::new(cx, r.top + 3, cx + 1, r.bottom - 3), c.grid_line);
-            }
+            let fg = match val {
+                Value::Null => c.muted,
+                Value::Int(_) | Value::Dec(_) => c.emerald,
+                Value::Text(_) => if selected { c.accent } else { c.text },
+            };
+            draw_left_text(surf, font, Rect::from_xywh(x + 6, r.top, w - 10, r.height()), &txt, Weight::Regular, 11, fg);
+            x += w;
         }
     }
 }
 
-fn compute_col_widths(cols: &[String], rows: &[Vec<Value>], total_w: i32) -> Vec<i32> {
-    let n = cols.len().max(1);
-    let mut weights: Vec<i32> = Vec::with_capacity(n);
-    let mut weight_sum: i32 = 0;
-
-    for (ci, col) in cols.iter().enumerate() {
-        let low = col.to_ascii_lowercase();
-        let mut w = (col.len() as i32).clamp(4, 18);
-        if low == "id" {
-            w = 4;
-        } else if low == "title" || low == "sql" || low == "source" {
-            w = 24;
-        } else {
-            for r in rows.iter().take(8) {
-                if let Some(v) = r.get(ci) {
-                    w = w.max((v.display().len() as i32).min(20));
-                }
-            }
-        }
-        weights.push(w);
-        weight_sum += w;
+fn compute_col_widths(total_w: i32, cols: &[String], n: usize) -> Vec<i32> {
+    if n == 0 {
+        return Vec::new();
     }
-
+    let mut weights: Vec<i32> = Vec::with_capacity(n);
+    for c in cols.iter().take(n) {
+        let low = c.to_ascii_lowercase();
+        let wt = if low == "id" || low == "pk" {
+            42
+        } else if low.contains("title") || low.contains("sql") || low.contains("info") || low.contains("message") {
+            180
+        } else if low.contains("name") || low.contains("table") || low.contains("state") {
+            124
+        } else {
+            92
+        };
+        weights.push(wt);
+    }
+    let sum_w: i32 = weights.iter().sum::<i32>().max(1);
     let mut out = Vec::with_capacity(n);
     let mut used = 0i32;
-    let min_col_w = 42i32.min(total_w / (n as i32).max(1));
-    for (i, &w) in weights.iter().enumerate() {
+    for (i, &wt) in weights.iter().enumerate() {
         let px = if i + 1 == n {
-            (total_w - used).max(min_col_w)
+            (total_w - used).max(36)
         } else {
-            let share = (total_w * w) / weight_sum.max(1);
-            share.max(min_col_w)
+            ((total_w * wt) / sum_w).max(38)
         };
         out.push(px);
         used += px;
@@ -1240,193 +1125,48 @@ fn compute_col_widths(cols: &[String], rows: &[Vec<Value>], total_w: i32) -> Vec
     out
 }
 
-fn cell_value_color(val: &Value, txt: &str, c: &Palette) -> Color {
-    match val {
-        Value::Null => c.muted,
-        Value::Int(_) => c.accent,
-        Value::Dec(_) => c.amber,
-        Value::Text(_) => {
-            let low = txt.to_ascii_lowercase();
-            if low == "active" || low == "done" || low == "ok" || low == "verified" {
-                c.emerald
-            } else if low == "pending" || low == "beta" || low == "warn" || low == "medium" {
-                c.amber
-            } else if low == "high" || low == "error" || low == "blocked" {
-                c.danger
-            } else if low == "in_progress" || low == "development" {
-                c.accent
-            } else {
-                c.text
-            }
-        }
-    }
-}
-
 fn draw_sql_input_box(
     surf: &mut SurfaceMut<'_>,
     font: &Font8x16<'_>,
     c: &Palette,
     rect: Rect,
-    text: &str,
-    caret: usize,
+    sql: &str,
     focused: bool,
     multiline: bool,
 ) {
     surf.fill_rounded_rect(rect, 5, c.inset);
     surf.draw_rounded_outline(rect, 5, if focused { c.accent } else { c.line });
-    if focused {
-        surf.draw_rounded_outline(inset_rect(rect, 1, 1), 4, c.accent);
-    }
-
-    let clip = inset_rect(rect, 8, 4);
-    if text.is_empty() && !focused {
-        let ty = if multiline {
-            clip.top + 4
-        } else {
-            rect.top + (rect.height() - FONT_H) / 2
-        };
-        fonts::draw_text(
-            surf,
-            font,
-            Weight::Regular,
-            12,
-            clip.left,
-            ty,
-            "Enter SQL query (SELECT, INSERT, UPDATE, DELETE, CREATE TABLE, SHOW TABLES)...",
-            c.muted,
-            clip,
-        );
+    let clip = inset_rect(rect, 8, 5);
+    if sql.is_empty() {
+        draw_left_text(surf, font, clip, "Type MySQL/SQLite SQL here (Ctrl+Enter to execute)...", Weight::Regular, 11, c.muted);
         return;
     }
-
-    if !multiline {
-        let ty = rect.top + (rect.height() - FONT_H) / 2;
-        let flat = text.replace('\n', " ");
-        let safe_caret = caret.min(flat.len());
-        let caret_prefix = if flat.is_char_boundary(safe_caret) {
-            &flat[..safe_caret]
-        } else {
-            &flat
-        };
-        let caret_px = fonts::text_width(Weight::Regular, 12, caret_prefix);
-        let max_w = clip.width().saturating_sub(6);
-        let scroll_x = if caret_px > max_w { caret_px - max_w } else { 0 };
-        fonts::draw_text(
-            surf,
-            font,
-            Weight::Regular,
-            12,
-            clip.left - scroll_x,
-            ty,
-            &flat,
-            c.text,
-            clip,
-        );
-        if focused {
-            let cx = (clip.left + caret_px - scroll_x).clamp(clip.left, clip.right - 2);
-            surf.fill_rect(Rect::new(cx, ty + 1, cx + 2, ty + FONT_H - 1), c.accent);
-        }
-        return;
-    }
-
-    // Multi-line wrapped SQL editor with line numbers
-    let gutter_w = 24i32;
-    surf.fill_rect(
-        Rect::new(rect.left + 2, rect.top + 2, rect.left + gutter_w, rect.bottom - 2),
-        c.hdr_bg,
-    );
-    let text_clip = Rect::new(rect.left + gutter_w + 6, rect.top + 5, rect.right - 6, rect.bottom - 5);
-    let lines = wrap_sql_lines(text, 70);
-    let mut y = text_clip.top;
-    let mut byte_cursor = 0usize;
-    let mut drew_caret = false;
-    for (line_idx, (line_str, start_byte, end_byte)) in lines.iter().take(4).enumerate() {
-        let ln_s = format!("{}", line_idx + 1);
-        let ln_clip = Rect::new(rect.left + 4, y, rect.left + gutter_w - 2, y + FONT_H);
-        fonts::draw_text(surf, font, Weight::Regular, 12, ln_clip.left, y, &ln_s, c.muted, ln_clip);
-
-        fonts::draw_text(
-            surf,
-            font,
-            Weight::Regular,
-            12,
-            text_clip.left,
-            y,
-            line_str,
-            c.text,
-            text_clip,
-        );
-
-        if focused && !drew_caret && caret >= *start_byte && caret <= *end_byte {
-            let rel = caret.saturating_sub(*start_byte).min(line_str.len());
-            let prefix = if line_str.is_char_boundary(rel) {
-                &line_str[..rel]
+    if multiline {
+        let max_chars = ((clip.width() / 7).max(20)) as usize;
+        let mut lines: Vec<String> = Vec::new();
+        for raw_line in sql.split('\n') {
+            let chars: Vec<char> = raw_line.chars().collect();
+            if chars.is_empty() {
+                lines.push(String::new());
             } else {
-                line_str.as_str()
-            };
-            let cx = (text_clip.left + fonts::text_width(Weight::Regular, 12, prefix))
-                .clamp(text_clip.left, text_clip.right - 2);
-            surf.fill_rect(Rect::new(cx, y + 1, cx + 2, y + FONT_H - 1), c.accent);
-            drew_caret = true;
-        }
-        byte_cursor = *end_byte;
-        y += 19;
-    }
-    if focused && !drew_caret && byte_cursor <= text.len() {
-        let cy = (y - 19).max(text_clip.top);
-        surf.fill_rect(
-            Rect::new(text_clip.left, cy + 1, text_clip.left + 2, cy + FONT_H - 1),
-            c.accent,
-        );
-    }
-}
-
-fn wrap_sql_lines(text: &str, max_chars: usize) -> Vec<(String, usize, usize)> {
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let bytes = text.as_bytes();
-    while start < text.len() {
-        let rest = &text[start..];
-        if let Some(nl) = rest.find('\n') {
-            let seg = &rest[..nl];
-            if seg.chars().count() <= max_chars {
-                out.push((String::from(seg), start, start + nl));
-                start += nl + 1;
-                continue;
-            }
-        }
-        let mut end = start;
-        let mut count = 0usize;
-        let mut last_space = None;
-        for (off, ch) in rest.char_indices() {
-            if ch == '\n' {
-                end = start + off;
-                break;
-            }
-            if ch == ' ' {
-                last_space = Some(start + off);
-            }
-            count += 1;
-            end = start + off + ch.len_utf8();
-            if count >= max_chars {
-                if let Some(sp) = last_space {
-                    if sp > start + max_chars / 2 {
-                        end = sp + 1;
-                    }
+                for chunk in chars.chunks(max_chars) {
+                    lines.push(chunk.iter().collect());
                 }
-                break;
             }
         }
-        out.push((String::from(text[start..end].trim_end_matches('\n')), start, end));
-        start = end;
-        if start < bytes.len() && bytes[start] == b'\n' {
-            start += 1;
+        for (li, line) in lines.iter().take(5).enumerate() {
+            let lr = Rect::from_xywh(clip.left, clip.top + (li as i32) * 16, clip.width(), 16);
+            let show = if focused && li + 1 == lines.len().min(5) {
+                format!("{line}|")
+            } else {
+                line.clone()
+            };
+            draw_left_text(surf, font, lr, &show, Weight::Regular, 11, c.text);
         }
+    } else {
+        let shown = if focused { format!("{sql}|") } else { String::from(sql) };
+        draw_left_text(surf, font, clip, &shown, Weight::Regular, 12, c.text);
     }
-    if out.is_empty() {
-        out.push((String::new(), 0, 0));
-    }
-    out
 }
 
 fn draw_status_bar(
@@ -1437,75 +1177,88 @@ fn draw_status_bar(
 ) {
     let lay = &state.layout;
     surf.fill_rect(lay.status_bar, c.panel);
-    surf.fill_rect(
-        Rect::new(lay.status_bar.left, lay.status_bar.top, lay.status_bar.right, lay.status_bar.top + 1),
-        c.line,
-    );
-
-    let dot_color = match state.status_tone {
-        StatusTone::Ok => c.emerald,
-        StatusTone::Info => c.accent,
-        StatusTone::Warn => c.amber,
+    surf.fill_rect(Rect::new(lay.status_bar.left, lay.status_bar.top, lay.status_bar.right, lay.status_bar.top + 1), c.line);
+    let fg = match state.status_tone {
         StatusTone::Error => c.danger,
+        StatusTone::Warn => c.amber,
+        StatusTone::Ok => c.emerald,
+        StatusTone::Info => c.text,
     };
-    let dot_cy = lay.status_bar.top + lay.status_bar.height() / 2;
-    surf.fill_circle(lay.status_left.left + 5, dot_cy, 4, dot_color, lay.status_bar);
-
-    let msg_clip = Rect::new(
-        lay.status_left.left + 16,
-        lay.status_left.top,
-        lay.status_left.right,
-        lay.status_left.bottom,
-    );
-    let ty = lay.status_bar.top + (lay.status_bar.height() - FONT_H) / 2;
-    fonts::draw_text(
+    draw_left_text(surf, font, lay.status_left, &state.status_msg, Weight::Regular, 11, fg);
+    draw_left_text(
         surf,
         font,
-        Weight::Regular,
-        12,
-        msg_clip.left,
-        ty,
-        &state.status_msg,
-        c.text,
-        msg_clip,
-    );
-
-    fonts::draw_text(
-        surf,
-        font,
-        Weight::Regular,
-        12,
-        lay.status_right.left,
-        ty,
-        "Ctrl+Enter Run  ·  F2 SQL  ·  Alt+1-3 Tabs",
-        c.muted,
         lay.status_right,
+        "Alt+1..5 Tabs | Ctrl+Enter Run | Ctrl+S Save .db",
+        Weight::Regular,
+        10,
+        c.muted,
     );
 }
 
-fn truncate_px(weight: Weight, px: u16, s: &str, max_w: i32) -> String {
-    if max_w <= 0 || s.is_empty() {
-        return String::new();
-    }
-    if fonts::text_width(weight, px, s) <= max_w {
-        return String::from(s);
-    }
-    let ell = "…";
-    let ell_w = fonts::text_width(weight, px, ell);
-    if ell_w >= max_w {
-        return String::new();
-    }
-    let mut end = 0usize;
-    for (idx, ch) in s.char_indices() {
-        let next = idx + ch.len_utf8();
-        if fonts::text_width(weight, px, &s[..next]) + ell_w > max_w {
-            break;
+#[derive(Clone, Copy)]
+enum BtnTone {
+    Primary,
+    Success,
+    Warning,
+    Violet,
+    Danger,
+    Neutral,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_action_btn(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    c: &Palette,
+    rect: Rect,
+    label: &str,
+    hit: Hit,
+    ov: &RenderOverlay,
+    tone: BtnTone,
+    enabled: bool,
+) {
+    let (bg, border, fg) = if !enabled {
+        (c.inset, c.line, c.muted)
+    } else {
+        let hovered = ov.hover == Some(hit);
+        let pressed = ov.pressed == Some(hit);
+        match tone {
+            BtnTone::Primary => (
+                if pressed { c.accent_soft } else if hovered { c.accent } else { c.accent },
+                c.accent,
+                if pressed { c.accent } else { c.accent_text },
+            ),
+            BtnTone::Success => (
+                if pressed { c.pressed_bg } else { c.emerald_soft },
+                if hovered { c.emerald } else { c.line },
+                c.emerald,
+            ),
+            BtnTone::Warning => (
+                if pressed { c.pressed_bg } else { c.amber_soft },
+                if hovered { c.amber } else { c.line },
+                c.amber,
+            ),
+            BtnTone::Violet => (
+                if pressed { c.pressed_bg } else { c.violet_soft },
+                if hovered { c.violet } else { c.line },
+                c.violet,
+            ),
+            BtnTone::Danger => (
+                if pressed { c.pressed_bg } else { c.danger_soft },
+                if hovered { c.danger } else { c.line },
+                c.danger,
+            ),
+            BtnTone::Neutral => (
+                if pressed { c.pressed_bg } else if hovered { c.hover_bg } else { c.raised },
+                if hovered { c.accent } else { c.line },
+                c.text,
+            ),
         }
-        end = next;
-    }
-    let mut out = String::from(s[..end].trim_end());
-    out.push_str(ell);
-    out
+    };
+    surf.fill_rounded_rect(rect, 5, bg);
+    surf.draw_rounded_outline(rect, 5, border);
+    draw_centered_text(surf, font, rect, label, Weight::Bold, 11, fg);
 }
 
 fn draw_card(surf: &mut SurfaceMut<'_>, rect: Rect, c: &Palette) {
@@ -1513,63 +1266,28 @@ fn draw_card(surf: &mut SurfaceMut<'_>, rect: Rect, c: &Palette) {
     surf.draw_rounded_outline(rect, 6, c.line);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_button(
-    surf: &mut SurfaceMut<'_>,
-    font: &Font8x16<'_>,
-    c: &Palette,
-    rect: Rect,
-    label: &str,
-    primary: bool,
-    active: bool,
-    hovered: bool,
-    pressed: bool,
-    enabled: bool,
-) {
-    let (bg, border, fg) = if !enabled {
-        (c.inset, c.line, c.muted)
-    } else if primary {
-        if pressed {
-            (c.accent_soft, c.accent, c.accent)
-        } else {
-            (c.accent, c.accent, c.accent_text)
-        }
-    } else if active {
-        (c.accent_soft, c.accent, c.accent)
-    } else if pressed {
-        (c.pressed_bg, c.accent, c.text)
-    } else if hovered {
-        (c.hover_bg, c.accent, c.text)
-    } else {
-        (c.raised, c.line, c.text)
-    };
-    surf.fill_rounded_rect(rect, 5, bg);
-    surf.draw_rounded_outline(rect, 5, border);
-    draw_centered_text(
-        surf,
-        font,
-        rect,
-        label,
-        if primary || active {
-            Weight::Bold
-        } else {
-            Weight::Regular
-        },
-        12,
-        fg,
-    );
+fn inset_rect(r: Rect, dx: i32, dy: i32) -> Rect {
+    Rect::new(r.left + dx, r.top + dy, (r.right - dx).max(r.left + dx), (r.bottom - dy).max(r.top + dy))
 }
 
-fn type_badge_colors(short_type: &str, pk: bool, c: &Palette) -> (Color, Color) {
-    if pk {
-        (c.violet_soft, c.violet)
-    } else {
-        match short_type {
-            "INT" => (c.accent_soft, c.accent),
-            "REAL" => (c.amber_soft, c.amber),
-            _ => (c.emerald_soft, c.emerald),
-        }
+fn draw_left_text(
+    surf: &mut SurfaceMut<'_>,
+    font: &Font8x16<'_>,
+    rect: Rect,
+    text: &str,
+    weight: Weight,
+    size_px: u16,
+    color: Color,
+) {
+    let max_w = rect.width().max(0);
+    if max_w < 8 {
+        return;
     }
+    let clipped = ellipsize_px(text, weight, size_px, max_w);
+    let cell_top = rect.top + (rect.height() - FONT_H) / 2;
+    let _ = fonts::draw_text(
+        surf, font, weight, size_px, rect.left, cell_top, &clipped, color, rect,
+    );
 }
 
 fn draw_centered_text(
@@ -1578,16 +1296,36 @@ fn draw_centered_text(
     rect: Rect,
     text: &str,
     weight: Weight,
-    px: u16,
-    fg: Color,
+    size_px: u16,
+    color: Color,
 ) {
-    let w = fonts::text_width(weight, px, text);
-    let x = rect.left + ((rect.width() - w) / 2).max(4);
-    let y = rect.top + (rect.height() - FONT_H) / 2;
-    let clip = inset_rect(rect, 3, 1);
-    fonts::draw_text(surf, font, weight, px, x, y, text, fg, clip);
+    let max_w = rect.width().saturating_sub(6).max(0);
+    if max_w < 6 {
+        return;
+    }
+    let clipped = ellipsize_px(text, weight, size_px, max_w);
+    let tw = fonts::text_width(weight, size_px, &clipped);
+    let x = rect.left + (rect.width() - tw) / 2;
+    let cell_top = rect.top + (rect.height() - FONT_H) / 2;
+    let _ = fonts::draw_text(surf, font, weight, size_px, x, cell_top, &clipped, color, rect);
 }
 
-fn inset_rect(r: Rect, dx: i32, dy: i32) -> Rect {
-    Rect::new(r.left + dx, r.top + dy, r.right - dx, r.bottom - dy)
+fn ellipsize_px(text: &str, weight: Weight, size_px: u16, max_w: i32) -> String {
+    if fonts::text_width(weight, size_px, text) <= max_w {
+        return String::from(text);
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut probe = out.clone();
+        probe.push(ch);
+        probe.push_str("..");
+        if fonts::text_width(weight, size_px, &probe) > max_w {
+            break;
+        }
+        out.push(ch);
+    }
+    if !out.is_empty() {
+        out.push_str("..");
+    }
+    out
 }

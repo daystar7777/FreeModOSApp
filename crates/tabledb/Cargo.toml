@@ -1,7 +1,17 @@
 [package]
 name = "tabledb"
-version = "0.1.1"
+version = "1.0.0"
 edition = "2021"
+license = "MIT"
+description = "TableDB SQL Studio & Server — SQLite3+ bidirectional B-tree engine, MVCC multi-connection row locking, MySQL SQL compatibility, and TCP 3306 wire protocol"
+
+[lib]
+name = "tabledb"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tabledb"
+path = "src/main.rs"
 
 [dependencies]
 gui-core = { path = "../../../appstore-sdk/user/gui-core" }
@@ -11,6 +21,8 @@ app-semantic = { path = "../../shared/app-semantic" }
 abi = { path = "../../../appstore-sdk/shared/abi" }
 winproto = { path = "../../../appstore-sdk/shared/winproto" }
 uitk = { path = "../../../appstore-sdk/user/uitk" }
+fmnet = { path = "../../../appstore-sdk/user/fmnet" }
+netproto = { path = "../../../appstore-sdk/shared/netproto" }
 userlib = { path = "../../../appstore-sdk/user/userlib", features = ["alloc", "verbose-panic"] }
 
 [profile.release]

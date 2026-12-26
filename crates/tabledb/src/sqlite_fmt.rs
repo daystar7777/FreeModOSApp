@@ -13,10 +13,10 @@ use alloc::{format, string::String, vec, vec::Vec};
 
 pub const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
-const MAX_BTREE_DEPTH: usize = 8;
-const MAX_VISITED_PAGES: usize = 64;
-const MAX_EXTRACTED_ROWS: usize = 256;
-const MAX_MASTER_ENTRIES: usize = 64;
+const MAX_BTREE_DEPTH: usize = 12;
+const MAX_VISITED_PAGES: usize = 1024;
+const MAX_EXTRACTED_ROWS: usize = 4096;
+const MAX_MASTER_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextEncoding {
@@ -666,8 +666,63 @@ pub fn inspect_sqlite3(source_name: &str, bytes: &[u8]) -> Result<SqliteInspecti
     })
 }
 
-/// Encode a single SQLite3 record from typed values (used by sample SQLite3 file builder).
-fn encode_record(values: &[RawCellValue]) -> Vec<u8> {
+/// Convert scaled fixed-point (x10_000) to raw IEEE-754 f64 big-endian bits using pure integer math.
+/// Zero floating-point instructions — safe under `#![deny(clippy::float_arithmetic)]` on bare metal.
+pub fn scaled_10000_to_ieee754_be(scaled: i64) -> [u8; 8] {
+    if scaled == 0 {
+        return [0u8; 8];
+    }
+    let sign: u64 = if scaled < 0 { 1u64 << 63 } else { 0 };
+    let n: u128 = scaled.unsigned_abs() as u128;
+    let d: u128 = 10_000u128;
+
+    // Find integer exp2 such that 2^exp2 <= n/d < 2^(exp2 + 1)
+    let mut exp2: i32 = 0;
+    if n >= d {
+        while (d << ((exp2 + 1) as u32)) <= n {
+            exp2 += 1;
+        }
+    } else {
+        let mut s: u32 = 1;
+        while (n << s) < d {
+            s += 1;
+        }
+        exp2 = -(s as i32);
+    }
+
+    // Compute 53-bit significand m = round((n / d) * 2^(52 - exp2)) with round-to-nearest-even
+    let shift = 52 - exp2;
+    let mut q: u128;
+    if shift >= 0 {
+        let num = n << (shift as u32);
+        q = num / d;
+        let rem = num % d;
+        let twice = rem << 1;
+        if twice > d || (twice == d && (q & 1) == 1) {
+            q += 1;
+        }
+    } else {
+        let den = d << ((-shift) as u32);
+        q = n / den;
+        let rem = n % den;
+        let twice = rem << 1;
+        if twice > den || (twice == den && (q & 1) == 1) {
+            q += 1;
+        }
+    }
+
+    if q >= (1u128 << 53) {
+        q >>= 1;
+        exp2 += 1;
+    }
+
+    let biased_exp = ((exp2 + 1023) as u64) & 0x7FF;
+    let frac = (q as u64) & ((1u64 << 52) - 1);
+    (sign | (biased_exp << 52) | frac).to_be_bytes()
+}
+
+/// Encode a single SQLite3 record from typed values (spec-compliant serial types 0..9, 12+, 13+).
+pub fn encode_record(values: &[RawCellValue]) -> Vec<u8> {
     let mut serials = Vec::new();
     let mut body = Vec::new();
     for v in values {
@@ -692,31 +747,9 @@ fn encode_record(values: &[RawCellValue]) -> Vec<u8> {
                 body.extend_from_slice(&n.to_be_bytes());
             }
             RawCellValue::DecScaled(scaled) => {
-                // Encode clean integer or decimal text/int; store exact int if whole, else text
-                if scaled % 10_000 == 0 {
-                    let n = scaled / 10_000;
-                    write_varint(4, &mut serials);
-                    body.extend_from_slice(&(n as i32).to_be_bytes());
-                } else {
-                    let sign = if *scaled < 0 { "-" } else { "" };
-                    let abs = scaled.unsigned_abs();
-                    let whole = abs / 10_000;
-                    let mut frac = abs % 10_000;
-                    let mut digits = 4usize;
-                    while digits > 1 && frac % 10 == 0 {
-                        frac /= 10;
-                        digits -= 1;
-                    }
-                    let s = match digits {
-                        1 => format!("{sign}{whole}.{frac:01}"),
-                        2 => format!("{sign}{whole}.{frac:02}"),
-                        3 => format!("{sign}{whole}.{frac:03}"),
-                        _ => format!("{sign}{whole}.{frac:04}"),
-                    };
-                    let sb = s.as_bytes();
-                    write_varint((sb.len() as u64) * 2 + 13, &mut serials);
-                    body.extend_from_slice(sb);
-                }
+                // Native SQLite3 serial type 7 (IEEE-754 big-endian f64) via integer bit math
+                write_varint(7, &mut serials);
+                body.extend_from_slice(&scaled_10000_to_ieee754_be(*scaled));
             }
             RawCellValue::Text(s) => {
                 let sb = s.as_bytes();
@@ -908,4 +941,454 @@ pub fn build_sample_sqlite_db() -> Vec<u8> {
     write_leaf_page(&mut buf[PAGE_SIZE * 2..PAGE_SIZE * 3], 0, &rel_cells);
 
     buf
+}
+
+// ============================================================================
+// Multi-Page Spec-Compliant SQLite3 B-Tree Writer (Table 0x0D/0x05 & Index 0x0A)
+// ============================================================================
+
+pub const WRITER_PAGE_SIZE: usize = 4096;
+const MAX_LOCAL_CELL_BYTES: usize = 3900;
+
+#[derive(Debug, Clone)]
+pub struct SqliteTableExport {
+    pub name: String,
+    pub create_sql: String,
+    pub rows: Vec<(u64, Vec<RawCellValue>)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SqliteIndexExport {
+    pub name: String,
+    pub table_name: String,
+    pub create_sql: String,
+    /// Pre-sorted key records (each ending with rowid as final RawCellValue::Int).
+    pub entries: Vec<Vec<RawCellValue>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SqliteWriteOptions {
+    pub change_counter: u32,
+    pub schema_cookie: u32,
+    pub user_version: u32,
+    pub wal_header: bool,
+}
+
+impl Default for SqliteWriteOptions {
+    fn default() -> Self {
+        Self {
+            change_counter: 1,
+            schema_cookie: 1,
+            user_version: 1,
+            wal_header: false,
+        }
+    }
+}
+
+fn encode_table_leaf_cell(rowid: u64, payload: &[u8]) -> Vec<u8> {
+    let mut cell = Vec::with_capacity(payload.len() + 18);
+    write_varint(payload.len() as u64, &mut cell);
+    write_varint(rowid, &mut cell);
+    cell.extend_from_slice(payload);
+    cell
+}
+
+fn encode_index_leaf_cell(payload: &[u8]) -> Vec<u8> {
+    let mut cell = Vec::with_capacity(payload.len() + 10);
+    write_varint(payload.len() as u64, &mut cell);
+    cell.extend_from_slice(payload);
+    cell
+}
+
+fn pack_table_leaf_groups(cells: &[(u64, Vec<u8>)], first_page_hdr_off: usize) -> Vec<Vec<(u64, Vec<u8>)>> {
+    if cells.is_empty() {
+        return vec![Vec::new()];
+    }
+    let mut groups: Vec<Vec<(u64, Vec<u8>)>> = Vec::new();
+    let mut cur: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut cur_bytes = 0usize;
+    let mut hdr_off = first_page_hdr_off;
+
+    for (rowid, payload) in cells {
+        let clamped_len = payload.len().min(MAX_LOCAL_CELL_BYTES);
+        let cell_bytes = encode_table_leaf_cell(*rowid, &payload[..clamped_len]).len();
+        let avail = WRITER_PAGE_SIZE.saturating_sub(hdr_off + 8);
+        let needed = cur_bytes + cell_bytes + (cur.len() + 1) * 2;
+        if !cur.is_empty() && needed > avail {
+            groups.push(cur);
+            cur = Vec::new();
+            cur_bytes = 0;
+            hdr_off = 0;
+        }
+        cur_bytes += cell_bytes;
+        cur.push((*rowid, payload[..clamped_len].to_vec()));
+    }
+    if !cur.is_empty() {
+        groups.push(cur);
+    }
+    groups
+}
+
+fn write_table_interior_page(
+    page: &mut [u8],
+    hdr_off: usize,
+    children: &[(u32, u64)], // (left_child_page_no, max_rowid_in_left)
+    right_child_page_no: u32,
+) {
+    let page_len = page.len();
+    let mut content_pos = page_len;
+    let mut ptrs = Vec::with_capacity(children.len());
+
+    for &(child_page, key) in children {
+        let mut cell = Vec::with_capacity(13);
+        cell.extend_from_slice(&child_page.to_be_bytes());
+        write_varint(key, &mut cell);
+        if cell.len() > content_pos.saturating_sub(hdr_off + 12 + children.len() * 2) {
+            break;
+        }
+        content_pos -= cell.len();
+        page[content_pos..content_pos + cell.len()].copy_from_slice(&cell);
+        ptrs.push(content_pos as u16);
+    }
+
+    page[hdr_off] = 0x05; // Table interior B-tree page
+    page[hdr_off + 1..hdr_off + 3].copy_from_slice(&0u16.to_be_bytes());
+    page[hdr_off + 3..hdr_off + 5].copy_from_slice(&(ptrs.len() as u16).to_be_bytes());
+    let content_u16 = if content_pos >= 65_536 { 0 } else { content_pos as u16 };
+    page[hdr_off + 5..hdr_off + 7].copy_from_slice(&content_u16.to_be_bytes());
+    page[hdr_off + 7] = 0;
+    page[hdr_off + 8..hdr_off + 12].copy_from_slice(&right_child_page_no.to_be_bytes());
+
+    let ptr_off = hdr_off + 12;
+    for (i, ptr) in ptrs.iter().enumerate() {
+        let pos = ptr_off + i * 2;
+        page[pos..pos + 2].copy_from_slice(&ptr.to_be_bytes());
+    }
+}
+
+fn write_index_leaf_page(page: &mut [u8], payloads: &[Vec<u8>]) {
+    let page_len = page.len();
+    let mut content_pos = page_len;
+    let mut ptrs = Vec::with_capacity(payloads.len());
+
+    for payload in payloads {
+        let cell = encode_index_leaf_cell(payload);
+        if cell.len() > content_pos.saturating_sub(8 + payloads.len() * 2) {
+            break;
+        }
+        content_pos -= cell.len();
+        page[content_pos..content_pos + cell.len()].copy_from_slice(&cell);
+        ptrs.push(content_pos as u16);
+    }
+
+    page[0] = 0x0A; // Index leaf B-tree page
+    page[1..3].copy_from_slice(&0u16.to_be_bytes());
+    page[3..5].copy_from_slice(&(ptrs.len() as u16).to_be_bytes());
+    let content_u16 = if content_pos >= 65_536 { 0 } else { content_pos as u16 };
+    page[5..7].copy_from_slice(&content_u16.to_be_bytes());
+    page[7] = 0;
+
+    for (i, ptr) in ptrs.iter().enumerate() {
+        let pos = 8 + i * 2;
+        page[pos..pos + 2].copy_from_slice(&ptr.to_be_bytes());
+    }
+}
+
+fn pack_index_leaf_groups(payloads: &[Vec<u8>]) -> Vec<Vec<Vec<u8>>> {
+    if payloads.is_empty() {
+        return vec![Vec::new()];
+    }
+    let mut groups: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut cur: Vec<Vec<u8>> = Vec::new();
+    let mut cur_bytes = 0usize;
+    let avail = WRITER_PAGE_SIZE.saturating_sub(16);
+
+    for p in payloads {
+        let clamped = &p[..p.len().min(MAX_LOCAL_CELL_BYTES)];
+        let cell_bytes = encode_index_leaf_cell(clamped).len();
+        let needed = cur_bytes + cell_bytes + (cur.len() + 1) * 2;
+        if !cur.is_empty() && needed > avail {
+            groups.push(cur);
+            cur = Vec::new();
+            cur_bytes = 0;
+        }
+        cur_bytes += cell_bytes;
+        cur.push(clamped.to_vec());
+    }
+    if !cur.is_empty() {
+        groups.push(cur);
+    }
+    groups
+}
+
+fn write_index_interior_page(
+    page: &mut [u8],
+    children: &[(u32, Vec<u8>)], // (left_child_page_no, separator_payload)
+    right_child_page_no: u32,
+) {
+    let page_len = page.len();
+    let mut content_pos = page_len;
+    let mut ptrs = Vec::with_capacity(children.len());
+
+    for (child_page, payload) in children {
+        let mut cell = Vec::with_capacity(14 + payload.len());
+        cell.extend_from_slice(&child_page.to_be_bytes());
+        write_varint(payload.len() as u64, &mut cell);
+        cell.extend_from_slice(payload);
+        if cell.len() > content_pos.saturating_sub(12 + children.len() * 2) {
+            break;
+        }
+        content_pos -= cell.len();
+        page[content_pos..content_pos + cell.len()].copy_from_slice(&cell);
+        ptrs.push(content_pos as u16);
+    }
+
+    page[0] = 0x02; // Index interior B-tree page
+    page[1..3].copy_from_slice(&0u16.to_be_bytes());
+    page[3..5].copy_from_slice(&(ptrs.len() as u16).to_be_bytes());
+    let content_u16 = if content_pos >= 65_536 { 0 } else { content_pos as u16 };
+    page[5..7].copy_from_slice(&content_u16.to_be_bytes());
+    page[7] = 0;
+    page[8..12].copy_from_slice(&right_child_page_no.to_be_bytes());
+
+    for (i, ptr) in ptrs.iter().enumerate() {
+        let pos = 12 + i * 2;
+        page[pos..pos + 2].copy_from_slice(&ptr.to_be_bytes());
+    }
+}
+
+/// Build a valid 1- or 2-level Index B-tree (`0x0A` leaves + `0x02` interior separator cells)
+/// where interior separator keys are lifted out of leaves so every entry appears exactly once!
+fn build_index_btree(pages: &mut Vec<Vec<u8>>, sorted_payloads: &[Vec<u8>]) -> u32 {
+    let mut groups = pack_index_leaf_groups(sorted_payloads);
+    if groups.len() == 1 {
+        let mut leaf = vec![0u8; WRITER_PAGE_SIZE];
+        write_index_leaf_page(&mut leaf, &groups[0]);
+        pages.push(leaf);
+        return pages.len() as u32;
+    }
+
+    // In SQLite Index B-trees (B-tree, not B+tree), the separator key lives ONLY in the interior
+    // node (not duplicated in the left leaf)! Pop the last payload from each non-final leaf to serve
+    // as its interior separator key.
+    let mut separators: Vec<(u32, Vec<u8>)> = Vec::new();
+    let last_idx = groups.len() - 1;
+    let mut right_child_page = 0u32;
+
+    for (gi, grp) in groups.iter_mut().enumerate() {
+        if gi < last_idx {
+            let sep = grp.pop().unwrap_or_default();
+            let mut leaf = vec![0u8; WRITER_PAGE_SIZE];
+            write_index_leaf_page(&mut leaf, grp);
+            pages.push(leaf);
+            let pno = pages.len() as u32;
+            separators.push((pno, sep));
+        } else {
+            let mut leaf = vec![0u8; WRITER_PAGE_SIZE];
+            write_index_leaf_page(&mut leaf, grp);
+            pages.push(leaf);
+            right_child_page = pages.len() as u32;
+        }
+    }
+
+    let mut interior = vec![0u8; WRITER_PAGE_SIZE];
+    write_index_interior_page(&mut interior, &separators, right_child_page);
+    pages.push(interior);
+    pages.len() as u32
+}
+
+/// Build a multi-level Table B-tree inside `pages` (1-indexed page numbers) and return its rootpage.
+fn build_table_btree(pages: &mut Vec<Vec<u8>>, sorted_cells: &[(u64, Vec<u8>)]) -> u32 {
+    let groups = pack_table_leaf_groups(sorted_cells, 0);
+    if groups.len() == 1 {
+        let mut leaf = vec![0u8; WRITER_PAGE_SIZE];
+        write_leaf_page(&mut leaf, 0, &groups[0]);
+        pages.push(leaf);
+        return pages.len() as u32;
+    }
+
+    // Emit all leaf pages first and record (page_no, max_rowid)
+    let mut level: Vec<(u32, u64)> = Vec::with_capacity(groups.len());
+    for grp in &groups {
+        let mut leaf = vec![0u8; WRITER_PAGE_SIZE];
+        write_leaf_page(&mut leaf, 0, grp);
+        pages.push(leaf);
+        let pno = pages.len() as u32;
+        let max_key = grp.last().map(|(k, _)| *k).unwrap_or(0);
+        level.push((pno, max_key));
+    }
+
+    // Build interior levels until a single root page remains (up to ~300 children per interior page)
+    const MAX_INTERIOR_CHILDREN: usize = 250;
+    while level.len() > 1 {
+        let mut next_level: Vec<(u32, u64)> = Vec::new();
+        for chunk in level.chunks(MAX_INTERIOR_CHILDREN) {
+            if chunk.len() == 1 {
+                next_level.push(chunk[0]);
+                continue;
+            }
+            let right = chunk[chunk.len() - 1];
+            let lefts = &chunk[..chunk.len() - 1];
+            let mut interior = vec![0u8; WRITER_PAGE_SIZE];
+            write_table_interior_page(&mut interior, 0, lefts, right.0);
+            pages.push(interior);
+            next_level.push((pages.len() as u32, right.1));
+        }
+        level = next_level;
+    }
+    level[0].0
+}
+
+/// Write a complete, spec-compliant SQLite3 binary database (multi-page Table B-trees +
+/// Index B-trees + `sqlite_master` on Page 1) verifiable with standard `sqlite3 PRAGMA integrity_check`.
+pub fn write_sqlite3_database(
+    tables: &[SqliteTableExport],
+    indexes: &[SqliteIndexExport],
+    opts: SqliteWriteOptions,
+) -> Vec<u8> {
+    // Reserve slot 0 for Page 1 (DB header + sqlite_master root)
+    let mut pages: Vec<Vec<u8>> = vec![vec![0u8; WRITER_PAGE_SIZE]];
+    let mut master_cells: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut master_rowid: u64 = 1;
+
+    for tbl in tables {
+        let mut sorted: Vec<(u64, Vec<u8>)> = tbl
+            .rows
+            .iter()
+            .map(|(rid, vals)| (*rid, encode_record(vals)))
+            .collect();
+        sorted.sort_by_key(|(rid, _)| *rid);
+        let rootpage = build_table_btree(&mut pages, &sorted);
+
+        let rec = encode_record(&[
+            RawCellValue::Text(String::from("table")),
+            RawCellValue::Text(tbl.name.clone()),
+            RawCellValue::Text(tbl.name.clone()),
+            RawCellValue::Int(rootpage as i64),
+            RawCellValue::Text(tbl.create_sql.clone()),
+        ]);
+        master_cells.push((master_rowid, rec));
+        master_rowid += 1;
+    }
+
+    // Emit 1- or 2-level Index B-trees (`0x0A` leaves + `0x02` interior separator pages)
+    for idx in indexes {
+        let payloads: Vec<Vec<u8>> = idx.entries.iter().map(|e| encode_record(e)).collect();
+        let rootpage = build_index_btree(&mut pages, &payloads);
+        let rec = encode_record(&[
+            RawCellValue::Text(String::from("index")),
+            RawCellValue::Text(idx.name.clone()),
+            RawCellValue::Text(idx.table_name.clone()),
+            RawCellValue::Int(rootpage as i64),
+            RawCellValue::Text(idx.create_sql.clone()),
+        ]);
+        master_cells.push((master_rowid, rec));
+        master_rowid += 1;
+    }
+
+    // Write sqlite_master on Page 1 (leaf if it fits in 3988 B, else interior page at offset 100)
+    let master_groups = pack_table_leaf_groups(&master_cells, 100);
+    if master_groups.len() == 1 {
+        write_leaf_page(&mut pages[0], 100, &master_groups[0]);
+    } else {
+        let mut children: Vec<(u32, u64)> = Vec::with_capacity(master_groups.len());
+        for grp in &master_groups {
+            let mut leaf = vec![0u8; WRITER_PAGE_SIZE];
+            write_leaf_page(&mut leaf, 0, grp);
+            pages.push(leaf);
+            let pno = pages.len() as u32;
+            let max_key = grp.last().map(|(k, _)| *k).unwrap_or(0);
+            children.push((pno, max_key));
+        }
+        let right = children.pop().unwrap_or((2, 0));
+        write_table_interior_page(&mut pages[0], 100, &children, right.0);
+    }
+
+    // Write 100-byte SQLite3 file header onto Page 1
+    let total_pages = pages.len() as u32;
+    let ver = if opts.wal_header { 2u8 } else { 1u8 };
+    let hdr = &mut pages[0];
+    hdr[0..16].copy_from_slice(SQLITE_MAGIC);
+    hdr[16..18].copy_from_slice(&(WRITER_PAGE_SIZE as u16).to_be_bytes());
+    hdr[18] = ver;
+    hdr[19] = ver;
+    hdr[20] = 0;
+    hdr[21] = 64;
+    hdr[22] = 32;
+    hdr[23] = 32;
+    hdr[24..28].copy_from_slice(&opts.change_counter.max(1).to_be_bytes());
+    hdr[28..32].copy_from_slice(&total_pages.to_be_bytes());
+    hdr[40..44].copy_from_slice(&opts.schema_cookie.max(1).to_be_bytes());
+    hdr[44..48].copy_from_slice(&4u32.to_be_bytes());
+    hdr[56..60].copy_from_slice(&1u32.to_be_bytes()); // UTF-8
+    hdr[60..64].copy_from_slice(&opts.user_version.to_be_bytes());
+    hdr[92..96].copy_from_slice(&opts.change_counter.max(1).to_be_bytes());
+    hdr[96..100].copy_from_slice(&3_047_000u32.to_be_bytes());
+
+    let mut out = Vec::with_capacity(pages.len() * WRITER_PAGE_SIZE);
+    for p in pages {
+        out.extend_from_slice(&p);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ieee754_fixed_point_roundtrip_is_exact() {
+        for &v in &[
+            0i64,
+            1,
+            -1,
+            10_000,
+            -10_000,
+            49_000,
+            -123_456,
+            31_415,
+            999_999_999,
+            -888_888_888,
+        ] {
+            let bits = scaled_10000_to_ieee754_be(v);
+            assert_eq!(ieee754_be_to_scaled_10000(&bits), Some(v), "failed for {v}");
+        }
+    }
+
+    #[test]
+    fn multipage_sqlite3_writer_roundtrip() {
+        let mut rows = Vec::new();
+        for i in 1..=220u64 {
+            rows.push((
+                i,
+                vec![
+                    RawCellValue::Null,
+                    RawCellValue::Text(format!("product_item_number_{i:04}_with_longer_label")),
+                    RawCellValue::DecScaled((i as i64) * 12_500 + 500),
+                ],
+            ));
+        }
+        let tbl = SqliteTableExport {
+            name: String::from("items"),
+            create_sql: String::from(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT, price REAL)",
+            ),
+            rows,
+        };
+        let bytes = write_sqlite3_database(&[tbl], &[], SqliteWriteOptions::default());
+        assert!(bytes.len() > WRITER_PAGE_SIZE * 3, "should span multiple pages");
+
+        let info = inspect_sqlite3("multi.db", &bytes).expect("inspect multipage");
+        assert_eq!(info.master_entries.len(), 1);
+        let read_back = read_table_btree_rows(
+            &bytes,
+            &info.header,
+            info.master_entries[0].rootpage,
+            500,
+        );
+        assert_eq!(read_back.len(), 220);
+        assert_eq!(read_back[0].rowid, 1);
+        assert_eq!(read_back[219].rowid, 220);
+        assert_eq!(read_back[0].values[2], RawCellValue::DecScaled(13_000));
+    }
 }

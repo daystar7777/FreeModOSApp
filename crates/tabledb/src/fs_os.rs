@@ -1,15 +1,23 @@
-//! Safe FreeModOS VFS adapter for TableDB SQL Studio (`/home` & `/home/.appdata/tabledb`).
-//! Never panics on missing directories, permission errors, or malformed files.
+//! Safe FreeModOS VFS adapter for TableDB v1.0.0 (`/home` & `/home/.appdata/tabledb`).
+//! Supports SQLite3 `.db` bidirectional read/write, CRC32C `.tdbwal` persistence, CSV/SQL export,
+//! and implements `CliStorage` for headless CLI commands.
+
+#![cfg(target_os = "none")]
+#![deny(clippy::float_arithmetic)]
 
 use crate::{
-    engine::{DiscoveredFile, DiscoveredKind, APPDATA_DIR, EXPORT_CSV_PATH, SAMPLE_DB_PATH},
+    cli::CliStorage,
+    engine::{
+        DiscoveredFile, DiscoveredKind, APPDATA_DIR, EXPORT_CSV_PATH, EXPORT_SQL_PATH,
+        SAMPLE_DB_PATH,
+    },
     sqlite_fmt,
 };
 use abi::{DirEntryEx, Errno, O_CREAT, O_DIRECTORY, O_RDONLY, O_TRUNC, O_WRONLY};
 use alloc::{format, string::String, vec::Vec};
 use userlib::{io, syscall};
 
-const MAX_READ_BYTES: usize = 512 * 1024;
+const MAX_READ_BYTES: usize = 2 * 1024 * 1024;
 
 fn ensure_dir(path: &str) -> bool {
     match syscall::mkdir(path.as_bytes()) {
@@ -23,8 +31,17 @@ pub fn ensure_appdata_dir() -> bool {
     ensure_dir(APPDATA_DIR)
 }
 
-pub fn write_file_bytes(path: &str, bytes: &[u8]) -> Result<usize, String> {
+pub fn ensure_parent_dir(path: &str) {
     let _ = ensure_appdata_dir();
+    if let Some(slash) = path.rfind('/') {
+        if slash > 1 {
+            let _ = ensure_dir(&path[..slash]);
+        }
+    }
+}
+
+pub fn write_file_bytes(path: &str, bytes: &[u8]) -> Result<usize, String> {
+    ensure_parent_dir(path);
     let fd = syscall::open(path.as_bytes(), O_CREAT | O_WRONLY | O_TRUNC)
         .map_err(|e| format!("open failed ({})", io::errno_name(e)))?;
     let res = io::write_all(fd, bytes);
@@ -78,6 +95,10 @@ pub fn seed_sample_db() {
 
 pub fn export_csv(csv_text: &str) -> Result<usize, String> {
     write_file_bytes(EXPORT_CSV_PATH, csv_text.as_bytes())
+}
+
+pub fn export_sql_dump(sql_text: &str) -> Result<usize, String> {
+    write_file_bytes(EXPORT_SQL_PATH, sql_text.as_bytes())
 }
 
 /// Scans `/home`, `/home/.appdata/tabledb`, `/home/Documents`, and `/home/Downloads`
@@ -142,4 +163,16 @@ fn collect_dir(dir: &str, out: &mut Vec<DiscoveredFile>) {
         }
     }
     let _ = syscall::close(fd);
+}
+
+pub struct OsStorage;
+
+impl CliStorage for OsStorage {
+    fn read_file(&self, path: &str) -> Option<Vec<u8>> {
+        read_file_bytes(path)
+    }
+
+    fn write_file(&self, path: &str, bytes: &[u8]) -> Result<(), String> {
+        write_file_bytes(path, bytes).map(|_| ())
+    }
 }
