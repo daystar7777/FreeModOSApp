@@ -708,6 +708,26 @@ def render_icon(kind: str, primary: str, accent: str, badge: str) -> Image.Image
         # Central golden-cyan orchestrator core
         d.ellipse([100, 100, 156, 156], fill=(15, 23, 42, 255), outline=(56, 189, 248, 255), width=7)
         d.ellipse([113, 113, 143, 143], fill=(250, 204, 21, 255))
+    elif kind == "keyflux":
+        # Redis-compatible KeyFlux emblem: 3 stacked crimson-coral in-memory KV discs + lightning bolt + stream sparks
+        d.rounded_rectangle([32, 32, 224, 224], radius=28, fill=panel, outline=soft, width=7)
+        # 3 layered diamond/slab tiers (bottom -> top)
+        tiers = [
+            (172, (153, 27, 27, 245), (248, 113, 113, 255)),
+            (136, (185, 28, 28, 245), (252, 165, 165, 255)),
+            (100, (220, 38, 38, 250), white),
+        ]
+        for cy, fill_c, out_c in tiers:
+            poly = [(128, cy - 26), (198, cy), (128, cy + 26), (58, cy)]
+            d.polygon(poly, fill=fill_c, outline=out_c)
+            d.line(poly + [poly[0]], fill=out_c, width=4)
+        # High-speed golden lightning bolt overlay (in-memory speed + flux)
+        bolt = [(138, 52), (98, 128), (130, 128), (114, 202), (166, 114), (134, 114)]
+        d.polygon(bolt, fill=(250, 204, 21, 255), outline=(15, 23, 42, 255))
+        d.line(bolt + [bolt[0]], fill=(15, 23, 42, 255), width=4)
+        # Accent stream/pubsub dots
+        d.ellipse([54, 54, 72, 72], fill=(56, 189, 248, 255), outline=white, width=3)
+        d.ellipse([184, 184, 202, 202], fill=(52, 211, 153, 255), outline=white, width=3)
     elif kind == "retromod":
         # MAME/Retro arcade gamepad + golden coin slot emblem
         d.rounded_rectangle([32, 42, 224, 152], radius=22, fill=panel, outline=soft, width=7)

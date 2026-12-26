@@ -1,0 +1,34 @@
+[package]
+name = "keyflux"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "KeyFlux — Redis RESP2/RESP3 compatible in-memory DB server (:6379), 6 data structures + Streams/PubSub/Lua/HLL/Bitmap, AOF+CRC32C persistence, 5-tab native GUI Studio & CLI"
+
+[lib]
+name = "keyflux"
+path = "src/lib.rs"
+
+[[bin]]
+name = "keyflux"
+path = "src/main.rs"
+
+[dependencies]
+gui-core = { path = "../../../appstore-sdk/user/gui-core" }
+app-semantic = { path = "../../shared/app-semantic" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+abi = { path = "../../../appstore-sdk/shared/abi" }
+winproto = { path = "../../../appstore-sdk/shared/winproto" }
+uitk = { path = "../../../appstore-sdk/user/uitk" }
+fmnet = { path = "../../../appstore-sdk/user/fmnet" }
+netproto = { path = "../../../appstore-sdk/shared/netproto" }
+userlib = { path = "../../../appstore-sdk/user/userlib", features = ["alloc", "verbose-panic"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = "symbols"
