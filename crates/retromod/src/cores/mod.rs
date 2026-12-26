@@ -3,9 +3,12 @@
 
 pub mod chip8;
 pub mod gb;
+pub mod gba;
 pub mod nes;
+pub mod sms;
+pub mod snes;
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{boxed::Box, format, string::String, vec::Vec};
 
 use crate::crc::SystemKind;
 use crate::input::{ActionId, DipSwitches};
@@ -89,18 +92,24 @@ impl VideoFilter {
 }
 
 pub enum ActiveCore {
-    Chip8(chip8::Chip8Core),
-    GameBoy(gb::GbCore),
-    Nes(nes::NesCore),
+    Chip8(Box<chip8::Chip8Core>),
+    GameBoy(Box<gb::GbCore>),
+    Nes(Box<nes::NesCore>),
+    Sms(Box<sms::SmsCore>),
+    Gba(Box<gba::GbaCore>),
+    Snes(Box<snes::SnesCore>),
 }
 
 impl ActiveCore {
     pub fn load(system: SystemKind, rom: &[u8]) -> Result<Self, CoreFault> {
         match system {
-            SystemKind::Chip8 => Ok(Self::Chip8(chip8::Chip8Core::new(rom)?)),
-            SystemKind::GameBoy => Ok(Self::GameBoy(gb::GbCore::new(rom)?)),
-            SystemKind::Nes => Ok(Self::Nes(nes::NesCore::new(rom)?)),
-            _ => Err(CoreFault::InvalidRom("System core not available in Phase 1")),
+            SystemKind::Chip8 => Ok(Self::Chip8(Box::new(chip8::Chip8Core::new(rom)?))),
+            SystemKind::GameBoy => Ok(Self::GameBoy(Box::new(gb::GbCore::new(rom)?))),
+            SystemKind::Nes => Ok(Self::Nes(Box::new(nes::NesCore::new(rom)?))),
+            SystemKind::SmsGg => Ok(Self::Sms(Box::new(sms::SmsCore::new(rom)?))),
+            SystemKind::Gba => Ok(Self::Gba(Box::new(gba::GbaCore::new(rom)?))),
+            SystemKind::Snes => Ok(Self::Snes(Box::new(snes::SnesCore::new(rom)?))),
+            _ => Err(CoreFault::InvalidRom("System core not available yet (Phase 3/3D)")),
         }
     }
 
@@ -109,14 +118,20 @@ impl ActiveCore {
             Self::Chip8(_) => SystemKind::Chip8,
             Self::GameBoy(_) => SystemKind::GameBoy,
             Self::Nes(_) => SystemKind::Nes,
+            Self::Sms(_) => SystemKind::SmsGg,
+            Self::Gba(_) => SystemKind::Gba,
+            Self::Snes(_) => SystemKind::Snes,
         }
     }
 
     pub fn core_name(&self) -> &'static str {
         match self {
-            Self::Chip8(_) => "retromod-chip8-0.1.0",
-            Self::GameBoy(_) => "retromod-gb-sm83-0.1.0",
-            Self::Nes(_) => "retromod-nes-6502-0.1.0",
+            Self::Chip8(_) => "retromod-chip8-0.3.0",
+            Self::GameBoy(_) => "retromod-gb-sm83-0.3.0",
+            Self::Nes(_) => "retromod-nes-6502-0.3.0",
+            Self::Sms(_) => "retromod-sms-z80-0.3.0",
+            Self::Gba(_) => "retromod-gba-arm7-0.3.0",
+            Self::Snes(_) => "retromod-snes-65816-0.3.0",
         }
     }
 
@@ -125,6 +140,9 @@ impl ActiveCore {
             Self::Chip8(_) => (chip8::WIDTH as u32, chip8::HEIGHT as u32),
             Self::GameBoy(_) => (gb::WIDTH as u32, gb::HEIGHT as u32),
             Self::Nes(_) => (nes::WIDTH as u32, nes::HEIGHT as u32),
+            Self::Sms(_) => (sms::WIDTH as u32, sms::HEIGHT as u32),
+            Self::Gba(_) => (gba::WIDTH as u32, gba::HEIGHT as u32),
+            Self::Snes(_) => (snes::WIDTH as u32, snes::HEIGHT as u32),
         }
     }
 
@@ -133,6 +151,9 @@ impl ActiveCore {
             Self::Chip8(c) => c.reset(),
             Self::GameBoy(c) => c.reset(),
             Self::Nes(c) => c.reset(),
+            Self::Sms(c) => c.reset(),
+            Self::Gba(c) => c.reset(),
+            Self::Snes(c) => c.reset(),
         }
     }
 
@@ -146,6 +167,9 @@ impl ActiveCore {
             Self::Chip8(c) => c.step_frame(input, fb_rgbx, audio_stereo),
             Self::GameBoy(c) => c.step_frame(input, fb_rgbx, audio_stereo),
             Self::Nes(c) => c.step_frame(input, fb_rgbx, audio_stereo),
+            Self::Sms(c) => c.step_frame(input, fb_rgbx, audio_stereo),
+            Self::Gba(c) => c.step_frame(input, fb_rgbx, audio_stereo),
+            Self::Snes(c) => c.step_frame(input, fb_rgbx, audio_stereo),
         }
     }
 
@@ -154,6 +178,9 @@ impl ActiveCore {
             Self::Chip8(c) => c.save_state(),
             Self::GameBoy(c) => c.save_state(),
             Self::Nes(c) => c.save_state(),
+            Self::Sms(c) => c.save_state(),
+            Self::Gba(c) => c.save_state(),
+            Self::Snes(c) => c.save_state(),
         }
     }
 
@@ -162,6 +189,9 @@ impl ActiveCore {
             Self::Chip8(c) => c.load_state(data),
             Self::GameBoy(c) => c.load_state(data),
             Self::Nes(c) => c.load_state(data),
+            Self::Sms(c) => c.load_state(data),
+            Self::Gba(c) => c.load_state(data),
+            Self::Snes(c) => c.load_state(data),
         }
     }
 }

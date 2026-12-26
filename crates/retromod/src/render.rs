@@ -54,7 +54,7 @@ pub fn render_app(surf: &mut SurfaceMut<'_>, font: &Font8x16, win: &ShmWindow, e
     widgets::draw_window_frame(
         surf,
         font,
-        "RetroMod v0.1 — Multi-System Emulator, ROM Auditor & History",
+        "RetroMod v0.3 — 6-System Emulator (CHIP-8/GB/NES/SMS/GBA/SNES)",
         win.active,
         true,
     );
@@ -100,12 +100,15 @@ fn render_library_3pane(surf: &mut SurfaceMut<'_>, font: &Font8x16, eng: &RetroM
         (SidebarFilter::System(SystemKind::Chip8), "  CHIP-8"),
         (SidebarFilter::System(SystemKind::GameBoy), "  GB / GBC"),
         (SidebarFilter::System(SystemKind::Nes), "  NES"),
+        (SidebarFilter::System(SystemKind::SmsGg), "  SMS / GG"),
+        (SidebarFilter::System(SystemKind::Gba), "  GBA"),
+        (SidebarFilter::System(SystemKind::Snes), "  SNES"),
         (SidebarFilter::HistoryAll, "Run History"),
         (SidebarFilter::HistoryFailures, "Failures"),
         (SidebarFilter::Stats, "Play Stats"),
     ];
     for (i, &(flt, lbl)) in side_items.iter().enumerate() {
-        let r = xywh(10, 82 + (i as i32) * 32, 178, 26);
+        let r = xywh(10, 82 + (i as i32) * 28, 178, 24);
         let sel = eng.filter == flt;
         if sel {
             draw_box(surf, r, BG_SEL, CYAN);

@@ -55,7 +55,15 @@ impl SystemKind {
     }
 
     pub fn is_phase1_playable(self) -> bool {
-        matches!(self, Self::Chip8 | Self::GameBoy | Self::Nes)
+        matches!(
+            self,
+            Self::Chip8
+                | Self::GameBoy
+                | Self::Nes
+                | Self::SmsGg
+                | Self::Gba
+                | Self::Snes
+        )
     }
 
     pub fn requires_3d_app(self) -> bool {
@@ -89,6 +97,34 @@ pub fn detect_system(filename: &str, data: &[u8]) -> SystemKind {
             || &data[0x0104..0x0108] == b"FMOD";
         if gb_logo && hsum == data[0x014D] {
             return SystemKind::GameBoy;
+        }
+    }
+    // 3b. Sega Master System / Game Gear "TMR SEGA" header at 0x7FF0 / 0x3FF0
+    if (data.len() >= 0x7FF8 && &data[0x7FF0..0x7FF8] == b"TMR SEGA")
+        || (data.len() >= 0x3FF8 && &data[0x3FF0..0x3FF8] == b"TMR SEGA")
+    {
+        return SystemKind::SmsGg;
+    }
+    // 3c. GBA header complement checksum at 0xBD + fixed value 0x96 at 0xB2
+    if data.len() >= 0xC0 && data[0xB2] == 0x96 {
+        let mut chk = 0u8;
+        for &b in &data[0xA0..=0xBC] {
+            chk = chk.wrapping_sub(b);
+        }
+        chk = chk.wrapping_sub(0x19);
+        if chk == data[0xBD] {
+            return SystemKind::Gba;
+        }
+    }
+    // 3d. SNES LoROM checksum + complement check at 0x7FDC..0x7FDF
+    if data.len() >= 0x8000 {
+        let off = if (data.len() % 1024) == 512 { 512 } else { 0 };
+        if data.len() >= off + 0x7FE0 {
+            let comp = u16::from_le_bytes([data[off + 0x7FDC], data[off + 0x7FDD]]);
+            let sum = u16::from_le_bytes([data[off + 0x7FDE], data[off + 0x7FDF]]);
+            if (comp ^ sum) == 0xFFFF && (comp != 0 || sum != 0) {
+                return SystemKind::Snes;
+            }
         }
     }
     // 4. Mega Drive / Genesis magic at 0x0100 ("SEGA")

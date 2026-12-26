@@ -452,6 +452,253 @@ fn build_nes_sky_hopper() -> Vec<u8> {
     rom
 }
 
+/// Real Z80 Sega Master System `.sms` binary ROM (`Sega Star Cruiser MIT`, "TMR SEGA" header).
+fn build_sms_star_cruiser() -> Vec<u8> {
+    let mut rom = vec![0x00u8; 0x8000];
+    // Official SMS ROM marker at 0x7FF0
+    rom[0x7FF0..0x7FF8].copy_from_slice(b"TMR SEGA");
+
+    // 4bpp tile #1 (offset 0x0200, 32 bytes): solid emerald/gold cruiser sprite
+    let mut tile1 = [0u8; 32];
+    for row in 0..8usize {
+        let pat = match row { 0 | 7 => 0x18, 1 | 6 => 0x3C, 2 | 5 => 0x7E, _ => 0xFF };
+        tile1[row * 4] = pat;     // plane 0
+        tile1[row * 4 + 1] = pat; // plane 1 -> color index 3
+    }
+    rom[0x0200..0x0220].copy_from_slice(&tile1);
+
+    // Z80 machine code at 0x0000:
+    // 1. Setup CRAM palette (color 0 = dark space, color 16+3 = bright gold, color 16+0 = navy)
+    // 2. Copy 32B tile #1 from 0x0200 -> VRAM 0x0020 (tile index 1)
+    // 3. Place sprite 0 in SAT (0x3F00 Y, 0x3F80 X, 0x3F81 tile=1), move via Port 0xDC D-Pad, PSG sound on BtnA!
+    let mut c: Vec<u8> = Vec::new();
+    c.extend_from_slice(&[
+        0xF3,             // DI
+        0x31, 0xF0, 0xDF, // LD SP, 0xDFF0
+        // Set CRAM addr 0x00 (code 3 -> 0xC0)
+        0x3E, 0x00, 0xD3, 0xBF,
+        0x3E, 0xC0, 0xD3, 0xBF,
+        0x3E, 0x10, 0xD3, 0xBE, // color 0: deep blue
+        // Set CRAM addr 19 (sprite palette index 3 -> 0x13, code 3 -> 0xC0)
+        0x3E, 0x13, 0xD3, 0xBF,
+        0x3E, 0xC0, 0xD3, 0xBF,
+        0x3E, 0x0F, 0xD3, 0xBE, // bright yellow/gold
+        // Set VRAM write addr 0x0020 (code 1 -> 0x40) and OTIR 32 bytes from 0x0200
+        0x3E, 0x20, 0xD3, 0xBF,
+        0x3E, 0x40, 0xD3, 0xBF,
+        0x21, 0x00, 0x02, // LD HL, 0x0200
+        0x06, 0x20,       // LD B, 32
+        0x0E, 0xBE,       // LD C, 0xBE
+        0xED, 0xB3,       // OTIR
+        // Write tile #1 into center nametable row (VRAM 0x3900)
+        0x3E, 0x00, 0xD3, 0xBF,
+        0x3E, 0x79, 0xD3, 0xBF, // 0x3900 | 0x4000 = 0x7900
+        0x06, 0x10,
+        0x3E, 0x01, 0xD3, 0xBE,
+        0x3E, 0x08, 0xD3, 0xBE, // use sprite palette bit (0x0800)
+        0x10, 0xF6,             // DJNZ
+        // Init X=120 (0xC000), Y=90 (0xC001)
+        0x3E, 0x78, 0x32, 0x00, 0xC0,
+        0x3E, 0x5A, 0x32, 0x01, 0xC0,
+        // Set SAT terminator at 0x3F01 = 0xD0
+        0x3E, 0x01, 0xD3, 0xBF,
+        0x3E, 0x7F, 0xD3, 0xBF,
+        0x3E, 0xD0, 0xD3, 0xBE,
+        0xFB,             // EI
+    ]);
+    let loop_pc = c.len() as u16;
+    c.extend_from_slice(&[
+        0x76,             // HALT (wait VBlank IRQ -> 0x0038)
+        // Read port 0xDC (active-low: bit0=Up, bit1=Down, bit2=Left, bit3=Right, bit4=BtnA)
+        0xDB, 0xDC,
+        0x47,             // LD B, A
+        0xCB, 0x58,       // BIT 3, B (Right)
+        0x20, 0x07,       // JR NZ, +7
+        0x3A, 0x00, 0xC0, 0x3C, 0x32, 0x00, 0xC0,
+        0xCB, 0x50,       // BIT 2, B (Left)
+        0x20, 0x07,
+        0x3A, 0x00, 0xC0, 0x3D, 0x32, 0x00, 0xC0,
+        // Update SAT sprite 0 Y (0x3F00) and X/Tile (0x3F80..0x3F81)
+        0x3E, 0x00, 0xD3, 0xBF, 0x3E, 0x7F, 0xD3, 0xBF,
+        0x3A, 0x01, 0xC0, 0xD3, 0xBE,
+        0x3E, 0x80, 0xD3, 0xBF, 0x3E, 0x7F, 0xD3, 0xBF,
+        0x3A, 0x00, 0xC0, 0xD3, 0xBE,
+        0x3E, 0x01, 0xD3, 0xBE,
+        // If BtnA (bit 4 == 0) -> PSG ch0 tone & volume ON, else mute
+        0xCB, 0x60,       // BIT 4, B
+        0x20, 0x0C,       // JR NZ, mute
+        0x3E, 0x8A, 0xD3, 0x7F, // tone0 low
+        0x3E, 0x0E, 0xD3, 0x7F, // tone0 high
+        0x3E, 0x94, 0xD3, 0x7F, // vol0 = 4
+        0x18, 0x04,
+        0x3E, 0x9F, 0xD3, 0x7F, // mute vol0 = 15
+        0xFB,             // EI
+        0xC3, loop_pc as u8, (loop_pc >> 8) as u8,
+    ]);
+    // Ensure code fits before 0x0038? Jump from 0x0000 -> 0x0080 so 0x0038 IRQ vector is clean!
+    let mut final_rom = rom;
+    final_rom[0x0000..0x0003].copy_from_slice(&[0xC3, 0x80, 0x00]); // JP 0x0080
+    // VBlank IRQ @ 0x0038: read status 0xBF, EI, RETI
+    final_rom[0x0038..0x003D].copy_from_slice(&[0xDB, 0xBF, 0xFB, 0xED, 0x4D]);
+    // Relocate loop_pc by +0x0080
+    let adj_loop = loop_pc + 0x0080;
+    let clen = c.len();
+    c[clen - 2] = adj_loop as u8;
+    c[clen - 1] = (adj_loop >> 8) as u8;
+    final_rom[0x0080..0x0080 + clen].copy_from_slice(&c);
+    final_rom
+}
+
+/// Real ARM7TDMI 32-bit GBA `.gba` binary ROM (`Neon Racer GBA MIT`, valid header checksum @ 0xBD).
+fn build_gba_neon_racer() -> Vec<u8> {
+    let mut rom = vec![0u8; 0x1000];
+    // ARM32 entry branch @ 0x0000 -> 0x00C0: B #((0xC0 - 8)/4) = 0xEA00002E
+    rom[0..4].copy_from_slice(&0xEA00_002Eu32.to_le_bytes());
+    let title = b"NEON RACER  ";
+    rom[0xA0..0xA0 + title.len()].copy_from_slice(title);
+    rom[0xB2] = 0x96; // Fixed GBA header byte
+    let mut chk = 0u8;
+    for &b in &rom[0xA0..=0xBC] {
+        chk = chk.wrapping_sub(b);
+    }
+    rom[0xBD] = chk.wrapping_sub(0x19);
+
+    // Real ARM32 machine code at 0x00C0 (Mode 3 240x160 15-bit bitmap + KEYINPUT interactive racer!):
+    // R0 = 0x0400_0000 (IO), R1 = 0x0600_0000 (VRAM), R4 = player_x (100), R5 = player_y (72)
+    let code: &[u32] = &[
+        0xE3A0_0404, // MOV R0, #0x0400_0000 (IO)
+        0xE3A0_1406, // MOV R1, #0x0600_0000 (VRAM)
+        0xE3A0_2C04, // MOV R2, #0x0400 (BG2 enable)
+        0xE282_2003, // ADD R2, R2, #3 (Mode 3 -> 0x0403)
+        0xE1C0_20B0, // STRH R2, [R0] (DISPCNT = 0x0403)
+        0xE3A0_4064, // MOV R4, #100 (x)
+        0xE3A0_5048, // MOV R5, #72 (y)
+        // Paint deep cyber-blue background once (240*160 = 38,400 = 0x9600 pixels)
+        0xE1A0_6001, // MOV R6, R1 (ptr = VRAM)
+        0xE3A0_7C96, // MOV R7, #0x9600 (38,400 pixels exactly)
+        0xE3A0_8B08, // MOV R8, #0x2000 (dark navy BGR555)
+        // bg_loop @ index 10:
+        0xE0C6_80B2, // STRH R8, [R6], #2
+        0xE257_7001, // SUBS R7, R7, #1
+        0x1AFF_FFFC, // BNE bg_loop (-4 -> index 10)
+        // main_loop @ index 13:
+        // Poll KEYINPUT at [R0, #0x130]
+        0xE590_9130, // LDR R9, [R0, #0x130]
+        // Bit 4 (Right == 0) -> R4 += 2
+        0xE319_0010, // TST R9, #0x10
+        0x0284_4002, // ADDEQ R4, R4, #2
+        // Bit 5 (Left == 0) -> R4 -= 2
+        0xE319_0020, // TST R9, #0x20
+        0x0244_4002, // SUBEQ R4, R4, #2
+        // Wrap R4 smoothly in 0..127
+        0xE204_407F, // AND R4, R4, #0x7F
+        // Draw bright cyan-gold neon craft at (40 + R4, row 68) in VRAM: addr = R1 + 0x8000 + 80 + R4*2
+        0xE3A0_AC80, // MOV R10, #0x8000 (row 68 byte offset)
+        0xE081_A00A, // ADD R10, R1, R10
+        0xE28A_A050, // ADD R10, R10, #80 (+40 px)
+        0xE08A_A084, // ADD R10, R10, R4, LSL #1
+        0xE3A0_B01F, // MOV R11, #0x001F (red)
+        0xE38B_BB0F, // ORR R11, R11, #0x3C00 (bright magenta-cyan BGR555)
+        0xE3A0_C010, // MOV R12, #16 (16 pixels wide bar)
+        // draw_loop @ index 26:
+        0xE0CA_B0B2, // STRH R11, [R10], #2
+        0xE25C_C001, // SUBS R12, R12, #1
+        0x1AFF_FFFC, // BNE draw_loop
+        // HLE SWI #5 (VBlankIntrWait) -> yield frame cleanly!
+        0xEF05_0000, // SWI 0x05
+        // Branch back to main_loop (index 13 from index 30 -> offset = (13 - 30 - 2) = -19 = 0xFFFFED)
+        0xEAFF_FFED, // B main_loop
+    ];
+    for (i, &w) in code.iter().enumerate() {
+        let off = 0xC0 + i * 4;
+        rom[off..off + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    rom
+}
+
+/// Real WDC 65C816 SNES LoROM `.sfc` binary (`Super Pixel Wing SNES MIT`, valid checksum+complement).
+fn build_snes_pixel_wing() -> Vec<u8> {
+    let mut rom = vec![0xEAu8; 0x8000];
+    // Internal SNES LoROM header @ 0x7FC0
+    let title = b"SUPER PIXEL WING MIT ";
+    rom[0x7FC0..0x7FC0 + title.len()].copy_from_slice(title);
+    rom[0x7FD5] = 0x20; // LoROM
+
+    // Reset routine @ 0x8000:
+    // Enter native 65C816 mode (CLC; XCE; SEP #$30), load CGRAM colors + VRAM 4bpp tile #1 + BG1 map + OAM sprite, enable NMI!
+    let reset: &[u8] = &[
+        0x78,                   // SEI
+        0x18, 0xFB,             // CLC; XCE (native 65C816 mode!)
+        0xE2, 0x30,             // SEP #$30 (8-bit A/X/Y)
+        // CGRAM color 0 = deep twilight, color 1 = bright cyan, color 129 (sprite c1) = bright gold
+        0xA9, 0x00, 0x8D, 0x21, 0x21, // CGADD = 0
+        0xA9, 0x04, 0x8D, 0x22, 0x21, // c0 lo
+        0xA9, 0x20, 0x8D, 0x22, 0x21, // c0 hi (deep blue)
+        0xA9, 0xE0, 0x8D, 0x22, 0x21, // c1 lo
+        0xA9, 0x7F, 0x8D, 0x22, 0x21, // c1 hi (bright cyan)
+        0xA9, 0x81, 0x8D, 0x21, 0x21, // CGADD = 129 (sprite pal 0 color 1)
+        0xA9, 0xFF, 0x8D, 0x22, 0x21, // gold lo
+        0xA9, 0x03, 0x8D, 0x22, 0x21, // gold hi
+        // Write 8 rows of tile #1 into VRAM word addr 0x0010 (byte offset 0x0020)
+        0xA9, 0x80, 0x8D, 0x15, 0x21, // VMAIN = +1 on high byte
+        0xA9, 0x10, 0x8D, 0x16, 0x21, // VMADDL = 0x10
+        0xA9, 0x00, 0x8D, 0x17, 0x21, // VMADDH = 0x00
+        0xA2, 0x08,                   // LDX #8
+        0xA9, 0xFF, 0x8D, 0x18, 0x21, // p0 = 0xFF
+        0xA9, 0x00, 0x8D, 0x19, 0x21, // p1 = 0x00 (advances VMADD)
+        0xCA, 0xD0, 0xF3,             // DEX; BNE -13
+        // Write BG1 tilemap @ VRAM word 0x1000 (BG1SC = 0x10 -> map at byte 0x2000)
+        0xA9, 0x10, 0x8D, 0x07, 0x21, // BG1SC = 0x10
+        0xA9, 0x00, 0x8D, 0x0B, 0x21, // BG12NBA = 0
+        0xA9, 0x00, 0x8D, 0x16, 0x21,
+        0xA9, 0x10, 0x8D, 0x17, 0x21, // VMADD = 0x1000
+        0xA2, 0x20,                   // 32 tiles across top row
+        0xA9, 0x01, 0x8D, 0x18, 0x21,
+        0xA9, 0x00, 0x8D, 0x19, 0x21,
+        0xCA, 0xD0, 0xF3,
+        // Init sprite X=120, Y=100 in DP $00/$01, enable BG1+OBJ (TM=$11), bright (INIDISP=$0F), NMI ($4200=$80)
+        0xA9, 0x78, 0x85, 0x00,
+        0xA9, 0x64, 0x85, 0x01,
+        0xA9, 0x11, 0x8D, 0x2C, 0x21,
+        0xA9, 0x0F, 0x8D, 0x00, 0x21,
+        0xA9, 0x80, 0x8D, 0x00, 0x42,
+    ];
+    rom[0..reset.len()].copy_from_slice(reset);
+    let idle = 0x8000u16 + reset.len() as u16;
+    rom[reset.len()..reset.len() + 3].copy_from_slice(&[0x4C, idle as u8, (idle >> 8) as u8]);
+
+    // NMI handler @ 0x8100: read JOY1H ($4219: bit0=Right, bit1=Left, bit2=Down, bit3=Up), update OAM sprite 0!
+    let nmi: &[u8] = &[
+        0xAD, 0x10, 0x42, // LDA RDNMI
+        0xAD, 0x19, 0x42, // LDA JOY1H
+        0x29, 0x01, 0xF0, 0x02, 0xE6, 0x00, // Right -> X++
+        0xAD, 0x19, 0x42,
+        0x29, 0x02, 0xF0, 0x02, 0xC6, 0x00, // Left -> X--
+        // Write OAM sprite 0 (X, Y, tile=1, attr=0)
+        0xA9, 0x00, 0x8D, 0x02, 0x21, 0x8D, 0x03, 0x21, // OAMADD = 0
+        0xA5, 0x00, 0x8D, 0x04, 0x21, // X
+        0xA5, 0x01, 0x8D, 0x04, 0x21, // Y
+        0xA9, 0x01, 0x8D, 0x04, 0x21, // tile 1
+        0xA9, 0x00, 0x8D, 0x04, 0x21, // attr 0
+        0x40, // RTI
+    ];
+    rom[0x0100..0x0100 + nmi.len()].copy_from_slice(nmi);
+
+    // 65C816 vectors: Native NMI ($FFEA=0x8100), Emu NMI ($FFFA=0x8100), Reset ($FFFC=0x8000)
+    rom[0x7FEA] = 0x00; rom[0x7FEB] = 0x81;
+    rom[0x7FFA] = 0x00; rom[0x7FFB] = 0x81;
+    rom[0x7FFC] = 0x00; rom[0x7FFD] = 0x80;
+
+    // Authentic SNES checksum + bitwise complement at 0x7FDC..0x7FDF
+    rom[0x7FDC] = 0xFF; rom[0x7FDD] = 0xFF;
+    rom[0x7FDE] = 0x00; rom[0x7FDF] = 0x00;
+    let sum: u16 = rom.iter().fold(0u16, |acc, &b| acc.wrapping_add(u16::from(b)));
+    let comp = !sum;
+    rom[0x7FDC..0x7FDE].copy_from_slice(&comp.to_le_bytes());
+    rom[0x7FDE..0x7FE0].copy_from_slice(&sum.to_le_bytes());
+    rom
+}
+
 pub fn builtin_roms() -> Vec<BuiltinRom> {
     let specs: &[(&str, &str, SystemKind, &str, fn() -> Vec<u8>)] = &[
         (
@@ -488,6 +735,27 @@ pub fn builtin_roms() -> Vec<BuiltinRom> {
             SystemKind::Nes,
             "Original MIT 6502 iNES NROM game with VBlank NMI, OAM DMA sprite, $4016 pad input, and APU pulse.",
             build_nes_sky_hopper,
+        ),
+        (
+            "builtin-sms-cruiser",
+            "Sega Star Cruiser (MIT)",
+            SystemKind::SmsGg,
+            "Original MIT Z80 Sega Master System ROM with Mode-4 VDP tiles, sprite cruiser, and SN76489 PSG sound.",
+            build_sms_star_cruiser,
+        ),
+        (
+            "builtin-gba-racer",
+            "Neon Racer GBA (MIT)",
+            SystemKind::Gba,
+            "Original MIT ARM7TDMI 32-bit GBA ROM with Mode 3 15-bit direct bitmap, KEYINPUT steering, and HLE SWI.",
+            build_gba_neon_racer,
+        ),
+        (
+            "builtin-snes-wing",
+            "Super Pixel Wing SNES (MIT)",
+            SystemKind::Snes,
+            "Original MIT 65C816 LoROM SNES game with native mode S-PPU 4bpp BG1/OAM sprites and $4219 joypad.",
+            build_snes_pixel_wing,
         ),
     ];
 
@@ -589,12 +857,15 @@ mod tests {
     #[test]
     fn all_builtin_roms_autodetect_boot_render_and_respond_to_input() {
         let roms = builtin_roms();
-        assert_eq!(roms.len(), 10);
+        assert_eq!(roms.len(), 13);
         for r in &roms {
             let ext = match r.system {
                 SystemKind::Chip8 => "demo.ch8",
                 SystemKind::GameBoy => "demo.gb",
                 SystemKind::Nes => "demo.nes",
+                SystemKind::SmsGg => "demo.sms",
+                SystemKind::Gba => "demo.gba",
+                SystemKind::Snes => "demo.sfc",
                 _ => "demo.bin",
             };
             assert_eq!(detect_system(ext, &r.bytes), r.system, "failed detect for {}", r.title);
@@ -623,6 +894,26 @@ mod tests {
             // Save-state roundtrip
             let st = core.save_state();
             assert!(core.load_state(&st).is_ok());
+
+            // Verify Phase 2 interactive ROMs genuinely move pixels in response to Right input
+            if matches!(r.system, SystemKind::SmsGg | SystemKind::Gba | SystemKind::Snes) {
+                let mut core_idle = ActiveCore::load(r.system, &r.bytes).unwrap();
+                let mut core_move = ActiveCore::load(r.system, &r.bytes).unwrap();
+                let mut fb_idle = Vec::new();
+                let mut fb_move = Vec::new();
+                let mut a_tmp = Vec::new();
+                let mut right_inp = CoreInput::default();
+                right_inp.actions = ActionId::Right.bit() | ActionId::BtnA.bit();
+                for _ in 0..12 {
+                    core_idle.step_frame(CoreInput::default(), &mut fb_idle, &mut a_tmp).unwrap();
+                    core_move.step_frame(right_inp, &mut fb_move, &mut a_tmp).unwrap();
+                }
+                assert_ne!(
+                    fb_idle, fb_move,
+                    "Phase 2 ROM {} did not visibly react to Right+BtnA input!",
+                    r.title
+                );
+            }
         }
     }
 }

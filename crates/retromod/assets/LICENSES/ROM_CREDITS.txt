@@ -45,5 +45,13 @@ Full upstream license texts are stored alongside this file in LICENSES/.
    - Source: https://github.com/xram64/falling-nes
    - License Text: LICENSES/falling-nes-MIT.txt
 
-6. Original FreeModOS Built-In Demo & Hardware Test ROMs (5+ titles)
+6. Original FreeModOS Built-In Demo & Hardware Test ROMs (8 titles across 6 systems)
+   - RetroPong (MIT) — CHIP-8
+   - Star Dodger (MIT) — CHIP-8
+   - CHIP-8 Pad & Coin Tester (MIT) — CHIP-8
+   - Brick Runner GB (MIT) — Game Boy (Sharp SM83)
+   - Sky Hopper NES (MIT) — NES / Famicom (MOS 6502, iNES Mapper 0)
+   - Sega Star Cruiser (MIT) — Sega Master System (Zilog Z80 + Mode-4 VDP + SN76489 PSG)
+   - Neon Racer GBA (MIT) — Game Boy Advance (ARM7TDMI Mode 3 + HLE SWI)
+   - Super Pixel Wing SNES (MIT) — Super Nintendo / SFC (WDC 65C816 LoROM + S-PPU)
    - License: MIT License (100% Original FreeModOSApp)

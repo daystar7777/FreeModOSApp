@@ -7,7 +7,7 @@
 //! - Channel 1/2 square wave synthesis at 48 kHz S16LE
 //! - Complete binary save-state snapshot & restore.
 
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 
 use crate::cores::{CoreFault, CoreInput, AUDIO_SAMPLES_PER_FRAME};
 use crate::input::ActionId;
@@ -29,9 +29,9 @@ const DMG_PALETTES: [[u32; 4]; 3] = [
 
 pub struct GbCore {
     rom: Vec<u8>,
-    vram: [u8; 0x2000],
-    eram: [u8; 0x2000],
-    wram: [u8; 0x2000],
+    vram: Vec<u8>,
+    eram: Vec<u8>,
+    wram: Vec<u8>,
     oam: [u8; 0xA0],
     io: [u8; 0x80],
     hram: [u8; 0x7F],
@@ -60,7 +60,7 @@ pub struct GbCore {
     div_acc: u32,
     tima_acc: u32,
     ly: u8,
-    scanline_fb: [u32; WIDTH * HEIGHT],
+    scanline_fb: Vec<u32>,
     joy_dpad: u8,
     joy_btns: u8,
     audio_phase: u32,
@@ -79,9 +79,9 @@ impl GbCore {
         let mbc_type = padded[0x0147];
         let mut core = Self {
             rom: padded,
-            vram: [0; 0x2000],
-            eram: [0; 0x2000],
-            wram: [0; 0x2000],
+            vram: vec![0; 0x2000],
+            eram: vec![0; 0x2000],
+            wram: vec![0; 0x2000],
             oam: [0; 0xA0],
             io: [0; 0x80],
             hram: [0; 0x7F],
@@ -104,7 +104,7 @@ impl GbCore {
             div_acc: 0,
             tima_acc: 0,
             ly: 0,
-            scanline_fb: [DMG_PALETTES[0][0]; WIDTH * HEIGHT],
+            scanline_fb: vec![DMG_PALETTES[0][0]; WIDTH * HEIGHT],
             joy_dpad: 0x0F,
             joy_btns: 0x0F,
             audio_phase: 0,
@@ -115,9 +115,9 @@ impl GbCore {
     }
 
     pub fn reset(&mut self) {
-        self.vram = [0; 0x2000];
-        self.eram = [0; 0x2000];
-        self.wram = [0; 0x2000];
+        self.vram.fill(0);
+        self.eram.fill(0);
+        self.wram.fill(0);
         self.oam = [0; 0xA0];
         self.io = [0; 0x80];
         self.hram = [0; 0x7F];
@@ -145,7 +145,7 @@ impl GbCore {
         self.io[0x48] = 0xFF; // OBP0
         self.io[0x49] = 0xFF; // OBP1
         self.io[0x26] = 0xF1; // NR52 sound on
-        self.scanline_fb = [DMG_PALETTES[0][0]; WIDTH * HEIGHT];
+        self.scanline_fb.fill(DMG_PALETTES[0][0]);
     }
 
     #[inline]

@@ -288,13 +288,43 @@ impl RetroModEngine {
                     )
                 }
             }
+            SystemKind::SmsGg => (
+                AuditStatus::Available,
+                String::from("SMS/Game Gear Z80 + Mode-4 VDP verified (playable)"),
+            ),
+            SystemKind::Gba => {
+                if bytes.len() >= 0xC0 {
+                    (
+                        AuditStatus::Available,
+                        String::from("GBA ARM7TDMI verified (HLE BIOS, playable)"),
+                    )
+                } else {
+                    (
+                        AuditStatus::MissingOrBroken,
+                        String::from("GBA ROM truncated (< 192 bytes)"),
+                    )
+                }
+            }
+            SystemKind::Snes => {
+                if bytes.len() >= 0x8000 {
+                    (
+                        AuditStatus::Available,
+                        String::from("SNES 65C816 LoROM verified (playable)"),
+                    )
+                } else {
+                    (
+                        AuditStatus::MissingOrBroken,
+                        String::from("SNES ROM truncated (< 32 KiB)"),
+                    )
+                }
+            }
             SystemKind::Retro3D => (
                 AuditStatus::Warning,
                 String::from("3D GPU System — launches via RetroMod 3D (App 2, Vulkan/D3D11)"),
             ),
-            SystemKind::SmsGg | SystemKind::Gba | SystemKind::Snes | SystemKind::MegaDrive | SystemKind::Arcade | SystemKind::Ps1Nds => (
+            SystemKind::MegaDrive | SystemKind::Arcade | SystemKind::Ps1Nds => (
                 AuditStatus::Warning,
-                format!("{} core scheduled for Phase 2/3 (detected & indexed)", sys.short_label()),
+                format!("{} core scheduled for Phase 3 (detected & indexed)", sys.short_label()),
             ),
             SystemKind::Unknown => (
                 AuditStatus::MissingOrBroken,
@@ -866,7 +896,7 @@ mod tests {
     #[test]
     fn engine_launches_tracks_coins_rewinds_saves_and_logs_history() {
         let mut eng = RetroModEngine::new();
-        assert_eq!(eng.roms.len(), 10);
+        assert_eq!(eng.roms.len(), 13);
         assert!(eng.launch_rom(0, 10_000, false, true));
         assert_eq!(eng.screen, ScreenMode::Playing);
 

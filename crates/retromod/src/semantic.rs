@@ -26,9 +26,12 @@ pub const NODE_SIDE_ISSUES: u32 = 23;
 pub const NODE_SIDE_CHIP8: u32 = 24;
 pub const NODE_SIDE_GB: u32 = 25;
 pub const NODE_SIDE_NES: u32 = 26;
-pub const NODE_SIDE_HISTORY: u32 = 27;
-pub const NODE_SIDE_FAILURES: u32 = 28;
-pub const NODE_SIDE_STATS: u32 = 29;
+pub const NODE_SIDE_SMS: u32 = 27;
+pub const NODE_SIDE_GBA: u32 = 28;
+pub const NODE_SIDE_SNES: u32 = 29;
+pub const NODE_SIDE_HISTORY: u32 = 30;
+pub const NODE_SIDE_FAILURES: u32 = 31;
+pub const NODE_SIDE_STATS: u32 = 32;
 
 pub const NODE_BTN_PLAY: u32 = 40;
 pub const NODE_BTN_RESUME: u32 = 41;
@@ -76,6 +79,9 @@ pub fn build_semantic_tree(eng: &RetroModEngine) -> SemanticTree {
         (NODE_SIDE_CHIP8, SidebarFilter::System(SystemKind::Chip8), "System: CHIP-8"),
         (NODE_SIDE_GB, SidebarFilter::System(SystemKind::GameBoy), "System: GB/GBC"),
         (NODE_SIDE_NES, SidebarFilter::System(SystemKind::Nes), "System: NES"),
+        (NODE_SIDE_SMS, SidebarFilter::System(SystemKind::SmsGg), "System: SMS/GG"),
+        (NODE_SIDE_GBA, SidebarFilter::System(SystemKind::Gba), "System: GBA"),
+        (NODE_SIDE_SNES, SidebarFilter::System(SystemKind::Snes), "System: SNES"),
         (NODE_SIDE_HISTORY, SidebarFilter::HistoryAll, "Execution History"),
         (NODE_SIDE_FAILURES, SidebarFilter::HistoryFailures, "Failure History"),
         (NODE_SIDE_STATS, SidebarFilter::Stats, "Play Statistics"),
@@ -90,7 +96,7 @@ pub fn build_semantic_tree(eng: &RetroModEngine) -> SemanticTree {
             SidebarFilter::HistoryAll => format!("{} runs", eng.history.records.len()),
             _ => alloc::string::String::new(),
         };
-        t.push(id, Role::Tab, st, Rect::from_xywh(10, 82 + (i as i32) * 32, 176, 26), lbl, &val);
+        t.push(id, Role::Tab, st, Rect::from_xywh(10, 82 + (i as i32) * 28, 176, 24), lbl, &val);
     }
 
     if eng.screen == ScreenMode::Playing {
@@ -224,6 +230,9 @@ pub fn handle_semantic_act(
                 NODE_SIDE_CHIP8 => SidebarFilter::System(SystemKind::Chip8),
                 NODE_SIDE_GB => SidebarFilter::System(SystemKind::GameBoy),
                 NODE_SIDE_NES => SidebarFilter::System(SystemKind::Nes),
+                NODE_SIDE_SMS => SidebarFilter::System(SystemKind::SmsGg),
+                NODE_SIDE_GBA => SidebarFilter::System(SystemKind::Gba),
+                NODE_SIDE_SNES => SidebarFilter::System(SystemKind::Snes),
                 NODE_SIDE_HISTORY => SidebarFilter::HistoryAll,
                 NODE_SIDE_FAILURES => SidebarFilter::HistoryFailures,
                 _ => SidebarFilter::Stats,

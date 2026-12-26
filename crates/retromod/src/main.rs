@@ -113,7 +113,7 @@ mod app {
             ScreenMode::Library => {
                 // Sidebar click (x = 10..188)
                 if (10..=188).contains(&x) && y >= 82 {
-                    let row = ((y - 82) / 32) as usize;
+                    let row = ((y - 82) / 28) as usize;
                     let filters = [
                         SidebarFilter::AllAvailable,
                         SidebarFilter::Favorites,
@@ -122,6 +122,9 @@ mod app {
                         SidebarFilter::System(SystemKind::Chip8),
                         SidebarFilter::System(SystemKind::GameBoy),
                         SidebarFilter::System(SystemKind::Nes),
+                        SidebarFilter::System(SystemKind::SmsGg),
+                        SidebarFilter::System(SystemKind::Gba),
+                        SidebarFilter::System(SystemKind::Snes),
                         SidebarFilter::HistoryAll,
                         SidebarFilter::HistoryFailures,
                         SidebarFilter::Stats,

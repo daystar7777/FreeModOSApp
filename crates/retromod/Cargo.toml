@@ -1,6 +1,6 @@
 [package]
 name = "retromod"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "RetroMod — FreeModOS MAME64-inspired multi-system retro emulator, ROM auditor, arcade coin/button mapper, and execution/failure logger"
