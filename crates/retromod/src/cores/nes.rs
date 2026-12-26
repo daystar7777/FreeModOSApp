@@ -324,9 +324,16 @@ impl NesCore {
 
     fn addr_zp(&mut self) -> u16 { u16::from(self.fetch8()) }
     fn addr_zpx(&mut self) -> u16 { u16::from(self.fetch8().wrapping_add(self.x)) }
+    fn addr_zpy(&mut self) -> u16 { u16::from(self.fetch8().wrapping_add(self.y)) }
     fn addr_abs(&mut self) -> u16 { self.fetch16() }
     fn addr_absx(&mut self) -> u16 { self.fetch16().wrapping_add(u16::from(self.x)) }
     fn addr_absy(&mut self) -> u16 { self.fetch16().wrapping_add(u16::from(self.y)) }
+    fn addr_indx(&mut self) -> u16 {
+        let zp = self.fetch8().wrapping_add(self.x);
+        let lo = self.ram[zp as usize];
+        let hi = self.ram[zp.wrapping_add(1) as usize];
+        u16::from_le_bytes([lo, hi])
+    }
     fn addr_indy(&mut self) -> u16 {
         let zp = self.fetch8();
         let lo = self.ram[zp as usize];
@@ -379,14 +386,19 @@ impl NesCore {
             0xAD => { let a = self.addr_abs(); let v = self.cpu_read(a); self.a = v; self.set_zn(v); 4 }
             0xBD => { let a = self.addr_absx(); let v = self.cpu_read(a); self.a = v; self.set_zn(v); 4 }
             0xB9 => { let a = self.addr_absy(); let v = self.cpu_read(a); self.a = v; self.set_zn(v); 4 }
+            0xA1 => { let a = self.addr_indx(); let v = self.cpu_read(a); self.a = v; self.set_zn(v); 6 }
             0xB1 => { let a = self.addr_indy(); let v = self.cpu_read(a); self.a = v; self.set_zn(v); 5 }
 
             0xA2 => { let v = self.fetch8(); self.x = v; self.set_zn(v); 2 }
             0xA6 => { let a = self.addr_zp(); let v = self.cpu_read(a); self.x = v; self.set_zn(v); 3 }
+            0xB6 => { let a = self.addr_zpy(); let v = self.cpu_read(a); self.x = v; self.set_zn(v); 4 }
             0xAE => { let a = self.addr_abs(); let v = self.cpu_read(a); self.x = v; self.set_zn(v); 4 }
+            0xBE => { let a = self.addr_absy(); let v = self.cpu_read(a); self.x = v; self.set_zn(v); 4 }
             0xA0 => { let v = self.fetch8(); self.y = v; self.set_zn(v); 2 }
             0xA4 => { let a = self.addr_zp(); let v = self.cpu_read(a); self.y = v; self.set_zn(v); 3 }
+            0xB4 => { let a = self.addr_zpx(); let v = self.cpu_read(a); self.y = v; self.set_zn(v); 4 }
             0xAC => { let a = self.addr_abs(); let v = self.cpu_read(a); self.y = v; self.set_zn(v); 4 }
+            0xBC => { let a = self.addr_absx(); let v = self.cpu_read(a); self.y = v; self.set_zn(v); 4 }
 
             // Stores
             0x85 => { let a = self.addr_zp(); self.cpu_write(a, self.a); 3 }
@@ -394,10 +406,13 @@ impl NesCore {
             0x8D => { let a = self.addr_abs(); self.cpu_write(a, self.a); 4 }
             0x9D => { let a = self.addr_absx(); self.cpu_write(a, self.a); 5 }
             0x99 => { let a = self.addr_absy(); self.cpu_write(a, self.a); 5 }
+            0x81 => { let a = self.addr_indx(); self.cpu_write(a, self.a); 6 }
             0x91 => { let a = self.addr_indy(); self.cpu_write(a, self.a); 6 }
             0x86 => { let a = self.addr_zp(); self.cpu_write(a, self.x); 3 }
+            0x96 => { let a = self.addr_zpy(); self.cpu_write(a, self.x); 4 }
             0x8E => { let a = self.addr_abs(); self.cpu_write(a, self.x); 4 }
             0x84 => { let a = self.addr_zp(); self.cpu_write(a, self.y); 3 }
+            0x94 => { let a = self.addr_zpx(); self.cpu_write(a, self.y); 4 }
             0x8C => { let a = self.addr_abs(); self.cpu_write(a, self.y); 4 }
 
             // Transfers & Stack
@@ -418,37 +433,100 @@ impl NesCore {
             0xCA => { self.x = self.x.wrapping_sub(1); self.set_zn(self.x); 2 }
             0x88 => { self.y = self.y.wrapping_sub(1); self.set_zn(self.y); 2 }
             0xE6 => { let a = self.addr_zp(); let v = self.cpu_read(a).wrapping_add(1); self.cpu_write(a, v); self.set_zn(v); 5 }
+            0xF6 => { let a = self.addr_zpx(); let v = self.cpu_read(a).wrapping_add(1); self.cpu_write(a, v); self.set_zn(v); 6 }
             0xEE => { let a = self.addr_abs(); let v = self.cpu_read(a).wrapping_add(1); self.cpu_write(a, v); self.set_zn(v); 6 }
+            0xFE => { let a = self.addr_absx(); let v = self.cpu_read(a).wrapping_add(1); self.cpu_write(a, v); self.set_zn(v); 7 }
             0xC6 => { let a = self.addr_zp(); let v = self.cpu_read(a).wrapping_sub(1); self.cpu_write(a, v); self.set_zn(v); 5 }
+            0xD6 => { let a = self.addr_zpx(); let v = self.cpu_read(a).wrapping_sub(1); self.cpu_write(a, v); self.set_zn(v); 6 }
             0xCE => { let a = self.addr_abs(); let v = self.cpu_read(a).wrapping_sub(1); self.cpu_write(a, v); self.set_zn(v); 6 }
+            0xDE => { let a = self.addr_absx(); let v = self.cpu_read(a).wrapping_sub(1); self.cpu_write(a, v); self.set_zn(v); 7 }
 
-            // ALU
+            // ALU (complete official 6502 addressing modes for cc65/ASM homebrew)
             0x69 => { let v = self.fetch8(); self.adc(v); 2 }
             0x65 => { let a = self.addr_zp(); let v = self.cpu_read(a); self.adc(v); 3 }
+            0x75 => { let a = self.addr_zpx(); let v = self.cpu_read(a); self.adc(v); 4 }
             0x6D => { let a = self.addr_abs(); let v = self.cpu_read(a); self.adc(v); 4 }
+            0x7D => { let a = self.addr_absx(); let v = self.cpu_read(a); self.adc(v); 4 }
+            0x79 => { let a = self.addr_absy(); let v = self.cpu_read(a); self.adc(v); 4 }
+            0x61 => { let a = self.addr_indx(); let v = self.cpu_read(a); self.adc(v); 6 }
+            0x71 => { let a = self.addr_indy(); let v = self.cpu_read(a); self.adc(v); 5 }
+
             0xE9 => { let v = self.fetch8(); self.adc(!v); 2 }
             0xE5 => { let a = self.addr_zp(); let v = self.cpu_read(a); self.adc(!v); 3 }
+            0xF5 => { let a = self.addr_zpx(); let v = self.cpu_read(a); self.adc(!v); 4 }
             0xED => { let a = self.addr_abs(); let v = self.cpu_read(a); self.adc(!v); 4 }
+            0xFD => { let a = self.addr_absx(); let v = self.cpu_read(a); self.adc(!v); 4 }
+            0xF9 => { let a = self.addr_absy(); let v = self.cpu_read(a); self.adc(!v); 4 }
+            0xE1 => { let a = self.addr_indx(); let v = self.cpu_read(a); self.adc(!v); 6 }
+            0xF1 => { let a = self.addr_indy(); let v = self.cpu_read(a); self.adc(!v); 5 }
+
             0x29 => { self.a &= self.fetch8(); self.set_zn(self.a); 2 }
             0x25 => { let a = self.addr_zp(); self.a &= self.cpu_read(a); self.set_zn(self.a); 3 }
+            0x35 => { let a = self.addr_zpx(); self.a &= self.cpu_read(a); self.set_zn(self.a); 4 }
+            0x2D => { let a = self.addr_abs(); self.a &= self.cpu_read(a); self.set_zn(self.a); 4 }
+            0x3D => { let a = self.addr_absx(); self.a &= self.cpu_read(a); self.set_zn(self.a); 4 }
+            0x39 => { let a = self.addr_absy(); self.a &= self.cpu_read(a); self.set_zn(self.a); 4 }
+            0x21 => { let a = self.addr_indx(); self.a &= self.cpu_read(a); self.set_zn(self.a); 6 }
+            0x31 => { let a = self.addr_indy(); self.a &= self.cpu_read(a); self.set_zn(self.a); 5 }
+
             0x09 => { self.a |= self.fetch8(); self.set_zn(self.a); 2 }
             0x05 => { let a = self.addr_zp(); self.a |= self.cpu_read(a); self.set_zn(self.a); 3 }
+            0x15 => { let a = self.addr_zpx(); self.a |= self.cpu_read(a); self.set_zn(self.a); 4 }
+            0x0D => { let a = self.addr_abs(); self.a |= self.cpu_read(a); self.set_zn(self.a); 4 }
+            0x1D => { let a = self.addr_absx(); self.a |= self.cpu_read(a); self.set_zn(self.a); 4 }
+            0x19 => { let a = self.addr_absy(); self.a |= self.cpu_read(a); self.set_zn(self.a); 4 }
+            0x01 => { let a = self.addr_indx(); self.a |= self.cpu_read(a); self.set_zn(self.a); 6 }
+            0x11 => { let a = self.addr_indy(); self.a |= self.cpu_read(a); self.set_zn(self.a); 5 }
+
             0x49 => { self.a ^= self.fetch8(); self.set_zn(self.a); 2 }
             0x45 => { let a = self.addr_zp(); self.a ^= self.cpu_read(a); self.set_zn(self.a); 3 }
+            0x55 => { let a = self.addr_zpx(); self.a ^= self.cpu_read(a); self.set_zn(self.a); 4 }
+            0x4D => { let a = self.addr_abs(); self.a ^= self.cpu_read(a); self.set_zn(self.a); 4 }
+            0x5D => { let a = self.addr_absx(); self.a ^= self.cpu_read(a); self.set_zn(self.a); 4 }
+            0x59 => { let a = self.addr_absy(); self.a ^= self.cpu_read(a); self.set_zn(self.a); 4 }
+            0x41 => { let a = self.addr_indx(); self.a ^= self.cpu_read(a); self.set_zn(self.a); 6 }
+            0x51 => { let a = self.addr_indy(); self.a ^= self.cpu_read(a); self.set_zn(self.a); 5 }
+
             0x24 => { let a = self.addr_zp(); let v = self.cpu_read(a); self.p = (self.p & !0xC2) | (v & 0xC0) | if (self.a & v) == 0 { 2 } else { 0 }; 3 }
             0x2C => { let a = self.addr_abs(); let v = self.cpu_read(a); self.p = (self.p & !0xC2) | (v & 0xC0) | if (self.a & v) == 0 { 2 } else { 0 }; 4 }
 
-            // Shifts
+            // Shifts (Accumulator + Memory RMW)
             0x0A => { self.p = (self.p & !1) | (self.a >> 7); self.a <<= 1; self.set_zn(self.a); 2 }
+            0x06 | 0x16 | 0x0E | 0x1E => {
+                let a = match op { 0x06 => self.addr_zp(), 0x16 => self.addr_zpx(), 0x0E => self.addr_abs(), _ => self.addr_absx() };
+                let mut v = self.cpu_read(a); self.p = (self.p & !1) | (v >> 7); v <<= 1; self.cpu_write(a, v); self.set_zn(v); 5
+            }
             0x4A => { self.p = (self.p & !1) | (self.a & 1); self.a >>= 1; self.set_zn(self.a); 2 }
+            0x46 | 0x56 | 0x4E | 0x5E => {
+                let a = match op { 0x46 => self.addr_zp(), 0x56 => self.addr_zpx(), 0x4E => self.addr_abs(), _ => self.addr_absx() };
+                let mut v = self.cpu_read(a); self.p = (self.p & !1) | (v & 1); v >>= 1; self.cpu_write(a, v); self.set_zn(v); 5
+            }
             0x2A => { let c = self.p & 1; self.p = (self.p & !1) | (self.a >> 7); self.a = (self.a << 1) | c; self.set_zn(self.a); 2 }
+            0x26 | 0x36 | 0x2E | 0x3E => {
+                let a = match op { 0x26 => self.addr_zp(), 0x36 => self.addr_zpx(), 0x2E => self.addr_abs(), _ => self.addr_absx() };
+                let c = self.p & 1; let mut v = self.cpu_read(a); self.p = (self.p & !1) | (v >> 7); v = (v << 1) | c; self.cpu_write(a, v); self.set_zn(v); 5
+            }
             0x6A => { let c = (self.p & 1) << 7; self.p = (self.p & !1) | (self.a & 1); self.a = (self.a >> 1) | c; self.set_zn(self.a); 2 }
+            0x66 | 0x76 | 0x6E | 0x7E => {
+                let a = match op { 0x66 => self.addr_zp(), 0x76 => self.addr_zpx(), 0x6E => self.addr_abs(), _ => self.addr_absx() };
+                let c = (self.p & 1) << 7; let mut v = self.cpu_read(a); self.p = (self.p & !1) | (v & 1); v = (v >> 1) | c; self.cpu_write(a, v); self.set_zn(v); 5
+            }
 
-            // Compare
+            // Compare (all addressing modes)
             0xC9 => { let v = self.fetch8(); self.cmp(self.a, v); 2 }
             0xC5 => { let a = self.addr_zp(); let v = self.cpu_read(a); self.cmp(self.a, v); 3 }
+            0xD5 => { let a = self.addr_zpx(); let v = self.cpu_read(a); self.cmp(self.a, v); 4 }
+            0xCD => { let a = self.addr_abs(); let v = self.cpu_read(a); self.cmp(self.a, v); 4 }
+            0xDD => { let a = self.addr_absx(); let v = self.cpu_read(a); self.cmp(self.a, v); 4 }
+            0xD9 => { let a = self.addr_absy(); let v = self.cpu_read(a); self.cmp(self.a, v); 4 }
+            0xC1 => { let a = self.addr_indx(); let v = self.cpu_read(a); self.cmp(self.a, v); 6 }
+            0xD1 => { let a = self.addr_indy(); let v = self.cpu_read(a); self.cmp(self.a, v); 5 }
             0xE0 => { let v = self.fetch8(); self.cmp(self.x, v); 2 }
+            0xE4 => { let a = self.addr_zp(); let v = self.cpu_read(a); self.cmp(self.x, v); 3 }
+            0xEC => { let a = self.addr_abs(); let v = self.cpu_read(a); self.cmp(self.x, v); 4 }
             0xC0 => { let v = self.fetch8(); self.cmp(self.y, v); 2 }
+            0xC4 => { let a = self.addr_zp(); let v = self.cpu_read(a); self.cmp(self.y, v); 3 }
+            0xCC => { let a = self.addr_abs(); let v = self.cpu_read(a); self.cmp(self.y, v); 4 }
 
             // Branches
             0x10 => self.branch((self.p & 0x80) == 0),

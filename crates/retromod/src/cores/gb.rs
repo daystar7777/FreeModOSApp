@@ -424,6 +424,29 @@ impl GbCore {
                 };
                 if take { self.pc = self.pc.wrapping_add(rel as i16 as u16); 12 } else { 8 }
             }
+            0x27 => {
+                // DAA (Decimal Adjust Accumulator — used by GBDK/homebrew BCD score counters)
+                let mut adj = 0u8;
+                let mut carry = self.flag_c();
+                let n = (self.f & 0x40) != 0;
+                let h = (self.f & 0x20) != 0;
+                if !n {
+                    if carry || self.a > 0x99 {
+                        adj |= 0x60;
+                        carry = true;
+                    }
+                    if h || (self.a & 0x0F) > 0x09 {
+                        adj |= 0x06;
+                    }
+                    self.a = self.a.wrapping_add(adj);
+                } else {
+                    if carry { adj |= 0x60; }
+                    if h { adj |= 0x06; }
+                    self.a = self.a.wrapping_sub(adj);
+                }
+                self.set_flags(self.a == 0, n, false, carry);
+                4
+            }
             0x2F => { self.a = !self.a; self.f |= 0x60; 4 }
             0x37 => { self.set_flags(self.flag_z(), false, false, true); 4 }
             0x3F => { self.set_flags(self.flag_z(), false, false, !self.flag_c()); 4 }
@@ -589,6 +612,37 @@ impl GbCore {
             }
         }
 
+        // Window layer (WY / WX) when LCDC bit 5 enabled
+        let win_en = (lcdc & 0x20) != 0 && (lcdc & 0x01) != 0;
+        let wy = self.io[0x4A] as usize;
+        let wx = self.io[0x4B] as isize - 7;
+        if win_en && ly >= wy {
+            let win_map_base = if (lcdc & 0x40) != 0 { 0x1C00usize } else { 0x1800usize };
+            let win_y = ly - wy;
+            let ty = (win_y >> 3) & 31;
+            let fine_y = win_y & 7;
+            for x in 0..WIDTH {
+                if (x as isize) < wx {
+                    continue;
+                }
+                let win_x = (x as isize - wx) as usize;
+                let tx = (win_x >> 3) & 31;
+                let fine_x = 7 - (win_x & 7);
+                let tile_id = self.vram[win_map_base + ty * 32 + tx];
+                let tile_addr = if unsigned_tiles {
+                    (tile_id as usize) * 16
+                } else {
+                    (0x1000isize + (tile_id as i8 as isize) * 16) as usize
+                };
+                let lo = self.vram[tile_addr + fine_y * 2];
+                let hi = self.vram[tile_addr + fine_y * 2 + 1];
+                let cid = (((hi >> fine_x) & 1) << 1) | ((lo >> fine_x) & 1);
+                bg_color_ids[x] = cid;
+                let shade = ((bgp >> (cid * 2)) & 3) as usize;
+                self.scanline_fb[row_off + x] = pal[shade];
+            }
+        }
+
         // OAM Sprites (up to 40 objects, 8x8 or 8x16)
         if (lcdc & 0x02) != 0 {
             let obj_h = if (lcdc & 0x04) != 0 { 16isize } else { 8isize };
@@ -653,6 +707,12 @@ impl GbCore {
 
         for line in 0..TOTAL_SCANLINES {
             self.ly = line;
+            let lyc_eq = line == self.io[0x45];
+            let mode = if line >= HEIGHT as u8 { 1u8 } else { 0u8 };
+            self.io[0x41] = (self.io[0x41] & 0xF8) | (u8::from(lyc_eq) << 2) | mode;
+            if lyc_eq && (self.io[0x41] & 0x40) != 0 {
+                self.io[0x0F] |= 0x02; // STAT LYC interrupt
+            }
             if line < HEIGHT as u8 {
                 self.render_scanline(line as usize);
             } else if line == HEIGHT as u8 {

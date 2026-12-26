@@ -491,7 +491,7 @@ pub fn builtin_roms() -> Vec<BuiltinRom> {
         ),
     ];
 
-    specs
+    let mut list: Vec<BuiltinRom> = specs
         .iter()
         .map(|&(id, title, system, description, builder)| {
             let bytes = builder();
@@ -507,14 +507,76 @@ pub fn builtin_roms() -> Vec<BuiltinRom> {
                 crc32: c,
             }
         })
-        .collect()
+        .collect();
+
+    // Verified External Public Homebrew ROMs (100% CC0-1.0 / MIT — full upstream LICENSEs bundled!)
+    let ext_specs: &[(&str, &str, SystemKind, &str, &str, &str, &[u8])] = &[
+        (
+            "hb-chip8-fuse",
+            "Fuse [CC0]",
+            SystemKind::Chip8,
+            "CC0-1.0 (chip8Archive)",
+            "John Earnest",
+            "Minimalist Pipe Dream puzzle for CHIP-8 from JohnEarnest/chip8Archive (CC0-1.0).",
+            include_bytes!("../assets/homebrew/fuse.ch8"),
+        ),
+        (
+            "hb-chip8-slippery",
+            "Slippery Slope [CC0]",
+            SystemKind::Chip8,
+            "CC0-1.0 (chip8Archive)",
+            "John Earnest",
+            "Ice puzzle action game for CHIP-8 from JohnEarnest/chip8Archive (CC0-1.0).",
+            include_bytes!("../assets/homebrew/slipperyslope.ch8"),
+        ),
+        (
+            "hb-chip8-outlaw",
+            "Outlaw [CC0]",
+            SystemKind::Chip8,
+            "CC0-1.0 (chip8Archive)",
+            "John Earnest",
+            "Classic Western duel adaptation for CHIP-8 from JohnEarnest/chip8Archive (CC0-1.0).",
+            include_bytes!("../assets/homebrew/outlaw.ch8"),
+        ),
+        (
+            "hb-gb-postbot",
+            "PostBot [MIT]",
+            SystemKind::GameBoy,
+            "MIT (MasterIV/PostBot)",
+            "Tobias Rojahn",
+            "8-level robot programming puzzle game for Game Boy (MIT License, MBC1).",
+            include_bytes!("../assets/homebrew/postbot.gb"),
+        ),
+        (
+            "hb-nes-falling",
+            "Falling [MIT]",
+            SystemKind::Nes,
+            "MIT (xram64/falling-nes)",
+            "tragicmuffin",
+            "Arcade falling action game for NES/Famicom (MIT License, iNES Mapper 0 NROM).",
+            include_bytes!("../assets/homebrew/falling.nes"),
+        ),
+    ];
+
+    for &(id, title, system, license, author, description, raw) in ext_specs {
+        let bytes = raw.to_vec();
+        let c = crc32(&bytes);
+        list.push(BuiltinRom {
+            id,
+            title,
+            system,
+            license,
+            author,
+            description,
+            bytes,
+            crc32: c,
+        });
+    }
+    list
 }
 
 pub fn rom_credits_summary() -> String {
-    String::from(
-        "Built-in ROMs: 100% Original MIT (Zero GPL / Zero Non-Commercial).\n\
-         User ROMs: Drop CC0/MIT homebrew (chip8Archive, Tobu Tobu Girl, PostBot, HonkeyPong) or owned backups into /home/roms.",
-    )
+    String::from(include_str!("../assets/LICENSES/ROM_CREDITS.txt"))
 }
 
 #[cfg(test)]
@@ -527,7 +589,7 @@ mod tests {
     #[test]
     fn all_builtin_roms_autodetect_boot_render_and_respond_to_input() {
         let roms = builtin_roms();
-        assert_eq!(roms.len(), 5);
+        assert_eq!(roms.len(), 10);
         for r in &roms {
             let ext = match r.system {
                 SystemKind::Chip8 => "demo.ch8",
@@ -540,17 +602,22 @@ mod tests {
             let mut fb = Vec::new();
             let mut aud = Vec::new();
             let mut inp = CoreInput::default();
-            inp.actions = ActionId::Right.bit() | ActionId::BtnA.bit();
-            for _ in 0..4 {
-                core.step_frame(inp, &mut fb, &mut aud).expect("frame should step");
+            inp.actions = ActionId::Right.bit() | ActionId::BtnA.bit() | ActionId::Start1.bit();
+            // Run 30 frames (0.5s of real emulated hardware) so real GBDK/cc65 titles finish init & draw!
+            let mut ever_non_uniform = false;
+            for f in 0..30 {
+                let frame_inp = if f % 6 == 0 { inp } else { CoreInput::default() };
+                core.step_frame(frame_inp, &mut fb, &mut aud).expect("frame should step");
+                let first = fb[0];
+                if fb.iter().any(|&px| px != first) {
+                    ever_non_uniform = true;
+                }
             }
             let (w, h) = core.dimensions();
             assert_eq!(fb.len(), (w * h) as usize);
-            // Must produce non-uniform pixels (actual rendered tiles/sprites!)
-            let first = fb[0];
             assert!(
-                fb.iter().any(|&px| px != first),
-                "ROM {} rendered a blank uniform screen!",
+                ever_non_uniform,
+                "ROM {} rendered a blank uniform screen across 30 frames!",
                 r.title
             );
             // Save-state roundtrip

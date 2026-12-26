@@ -1,0 +1,49 @@
+RetroMod Bundled Public Homebrew ROM Credits & License Ledger
+=============================================================
+
+All bundled ROMs below are verified 100% permissive (CC0-1.0 or MIT),
+commercial-distribution safe, and free of GPL / Non-Commercial (NC) terms.
+Full upstream license texts are stored alongside this file in LICENSES/.
+
+1. Fuse (CHIP-8)
+   - File: assets/homebrew/fuse.ch8 (424 B)
+   - SHA-256: 15741b8a4bf581ce4e3bfc2d7fc8a79080a20b68c1d06c24f28f8a0072a327c6
+   - Author: John Earnest (chip8Archive)
+   - License: CC0-1.0 (Public Domain / No Rights Reserved)
+   - Source: https://github.com/JohnEarnest/chip8Archive
+   - License Text: LICENSES/chip8Archive-CC0.txt
+
+2. Slippery Slope (CHIP-8)
+   - File: assets/homebrew/slipperyslope.ch8 (2,482 B)
+   - SHA-256: 9b41321353363bea616d51e1d63435e583c6ca8772ec78d6ceea33f21c89169d
+   - Author: John Earnest (chip8Archive)
+   - License: CC0-1.0 (Public Domain / No Rights Reserved)
+   - Source: https://github.com/JohnEarnest/chip8Archive
+   - License Text: LICENSES/chip8Archive-CC0.txt
+
+3. Outlaw (CHIP-8)
+   - File: assets/homebrew/outlaw.ch8 (512 B)
+   - SHA-256: 7e45f3eeeafd3cb825f150b51020df4a49212a556e095387382970636c6be0dc
+   - Author: John Earnest (chip8Archive)
+   - License: CC0-1.0 (Public Domain / No Rights Reserved)
+   - Source: https://github.com/JohnEarnest/chip8Archive
+   - License Text: LICENSES/chip8Archive-CC0.txt
+
+4. PostBot (Game Boy / DMG)
+   - File: assets/homebrew/postbot.gb (65,536 B)
+   - SHA-256: 65824d3d7df8003f19923b38055a0660c20542cc363894091da661d9d49d13ad
+   - Author: Tobias Rojahn (MasterIV)
+   - License: MIT License (Copyright (c) 2018 Tobias Rojahn)
+   - Source: https://github.com/MasterIV/PostBot
+   - License Text: LICENSES/PostBot-MIT.txt
+
+5. Falling (NES / Famicom, iNES Mapper 0 NROM)
+   - File: assets/homebrew/falling.nes (40,976 B)
+   - SHA-256: e22b947542c2d7e595bf84725b333be7af8189c5965b9c53e356a249c7d79943
+   - Author: tragicmuffin (xram64)
+   - License: MIT License (Copyright (c) 2018 tragicmuffin)
+   - Source: https://github.com/xram64/falling-nes
+   - License Text: LICENSES/falling-nes-MIT.txt
+
+6. Original FreeModOS Built-In Demo & Hardware Test ROMs (5+ titles)
+   - License: MIT License (100% Original FreeModOSApp)

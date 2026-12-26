@@ -866,7 +866,7 @@ mod tests {
     #[test]
     fn engine_launches_tracks_coins_rewinds_saves_and_logs_history() {
         let mut eng = RetroModEngine::new();
-        assert_eq!(eng.roms.len(), 5);
+        assert_eq!(eng.roms.len(), 10);
         assert!(eng.launch_rom(0, 10_000, false, true));
         assert_eq!(eng.screen, ScreenMode::Playing);
 
