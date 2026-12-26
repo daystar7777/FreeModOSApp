@@ -708,6 +708,25 @@ def render_icon(kind: str, primary: str, accent: str, badge: str) -> Image.Image
         # Central golden-cyan orchestrator core
         d.ellipse([100, 100, 156, 156], fill=(15, 23, 42, 255), outline=(56, 189, 248, 255), width=7)
         d.ellipse([113, 113, 143, 143], fill=(250, 204, 21, 255))
+    elif kind == "retromod":
+        # MAME/Retro arcade gamepad + golden coin slot emblem
+        d.rounded_rectangle([32, 42, 224, 152], radius=22, fill=panel, outline=soft, width=7)
+        # Pixel screen scanlines inside cabinet bezel
+        for y in range(62, 134, 14):
+            d.line([(48, y), (208, y)], fill=(56, 189, 248, 100), width=4)
+        # Arcade pixel invader/paddle motif
+        d.rectangle([62, 82, 74, 116], fill=(52, 211, 153, 255))
+        d.ellipse([118, 86, 138, 106], fill=(250, 204, 21, 255))
+        d.rectangle([182, 74, 194, 108], fill=(251, 113, 133, 255))
+        # Bottom arcade deck: D-pad left, coin slot center, 4 colored buttons right
+        d.rounded_rectangle([36, 162, 220, 220], radius=16, fill=(20, 27, 45, 230), outline=white, width=4)
+        d.rectangle([64, 174, 80, 208], fill=white)
+        d.rectangle([55, 183, 89, 199], fill=white)
+        d.rounded_rectangle([114, 174, 142, 208], radius=6, fill=(250, 204, 21, 255))
+        d.ellipse([162, 174, 180, 192], fill=(52, 211, 153, 255))
+        d.ellipse([186, 174, 204, 192], fill=(56, 189, 248, 255))
+        d.ellipse([162, 194, 180, 212], fill=(251, 191, 36, 255))
+        d.ellipse([186, 194, 204, 212], fill=(251, 113, 133, 255))
     else:
         d.rounded_rectangle([44, 44, 212, 212], radius=24, fill=panel, outline=soft, width=8)
 

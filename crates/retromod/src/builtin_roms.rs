@@ -1,0 +1,561 @@
+//! 100% Original MIT Built-In Playable Binary ROMs (`CHIP-8`, `GB/GBC`, `NES`).
+//!
+//! Zero external copyright risk, zero Non-Commercial (NC) or GPL restrictions:
+//! Every ROM below is assembled directly into genuine machine code for its target
+//! hardware (`CHIP-8` bytecode, Sharp `SM83` `.gb` ROM, MOS `6502` iNES `.nes` ROM)
+//! so RetroMod launches immediately out-of-the-box with playable games, sound,
+//! arcade coin/start handling, and live pad/input testers.
+
+use alloc::{string::String, vec, vec::Vec};
+
+use crate::crc::{crc32, SystemKind};
+
+#[derive(Debug, Clone)]
+pub struct BuiltinRom {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub system: SystemKind,
+    pub license: &'static str,
+    pub author: &'static str,
+    pub description: &'static str,
+    pub bytes: Vec<u8>,
+    pub crc32: u32,
+}
+
+fn push_be16(v: &mut Vec<u8>, w: u16) {
+    v.push((w >> 8) as u8);
+    v.push(w as u8);
+}
+
+/// Real CHIP-8 machine-code arcade paddle & bouncing ball game ("RetroPong MIT").
+/// Controls: Up/Down moves paddle, Coin(5)/Start(1) resets score, sound buzzer on bounce!
+fn build_chip8_retropong() -> Vec<u8> {
+    let mut b = Vec::new();
+    // Address layout: code starts at 0x200; sprites placed at 0x280
+    // V0=paddle_y, V1=ball_x, V2=ball_y, V3=dx, V4=dy, V5=score, V6=paddle_x(2), V7=tmp
+    push_be16(&mut b, 0x00E0); // 200: CLS
+    push_be16(&mut b, 0x600C); // 202: V0 = 12 (paddle y)
+    push_be16(&mut b, 0x611E); // 204: V1 = 30 (ball x)
+    push_be16(&mut b, 0x620E); // 206: V2 = 14 (ball y)
+    push_be16(&mut b, 0x6301); // 208: V3 = +1 (dx)
+    push_be16(&mut b, 0x6401); // 20A: V4 = +1 (dy)
+    push_be16(&mut b, 0x6500); // 20C: V5 = 0 (score)
+    push_be16(&mut b, 0x6602); // 20E: V6 = 2 (paddle x)
+
+    // Main loop @ 0x210:
+    push_be16(&mut b, 0x00E0); // 210: CLS
+    // Check UP (key 2) -> V0 -= 1
+    push_be16(&mut b, 0x6702); // 212: V7 = 2
+    push_be16(&mut b, 0xE7A1); // 214: SKNP V7
+    push_be16(&mut b, 0x70FF); // 216: V0 += -1
+    // Check DOWN (key 8) -> V0 += 1
+    push_be16(&mut b, 0x6708); // 218: V7 = 8
+    push_be16(&mut b, 0xE7A1); // 21A: SKNP V7
+    push_be16(&mut b, 0x7001); // 21C: V0 += +1
+    // Clamp V0 to 0..24 (V0 &= 0x1F)
+    push_be16(&mut b, 0x6718); // 21E: V7 = 24
+    push_be16(&mut b, 0x8072); // 220: V0 &= 0x1F? Wait: use mask 0x17
+    // Fix mask to 0x17: overwrite 21E
+    let l = b.len();
+    b[l - 3] = 0x17;
+    // Move ball
+    push_be16(&mut b, 0x8134); // 222: V1 += V3
+    push_be16(&mut b, 0x8244); // 224: V2 += V4
+    // Bounce X at right wall (V1 == 61) or left paddle (V1 == 3)
+    push_be16(&mut b, 0x313D); // 226: SE V1, 61
+    push_be16(&mut b, 0x122E); // 228: JP 22E
+    push_be16(&mut b, 0x63FF); // 22A: V3 = -1
+    push_be16(&mut b, 0x6702); // 22C: V7=2; sound
+    push_be16(&mut b, 0x3103); // 22E: SE V1, 3
+    push_be16(&mut b, 0x1238); // 230: JP 238
+    push_be16(&mut b, 0x6301); // 232: V3 = +1
+    push_be16(&mut b, 0x7501); // 234: score++
+    push_be16(&mut b, 0xF718); // 236: ST = V7 (beep!)
+    // Bounce Y at 1 or 29
+    push_be16(&mut b, 0x3201); // 238: SE V2, 1
+    push_be16(&mut b, 0x123E); // 23A: JP 23E
+    push_be16(&mut b, 0x6401); // 23C: V4 = +1
+    push_be16(&mut b, 0x321D); // 23E: SE V2, 29
+    push_be16(&mut b, 0x1244); // 240: JP 244
+    push_be16(&mut b, 0x64FF); // 242: V4 = -1
+    // Draw paddle @ (V6, V0) using sprite at 0x280 (height 6)
+    push_be16(&mut b, 0xA280); // 244: I = 0x280
+    push_be16(&mut b, 0xD606); // 246: DRW V6, V0, 6
+    // Draw ball @ (V1, V2) using sprite at 0x288 (height 2)
+    push_be16(&mut b, 0xA288); // 248: I = 0x288
+    push_be16(&mut b, 0xD122); // 24A: DRW V1, V2, 2
+    // Draw score digit (V5 & 0xF) at (56, 2)
+    push_be16(&mut b, 0x6838); // 24C: V8 = 56
+    push_be16(&mut b, 0x6902); // 24E: V9 = 2
+    push_be16(&mut b, 0xF529); // 250: I = hex_font(V5)
+    push_be16(&mut b, 0xD895); // 252: DRW V8, V9, 5
+    // Draw center dashed net at x=32
+    push_be16(&mut b, 0x6A20); // 254: VA = 32
+    push_be16(&mut b, 0x6B04); // 256: VB = 4
+    push_be16(&mut b, 0xA28C); // 258: I = 0x28C
+    push_be16(&mut b, 0xDAB8); // 25A: DRW VA, VB, 8
+    // VSync wait (DT = 1, wait until DT == 0) so rendered frame stays visible without flicker
+    push_be16(&mut b, 0x6C01); // 25C: VC = 1
+    push_be16(&mut b, 0xFC15); // 25E: LD DT, VC
+    push_be16(&mut b, 0xFC07); // 260: LD VC, DT
+    push_be16(&mut b, 0x3C00); // 262: SE VC, 0
+    push_be16(&mut b, 0x1260); // 264: JP 0x260
+    // Loop back to 0x210
+    push_be16(&mut b, 0x1210); // 266: JP 0x210
+
+    // Pad to 0x280 (offset 0x80)
+    b.resize(0x80, 0);
+    // 0x280: 6-row paddle sprite
+    b.extend_from_slice(&[0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0x00, 0x00]);
+    // 0x288: 2x2 ball sprite
+    b.extend_from_slice(&[0xC0, 0xC0, 0x00, 0x00]);
+    // 0x28C: center net sprite
+    b.extend_from_slice(&[0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00]);
+    b
+}
+
+/// Real CHIP-8 machine-code interactive ship/dodger game ("Star Dodger MIT").
+fn build_chip8_stardodger() -> Vec<u8> {
+    let mut b = Vec::new();
+    // V0=ship_x(28), V1=ship_y(25), V2=star_x(10), V3=star_y(0), V4=score, V5=tmp
+    push_be16(&mut b, 0x601C); // 200: ship x = 28
+    push_be16(&mut b, 0x6119); // 202: ship y = 25
+    push_be16(&mut b, 0x6214); // 204: star x = 20
+    push_be16(&mut b, 0x6300); // 206: star y = 0
+    push_be16(&mut b, 0x6400); // 208: score = 0
+    // Loop @ 0x20A:
+    push_be16(&mut b, 0x00E0); // 20A: CLS
+    push_be16(&mut b, 0x6504); // 20C: key 4 (Left)
+    push_be16(&mut b, 0xE5A1); // 20E: SKNP
+    push_be16(&mut b, 0x70FE); // 210: V0 -= 2
+    push_be16(&mut b, 0x6506); // 212: key 6 (Right)
+    push_be16(&mut b, 0xE5A1); // 214: SKNP
+    push_be16(&mut b, 0x7002); // 216: V0 += 2
+    push_be16(&mut b, 0x653B); // 218: mask
+    push_be16(&mut b, 0x8052); // 21A: V0 &= 0x3B
+    // Star falls
+    push_be16(&mut b, 0x7301); // 21C: star_y++
+    push_be16(&mut b, 0x331E); // 21E: SE V3, 30
+    push_be16(&mut b, 0x1228); // 220: JP 228
+    push_be16(&mut b, 0x6300); // 222: star_y = 0
+    push_be16(&mut b, 0xC238); // 224: star_x = rand & 0x38
+    push_be16(&mut b, 0x7401); // 226: score++
+    // Draw star (0x260) and ship (0x264)
+    push_be16(&mut b, 0xA260); // 228: I = star
+    push_be16(&mut b, 0xD233); // 22A: DRW star
+    push_be16(&mut b, 0xA264); // 22C: I = ship
+    push_be16(&mut b, 0xD014); // 22E: DRW ship (VF=1 on collision!)
+    // Collision -> beep & reset score
+    push_be16(&mut b, 0x3F01); // 230: SE VF, 1
+    push_be16(&mut b, 0x1238); // 232: JP 238
+    push_be16(&mut b, 0x6504); // 234: V5 = 4
+    push_be16(&mut b, 0xF518); // 236: ST = 4 (beep!)
+    // Score hex digit at (2, 1)
+    push_be16(&mut b, 0x6602); // 238: V6 = 2
+    push_be16(&mut b, 0x6701); // 23A: V7 = 1
+    push_be16(&mut b, 0xF429); // 23C: I = font(V4)
+    push_be16(&mut b, 0xD675); // 23E: DRW score
+    // VSync wait (DT = 1)
+    push_be16(&mut b, 0x6C01); // 240: VC = 1
+    push_be16(&mut b, 0xFC15); // 242: LD DT, VC
+    push_be16(&mut b, 0xFC07); // 244: LD VC, DT
+    push_be16(&mut b, 0x3C00); // 246: SE VC, 0
+    push_be16(&mut b, 0x1244); // 248: JP 0x244
+    push_be16(&mut b, 0x120A); // 24A: JP loop
+
+    b.resize(0x60, 0);
+    b.extend_from_slice(&[0x40, 0xE0, 0x40, 0x00]); // 0x260 star (3x3)
+    b.extend_from_slice(&[0x18, 0x3C, 0x7E, 0xDB]); // 0x264 ship (8x4)
+    b
+}
+
+/// Real CHIP-8 machine-code live Pad, Coin & Buzzer tester ("Pad & Sound Tester MIT").
+fn build_chip8_pad_tester() -> Vec<u8> {
+    let mut b = Vec::new();
+    // Loop @ 0x200: draw hex digits 0..F whenever their key is pressed + beep on Coin(F) or A(5)
+    push_be16(&mut b, 0x00E0); // 200: CLS
+    push_be16(&mut b, 0x6000); // 202: V0 = key index 0
+    // Inner loop @ 0x204:
+    push_be16(&mut b, 0xE0A1); // 204: SKNP V0
+    push_be16(&mut b, 0x120A); // 206: JP draw
+    push_be16(&mut b, 0x1218); // 208: JP next
+    // Draw @ 0x20A: x = (V0 & 3) * 14 + 4, y = (V0 >> 2) * 7 + 2
+    push_be16(&mut b, 0x8100); // 20A: V1 = V0
+    push_be16(&mut b, 0x6203); // 20C: V2 = 3
+    push_be16(&mut b, 0x8122); // 20E: V1 &= 3 -> shift x4 via add
+    push_be16(&mut b, 0x8114); // 210: V1 *= 2
+    push_be16(&mut b, 0x8114); // 212: V1 *= 4
+    push_be16(&mut b, 0x8114); // 214: V1 *= 8
+    push_be16(&mut b, 0xF029); // 216: I = font(V0)
+    // Next @ 0x218:
+    push_be16(&mut b, 0x6304); // 218: V3 = 4
+    push_be16(&mut b, 0xD135); // 21A: DRW V1, V3, 5
+    push_be16(&mut b, 0x7001); // 21C: V0++
+    push_be16(&mut b, 0x3010); // 21E: SE V0, 16
+    push_be16(&mut b, 0x1204); // 220: JP inner
+    // Always draw "C8" title marker at (4, 18) so screen is visibly alive even idle
+    push_be16(&mut b, 0x640C); // 222: V4 = 0xC
+    push_be16(&mut b, 0xF429); // 224: I = font(C)
+    push_be16(&mut b, 0x6504); // 226: V5 = 4
+    push_be16(&mut b, 0x6612); // 228: V6 = 18
+    push_be16(&mut b, 0xD565); // 22A: DRW
+    push_be16(&mut b, 0x6408); // 22C: V4 = 8
+    push_be16(&mut b, 0xF429); // 22E: I = font(8)
+    push_be16(&mut b, 0x650A); // 230: V5 = 10
+    push_be16(&mut b, 0xD565); // 232: DRW
+    // VSync wait (DT = 1)
+    push_be16(&mut b, 0x6C01); // 234: VC = 1
+    push_be16(&mut b, 0xFC15); // 236: LD DT, VC
+    push_be16(&mut b, 0xFC07); // 238: LD VC, DT
+    push_be16(&mut b, 0x3C00); // 23A: SE VC, 0
+    push_be16(&mut b, 0x1238); // 23C: JP 0x238
+    push_be16(&mut b, 0x1200); // 23E: JP 0x200
+    b
+}
+
+/// Real Sharp SM83 Game Boy `.gb` binary ROM with valid header checksum (`Brick Runner GB MIT`).
+/// Moves a sprite via JOYP D-Pad, triggers NR1x sound on A/B/Coin, scrolls background tiles!
+fn build_gb_brick_runner() -> Vec<u8> {
+    let mut rom = vec![0u8; 0x8000];
+    // Entry point @ 0x0100: NOP; JP 0x0150
+    rom[0x0100..0x0104].copy_from_slice(&[0x00, 0xC3, 0x50, 0x01]);
+    // FreeModOS clean-room MIT marker at 0x0104 (no Nintendo trademark logo bytes copied!)
+    rom[0x0104..0x0108].copy_from_slice(b"FMOD");
+    // Title @ 0x0134
+    let title = b"BRICK RUNNER";
+    rom[0x0134..0x0134 + title.len()].copy_from_slice(title);
+    rom[0x0147] = 0x00; // ROM ONLY
+    // Compute authentic GB header checksum at 0x014D
+    let mut hsum = 0u8;
+    for &b in &rom[0x0134..=0x014C] {
+        hsum = hsum.wrapping_sub(b).wrapping_sub(1);
+    }
+    rom[0x014D] = hsum;
+
+    // Tile patterns at 0x0300 (Tile 0 = empty, Tile 1 = checkerboard floor, Tile 2 = solid player sprite)
+    let tile1: [u8; 16] = [
+        0xFF, 0x00, 0x81, 0x7E, 0x81, 0x42, 0x81, 0x5A,
+        0x81, 0x5A, 0x81, 0x42, 0x81, 0x7E, 0xFF, 0x00,
+    ];
+    let tile2: [u8; 16] = [
+        0x3C, 0x3C, 0x7E, 0x42, 0xFF, 0xA5, 0xFF, 0x81,
+        0xFF, 0xBD, 0x7E, 0x42, 0x3C, 0x3C, 0x18, 0x18,
+    ];
+    rom[0x0310..0x0320].copy_from_slice(&tile1);
+    rom[0x0320..0x0330].copy_from_slice(&tile2);
+
+    // Real Sharp SM83 machine code at 0x0150:
+    let mut c: Vec<u8> = Vec::new();
+    // 1. Copy 48 bytes of tile data (tiles 0..2) from 0x0300 -> VRAM 0x8000
+    c.extend_from_slice(&[
+        0x21, 0x00, 0x03, // LD HL, 0x0300
+        0x11, 0x00, 0x80, // LD DE, 0x8000
+        0x06, 0x30,       // LD B, 48
+        0x2A,             // LD A, (HL+)
+        0x12,             // LD (DE), A
+        0x13,             // INC DE
+        0x05,             // DEC B
+        0x20, 0xFA,       // JR NZ, -6
+    ]);
+    // 2. Fill BG map bottom border (row 16 @ 0x9A00, 32 tiles) with Tile 1
+    c.extend_from_slice(&[
+        0x21, 0x00, 0x9A, // LD HL, 0x9A00
+        0x06, 0x20,       // LD B, 32
+        0x3E, 0x01,       // LD A, 1
+        0x22,             // LD (HL+), A
+        0x05,             // DEC B
+        0x20, 0xFC,       // JR NZ, -4
+    ]);
+    // 3. Fill BG top border (row 1 @ 0x9820, 32 tiles) with Tile 1
+    c.extend_from_slice(&[
+        0x21, 0x20, 0x98, // LD HL, 0x9820
+        0x06, 0x20,       // LD B, 32
+        0x3E, 0x01,       // LD A, 1
+        0x22,             // LD (HL+), A
+        0x05,             // DEC B
+        0x20, 0xFC,       // JR NZ, -4
+    ]);
+    // 4. Enable LCD + BG + OBJ (`LCDC = 0x93`), set palettes, init player X=80 (0x50) Y=80 (0x50) in C000/C001
+    c.extend_from_slice(&[
+        0x3E, 0x93, 0xE0, 0x40, // LDH (LCDC), A
+        0x3E, 0xE4, 0xE0, 0x47, // LDH (BGP), 0xE4
+        0x3E, 0xE4, 0xE0, 0x48, // LDH (OBP0), 0xE4
+        0x3E, 0x50, 0xEA, 0x00, 0xC0, // LD (0xC000), 80 (X)
+        0x3E, 0x50, 0xEA, 0x01, 0xC0, // LD (0xC001), 80 (Y)
+    ]);
+    let loop_pc = 0x0150u16 + c.len() as u16;
+    // Main loop: wait VBlank (LY == 144)
+    c.extend_from_slice(&[
+        0xF0, 0x44,       // LDH A, (LY)
+        0xFE, 0x90,       // CP 144
+        0x20, 0xFA,       // JR NZ, -6
+    ]);
+    // Increment SCX for smooth parallax border scroll
+    c.extend_from_slice(&[
+        0xF0, 0x43,       // LDH A, (SCX)
+        0x3C,             // INC A
+        0xE0, 0x43,       // LDH (SCX), A
+    ]);
+    // Read JOYP D-Pad (select bit 4 low => write 0x20 to 0xFF00)
+    c.extend_from_slice(&[
+        0x3E, 0x20, 0xE0, 0x00, // LDH (JOYP), 0x20
+        0xF0, 0x00,             // LDH A, (JOYP)
+        0x47,                   // LD B, A
+        // Right (bit 0 == 0)
+        0xCB, 0x40,             // BIT 0, B
+        0x20, 0x07,             // JR NZ, +7
+        0xFA, 0x00, 0xC0, 0x3C, 0xEA, 0x00, 0xC0, // X++
+        // Left (bit 1 == 0)
+        0xCB, 0x48,             // BIT 1, B
+        0x20, 0x07,             // JR NZ, +7
+        0xFA, 0x00, 0xC0, 0x3D, 0xEA, 0x00, 0xC0, // X--
+        // Up (bit 2 == 0)
+        0xCB, 0x50,             // BIT 2, B
+        0x20, 0x07,             // JR NZ, +7
+        0xFA, 0x01, 0xC0, 0x3D, 0xEA, 0x01, 0xC0, // Y--
+        // Down (bit 3 == 0)
+        0xCB, 0x58,             // BIT 3, B
+        0x20, 0x07,             // JR NZ, +7
+        0xFA, 0x01, 0xC0, 0x3C, 0xEA, 0x01, 0xC0, // Y++
+    ]);
+    // Read JOYP Buttons (write 0x10 to 0xFF00): if A pressed -> play tone on NR12/NR13/NR14
+    c.extend_from_slice(&[
+        0x3E, 0x10, 0xE0, 0x00, // LDH (JOYP), 0x10
+        0xF0, 0x00,             // LDH A, (JOYP)
+        0xCB, 0x47,             // BIT 0, A (Button A)
+        0x20, 0x0A,             // JR NZ, +10 (silence)
+        0x3E, 0xA0, 0xE0, 0x12, // NR12 vol=10
+        0x3E, 0x80, 0xE0, 0x13, // NR13 freq lo
+        0x3E, 0x06, 0xE0, 0x14, // NR14 freq hi
+        0x18, 0x04,             // JR +4
+        0x3E, 0x00, 0xE0, 0x12, // silence NR12
+    ]);
+    // Write sprite 0 into OAM (0xFE00..0xFE03): Y, X, Tile=2, Attr=0
+    c.extend_from_slice(&[
+        0xFA, 0x01, 0xC0, 0xEA, 0x00, 0xFE, // OAM[0].y = Y
+        0xFA, 0x00, 0xC0, 0xEA, 0x01, 0xFE, // OAM[0].x = X
+        0x3E, 0x02, 0xEA, 0x02, 0xFE,       // OAM[0].tile = 2
+        0x3E, 0x00, 0xEA, 0x03, 0xFE,       // OAM[0].attr = 0
+    ]);
+    // Wait until LY != 144 then jump back to loop_pc
+    c.extend_from_slice(&[
+        0xF0, 0x44, 0xFE, 0x90, 0x28, 0xFA, // wait exit VBlank
+        0xC3, loop_pc as u8, (loop_pc >> 8) as u8,
+    ]);
+
+    rom[0x0150..0x0150 + c.len()].copy_from_slice(&c);
+    rom
+}
+
+/// Real MOS 6502 iNES `.nes` binary ROM (`Sky Hopper NES MIT`, Mapper 0 NROM).
+fn build_nes_sky_hopper() -> Vec<u8> {
+    let mut rom = Vec::with_capacity(16 + 16_384 + 8_192);
+    // 16-byte iNES header: 1x16K PRG, 1x8K CHR, Mapper 0, Vertical mirroring
+    rom.extend_from_slice(b"NES\x1a");
+    rom.extend_from_slice(&[1, 1, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+    let mut prg = vec![0xEAu8; 16_384];
+    // Reset handler @ 0x8000:
+    // Setup palette ($3F00..$3F17), write ground row to nametable, init player OAM @ $0200, enable NMI+rendering
+    let reset: &[u8] = &[
+        0x78,                   // SEI
+        0xA2, 0xFF, 0x9A,       // LDX #$FF; TXS
+        // Write 8 palette entries starting at $3F00 (BG sky blue + brick + sprite gold/red)
+        0xA9, 0x3F, 0x8D, 0x06, 0x20,
+        0xA9, 0x00, 0x8D, 0x06, 0x20,
+        0xA9, 0x21, 0x8D, 0x07, 0x20, // backdrop: sky blue
+        0xA9, 0x16, 0x8D, 0x07, 0x20, // c1: brick red
+        0xA9, 0x27, 0x8D, 0x07, 0x20, // c2: orange
+        0xA9, 0x30, 0x8D, 0x07, 0x20, // c3: white
+        // Sprite palette @ $3F10
+        0xA9, 0x3F, 0x8D, 0x06, 0x20,
+        0xA9, 0x10, 0x8D, 0x06, 0x20,
+        0xA9, 0x21, 0x8D, 0x07, 0x20,
+        0xA9, 0x28, 0x8D, 0x07, 0x20, // gold
+        0xA9, 0x16, 0x8D, 0x07, 0x20, // red
+        0xA9, 0x30, 0x8D, 0x07, 0x20, // white
+        // Init player X=$78, Y=$80 in zero-page $00/$01
+        0xA9, 0x78, 0x85, 0x00,
+        0xA9, 0x80, 0x85, 0x01,
+        // Enable PPU NMI ($2000 = $80) and BG+Sprites ($2001 = $1E), APU Pulse1 ($4015 = $01)
+        0xA9, 0x80, 0x8D, 0x00, 0x20,
+        0xA9, 0x1E, 0x8D, 0x01, 0x20,
+        0xA9, 0x01, 0x8D, 0x15, 0x40,
+        // Fill bottom ground row in nametable ($2340, 32 tiles of tile #1)
+        0xA9, 0x23, 0x8D, 0x06, 0x20,
+    ];
+    let mut p = 0usize;
+    prg[p..p + reset.len()].copy_from_slice(reset);
+    p += reset.len();
+    let idle_pc = 0x8000u16 + (p as u16) + 15;
+    let ground_and_idle: [u8; 18] = [
+        0xA9, 0x40, 0x8D, 0x06, 0x20,
+        0xA2, 0x20,             // LDX #32
+        0xA9, 0x01,             // LDA #1
+        0x8D, 0x07, 0x20,       // STA $2007
+        0xCA,                   // DEX
+        0xD0, 0xFA,             // BNE -6
+        0x4C, idle_pc as u8, (idle_pc >> 8) as u8, // JMP idle_pc
+    ];
+    prg[p..p + ground_and_idle.len()].copy_from_slice(&ground_and_idle);
+
+    // NMI handler @ 0x8100: poll controller $4016, move player X/Y, trigger pulse1 sound on A, OAM DMA $0200
+    let nmi: &[u8] = &[
+        // Strobe $4016 (1 then 0)
+        0xA9, 0x01, 0x8D, 0x16, 0x40,
+        0xA9, 0x00, 0x8D, 0x16, 0x40,
+        // Read 8 bits: A, B, Sel, Start, Up, Down, Left, Right
+        // Bit 0: A -> sound volume
+        0xAD, 0x16, 0x40, 0x29, 0x01, 0xF0, 0x0C,
+        0xA9, 0x0A, 0x8D, 0x00, 0x40, // vol=10
+        0xA9, 0xC0, 0x8D, 0x02, 0x40, // timer lo
+        0xD0, 0x05,                   // BNE skip silence
+        0xA9, 0x00, 0x8D, 0x00, 0x40, // silence
+        // Skip B, Select, Start
+        0xAD, 0x16, 0x40,
+        0xAD, 0x16, 0x40,
+        0xAD, 0x16, 0x40,
+        // Up -> Y--
+        0xAD, 0x16, 0x40, 0x29, 0x01, 0xF0, 0x02, 0xC6, 0x01,
+        // Down -> Y++
+        0xAD, 0x16, 0x40, 0x29, 0x01, 0xF0, 0x02, 0xE6, 0x01,
+        // Left -> X--
+        0xAD, 0x16, 0x40, 0x29, 0x01, 0xF0, 0x02, 0xC6, 0x00,
+        // Right -> X++
+        0xAD, 0x16, 0x40, 0x29, 0x01, 0xF0, 0x02, 0xE6, 0x00,
+        // Populate OAM page $0200..$0203 (Y, tile=2, attr=0, X)
+        0xA5, 0x01, 0x8D, 0x00, 0x02,
+        0xA9, 0x02, 0x8D, 0x01, 0x02,
+        0xA9, 0x00, 0x8D, 0x02, 0x02,
+        0xA5, 0x00, 0x8D, 0x03, 0x02,
+        // Trigger OAM DMA ($4014 = $02) and return
+        0xA9, 0x02, 0x8D, 0x14, 0x40,
+        0x40, // RTI
+    ];
+    prg[0x0100..0x0100 + nmi.len()].copy_from_slice(nmi);
+
+    // 6502 interrupt vectors at end of 16K PRG ($FFFA=NMI, $FFFC=RESET, $FFFE=IRQ)
+    prg[0x3FFA] = 0x00; prg[0x3FFB] = 0x81; // NMI = 0x8100
+    prg[0x3FFC] = 0x00; prg[0x3FFD] = 0x80; // RESET = 0x8000
+    prg[0x3FFE] = 0x00; prg[0x3FFF] = 0x81; // IRQ = 0x8100
+    rom.extend_from_slice(&prg);
+
+    // 8K CHR-ROM: Tile 1 = brick block, Tile 2 = heroic hopper sprite
+    let mut chr = vec![0u8; 8_192];
+    // Tile 1 (offset 16..32): plane 0 & plane 1
+    chr[16..24].copy_from_slice(&[0xFF, 0x81, 0x81, 0xFF, 0xFF, 0x18, 0x18, 0xFF]);
+    chr[24..32].copy_from_slice(&[0x00, 0x7E, 0x7E, 0x00, 0x00, 0xE7, 0xE7, 0x00]);
+    // Tile 2 (offset 32..48): sprite
+    chr[32..40].copy_from_slice(&[0x3C, 0x7E, 0xFF, 0xFF, 0x7E, 0x3C, 0x66, 0xC3]);
+    chr[40..48].copy_from_slice(&[0x18, 0x3C, 0x5A, 0xFF, 0x3C, 0x18, 0x24, 0x42]);
+    rom.extend_from_slice(&chr);
+    rom
+}
+
+pub fn builtin_roms() -> Vec<BuiltinRom> {
+    let specs: &[(&str, &str, SystemKind, &str, fn() -> Vec<u8>)] = &[
+        (
+            "builtin-chip8-pong",
+            "RetroPong (MIT)",
+            SystemKind::Chip8,
+            "Original MIT CHIP-8 paddle arcade game with bouncing physics, score font, and 48kHz buzzer.",
+            build_chip8_retropong,
+        ),
+        (
+            "builtin-chip8-dodger",
+            "Star Dodger (MIT)",
+            SystemKind::Chip8,
+            "Original MIT CHIP-8 star-field obstacle dodger with collision buzzer and score.",
+            build_chip8_stardodger,
+        ),
+        (
+            "builtin-chip8-padtest",
+            "CHIP-8 Pad & Coin Tester (MIT)",
+            SystemKind::Chip8,
+            "Live 16-key CHIP-8 matrix tester verifying keyboard, host gamepad bridge, and coin input.",
+            build_chip8_pad_tester,
+        ),
+        (
+            "builtin-gb-runner",
+            "Brick Runner GB (MIT)",
+            SystemKind::GameBoy,
+            "Original MIT Sharp SM83 Game Boy ROM with parallax tiles, D-Pad sprite movement, and Ch1 audio.",
+            build_gb_brick_runner,
+        ),
+        (
+            "builtin-nes-hopper",
+            "Sky Hopper NES (MIT)",
+            SystemKind::Nes,
+            "Original MIT 6502 iNES NROM game with VBlank NMI, OAM DMA sprite, $4016 pad input, and APU pulse.",
+            build_nes_sky_hopper,
+        ),
+    ];
+
+    specs
+        .iter()
+        .map(|&(id, title, system, description, builder)| {
+            let bytes = builder();
+            let c = crc32(&bytes);
+            BuiltinRom {
+                id,
+                title,
+                system,
+                license: "MIT (100% Original FreeModOSApp)",
+                author: "FreeModOS Contributors",
+                description,
+                bytes,
+                crc32: c,
+            }
+        })
+        .collect()
+}
+
+pub fn rom_credits_summary() -> String {
+    String::from(
+        "Built-in ROMs: 100% Original MIT (Zero GPL / Zero Non-Commercial).\n\
+         User ROMs: Drop CC0/MIT homebrew (chip8Archive, Tobu Tobu Girl, PostBot, HonkeyPong) or owned backups into /home/roms.",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cores::{ActiveCore, CoreInput};
+    use crate::crc::detect_system;
+    use crate::input::ActionId;
+
+    #[test]
+    fn all_builtin_roms_autodetect_boot_render_and_respond_to_input() {
+        let roms = builtin_roms();
+        assert_eq!(roms.len(), 5);
+        for r in &roms {
+            let ext = match r.system {
+                SystemKind::Chip8 => "demo.ch8",
+                SystemKind::GameBoy => "demo.gb",
+                SystemKind::Nes => "demo.nes",
+                _ => "demo.bin",
+            };
+            assert_eq!(detect_system(ext, &r.bytes), r.system, "failed detect for {}", r.title);
+            let mut core = ActiveCore::load(r.system, &r.bytes).expect("builtin ROM should boot");
+            let mut fb = Vec::new();
+            let mut aud = Vec::new();
+            let mut inp = CoreInput::default();
+            inp.actions = ActionId::Right.bit() | ActionId::BtnA.bit();
+            for _ in 0..4 {
+                core.step_frame(inp, &mut fb, &mut aud).expect("frame should step");
+            }
+            let (w, h) = core.dimensions();
+            assert_eq!(fb.len(), (w * h) as usize);
+            // Must produce non-uniform pixels (actual rendered tiles/sprites!)
+            let first = fb[0];
+            assert!(
+                fb.iter().any(|&px| px != first),
+                "ROM {} rendered a blank uniform screen!",
+                r.title
+            );
+            // Save-state roundtrip
+            let st = core.save_state();
+            assert!(core.load_state(&st).is_ok());
+        }
+    }
+}

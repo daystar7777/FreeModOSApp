@@ -4486,6 +4486,44 @@
           "description": "AgentHerd unites the strongest workflows of OmO (multi-model UltraWork DAG orchestration), Orca (isolated worktree diff review with inline send-to-agent notes), and Herdr (multi-agent lifecycle cockpit & terminal control) into a single zero-float, `no_std + alloc` MIT native Rust app tailored specifically for FreeModOS.\n\n## Key Features\n- **Herdr & Orca Multi-Lane Cockpit**: Live semantic worker states (`WORK / HITL / DONE / IDLE`), Zero-Secret `X-FMOS-Profile` multi-model routing, live terminal capture (`!cmd` real guest shell execution), and one-click HITL approval.\n- **OmO UltraWork DAG Orchestrator**: Visual multi-stage dependency graph with vector connectors, verifiable stop-condition gates, LoopGuard strike escalation, and hard token budget caps.\n- **Bidirectional `fmos-bus` Control**: Live `/bin/fmos-bus.elf` probing (`whoami`, `peers`, `tmux ls`), peer messaging console, plus full headless CLI (`agentherd status/lane/dag/bus/checkpoint/export/import`) and OS-native `app-semantic` (`OP_SEMANTIC_ACT`) control.\n- **Orca Inline Diff Review**: Syntax-tinted patch viewer with per-line annotations and one-click `Send Review -> Agent` feedback dispatch.\n- **2-Tier Save / Restore / Fork Time-Machine**: **Tier 1** — embedded crash-safe `fmonto` v1.0 (`.FM0/.FM1`, CRC32C verified) instant checkpoints, `herd:forkedFrom` experiment branching, and portable `.herd` bundles; **Tier 2** — `fmos-bus` wire bridge to request host `.fmsave` VM freeze snapshots.\n\n## Install & Usage\n- `pkg install agentherd` · Launch GUI from Start Menu or drive headlessly via `agentherd --help`."
         }
       }
+    },
+    {
+      "id": "retromod",
+      "track": "B",
+      "version": "0.1.0",
+      "name": "RetroMod 멀티 에뮬레이터",
+      "summary": "MAME64 3단 UI 레트로 에뮬레이터 — CHIP-8·GB·NES, 코인/키맵, IPS/BPS, 실행·실패 기록",
+      "description": "RetroMod는 FreeModOS 네이티브 `uitk` 순수 Rust(`no_std + alloc`, 100% 자체 MIT)로 개발된 멀티 기종 레트로 에뮬레이터 및 ROM 관리 스튜디오입니다. MAMEUI64의 직관적인 3단 데스크톱 UI·`F5` ROM 오딧과 OpenEmu·DuckStation·Mesen2의 자동 인식·되감기·소프트 패칭·세이브 Undo를 결합했으며, 상용 ROM·BIOS 없이 100% 합법 내장 MIT 데모 ROM으로 설치 즉시 실행할 수 있습니다.\n\n## 주요 기능\n- **실제 CPU/PPU/APU 코어 내장**: `CHIP-8`, `Game Boy / GBC (Sharp SM83)`, `NES (MOS 6502 + 2C02 PPU, NROM/UxROM/CNROM)` 및 48 kHz `audiosrv` 스테레오 사운드.\n- **아케이드 코인 · DIP · 2단계 버튼 매핑**: 실제 60ms 코인 펄스(`5`/`6`·조이패드 Select), `1P/2P Start`, `Service(9)`, `Test/DIP(F2)`, 전역/게임별(CRC32) 2단계 매핑, OR 다중 바인딩, AND 매크로, 연사(10/15/30Hz), 프리셋 5종, 라이브 입력 모니터.\n- **영구 실행·실패 기록장**: `/home/.appdata/retromod/history/{sessions.jsonl,failures.jsonl}`에 모든 실행·플레이 시간·코인 수·오류 코드·복구 힌트를 영구 보관.\n- **원본 무훼손 IPS/BPS 소프트 패칭 & `.rmpack` 합법 공유**: 세이브·키맵·DIP·진단 리포트만 패키징하며 상용 ROM/BIOS 공유를 원천 차단.\n\n## 설치 및 실행\n- `pkg install retromod` · `/home/roms`에 보유 ROM 또는 오픈소스 홈브류를 넣고 `F5` 오딧 후 실행.",
+      "category": "games",
+      "target_scope": "game",
+      "languages": "common,ko,en",
+      "featured": true,
+      "notes": "v0.1.0 — MAME64 3단 UI, CHIP-8/GB/NES 코어 + 5종 자체 MIT 내장 ROM, 아케이드 코인/DIP/2단계 키맵, IPS/BPS 소프트 패처, 영구 실행/실패 JSONL 기록장 및 .rmpack 합법 공유 최초 릴리스",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/retromod",
+      "source_url": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/retromod",
+      "developer": "FreeModOS",
+      "license": "MIT",
+      "icon_style": [
+        "retromod",
+        "#1E1B4B",
+        "#38BDF8",
+        "RM"
+      ],
+      "translations": {
+        "ko": {
+          "name": "RetroMod 멀티 에뮬레이터",
+          "summary": "MAME64 3단 UI 레트로 에뮬레이터 — CHIP-8·GB·NES, 코인/키맵, IPS/BPS, 실행·실패 기록",
+          "description": "RetroMod는 FreeModOS 네이티브 `uitk` 순수 Rust(`no_std + alloc`, 100% 자체 MIT)로 개발된 멀티 기종 레트로 에뮬레이터 및 ROM 관리 스튜디오입니다. MAMEUI64의 직관적인 3단 데스크톱 UI·`F5` ROM 오딧과 OpenEmu·DuckStation·Mesen2의 자동 인식·되감기·소프트 패칭·세이브 Undo를 결합했으며, 상용 ROM·BIOS 없이 100% 합법 내장 MIT 데모 ROM으로 설치 즉시 실행할 수 있습니다.\n\n## 주요 기능\n- **실제 CPU/PPU/APU 코어 내장**: `CHIP-8`, `Game Boy / GBC (Sharp SM83)`, `NES (MOS 6502 + 2C02 PPU, NROM/UxROM/CNROM)` 및 48 kHz `audiosrv` 스테레오 사운드.\n- **아케이드 코인 · DIP · 2단계 버튼 매핑**: 실제 60ms 코인 펄스(`5`/`6`·조이패드 Select), `1P/2P Start`, `Service(9)`, `Test/DIP(F2)`, 전역/게임별(CRC32) 2단계 매핑, OR 다중 바인딩, AND 매크로, 연사(10/15/30Hz), 프리셋 5종, 라이브 입력 모니터.\n- **영구 실행·실패 기록장**: `/home/.appdata/retromod/history/{sessions.jsonl,failures.jsonl}`에 모든 실행·플레이 시간·코인 수·오류 코드·복구 힌트를 영구 보관.\n- **원본 무훼손 IPS/BPS 소프트 패칭 & `.rmpack` 합법 공유**: 세이브·키맵·DIP·진단 리포트만 패키징하며 상용 ROM/BIOS 공유를 원천 차단.\n\n## 설치 및 실행\n- `pkg install retromod` · `/home/roms`에 보유 ROM 또는 오픈소스 홈브류를 넣고 `F5` 오딧 후 실행."
+        },
+        "en": {
+          "name": "RetroMod Multi-Emulator",
+          "summary": "MAME64-inspired 3-pane multi-system retro emulator (CHIP-8, GB/GBC, NES) with F5 ROM audit, arcade coin/button mapper, IPS/BPS soft-patching, and permanent run/failure history",
+          "description": "RetroMod is a 100% original MIT-licensed native FreeModOS `uitk` Rust (`no_std + alloc`) multi-system retro emulator and ROM management studio. Inspired by MAMEUI64's 3-pane desktop layout and F5 auditor combined with OpenEmu, DuckStation, and Mesen2 QoL features, it ships with zero commercial ROMs or BIOSes and includes original MIT playable demo ROMs out of the box.\n\n## Key Features\n- **Built-in Real Cores**: `CHIP-8`, `Game Boy / GBC (Sharp SM83)`, and `NES (MOS 6502 + 2C02 PPU, NROM/UxROM/CNROM)` with 48 kHz `audiosrv` stereo audio.\n- **Arcade Coin, DIP & 2-Tier Button Mapping**: Authentic 60 ms coin pulse (`5`/`6` + gamepad Select), 1P/2P Start, Service (`9`), Test/DIP (`F2`), global + per-CRC32 overrides, OR multi-bind, AND macros, 10/15/30 Hz turbo, 5 presets, and live input monitor.\n- **Permanent Execution & Failure History**: Append-only JSONL logs (`sessions.jsonl`, `failures.jsonl`) recording play time, coins inserted, failure codes, and recovery hints.\n- **Soft Patching & Legal `.rmpack` Sharing**: Non-destructive IPS/BPS patching and legal bundle export (keymaps, DIPs, saves, diagnostics) that blocks commercial ROM/BIOS files.\n\n## Install & Usage\n- Run `pkg install retromod`, drop owned backups or CC0/MIT homebrew into `/home/roms`, press `F5` to audit, and hit `Enter` to play."
+        }
+      }
     }
   ]
 }
