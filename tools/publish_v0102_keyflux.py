@@ -51,16 +51,12 @@ VALID_SCOPES = {"common", "os", "game"}
 
 def ssh_base_args() -> list[str]:
     if SSH_CTL.exists():
-        return ["ssh", "-o", f"ControlPath={SSH_CTL}", REMOTE]
-    return ["ssh", "-i", str(SSH_KEY), "-o", "StrictHostKeyChecking=accept-new", REMOTE]
+        return ["ssh", "-o", "BatchMode=yes", "-o", f"ControlPath={SSH_CTL}", REMOTE]
+    return ["ssh", "-o", "BatchMode=yes", "-i", str(SSH_KEY), "-o", "StrictHostKeyChecking=accept-new", REMOTE]
 
 
 def scp_to_remote(local_path: Path, remote_path: str) -> None:
-    if SSH_CTL.exists():
-        cmd = ["scp", "-S", "ssh", "-o", f"ControlPath={SSH_CTL}", "-q", str(local_path), f"{REMOTE}:{remote_path}"]
-    else:
-        cmd = ["scp", "-i", str(SSH_KEY), "-q", str(local_path), f"{REMOTE}:{remote_path}"]
-    subprocess.run(cmd, check=True)
+    ssh_run(f"cat > {remote_path}", stdin_bytes=local_path.read_bytes())
 
 
 def ssh_run(script: str, stdin_bytes: bytes | None = None) -> str:
