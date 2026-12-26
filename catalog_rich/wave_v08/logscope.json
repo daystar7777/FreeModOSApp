@@ -1,0 +1,18 @@
+{
+  "app_id": "logscope",
+  "category": "development",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 48건 혼합 장애 로그(JSONL·Syslog·COM2), 16버킷 심각도 스택 히스토그램, p50/p95·에러 버스트 이상 탐지, 와일드카드/부정 검색, CSV·포스트모템 Markdown·JSONL·.logscope.json 왕복 저장 최초 릴리스",
+  "ko": {
+    "name": "LogScope",
+    "summary": "네이티브 구조화 로그 분석기·타임라인 히스토그램·이상 탐지 인스펙터 — JSONL/Syslog/COM2 자동 파싱·p95 지연·CSV/Markdown/JSONL 내보내기",
+    "description": "LogScope는 FreeModOS `uitk` 네이티브 순수 정수 Rust로 제작된 MIT 라이선스 구조화 로그 분석기 및 이상 탐지 인스펙터입니다. 실행 즉시 5개 서비스(`store-api`·`pkgd`·`netsrv`·`peldr`·`authd`)의 48건 혼합 장애 로그(JSONL·Syslog·COM2)를 열어 ERROR 구조화 필드와 16버킷 히스토그램을 표시합니다.\n\n## 주요 기능\n- **멀티 포맷 파싱**: 줄 단위 **JSONL**, **Syslog**, **FreeModOS COM2** 자동 감지 및 `/home`의 `.log`·`.jsonl`·`.txt` 로드.\n- **필터 & 히스토그램**: 심각도(`ALL`~`DEBUG`) 라이브 카운트, 서비스 필터, 와일드카드(`*`)·부정(`!term`) 검색, 16버킷 구간 격리.\n- **이상 탐지 & 북마크**: 정수 `p50`/`p95` 지연(ms), 에러율(%), 피크 버스트, 최다 장애 서비스, 북마크(`B`)·다음 에러(`E`).\n\n## 내보내기 · 설치\n- **출력·호환**: CSV, 포스트모템 Markdown, JSONL, `.logscope.json` 세션 왕복 저장 · 60개 OS 시맨틱 제어 · `pkg install logscope`."
+  },
+  "en": {
+    "name": "LogScope",
+    "summary": "Native structured log analyzer, stacked severity timeline histogram, and anomaly inspector for JSONL, Syslog, and FreeModOS COM2 logs",
+    "description": "LogScope is an MIT-licensed native FreeModOS `uitk` pure-integer Rust log analyzer and anomaly inspector. It opens on a 48-event mixed incident log (`JSONL`, `Syslog`, `COM2`) across `store-api`, `pkgd`, `netsrv`, `peldr`, and `authd` with a structured field inspector on the selected ERROR line.\n\n## Key Features\n- **Multi-Format Parser**: Auto-detects **JSONL**, **Syslog**, and **COM2** line by line and loads `.log`/`.jsonl`/`.txt` files from `/home`.\n- **Filtering & Timeline**: Live severity pills (`ALL`..`DEBUG`), service filters, `*` wildcard & `!term` negation search, 16-bucket stacked histogram, and bookmarks (`B`, `E`).\n- **Anomaly Summary**: Exact integer `p50`/`p95` latency (ms), error rate %, peak burst bucket, and top failing service.\n\n## Exports & Install\n- **Interop**: Filtered CSV, Incident Postmortem Markdown, JSONL, and `.logscope.json` session · `pkg install logscope`."
+  }
+}

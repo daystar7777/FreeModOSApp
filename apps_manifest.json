@@ -2350,8 +2350,8 @@
       "id": "upget",
       "track": "B",
       "name": "UpGet 업스트림 설치기",
-      "summary": "40종 공식 업스트림 Win64 앱·크리에이터 도구·AI 브라우저·LLM CLI·런타임을 벤더 공식 HTTPS에서 직접 검증·설치하는 FreeModOS 네이티브 관리자",
-      "description": "UpGet은 FreeModOS `uitk` 네이티브 Rust(`no_std + alloc`, 제로 플로트)로 제작된 MIT 라이선스 공식 업스트림 앱 설치기입니다. 제3자 바이너리를 재배포·호스팅하지 않으며, 사용자 동의 후 각 벤더 공식 HTTPS URL에서 직접 스트리밍 다운로드·SHA-256/매직 검증·추출하여 `/home/apps-upstream/`에 설치합니다.\n\n## 주요 기능\n- **40종 공식 업스트림 레시피 & Creator 탭**: `Creator`(15: FFmpeg·OBS Studio·LosslessCut·HandBrake·Shotcut·VLC·Audacity·Krita·Inkscape·Tiled·LDtk·Blockbench·Pixelorama·TIC-80·LÖVE), `LLM/AI`(10), `Dev/3D`(6), `Browsers`(6: Aside·Ego Lite·Chrome 등), `Runtimes`(3: Node·Python+uv·Mesa+DXVK)를 원클릭 의존성 설치와 함께 관리합니다.\n- **상수 메모리 스트리밍 & 듀얼 모드**: 약 256 KiB RAM으로 ZIP/7z/CRX3/TAR.GZ/MSI/EXE를 검증·설치하며 CLI(`list`/`info`/`install`/`verify`/`launch`/`remove`)와 `900x600` 시멘틱 GUI를 지원합니다.\n\n## 설치 및 실행\n- `pkg install upget` 후 런처에서 **UpGet**(`bin/upget.elf`) 또는 터미널 `upget list` 실행.",
+      "summary": "52종 공식 업스트림 Win64 개발·보안·DB·오피스·크리에이터·AI 앱과 런타임을 벤더 공식 HTTPS에서 직접 검증·설치하는 FreeModOS 네이티브 관리자",
+      "description": "UpGet은 FreeModOS `uitk` 네이티브 Rust(`no_std + alloc`, 제로 플로트) 기반 MIT 라이선스 공식 업스트림 설치기입니다. 제3자 바이너리를 호스팅하지 않으며, 사용자 동의 후 각 벤더 공식 HTTPS에서 직접 스트리밍 다운로드·SHA-256 검증·추출해 `/home/apps-upstream/`에 설치합니다.\n\n## 주요 기능\n- **52종 공식 업스트림 레시피**: `Dev/Tools`(17: VS Code·VSCodium·Blender·Godot·KeePassXC·DBeaver·Bruno·7-Zip·Notepad++·SumatraPDF·LibreOffice·Obsidian·Anki·Git·qBittorrent 등), `Creator`(16: FFmpeg·OBS·Krita·Inkscape·Audacity·MuseScore Studio 등), `LLM/AI`(10), `Browsers`(6), `Runtimes`(3: Node·Python+uv·Mesa+DXVK)를 원클릭 의존성 설치와 함께 관리합니다.\n- **상수 RAM 스트리밍 & 듀얼 모드**: 약 256 KiB 메모리로 ZIP/7z/CRX3/TAR.GZ/MSI/EXE를 검증·설치하며 CLI(`list`/`info`/`install`/`verify`/`launch`/`remove`)와 `900x600` 시멘틱 GUI를 지원합니다.\n\n## 설치 및 실행\n- `pkg install upget` 후 런처 **UpGet**(`bin/upget.elf`) 또는 터미널 `upget list` 실행.",
       "category": "system",
       "target_scope": "common",
       "languages": "common,ko,en",
@@ -2363,17 +2363,17 @@
       ],
       "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/upget",
       "license": "MIT",
-      "notes": "v0.4.0 — 40종 공식 업스트림 설치기: Creator 탭 신설(FFmpeg·OBS·LosslessCut·HandBrake·Shotcut·VLC·Audacity·Krita·Inkscape·Tiled·LDtk·Blockbench·Pixelorama·TIC-80·LÖVE 15종 추가), 6탭 헤더 무겹침 재배치, 상수 메모리 ZIP/7z/CRX3/TAR.GZ 검증·추출",
+      "notes": "v0.5.0 — 52종 공식 업스트림 설치기: Dev/Tools 11종(KeePassXC·DBeaver·Bruno·7-Zip·Notepad++·SumatraPDF·LibreOffice·Obsidian·Anki·Git·qBittorrent) 및 Creator MuseScore Studio 추가(전 12종 공식 SHA-256 핀), 6탭 헤더 무겹침 재배치",
       "translations": {
         "ko": {
           "name": "UpGet 업스트림 설치기",
-          "summary": "40종 공식 업스트림 Win64 앱·크리에이터 도구·AI 브라우저·LLM CLI·런타임을 벤더 공식 HTTPS에서 직접 검증·설치하는 FreeModOS 네이티브 관리자",
-          "description": "UpGet은 FreeModOS `uitk` 네이티브 Rust(`no_std + alloc`, 제로 플로트)로 제작된 MIT 라이선스 공식 업스트림 앱 설치기입니다. 제3자 바이너리를 재배포·호스팅하지 않으며, 사용자 동의 후 각 벤더 공식 HTTPS URL에서 직접 스트리밍 다운로드·SHA-256/매직 검증·추출하여 `/home/apps-upstream/`에 설치합니다.\n\n## 주요 기능\n- **40종 공식 업스트림 레시피 & Creator 탭**: `Creator`(15: FFmpeg·OBS Studio·LosslessCut·HandBrake·Shotcut·VLC·Audacity·Krita·Inkscape·Tiled·LDtk·Blockbench·Pixelorama·TIC-80·LÖVE), `LLM/AI`(10), `Dev/3D`(6), `Browsers`(6: Aside·Ego Lite·Chrome 등), `Runtimes`(3: Node·Python+uv·Mesa+DXVK)를 원클릭 의존성 설치와 함께 관리합니다.\n- **상수 메모리 스트리밍 & 듀얼 모드**: 약 256 KiB RAM으로 ZIP/7z/CRX3/TAR.GZ/MSI/EXE를 검증·설치하며 CLI(`list`/`info`/`install`/`verify`/`launch`/`remove`)와 `900x600` 시멘틱 GUI를 지원합니다.\n\n## 설치 및 실행\n- `pkg install upget` 후 런처에서 **UpGet**(`bin/upget.elf`) 또는 터미널 `upget list` 실행."
+          "summary": "52종 공식 업스트림 Win64 개발·보안·DB·오피스·크리에이터·AI 앱과 런타임을 벤더 공식 HTTPS에서 직접 검증·설치하는 FreeModOS 네이티브 관리자",
+          "description": "UpGet은 FreeModOS `uitk` 네이티브 Rust(`no_std + alloc`, 제로 플로트) 기반 MIT 라이선스 공식 업스트림 설치기입니다. 제3자 바이너리를 호스팅하지 않으며, 사용자 동의 후 각 벤더 공식 HTTPS에서 직접 스트리밍 다운로드·SHA-256 검증·추출해 `/home/apps-upstream/`에 설치합니다.\n\n## 주요 기능\n- **52종 공식 업스트림 레시피**: `Dev/Tools`(17: VS Code·VSCodium·Blender·Godot·KeePassXC·DBeaver·Bruno·7-Zip·Notepad++·SumatraPDF·LibreOffice·Obsidian·Anki·Git·qBittorrent 등), `Creator`(16: FFmpeg·OBS·Krita·Inkscape·Audacity·MuseScore Studio 등), `LLM/AI`(10), `Browsers`(6), `Runtimes`(3: Node·Python+uv·Mesa+DXVK)를 원클릭 의존성 설치와 함께 관리합니다.\n- **상수 RAM 스트리밍 & 듀얼 모드**: 약 256 KiB 메모리로 ZIP/7z/CRX3/TAR.GZ/MSI/EXE를 검증·설치하며 CLI(`list`/`info`/`install`/`verify`/`launch`/`remove`)와 `900x600` 시멘틱 GUI를 지원합니다.\n\n## 설치 및 실행\n- `pkg install upget` 후 런처 **UpGet**(`bin/upget.elf`) 또는 터미널 `upget list` 실행."
         },
         "en": {
           "name": "UpGet Upstream Installer",
-          "summary": "Native FreeModOS installer and runtime manager for 40 official upstream Win64 apps, creator tools, AI browsers, AI CLIs, and runtimes via direct vendor HTTPS",
-          "description": "UpGet is an MIT-licensed native FreeModOS `uitk` Rust (`no_std + alloc`, zero-float) upstream app installer and runtime manager. It never hosts or redistributes third-party binaries; after explicit user consent, it streams official packages directly from each vendor's HTTPS URL into `/home/apps-upstream/`.\n\n## Key Features\n- **40 Official Upstream Recipes & Creator Tab**: Filter `Creator` (15: FFmpeg, OBS Studio, LosslessCut, HandBrake, Shotcut, VLC, Audacity, Krita, Inkscape, Tiled, LDtk, Blockbench, Pixelorama, TIC-80, LÖVE), `LLM/AI` (10), `Dev/3D` (6), `Browsers` (6), and `Runtimes` (3: Node, Python+uv, Mesa+DXVK).\n- **Constant-RAM Streaming & Dual Mode**: Verifies SHA-256/magic and extracts ZIP, 7z, CRX3, and TAR.GZ in ~256 KiB RAM; supports headless CLI (`list`/`install`/`verify`/`launch`/`remove`) and `900x600` Semantic GUI.\n\n## Install & Launch\n- Run `pkg install upget`, then launch **UpGet** (`bin/upget.elf`) or `upget list`."
+          "summary": "Native FreeModOS installer and runtime manager for 52 official upstream Win64 dev, DB, security, productivity, creator, AI apps, and runtimes via direct vendor HTTPS",
+          "description": "UpGet is an MIT-licensed native FreeModOS `uitk` Rust (`no_std + alloc`, zero-float) upstream app installer and runtime manager. It never hosts third-party binaries; after user consent, it streams official vendor HTTPS packages with SHA-256/magic checks into `/home/apps-upstream/`.\n\n## Key Features\n- **52 Official Upstream Recipes**: `Dev/Tools` (17: VS Code, VSCodium, Blender, Godot, KeePassXC, DBeaver, Bruno, 7-Zip, Notepad++, SumatraPDF, LibreOffice, Obsidian, Anki, Git, qBittorrent), `Creator` (16: FFmpeg, OBS, Krita, Inkscape, Audacity, MuseScore Studio & more), `LLM/AI` (10), `Browsers` (6), and `Runtimes` (3: Node, Python+uv, Mesa+DXVK).\n- **Constant-RAM Streaming & Dual Mode**: Extracts ZIP/7z/CRX3/TAR.GZ in ~256 KiB RAM; headless CLI (`list`/`install`/`verify`/`launch`/`remove`) and `900x600` Semantic GUI.\n\n## Install & Launch\n- Run `pkg install upget`, then launch **UpGet** (`bin/upget.elf`) or `upget list`."
         }
       }
     },
@@ -3569,6 +3569,426 @@
           "name": "PoseSketch",
           "summary": "Native 3D articulated artist mannequin and lighting studio with 18-joint FK, 8 poses, 7.5-head guide, and PNG/SVG export",
           "description": "PoseSketch is a 100% original MIT-licensed native FreeModOS `uitk` Rust 3D artist mannequin and lighting studio. Its pure Q12 integer 3D engine opens on a dramatic 3/4 `Hero Action` clay figure with key lighting and cast floor shadows.\n\n## Key Features\n- **18-Joint 3D FK**: Click joints on stage or in the inspector to adjust Pitch (X), Yaw (Y), and Roll (Z) (`±15°`/`±5°` or drag), plus L/R Mirror (`M`), Reset, and 24-level Undo/Redo.\n- **8 Poses, Camera & Light**: `Hero Action`, `Standing`, `Running`, `Sword Slash`, `Sitting`, `Crouch`, `Jump`, `T-Pose`, orbit/zoom/4 camera presets, live key-light azimuth/elevation, and 4 modes (`Shaded Clay`, `Wire`, `Silhouette`, `Anatomy 7.5H`).\n\n## Exports & Launch\n- **Exports**: Studio **PNG** (`/home/pose_ref.png`), vector **SVG** (`/home/pose_guide.svg`), and `.pose.json` round-trip.\n- **Launch**: `pkg install posesketch`, run **PoseSketch** (`bin/posesketch.elf`); 67 semantic controls."
+        }
+      }
+    },
+    {
+      "id": "totpguard",
+      "track": "B",
+      "name": "TotpGuard",
+      "summary": "오프라인 2FA TOTP/HOTP 인증기 볼트 — RFC 6238/4226·카운트다운 링·otpauth:// QR·ChaCha20+HMAC-SHA256 암호화",
+      "description": "TotpGuard는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 오프라인 2FA 볼트입니다. 순수 정수 Rust 암호 엔진으로 구동되며, 6개 데모 계정(`GitHub Dev`, `Cloudflare Ops`, `AWS Prod`, `FreeModOS Store`, `Google Workspace`, `Tailscale Admin`)을 즉시 열어 검증합니다.\n\n## 주요 기능\n- **표준 OTP**: RFC 6238 TOTP·RFC 4226 HOTP, SHA-1/SHA-256, 6/8자리, 30s/60s 주기, 원형 카운트다운 링·다음 코드 미리보기·`+30s` 스텝.\n- **QR·URI**: `otpauth://` 파서·생성기, Reed-Solomon QR(`Show QR` 토글), 원클릭 복사.\n- **계정 관리**: 검색·카테고리 필터(`All`/`Work`/`Cloud`/`Personal`), 추가·복제·삭제, 16단계 Undo/Redo.\n\n## 제로리크 보안 · 저장\n- **암호화 볼트**: ChaCha20+HMAC-SHA256(`/home/.appdata/totpguard/vault.totp.enc`), 잠금 시 메모리 제로화, 시크릿 제외 JSON 출력.\n\n## 설치 및 실행\n- `pkg install totpguard` 후 런처에서 **TotpGuard** 실행.",
+      "category": "security",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/totpguard",
+      "license": "MIT",
+      "icon_style": [
+        "totp",
+        "#0F766E",
+        "#4ADE80",
+        "2FA"
+      ],
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "notes": "v0.1.0 — RFC 6238 TOTP·RFC 4226 HOTP, SHA-1/SHA-256, 6/8자리 코드, 30초/60초 원형 카운트다운 링, otpauth:// 파서·QR 매트릭스, ChaCha20+HMAC-SHA256 암호화 볼트 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "TotpGuard",
+          "summary": "오프라인 2FA TOTP/HOTP 인증기 볼트 — RFC 6238/4226·카운트다운 링·otpauth:// QR·ChaCha20+HMAC-SHA256 암호화",
+          "description": "TotpGuard는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 오프라인 2FA 볼트입니다. 순수 정수 Rust 암호 엔진으로 구동되며, 6개 데모 계정(`GitHub Dev`, `Cloudflare Ops`, `AWS Prod`, `FreeModOS Store`, `Google Workspace`, `Tailscale Admin`)을 즉시 열어 검증합니다.\n\n## 주요 기능\n- **표준 OTP**: RFC 6238 TOTP·RFC 4226 HOTP, SHA-1/SHA-256, 6/8자리, 30s/60s 주기, 원형 카운트다운 링·다음 코드 미리보기·`+30s` 스텝.\n- **QR·URI**: `otpauth://` 파서·생성기, Reed-Solomon QR(`Show QR` 토글), 원클릭 복사.\n- **계정 관리**: 검색·카테고리 필터(`All`/`Work`/`Cloud`/`Personal`), 추가·복제·삭제, 16단계 Undo/Redo.\n\n## 제로리크 보안 · 저장\n- **암호화 볼트**: ChaCha20+HMAC-SHA256(`/home/.appdata/totpguard/vault.totp.enc`), 잠금 시 메모리 제로화, 시크릿 제외 JSON 출력.\n\n## 설치 및 실행\n- `pkg install totpguard` 후 런처에서 **TotpGuard** 실행."
+        },
+        "en": {
+          "name": "TotpGuard",
+          "summary": "Offline 2FA TOTP/HOTP authenticator vault with RFC 6238/4226 engine, countdown ring, otpauth:// QR matrix, and ChaCha20+HMAC-SHA256 encryption",
+          "description": "TotpGuard is a 100% original MIT-licensed native FreeModOS `uitk` Rust offline 2FA vault in pure integer Rust. It opens unlocked with 6 demo accounts (`GitHub Dev`, `Cloudflare Ops`, `AWS Prod`, `FreeModOS Store`, `Google Workspace`, `Tailscale Admin`) ready for instant use.\n\n## Key Features\n- **RFC OTP Engine**: RFC 6238 TOTP & RFC 4226 HOTP, SHA-1/SHA-256, 6/8 digits, 30s/60s periods, circular countdown ring, next-code preview, and `+30s` step.\n- **URI & QR**: `otpauth://` parser/generator, on-demand Reed-Solomon QR matrix (`Show QR`), and one-click code copy.\n- **Manager**: Search, `All`/`Work`/`Cloud`/`Personal` filters, Add/Dup/Del, and 16-level Undo/Redo.\n\n## Zero-Leak Security\n- **Encrypted Vault**: ChaCha20+HMAC-SHA256 `.totp.enc` storage, memory zeroization on Lock, masked secrets, and secret-free JSON export.\n\n## Install\n- Run `pkg install totpguard` and launch **TotpGuard**."
+        }
+      }
+    },
+    {
+      "id": "filecrypt",
+      "track": "B",
+      "name": "FileCrypt",
+      "summary": "네이티브 AEAD 파일 암호화·체크섬 검증·HMAC 서명·3패스 보안 파쇄 스튜디오 — ChaCha20-Poly1305·SHA-256·SHA-512/256·.fmcrypt",
+      "description": "FileCrypt는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 파일 암호화·무결성 검증·보안 파쇄 스튜디오입니다. 순수 정수 Rust(`no_std`)와 `Role::Password`+`ST_SECRET` 제로리크 마스킹, 휘발성 키 제로화로 비밀을 보호하며 4종의 데모 쇼케이스 파일과 함께 즉시 시작합니다.\n\n## 주요 기능\n- **AEAD 암호화/복호화**: RFC 8439 ChaCha20-Poly1305 및 PBKDF2-HMAC-SHA256(1024/4096)으로 `FMCR1` `.fmcrypt` 컨테이너를 생성·복호화하며 1비트 변조도 즉시 차단합니다.\n- **해시 & HMAC 서명**: SHA-256, SHA-512/256, CRC-32 다중 다이제스트, `MATCH`/`MISMATCH` 비교, `/home/checksums.sha256` 매니페스트, 분리형 `.mac` 서명·검증을 제공합니다.\n- **3패스 파쇄 & 감사**: 명시적 확인 잠금 후 `0x00`→`0xFF`→ChaCha20 PRNG 덮어쓰기와 선택적 삭제(`-u`), `/home/filecrypt_audit.md` 감사 리포트를 지원합니다.\n\n## 설치 및 실행\n- `pkg install filecrypt` 후 런처에서 **FileCrypt** 실행 (`Ctrl+1/2/3`, `Ctrl+E/D/L`, `Alt+F4`).",
+      "category": "security",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/filecrypt",
+      "license": "MIT",
+      "icon_style": [
+        "filecrypt",
+        "#B45309",
+        "#FACC15",
+        "ENC"
+      ],
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "notes": "v0.1.0 — RFC 8439 ChaCha20-Poly1305 AEAD(.fmcrypt), PBKDF2-HMAC-SHA256, SHA-256·SHA-512/256·CRC-32, HMAC-SHA256 분리 서명(.mac), 3패스 보안 파쇄기 및 제로리크 감사 리포트 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "FileCrypt",
+          "summary": "네이티브 AEAD 파일 암호화·체크섬 검증·HMAC 서명·3패스 보안 파쇄 스튜디오 — ChaCha20-Poly1305·SHA-256·SHA-512/256·.fmcrypt",
+          "description": "FileCrypt는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 파일 암호화·무결성 검증·보안 파쇄 스튜디오입니다. 순수 정수 Rust(`no_std`)와 `Role::Password`+`ST_SECRET` 제로리크 마스킹, 휘발성 키 제로화로 비밀을 보호하며 4종의 데모 쇼케이스 파일과 함께 즉시 시작합니다.\n\n## 주요 기능\n- **AEAD 암호화/복호화**: RFC 8439 ChaCha20-Poly1305 및 PBKDF2-HMAC-SHA256(1024/4096)으로 `FMCR1` `.fmcrypt` 컨테이너를 생성·복호화하며 1비트 변조도 즉시 차단합니다.\n- **해시 & HMAC 서명**: SHA-256, SHA-512/256, CRC-32 다중 다이제스트, `MATCH`/`MISMATCH` 비교, `/home/checksums.sha256` 매니페스트, 분리형 `.mac` 서명·검증을 제공합니다.\n- **3패스 파쇄 & 감사**: 명시적 확인 잠금 후 `0x00`→`0xFF`→ChaCha20 PRNG 덮어쓰기와 선택적 삭제(`-u`), `/home/filecrypt_audit.md` 감사 리포트를 지원합니다.\n\n## 설치 및 실행\n- `pkg install filecrypt` 후 런처에서 **FileCrypt** 실행 (`Ctrl+1/2/3`, `Ctrl+E/D/L`, `Alt+F4`)."
+        },
+        "en": {
+          "name": "FileCrypt",
+          "summary": "Native AEAD file encryption, multi-hash checksum verification, HMAC signing, and 3-pass secure shredder studio with ChaCha20-Poly1305 and .fmcrypt",
+          "description": "FileCrypt is an MIT-licensed native FreeModOS `uitk` Rust studio for authenticated file encryption, integrity verification, and secure shredding. Built in pure integer Rust with zero-leak `Role::Password`+`ST_SECRET` masking and volatile key zeroization, it opens with 4 live showcase items.\n\n## Key Features\n- **AEAD Encrypt / Decrypt**: RFC 8439 ChaCha20-Poly1305 + PBKDF2-HMAC-SHA256 (`1024`/`4096`) sealed `FMCR1` `.fmcrypt` containers with header AAD binding, strength meter, and nonce/tag inspector.\n- **Hash & HMAC Sign**: Live SHA-256, SHA-512/256, and CRC-32 digests, `MATCH`/`MISMATCH` comparison, `/home/checksums.sha256` manifests, and detached HMAC-SHA256 `.mac` signing.\n- **3-Pass Shred & Audit**: Guarded `0x00`→`0xFF`→ChaCha20 PRNG overwrite with optional `-u` unlink plus `/home/filecrypt_audit.md` export.\n\n## Install\n- Run `pkg install filecrypt` and launch **FileCrypt** (`Ctrl+1/2/3`, `Ctrl+E/D/L`, `Alt+F4`)."
+        }
+      }
+    },
+    {
+      "id": "certlab",
+      "track": "B",
+      "name": "CertLab",
+      "summary": "네이티브 X.509/PEM 인증서 분석·JWT HS256 검증·OpenSSH 지문 및 제로리크 비밀번호 엔트로피 보안 워크벤치",
+      "description": "CertLab은 FreeModOS `uitk` 순수 정수 Rust로 제작된 MIT 라이선스 보안 워크벤치입니다. 내장 ASN.1 DER 파서와 암호 모듈로 인증서·토큰·SSH 키·비밀번호를 오프라인에서 즉시 점검합니다.\n\n## 주요 기능\n- **X.509 / PEM 분석**: Base64 PEM·DER 디코딩, 버전·일련번호·서명 OID·발급자/주체 DN·만료 배지·키 비트·SAN DNS·CA 플래그·SHA-256/SHA-1 지문, `/home` 파일 로드.\n- **JWT · HS256 검증**: Header·Claims 정돈 출력, `alg:none` 취약점 경고, 상수시간 **HMAC-SHA256** 검증·재서명.\n- **SSH · 비밀번호 감사**: OpenSSH `SHA256:`·MD5 지문, Ed25519 데모 생성, 정수 `log2` 엔트로피·강도 진단.\n\n## 제로리크 · 내보내기\n- **Zero-Leak**: `********` 마스킹과 `ST_SECRET`로 비밀키 노출 원천 차단.\n- **리포트**: `/home/cert_audit.md`, A4 PDF(`/home/cert_audit.pdf`), JSON(`/home/cert_report.json`), 46+ `ui-act` 제어.\n\n## 설치 및 실행\n- `pkg install certlab` 후 런처에서 **CertLab** 실행.",
+      "category": "security",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/certlab",
+      "license": "MIT",
+      "icon_style": [
+        "cert",
+        "#1D4ED8",
+        "#38BDF8",
+        "CRT"
+      ],
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "notes": "v0.1.0 — 순수 정수 Rust ASN.1 DER X.509/PEM 인증서 분석기, JWT HS256 검증 및 alg:none 탐지, OpenSSH 지문·제로리크 비밀번호 엔트로피 감사기, MD/PDF/JSON 보안 리포트 내보내기 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "CertLab",
+          "summary": "네이티브 X.509/PEM 인증서 분석·JWT HS256 검증·OpenSSH 지문 및 제로리크 비밀번호 엔트로피 보안 워크벤치",
+          "description": "CertLab은 FreeModOS `uitk` 순수 정수 Rust로 제작된 MIT 라이선스 보안 워크벤치입니다. 내장 ASN.1 DER 파서와 암호 모듈로 인증서·토큰·SSH 키·비밀번호를 오프라인에서 즉시 점검합니다.\n\n## 주요 기능\n- **X.509 / PEM 분석**: Base64 PEM·DER 디코딩, 버전·일련번호·서명 OID·발급자/주체 DN·만료 배지·키 비트·SAN DNS·CA 플래그·SHA-256/SHA-1 지문, `/home` 파일 로드.\n- **JWT · HS256 검증**: Header·Claims 정돈 출력, `alg:none` 취약점 경고, 상수시간 **HMAC-SHA256** 검증·재서명.\n- **SSH · 비밀번호 감사**: OpenSSH `SHA256:`·MD5 지문, Ed25519 데모 생성, 정수 `log2` 엔트로피·강도 진단.\n\n## 제로리크 · 내보내기\n- **Zero-Leak**: `********` 마스킹과 `ST_SECRET`로 비밀키 노출 원천 차단.\n- **리포트**: `/home/cert_audit.md`, A4 PDF(`/home/cert_audit.pdf`), JSON(`/home/cert_report.json`), 46+ `ui-act` 제어.\n\n## 설치 및 실행\n- `pkg install certlab` 후 런처에서 **CertLab** 실행."
+        },
+        "en": {
+          "name": "CertLab",
+          "summary": "Native X.509/PEM certificate inspector, JWT HS256 verifier, OpenSSH fingerprint tool, and zero-leak password entropy auditor",
+          "description": "CertLab is an MIT-licensed native FreeModOS `uitk` security workbench in pure integer Rust for offline certificate, token, SSH key, and password auditing.\n\n## Key Features\n- **X.509 / PEM Inspector**: Base64 PEM and ASN.1 DER parser for Version, Serial, OID, DN, expiry badges, key bits, SAN DNS, CA flag, SHA-256/SHA-1 fingerprints, and `/home` files.\n- **JWT & HS256 Verifier**: Pretty JSON decode, `alg:none` alert, constant-time **HMAC-SHA256** verification, and tamper/resign checks.\n- **SSH & Password Audit**: OpenSSH `SHA256:` and MD5 fingerprints, Ed25519 demo keygen, and integer `log2` entropy grading.\n\n## Zero-Leak & Exports\n- **Secret Shield**: Masked `********` inputs (`ST_SECRET`) never leak to `ui-tree`, status, or reports.\n- **Reports**: `/home/cert_audit.md`, A4 PDF `/home/cert_audit.pdf`, `/home/cert_report.json`, 46+ `ui-act` nodes.\n\n## Install\n- Run `pkg install certlab` and launch **CertLab**."
+        }
+      }
+    },
+    {
+      "id": "kanbanflow",
+      "track": "B",
+      "name": "KanbanFlow",
+      "summary": "Linear 스타일 네이티브 칸반·스프린트 보드 — 4컬럼 WIP 경고·번다운 스파크라인·서브태스크 인스펙터·Markdown/CSV/PDF 출력",
+      "description": "KanbanFlow는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 칸반·스프린트 보드입니다. 다크글래스 UI로 **FreeModOS v0.8 Launch Sprint** 10개 카드 쇼케이스를 즉시 열어 관리합니다.\n\n## 주요 기능\n- **4컬럼 보드·WIP 경고**: `Backlog`, `In Progress`(WIP > 3 경고), `Review`, `Done` 스토리 포인트 합계, `[`/`]` 이동, 우선순위 정렬, 추가(`Ctrl+N`)·복제·삭제.\n- **카드 인스펙터**: 제목·담당자·마감일·노트, 우선순위(`P0`–`P3`), 태그 5종, 포인트(`1/2/3/5/8`), 3개 서브태스크 체크박스.\n- **필터·번다운**: 검색·우선순위(`All/P0/P1`)·태그 필터, 완료율 바, 8일 번다운 스파크라인, 24단계 Undo/Redo.\n\n## 지원 형식 · 단축키\n- **내보내기**: Markdown(`/home/sprint_board.md`), RFC 4180 CSV(`/home/sprint_issues.csv`), A4 PDF 1.4(`/home/sprint_report.pdf`), `.kanban.json` 왕복 저장.\n- **단축키·AI**: `[`/`]`, `Ctrl+N/Z/Y/S`, `1–3`, `Alt+F4`, 69개 `ui-act` 제어.\n\n## 설치 및 실행\n- `pkg install kanbanflow` 후 **KanbanFlow** 실행.",
+      "category": "productivity",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/kanbanflow",
+      "license": "MIT",
+      "icon_style": [
+        "kanban",
+        "#4338CA",
+        "#818CF8",
+        "KBN"
+      ],
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "notes": "v0.1.0 — FreeModOS v0.8 Launch Sprint 10카드 쇼케이스, 4컬럼 보드·WIP 경고, 번다운 스파크라인, 체크리스트 인스펙터, Markdown·CSV·A4 PDF 1.4·.kanban.json 내보내기 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "KanbanFlow",
+          "summary": "Linear 스타일 네이티브 칸반·스프린트 보드 — 4컬럼 WIP 경고·번다운 스파크라인·서브태스크 인스펙터·Markdown/CSV/PDF 출력",
+          "description": "KanbanFlow는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 칸반·스프린트 보드입니다. 다크글래스 UI로 **FreeModOS v0.8 Launch Sprint** 10개 카드 쇼케이스를 즉시 열어 관리합니다.\n\n## 주요 기능\n- **4컬럼 보드·WIP 경고**: `Backlog`, `In Progress`(WIP > 3 경고), `Review`, `Done` 스토리 포인트 합계, `[`/`]` 이동, 우선순위 정렬, 추가(`Ctrl+N`)·복제·삭제.\n- **카드 인스펙터**: 제목·담당자·마감일·노트, 우선순위(`P0`–`P3`), 태그 5종, 포인트(`1/2/3/5/8`), 3개 서브태스크 체크박스.\n- **필터·번다운**: 검색·우선순위(`All/P0/P1`)·태그 필터, 완료율 바, 8일 번다운 스파크라인, 24단계 Undo/Redo.\n\n## 지원 형식 · 단축키\n- **내보내기**: Markdown(`/home/sprint_board.md`), RFC 4180 CSV(`/home/sprint_issues.csv`), A4 PDF 1.4(`/home/sprint_report.pdf`), `.kanban.json` 왕복 저장.\n- **단축키·AI**: `[`/`]`, `Ctrl+N/Z/Y/S`, `1–3`, `Alt+F4`, 69개 `ui-act` 제어.\n\n## 설치 및 실행\n- `pkg install kanbanflow` 후 **KanbanFlow** 실행."
+        },
+        "en": {
+          "name": "KanbanFlow",
+          "summary": "Linear-inspired native kanban and sprint board with WIP limit warnings, burndown sparkline, subtask inspector, and Markdown/CSV/PDF exports",
+          "description": "KanbanFlow is an MIT-licensed native FreeModOS `uitk` Rust kanban & sprint board. Built in pure integer Rust with a dark-glass UI, it opens with a 10-card **FreeModOS v0.8 Launch Sprint** board.\n\n## Key Features\n- **4-Column Board & WIP**: `Backlog`, `In Progress` (WIP > 3 alert), `Review`, `Done` with points, `[`/`]` moves, reorder, Add (`Ctrl+N`), Dup, Del.\n- **Inspector & Subtasks**: Edit Title, Assignee, Due Date, Notes, Priority (`P0`-`P3`), 5 Tags, Points (`1/2/3/5/8`), and 3 subtask checkboxes.\n- **Filters & Burndown**: Search, Priority (`All/P0/P1`) & Tag filters, progress bar, 8-day burndown sparkline, 24-level Undo/Redo.\n\n## Formats & Controls\n- **Exports**: Markdown (`/home/sprint_board.md`), CSV (`/home/sprint_issues.csv`), A4 PDF 1.4 (`/home/sprint_report.pdf`), `.kanban.json`.\n- **Keys & AI**: `[`/`]`, `Ctrl+N/Z/Y/S`, `1-3`, `Alt+F4`, 69 `ui-act` nodes.\n\n## Install\n- Run `pkg install kanbanflow` and open **KanbanFlow**."
+        }
+      }
+    },
+    {
+      "id": "chartcraft",
+      "track": "B",
+      "name": "ChartCraft",
+      "summary": "네이티브 양방향 다이어그램·Mermaid 스튜디오 — 4종 프리셋·5종 도형·직교 라우팅·LR/TD 자동 배치·SVG/PNG/PDF/.mmd 출력",
+      "description": "ChartCraft는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 양방향 다이어그램 및 Mermaid 스튜디오입니다. 순수 정수 렌더링으로 **FreeModOS AI Agent Architecture** 7노드 플로차트를 즉시 열어 캔버스와 `.mmd` 코드를 동시에 편집합니다.\n\n## 주요 기능\n- **4종 프리셋**: `Flowchart`, `Sequence`, `ERD`, `Architecture`.\n- **비주얼 캔버스**: `Rect`·`Rounded`·`Diamond`·`Cylinder`·`Stadium` 5종 도형, 6종 액센트, 16px 격자 스냅(`G`), 노드 드래그·연결, 직교/직선 화살표, `LR`/`TD` 자동 배치, 24단계 Undo/Redo.\n- **양방향 Mermaid**: 라이브 `.mmd` 자동 생성 및 코드 붙여넣기 파싱·자동 정렬.\n\n## 출력 · 제어\n- **표준 포맷**: 벡터 **SVG**, 고해상도 **PNG**, A4 **PDF 1.4**, `.mmd`, `.chart.json` 왕복 저장.\n- **단축키·AI**: `1–4`, `G`, `O`, `L`, `T`, `N`, `C`, `Ctrl+Z/Y/S`, `Alt+F4`, 56+ `ui-act` 제어.\n\n## 설치 및 실행\n- `pkg install chartcraft` 후 런처에서 **ChartCraft** 실행.",
+      "category": "productivity",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/chartcraft",
+      "license": "MIT",
+      "icon_style": [
+        "diagram",
+        "#0E7490",
+        "#67E8F9",
+        "MMD"
+      ],
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "notes": "v0.1.0 — AI 에이전트 아키텍처 프리로드, 4종 다이어그램 프리셋(Flowchart·Sequence·ERD·Architecture), 5종 도형·6종 액센트, 양방향 Mermaid(.mmd) 파서·생성기, SVG·PNG·A4 PDF·.chart.json 출력 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "ChartCraft",
+          "summary": "네이티브 양방향 다이어그램·Mermaid 스튜디오 — 4종 프리셋·5종 도형·직교 라우팅·LR/TD 자동 배치·SVG/PNG/PDF/.mmd 출력",
+          "description": "ChartCraft는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 양방향 다이어그램 및 Mermaid 스튜디오입니다. 순수 정수 렌더링으로 **FreeModOS AI Agent Architecture** 7노드 플로차트를 즉시 열어 캔버스와 `.mmd` 코드를 동시에 편집합니다.\n\n## 주요 기능\n- **4종 프리셋**: `Flowchart`, `Sequence`, `ERD`, `Architecture`.\n- **비주얼 캔버스**: `Rect`·`Rounded`·`Diamond`·`Cylinder`·`Stadium` 5종 도형, 6종 액센트, 16px 격자 스냅(`G`), 노드 드래그·연결, 직교/직선 화살표, `LR`/`TD` 자동 배치, 24단계 Undo/Redo.\n- **양방향 Mermaid**: 라이브 `.mmd` 자동 생성 및 코드 붙여넣기 파싱·자동 정렬.\n\n## 출력 · 제어\n- **표준 포맷**: 벡터 **SVG**, 고해상도 **PNG**, A4 **PDF 1.4**, `.mmd`, `.chart.json` 왕복 저장.\n- **단축키·AI**: `1–4`, `G`, `O`, `L`, `T`, `N`, `C`, `Ctrl+Z/Y/S`, `Alt+F4`, 56+ `ui-act` 제어.\n\n## 설치 및 실행\n- `pkg install chartcraft` 후 런처에서 **ChartCraft** 실행."
+        },
+        "en": {
+          "name": "ChartCraft",
+          "summary": "Native bidirectional diagram and Mermaid studio with 4 presets, 5 node shapes, orthogonal routing, LR/TD auto-layout, and SVG/PNG/PDF/.mmd export",
+          "description": "ChartCraft is an MIT-licensed native FreeModOS `uitk` Rust diagram and Mermaid studio. Built in pure integer Rust, it opens on a 7-node **FreeModOS AI Agent Architecture** flowchart with synced live `.mmd` code and inspector.\n\n## Key Features\n- **4 Presets**: `Flowchart`, `Sequence`, `ERD`, and `Architecture`.\n- **Visual Canvas**: `Rect`, `Rounded`, `Diamond`, `Cylinder`, and `Stadium` shapes, 6 accents, 16px grid snap (`G`), drag/connect/label editing, orthogonal vs direct arrows, `LR`/`TD` auto-layout, and 24-level Undo/Redo.\n- **Bidirectional Mermaid**: Live `.mmd` generation plus instant parsing with topological auto-layout.\n\n## Exports & Controls\n- **Formats**: Vector **SVG**, 2x **PNG**, A4 **PDF 1.4**, `.mmd`, and lossless `.chart.json`.\n- **Keys & AI**: `1-4`, `G`, `O`, `L`, `T`, `N`, `C`, `Ctrl+Z/Y/S`, `Alt+F4`, and 56+ `ui-act` nodes.\n\n## Install\n- Run `pkg install chartcraft` and launch **ChartCraft**."
+        }
+      }
+    },
+    {
+      "id": "dataplot",
+      "track": "B",
+      "name": "DataPlot",
+      "summary": "순수 정수 연산 네이티브 데이터 시각화·통계 스튜디오 — 6종 차트·OLS 회귀·Pearson r·CSV/TSV/JSON·SVG/PNG/PDF 리포트",
+      "description": "DataPlot은 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 데이터 시각화·통계 스튜디오입니다. 부동소수점 없이 Q2 고정소수점(`i128`/`i64`)만으로 평균·중앙값·표준편차·사분위수·Pearson `r`과 OLS 선형 회귀(`y = mx + b`)를 계산합니다.\n\n## 주요 기능\n- **6종 차트·4종 팔레트**: `Bar`, `Line`, `Scatter`, `Histogram`, `Box Plot`, `Heatmap`과 `Ocean`/`Sunset`/`Emerald`/`Mono`.\n- **프리셋 4종**: `OS Boot & RAM`, `SaaS Rev & MAU`, `LLM Latency`, `CPU/Mem Heat`.\n- **통계·편집**: `N`, `Mean`, `Median`, `Min/Max`, `StdDev`, `IQR`, `r/R²`, 인라인 행 편집·추가·정렬 및 16단계 Undo/Redo.\n\n## 지원 형식 · 단축키\n- **호환 포맷**: **CSV/TSV/JSON** 불러오기, **SVG**, **PNG**, **A4 PDF 1.4**, **CSV**, `.dataplot.json` 왕복 저장.\n- **단축키·AI**: `1–6`, `G/T/L`, `Ctrl+Z/Y/S`, `Alt+F4`, 50+ `ui-act` 제어.\n\n## 설치 및 실행\n- `pkg install dataplot` 후 런처에서 **DataPlot** 실행.",
+      "category": "development",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/dataplot",
+      "license": "MIT",
+      "icon_style": [
+        "dataplot",
+        "#0369A1",
+        "#38BDF8",
+        "PLT"
+      ],
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "notes": "v0.1.0 — 순수 정수(Q2) 통계 엔진, 6종 차트, 4종 내장 데이터셋, CSV/TSV/JSON 파서, SVG·PNG·A4 PDF 1.4·CSV 출력 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "DataPlot",
+          "summary": "순수 정수 연산 네이티브 데이터 시각화·통계 스튜디오 — 6종 차트·OLS 회귀·Pearson r·CSV/TSV/JSON·SVG/PNG/PDF 리포트",
+          "description": "DataPlot은 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 데이터 시각화·통계 스튜디오입니다. 부동소수점 없이 Q2 고정소수점(`i128`/`i64`)만으로 평균·중앙값·표준편차·사분위수·Pearson `r`과 OLS 선형 회귀(`y = mx + b`)를 계산합니다.\n\n## 주요 기능\n- **6종 차트·4종 팔레트**: `Bar`, `Line`, `Scatter`, `Histogram`, `Box Plot`, `Heatmap`과 `Ocean`/`Sunset`/`Emerald`/`Mono`.\n- **프리셋 4종**: `OS Boot & RAM`, `SaaS Rev & MAU`, `LLM Latency`, `CPU/Mem Heat`.\n- **통계·편집**: `N`, `Mean`, `Median`, `Min/Max`, `StdDev`, `IQR`, `r/R²`, 인라인 행 편집·추가·정렬 및 16단계 Undo/Redo.\n\n## 지원 형식 · 단축키\n- **호환 포맷**: **CSV/TSV/JSON** 불러오기, **SVG**, **PNG**, **A4 PDF 1.4**, **CSV**, `.dataplot.json` 왕복 저장.\n- **단축키·AI**: `1–6`, `G/T/L`, `Ctrl+Z/Y/S`, `Alt+F4`, 50+ `ui-act` 제어.\n\n## 설치 및 실행\n- `pkg install dataplot` 후 런처에서 **DataPlot** 실행."
+        },
+        "en": {
+          "name": "DataPlot",
+          "summary": "Pure-integer native data visualization and statistics studio with 6 chart modes, OLS regression, Pearson r, CSV/TSV/JSON import, and SVG/PNG/PDF export",
+          "description": "DataPlot is an MIT-licensed native FreeModOS `uitk` Rust data visualization and statistics studio. Built with zero floats using Q2 fixed-point `i128`/`i64` math, it opens on a multi-series OS benchmark dataset with live KPI cards.\n\n## Key Features\n- **6 Charts & 4 Palettes**: `Bar`, `Line`, `Scatter`, `Histogram`, `Box Plot`, `Heatmap` with `Ocean`, `Sunset`, `Emerald`, `Mono`.\n- **4 Curated Datasets**: `OS Boot & RAM`, `SaaS Rev & MAU`, `LLM Latency`, `CPU/Mem Heat`.\n- **Stats & Editing**: Exact `N`, `Mean`, `Median`, `Min/Max`, `StdDev`, `IQR`, `Pearson r`, `R²`, `y = mx + b`, inline row edit/add/delete, Y-sort, and 16-level Undo/Redo.\n\n## Formats & Controls\n- **Interop**: Auto **CSV/TSV/JSON** loader plus **SVG**, **PNG**, **A4 PDF 1.4**, **CSV**, and `.dataplot.json`.\n- **Keys & AI**: `1-6`, `G/T/L`, `Ctrl+Z/Y/S`, `Alt+F4`, 50+ `ui-act` nodes.\n\n## Install\n- Run `pkg install dataplot` and launch **DataPlot**."
+        }
+      }
+    },
+    {
+      "id": "promptbench",
+      "track": "B",
+      "name": "PromptBench",
+      "summary": "네이티브 LLM 프롬프트 A/B 평가·단어 Diff·토큰 비용 벤치마크 스튜디오 — 6종 스위트·4축 루브릭·CSV/MD/PDF/.bench.json 출력",
+      "description": "PromptBench는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 LLM 프롬프트 A/B 평가·Diff·비용 벤치마크 스튜디오입니다. 순수 정수(`no_std`)로 6종 스위트(`Code Refactor`·`SQL Safety`·`Bug Triage`·`JSON Schema`·`Korean Summary`·`Security Audit`)를 오프라인 즉시 실행해 `B leads 4-1-1`을 표시합니다.\n\n## 주요 기능\n- **A/B Diff & 승률**: Prompt A/B·입력·출력 편집, 초록/주황/장미 LCS 단어 Diff, Win-Rate 차트.\n- **어서션 & 루브릭**: `contains`·`json_valid`·`max_tokens`·`no_secret_leak`, 4축(`Accuracy`/`Format`/`Safety`/`Concise` `1–5`), `A`/`Tie`/`B` 판정, 24단계 Undo/Redo.\n- **모델 비용 추정**: `Gemini 2.5 Flash/Pro`, `Claude Sonnet`, `GPT-4o Mini`, `Ollama Local $0` 10k 호출 비용·지연 비교.\n\n## 지원 형식 · 단축키\n- **출력**: CSV·Markdown·A4 PDF 1.4(`/home/prompt_eval.*`), `.bench.json` 왕복 저장.\n- **단축키·AI**: `Ctrl+R/Z/Y/S/E`, `1–5`, `D`, `Alt+F4`, 55+ `ui-act`.\n\n## 설치 및 실행\n- `pkg install promptbench` 후 **PromptBench** 실행.",
+      "category": "ai",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/promptbench",
+      "license": "MIT",
+      "icon_style": [
+        "promptbench",
+        "#7C3AED",
+        "#C084FC",
+        "EVL"
+      ],
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "notes": "v0.1.0 — 6종 Prompt A/B 벤치마크(B leads 4-1-1), 단어 Diff, 4종 어서션·4축 루브릭, 5모델 10k 비용 추정, CSV·MD·PDF·.bench.json 출력 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "PromptBench",
+          "summary": "네이티브 LLM 프롬프트 A/B 평가·단어 Diff·토큰 비용 벤치마크 스튜디오 — 6종 스위트·4축 루브릭·CSV/MD/PDF/.bench.json 출력",
+          "description": "PromptBench는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 LLM 프롬프트 A/B 평가·Diff·비용 벤치마크 스튜디오입니다. 순수 정수(`no_std`)로 6종 스위트(`Code Refactor`·`SQL Safety`·`Bug Triage`·`JSON Schema`·`Korean Summary`·`Security Audit`)를 오프라인 즉시 실행해 `B leads 4-1-1`을 표시합니다.\n\n## 주요 기능\n- **A/B Diff & 승률**: Prompt A/B·입력·출력 편집, 초록/주황/장미 LCS 단어 Diff, Win-Rate 차트.\n- **어서션 & 루브릭**: `contains`·`json_valid`·`max_tokens`·`no_secret_leak`, 4축(`Accuracy`/`Format`/`Safety`/`Concise` `1–5`), `A`/`Tie`/`B` 판정, 24단계 Undo/Redo.\n- **모델 비용 추정**: `Gemini 2.5 Flash/Pro`, `Claude Sonnet`, `GPT-4o Mini`, `Ollama Local $0` 10k 호출 비용·지연 비교.\n\n## 지원 형식 · 단축키\n- **출력**: CSV·Markdown·A4 PDF 1.4(`/home/prompt_eval.*`), `.bench.json` 왕복 저장.\n- **단축키·AI**: `Ctrl+R/Z/Y/S/E`, `1–5`, `D`, `Alt+F4`, 55+ `ui-act`.\n\n## 설치 및 실행\n- `pkg install promptbench` 후 **PromptBench** 실행."
+        },
+        "en": {
+          "name": "PromptBench",
+          "summary": "Native LLM prompt A/B evaluation, word-diff & token-cost benchmark studio with 6-case suite, 4-axis rubric, and CSV/MD/PDF/.bench.json exports",
+          "description": "PromptBench is an MIT-licensed native FreeModOS `uitk` Rust LLM prompt A/B eval, diff, and cost studio. Built in pure integer Rust, it opens offline on a 6-case suite (`Code Refactor`, `SQL Safety`, `Bug Triage`, `JSON Schema`, `Korean Summary`, `Security Audit`) showing `B leads 4-1-1`.\n\n## Key Features\n- **A/B Diff**: Edit Prompt A/B, input, and output with green/amber/rose word-diff highlights and Win-Rate bars.\n- **Eval & Rubric**: `contains`, `json_valid`, `max_tokens`, `no_secret_leak`, 4-axis (`1-5`) rubric, `A`/`Tie`/`B` override, 24-level Undo/Redo.\n- **Model Cost**: Compare `Gemini 2.5 Flash/Pro`, `Claude Sonnet`, `GPT-4o Mini`, and `Ollama Local $0` 10k-call cost.\n\n## Formats & Keys\n- **Exports**: CSV, Markdown Diff, A4 PDF 1.4 (`/home/prompt_eval.*`), `.bench.json`.\n- **Keys & AI**: `Ctrl+R/Z/Y/S/E`, `1-5`, `D`, `Alt+F4`, 55+ `ui-act`.\n\n## Install\n- Run `pkg install promptbench` and launch **PromptBench**."
+        }
+      }
+    },
+    {
+      "id": "logscope",
+      "track": "B",
+      "name": "LogScope",
+      "summary": "네이티브 구조화 로그 분석기·타임라인 히스토그램·이상 탐지 인스펙터 — JSONL/Syslog/COM2 자동 파싱·p95 지연·CSV/Markdown/JSONL 내보내기",
+      "description": "LogScope는 FreeModOS `uitk` 네이티브 순수 정수 Rust로 제작된 MIT 라이선스 구조화 로그 분석기 및 이상 탐지 인스펙터입니다. 실행 즉시 5개 서비스(`store-api`·`pkgd`·`netsrv`·`peldr`·`authd`)의 48건 혼합 장애 로그(JSONL·Syslog·COM2)를 열어 ERROR 구조화 필드와 16버킷 히스토그램을 표시합니다.\n\n## 주요 기능\n- **멀티 포맷 파싱**: 줄 단위 **JSONL**, **Syslog**, **FreeModOS COM2** 자동 감지 및 `/home`의 `.log`·`.jsonl`·`.txt` 로드.\n- **필터 & 히스토그램**: 심각도(`ALL`~`DEBUG`) 라이브 카운트, 서비스 필터, 와일드카드(`*`)·부정(`!term`) 검색, 16버킷 구간 격리.\n- **이상 탐지 & 북마크**: 정수 `p50`/`p95` 지연(ms), 에러율(%), 피크 버스트, 최다 장애 서비스, 북마크(`B`)·다음 에러(`E`).\n\n## 내보내기 · 설치\n- **출력·호환**: CSV, 포스트모템 Markdown, JSONL, `.logscope.json` 세션 왕복 저장 · 60개 OS 시맨틱 제어 · `pkg install logscope`.",
+      "category": "development",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/logscope",
+      "license": "MIT",
+      "icon_style": [
+        "logscope",
+        "#1E293B",
+        "#34D399",
+        "LOG"
+      ],
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "notes": "v0.1.0 — 48건 혼합 장애 로그(JSONL·Syslog·COM2), 16버킷 심각도 스택 히스토그램, p50/p95·에러 버스트 이상 탐지, 와일드카드/부정 검색, CSV·포스트모템 Markdown·JSONL·.logscope.json 왕복 저장 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "LogScope",
+          "summary": "네이티브 구조화 로그 분석기·타임라인 히스토그램·이상 탐지 인스펙터 — JSONL/Syslog/COM2 자동 파싱·p95 지연·CSV/Markdown/JSONL 내보내기",
+          "description": "LogScope는 FreeModOS `uitk` 네이티브 순수 정수 Rust로 제작된 MIT 라이선스 구조화 로그 분석기 및 이상 탐지 인스펙터입니다. 실행 즉시 5개 서비스(`store-api`·`pkgd`·`netsrv`·`peldr`·`authd`)의 48건 혼합 장애 로그(JSONL·Syslog·COM2)를 열어 ERROR 구조화 필드와 16버킷 히스토그램을 표시합니다.\n\n## 주요 기능\n- **멀티 포맷 파싱**: 줄 단위 **JSONL**, **Syslog**, **FreeModOS COM2** 자동 감지 및 `/home`의 `.log`·`.jsonl`·`.txt` 로드.\n- **필터 & 히스토그램**: 심각도(`ALL`~`DEBUG`) 라이브 카운트, 서비스 필터, 와일드카드(`*`)·부정(`!term`) 검색, 16버킷 구간 격리.\n- **이상 탐지 & 북마크**: 정수 `p50`/`p95` 지연(ms), 에러율(%), 피크 버스트, 최다 장애 서비스, 북마크(`B`)·다음 에러(`E`).\n\n## 내보내기 · 설치\n- **출력·호환**: CSV, 포스트모템 Markdown, JSONL, `.logscope.json` 세션 왕복 저장 · 60개 OS 시맨틱 제어 · `pkg install logscope`."
+        },
+        "en": {
+          "name": "LogScope",
+          "summary": "Native structured log analyzer, stacked severity timeline histogram, and anomaly inspector for JSONL, Syslog, and FreeModOS COM2 logs",
+          "description": "LogScope is an MIT-licensed native FreeModOS `uitk` pure-integer Rust log analyzer and anomaly inspector. It opens on a 48-event mixed incident log (`JSONL`, `Syslog`, `COM2`) across `store-api`, `pkgd`, `netsrv`, `peldr`, and `authd` with a structured field inspector on the selected ERROR line.\n\n## Key Features\n- **Multi-Format Parser**: Auto-detects **JSONL**, **Syslog**, and **COM2** line by line and loads `.log`/`.jsonl`/`.txt` files from `/home`.\n- **Filtering & Timeline**: Live severity pills (`ALL`..`DEBUG`), service filters, `*` wildcard & `!term` negation search, 16-bucket stacked histogram, and bookmarks (`B`, `E`).\n- **Anomaly Summary**: Exact integer `p50`/`p95` latency (ms), error rate %, peak burst bucket, and top failing service.\n\n## Exports & Install\n- **Interop**: Filtered CSV, Incident Postmortem Markdown, JSONL, and `.logscope.json` session · `pkg install logscope`."
+        }
+      }
+    },
+    {
+      "id": "boardclub",
+      "track": "B",
+      "name": "BoardClub 4-in-1",
+      "summary": "네이티브 4종 클래식 전략 보드게임 컬렉션 — 9x9 바둑·8x8 오델로·8x8 체커·커넥트4, 3단계 정수 AI 및 SGF/JSON 기보 저장",
+      "description": "BoardClub 4-in-1은 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 전략 보드게임 컬렉션입니다. 순수 정수 연산으로 9×9 바둑(Baduk) 중반 전투 보드로 즉시 열리며 상단 탭에서 4종 게임을 전환합니다.\n\n## 수록 게임 4종\n- **바둑 9×9**: 활로 계산, 다중 따내기, 자충수 금지, 패(Ko), 중국식 계가(`덤 6.5`), 3단계 AI.\n- **오델로 8×8**: 8방향 뒤집기, 착수점 표시, 자동 패스, 코너·기동성 미니맥스 AI.\n- **체커 8×8**: 의무·연속 다중 점프, 킹 승격(`K`), 알파-베타 AI.\n- **커넥트 4 (7×6)**: 중력 낙하, 4목 강조, Depth-4 전술 AI.\n\n## 스튜디오 · 기보\n- **도구**: `Easy`/`Normal`/`Hard`/`2P`, 힌트(`H`), 무르기(`U`), 새 게임(`N`), 전적 저장.\n- **호환**: 바둑 **SGF**(`/home/game.sgf`), `.board.json` 왕복 저장, 50+ `ui-act` 제어.\n\n## 설치\n- `pkg install boardclub` 후 **BoardClub 4-in-1** 실행.",
+      "category": "games",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/boardclub",
+      "license": "MIT",
+      "icon_style": [
+        "goban",
+        "#92400E",
+        "#FBBF24",
+        "GO"
+      ],
+      "target_scope": "game",
+      "languages": "common,ko,en",
+      "featured": true,
+      "notes": "v0.1.0 — 9x9 바둑·8x8 오델로·8x8 체커·커넥트4 통합, 순수 정수 3단계 AI, SGF/.board.json 기보 및 전적 저장 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "BoardClub 4-in-1",
+          "summary": "네이티브 4종 클래식 전략 보드게임 컬렉션 — 9x9 바둑·8x8 오델로·8x8 체커·커넥트4, 3단계 정수 AI 및 SGF/JSON 기보 저장",
+          "description": "BoardClub 4-in-1은 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 전략 보드게임 컬렉션입니다. 순수 정수 연산으로 9×9 바둑(Baduk) 중반 전투 보드로 즉시 열리며 상단 탭에서 4종 게임을 전환합니다.\n\n## 수록 게임 4종\n- **바둑 9×9**: 활로 계산, 다중 따내기, 자충수 금지, 패(Ko), 중국식 계가(`덤 6.5`), 3단계 AI.\n- **오델로 8×8**: 8방향 뒤집기, 착수점 표시, 자동 패스, 코너·기동성 미니맥스 AI.\n- **체커 8×8**: 의무·연속 다중 점프, 킹 승격(`K`), 알파-베타 AI.\n- **커넥트 4 (7×6)**: 중력 낙하, 4목 강조, Depth-4 전술 AI.\n\n## 스튜디오 · 기보\n- **도구**: `Easy`/`Normal`/`Hard`/`2P`, 힌트(`H`), 무르기(`U`), 새 게임(`N`), 전적 저장.\n- **호환**: 바둑 **SGF**(`/home/game.sgf`), `.board.json` 왕복 저장, 50+ `ui-act` 제어.\n\n## 설치\n- `pkg install boardclub` 후 **BoardClub 4-in-1** 실행."
+        },
+        "en": {
+          "name": "BoardClub 4-in-1",
+          "summary": "Native 4-in-1 classic strategy board games studio: Go 9x9, Othello 8x8, Checkers 8x8, and Connect 4 with 3-level pure-integer AI and SGF/JSON replay",
+          "description": "BoardClub 4-in-1 is an MIT-licensed native FreeModOS `uitk` Rust strategy board games suite. Built in pure integer Rust, it opens on a tactical 9x9 Go Goban with instant tabs for four classics.\n\n## Four Real-Rules Games\n- **Go 9x9**: Flood-fill liberties, captures, suicide & Ko guards, Pass (`P`), Chinese scoring (+6.5 Komi), 3-level AI.\n- **Othello 8x8**: 8-direction flips, valid-move dots, auto-pass, corner/mobility minimax AI.\n- **Checkers 8x8**: Mandatory & multi-jump captures, King crown (`K`), alpha-beta AI.\n- **Connect 4 (7x6)**: Gravity drop, 4-in-a-row highlight, depth-4 tactical AI.\n\n## Controls & Replay\n- **Studio**: `Easy`/`Normal`/`Hard`/`2P`, Hint (`H`), Undo (`U`), New (`N`), persistent W/L/D stats.\n- **Interop**: Go `.sgf` (`/home/game.sgf`), `.board.json` save/load, 50+ `ui-act` nodes.\n\n## Install\n- Run `pkg install boardclub` and launch **BoardClub 4-in-1**."
+        }
+      }
+    },
+    {
+      "id": "roguecrypt",
+      "track": "B",
+      "name": "RogueCrypt",
+      "summary": "순수 정수 Rust 턴제 절차 던전 로그라이크 RPG — 횃불 시야(FOV)·16×16 픽셀 아트·3종 스킬·크립트 로드 보스·AI 시맨틱 플레이",
+      "description": "RogueCrypt는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 턴제 절차 던전 로그라이크 RPG입니다. 실행 즉시 횃불이 비추는 1층 석실 쇼케이스(보물상자·물약·고블린·해골·미니맵 계단)에서 모험을 시작합니다.\n\n## 주요 기능\n- **결정론적 절차 던전**: 시드 기반 `32×22` 5개 층, BFS 도달성 검증 계단, 문·기둥·가시 함정·치유 분수, 5층 **크립트 로드** 보스전.\n- **횃불 FOV · 픽셀 아트**: 순수 정수 레이캐스트 시야·푸른 안개(Fog of War)와 16×16 맞춤 픽셀 타일·스프라이트 및 실시간 미니맵.\n- **전술 RPG**: 충돌 근접 전투, 스킬 3종(`Fireball`, `Iron Shield`, `Blink Dash`), 장비·물약·마나 스크롤, 레벨업, 자동 탐험(`X`).\n\n## 저장 · AI 제어\n- **영구 저장**: `/home/.appdata/roguecrypt/save.rogue.json` 이어하기, Top-5 명예의 전당, 시드 재현.\n- **단축키·시맨틱**: `WASD`/방향키, `1–3` 스킬, `H/M/F/X/>`, 40+ `ui-act` 제어.\n\n## 설치 및 실행\n- `pkg install roguecrypt` 후 런처에서 **RogueCrypt** 실행.",
+      "category": "games",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/roguecrypt",
+      "license": "MIT",
+      "icon_style": [
+        "dungeon",
+        "#991B1B",
+        "#FB7185",
+        "RPG"
+      ],
+      "target_scope": "game",
+      "languages": "common,ko,en",
+      "featured": true,
+      "notes": "v0.1.0 — 시드 절차 던전(32×22·5층+크립트 로드 보스), 순수 정수 횃불 FOV, 16×16 픽셀 스프라이트, 3종 스킬·장비·자동탐험·세이브/명예의 전당 및 40+ AI 시맨틱 제어 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "RogueCrypt",
+          "summary": "순수 정수 Rust 턴제 절차 던전 로그라이크 RPG — 횃불 시야(FOV)·16×16 픽셀 아트·3종 스킬·크립트 로드 보스·AI 시맨틱 플레이",
+          "description": "RogueCrypt는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 턴제 절차 던전 로그라이크 RPG입니다. 실행 즉시 횃불이 비추는 1층 석실 쇼케이스(보물상자·물약·고블린·해골·미니맵 계단)에서 모험을 시작합니다.\n\n## 주요 기능\n- **결정론적 절차 던전**: 시드 기반 `32×22` 5개 층, BFS 도달성 검증 계단, 문·기둥·가시 함정·치유 분수, 5층 **크립트 로드** 보스전.\n- **횃불 FOV · 픽셀 아트**: 순수 정수 레이캐스트 시야·푸른 안개(Fog of War)와 16×16 맞춤 픽셀 타일·스프라이트 및 실시간 미니맵.\n- **전술 RPG**: 충돌 근접 전투, 스킬 3종(`Fireball`, `Iron Shield`, `Blink Dash`), 장비·물약·마나 스크롤, 레벨업, 자동 탐험(`X`).\n\n## 저장 · AI 제어\n- **영구 저장**: `/home/.appdata/roguecrypt/save.rogue.json` 이어하기, Top-5 명예의 전당, 시드 재현.\n- **단축키·시맨틱**: `WASD`/방향키, `1–3` 스킬, `H/M/F/X/>`, 40+ `ui-act` 제어.\n\n## 설치 및 실행\n- `pkg install roguecrypt` 후 런처에서 **RogueCrypt** 실행."
+        },
+        "en": {
+          "name": "RogueCrypt",
+          "summary": "Pure-integer native Rust turn-based procedural dungeon roguelike RPG with torchlight FOV, 16x16 pixel sprites, 3 skills, Crypt Lord boss, and semantic AI play",
+          "description": "RogueCrypt is an MIT-licensed native FreeModOS `uitk` Rust turn-based roguelike RPG. Built in pure integer Rust, it opens in a torchlit Depth 1 Crypt Showcase with corridors, treasure chest, potion, Goblin, Skeleton, and minimap.\n\n## Key Features\n- **Seeded 5-Depth Crypt**: Deterministic `32x22` maps with BFS-verified stairs, doors, pillars, spike traps, fountains, and the Depth 5 **Crypt Lord** boss.\n- **Torchlight FOV & Sprites**: Pure-integer raycast vision, cool blue fog-of-war, 16x16 pixel sprites, and live minimap.\n- **Tactical RPG**: Bump melee, `Fireball`, `Iron Shield`, `Blink Dash`, gear, potions, scrolls, level-ups, and Auto-Explore (`X`).\n\n## Save & Controls\n- **Persistence**: Save/load runs, Top-5 Hall of Fame, custom seeds.\n- **Keys & AI**: `WASD`/Arrows, `1-3`, `H/M/F/X/>`, 40+ `ui-act` nodes.\n\n## Install\n- Run `pkg install roguecrypt` and launch **RogueCrypt**."
+        }
+      }
+    },
+    {
+      "id": "qrstudio",
+      "track": "B",
+      "name": "QRStudio",
+      "summary": "표준 QR 코드·Code 128B·EAN-13 바코드 생성 스튜디오 — 5종 템플릿·WCAG 대비 검사·SVG/PNG/A4 라벨 PDF 출력",
+      "description": "QRStudio는 순수 정수 Rust(`uitk`)로 제작된 MIT 라이선스 FreeModOS 네이티브 QR·1D 바코드 스튜디오입니다. 실행 시 스캔 가능한 `https://store.freemodos.com` QR 코드와 `PASS 21:1` 대비 배지를 즉시 표시합니다.\n\n## 표준 인코딩 엔진\n- **ISO/IEC 18004 QR 코드**: GF(256) `0x11D` Reed-Solomon ECC, `L/M/Q/H` 오류 복원, 자동 버전 선택, BCH(15,5) 포맷, 8종 마스크 최적화, 내장 검증.\n- **1D 바코드**: **Code 128B**(모듈로-103 체크섬) 및 **EAN-13**(자동 모듈로-10 체크 디지트·95모듈 가드).\n\n## 템플릿 · 스타일 · 출력\n- **템플릿 5종**: `URL / Link`, `Wi-Fi (WPA)`, `vCard`, `Email / Text`, `EAN-13 Product`.\n- **커스터마이징**: 테마 5종, `Square`/`Rounded`, 콰이어트 존(`2`/`4`), 캡션, WCAG 대비 검사.\n- **출력**: **SVG**, **PNG**, **A4 2×4 라벨 PDF 1.4**, `.qr.json` 왕복 저장.\n\n## 설치 및 실행\n- `pkg install qrstudio` 후 런처에서 **QRStudio** 실행.",
+      "category": "utilities",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/qrstudio",
+      "license": "MIT",
+      "icon_style": [
+        "qrcode",
+        "#1E3A8A",
+        "#60A5FA",
+        "QR"
+      ],
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "notes": "v0.1.0 — ISO/IEC 18004 QR 코드(GF(256) Reed-Solomon·자동 마스크)·Code 128B·EAN-13 생성기, 5종 스마트 템플릿, WCAG 대비 검사, SVG/PNG/A4 2×4 PDF 라벨 시트 출력 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "QRStudio",
+          "summary": "표준 QR 코드·Code 128B·EAN-13 바코드 생성 스튜디오 — 5종 템플릿·WCAG 대비 검사·SVG/PNG/A4 라벨 PDF 출력",
+          "description": "QRStudio는 순수 정수 Rust(`uitk`)로 제작된 MIT 라이선스 FreeModOS 네이티브 QR·1D 바코드 스튜디오입니다. 실행 시 스캔 가능한 `https://store.freemodos.com` QR 코드와 `PASS 21:1` 대비 배지를 즉시 표시합니다.\n\n## 표준 인코딩 엔진\n- **ISO/IEC 18004 QR 코드**: GF(256) `0x11D` Reed-Solomon ECC, `L/M/Q/H` 오류 복원, 자동 버전 선택, BCH(15,5) 포맷, 8종 마스크 최적화, 내장 검증.\n- **1D 바코드**: **Code 128B**(모듈로-103 체크섬) 및 **EAN-13**(자동 모듈로-10 체크 디지트·95모듈 가드).\n\n## 템플릿 · 스타일 · 출력\n- **템플릿 5종**: `URL / Link`, `Wi-Fi (WPA)`, `vCard`, `Email / Text`, `EAN-13 Product`.\n- **커스터마이징**: 테마 5종, `Square`/`Rounded`, 콰이어트 존(`2`/`4`), 캡션, WCAG 대비 검사.\n- **출력**: **SVG**, **PNG**, **A4 2×4 라벨 PDF 1.4**, `.qr.json` 왕복 저장.\n\n## 설치 및 실행\n- `pkg install qrstudio` 후 런처에서 **QRStudio** 실행."
+        },
+        "en": {
+          "name": "QRStudio",
+          "summary": "Standards-compliant QR Code, Code 128B, and EAN-13 barcode studio with 5 smart templates, WCAG contrast check, and SVG/PNG/A4 PDF export",
+          "description": "QRStudio is an MIT-licensed native FreeModOS `uitk` Rust QR and linear barcode generator in pure integer Rust. It opens with a scannable `https://store.freemodos.com` QR code and `PASS 21:1` contrast badge.\n\n## Standards Engines\n- **ISO/IEC 18004 QR**: GF(256) `0x11D` Reed-Solomon ECC, `L/M/Q/H` levels, auto version selection, BCH(15,5) format bits, 8-mask optimization, and live verification.\n- **Linear Barcodes**: **Code 128B** (mod-103 checksum) and **EAN-13** (auto mod-10 check digit, 95-module guards).\n\n## Templates, Style & Exports\n- **5 Templates**: `URL / Link`, `Wi-Fi (WPA)`, `vCard`, `Email / Text`, `EAN-13 Product`.\n- **Styling**: 5 themes, `Square`/`Rounded` modules, `2`/`4` quiet zone, caption, WCAG contrast badge.\n- **Exports**: Vector **SVG**, **PNG**, printable **A4 2x4 PDF 1.4**, and `.qr.json` round-trip.\n\n## Install\n- Run `pkg install qrstudio` and launch **QRStudio**."
+        }
+      }
+    },
+    {
+      "id": "focustimer",
+      "track": "B",
+      "name": "FocusTimer",
+      "summary": "네이티브 포모도로 워크스테이션·프로젝트 시간 추적·12주 집중 히트맵 스튜디오 — 원형 링·스트릭·CSV/Markdown/PDF 1.4 출력",
+      "description": "FocusTimer는 FreeModOS `uitk` 네이티브 Rust로 만든 MIT 라이선스 포모도로·시간 추적 스튜디오입니다. 순수 정수 LUT 원형 링을 `18:20 / 25:00` 일시정지로 열어 9일 스트릭과 일일 목표 `4 / 6`을 바로 확인합니다.\n\n## 주요 기능\n- **포모도로 링**: `Focus 25m`, `Deep 50m`, `Short 5m`, `Long 15m`, `±5m` 조정, 시작/일시정지(`Space`), 리셋(`R`), 즉시 기록(`Enter`), 일시정지 무부하.\n- **프로젝트·목표**: 5개 컬러 프로젝트 비중 바, 작업 메모, `+15m`/`+25m` 퀵 로그, 일일 목표(`4–12회`).\n- **12주 히트맵**: 7×12 5단계 에메랄드 그리드, 현재·최고 스트릭, 7일 차트, 세션 삭제, 16단계 Undo/Redo.\n\n## 출력 · 제어\n- **표준 파일**: `timesheet.csv`, `focus_report.md`, A4 `focus_report.pdf`, `history.json` 저장·복원.\n- **AI·단축키**: `Space`, `Enter`, `R`, `1–4`, `Ctrl+Z/Y/S`, `Alt+F4`, 53개 `ui-act` 제어.\n\n## 설치\n- `pkg install focustimer` 후 런처에서 **FocusTimer** 실행.",
+      "category": "productivity",
+      "caps": [
+        "home-files"
+      ],
+      "homepage": "https://github.com/daystar7777/FreeModOSApp/tree/main/crates/focustimer",
+      "license": "MIT",
+      "icon_style": [
+        "pomodoro",
+        "#047857",
+        "#34D399",
+        "FOC"
+      ],
+      "target_scope": "common",
+      "languages": "common,ko,en",
+      "featured": true,
+      "notes": "v0.1.0 — 순수 정수 원형 포모도로 링, 5개 프로젝트 시간 추적, 12주 에메랄드 히트맵, 7일 차트, CSV·Markdown·PDF 1.4·JSON 저장 최초 릴리스",
+      "translations": {
+        "ko": {
+          "name": "FocusTimer",
+          "summary": "네이티브 포모도로 워크스테이션·프로젝트 시간 추적·12주 집중 히트맵 스튜디오 — 원형 링·스트릭·CSV/Markdown/PDF 1.4 출력",
+          "description": "FocusTimer는 FreeModOS `uitk` 네이티브 Rust로 만든 MIT 라이선스 포모도로·시간 추적 스튜디오입니다. 순수 정수 LUT 원형 링을 `18:20 / 25:00` 일시정지로 열어 9일 스트릭과 일일 목표 `4 / 6`을 바로 확인합니다.\n\n## 주요 기능\n- **포모도로 링**: `Focus 25m`, `Deep 50m`, `Short 5m`, `Long 15m`, `±5m` 조정, 시작/일시정지(`Space`), 리셋(`R`), 즉시 기록(`Enter`), 일시정지 무부하.\n- **프로젝트·목표**: 5개 컬러 프로젝트 비중 바, 작업 메모, `+15m`/`+25m` 퀵 로그, 일일 목표(`4–12회`).\n- **12주 히트맵**: 7×12 5단계 에메랄드 그리드, 현재·최고 스트릭, 7일 차트, 세션 삭제, 16단계 Undo/Redo.\n\n## 출력 · 제어\n- **표준 파일**: `timesheet.csv`, `focus_report.md`, A4 `focus_report.pdf`, `history.json` 저장·복원.\n- **AI·단축키**: `Space`, `Enter`, `R`, `1–4`, `Ctrl+Z/Y/S`, `Alt+F4`, 53개 `ui-act` 제어.\n\n## 설치\n- `pkg install focustimer` 후 런처에서 **FocusTimer** 실행."
+        },
+        "en": {
+          "name": "FocusTimer",
+          "summary": "Native Pomodoro workstation, multi-project time tracker, and 12-week focus heatmap studio with circular ring, streaks, and CSV/Markdown/PDF 1.4 export",
+          "description": "FocusTimer is an MIT-licensed native FreeModOS `uitk` Rust Pomodoro workstation and time tracker. Rendered with pure integer LUTs, it opens paused at `18:20 / 25:00` with a 9-day streak and `4 / 6` daily goal showcase.\n\n## Key Features\n- **Pomodoro Ring**: `Focus 25m`, `Deep 50m`, `Short 5m`, `Long 15m`, `±5m` tuning, `Space` start/pause, `R` reset, `Enter` complete & log, zero-CPU pause.\n- **Projects & Goal**: 5 color-coded projects with distribution bars, task note, `+15m`/`+25m` quick log, `4-12` daily goal.\n- **12-Week Heatmap**: 7×12 5-level emerald grid, streaks, 7-day bars, session delete, 16-level Undo/Redo.\n\n## Exports & Controls\n- **Formats**: `timesheet.csv`, `focus_report.md`, A4 `focus_report.pdf`, `history.json`.\n- **Keys & AI**: `Space`, `Enter`, `R`, `1-4`, `Ctrl+Z/Y/S`, `Alt+F4`, 53 `ui-act` nodes.\n\n## Install\n- Run `pkg install focustimer` and launch **FocusTimer**."
         }
       }
     }

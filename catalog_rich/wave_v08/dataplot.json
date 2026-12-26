@@ -1,0 +1,18 @@
+{
+  "app_id": "dataplot",
+  "category": "development",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 순수 정수(Q2) 통계 엔진, 6종 차트, 4종 내장 데이터셋, CSV/TSV/JSON 파서, SVG·PNG·A4 PDF 1.4·CSV 출력 최초 릴리스",
+  "ko": {
+    "name": "DataPlot",
+    "summary": "순수 정수 연산 네이티브 데이터 시각화·통계 스튜디오 — 6종 차트·OLS 회귀·Pearson r·CSV/TSV/JSON·SVG/PNG/PDF 리포트",
+    "description": "DataPlot은 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 데이터 시각화·통계 스튜디오입니다. 부동소수점 없이 Q2 고정소수점(`i128`/`i64`)만으로 평균·중앙값·표준편차·사분위수·Pearson `r`과 OLS 선형 회귀(`y = mx + b`)를 계산합니다.\n\n## 주요 기능\n- **6종 차트·4종 팔레트**: `Bar`, `Line`, `Scatter`, `Histogram`, `Box Plot`, `Heatmap`과 `Ocean`/`Sunset`/`Emerald`/`Mono`.\n- **프리셋 4종**: `OS Boot & RAM`, `SaaS Rev & MAU`, `LLM Latency`, `CPU/Mem Heat`.\n- **통계·편집**: `N`, `Mean`, `Median`, `Min/Max`, `StdDev`, `IQR`, `r/R²`, 인라인 행 편집·추가·정렬 및 16단계 Undo/Redo.\n\n## 지원 형식 · 단축키\n- **호환 포맷**: **CSV/TSV/JSON** 불러오기, **SVG**, **PNG**, **A4 PDF 1.4**, **CSV**, `.dataplot.json` 왕복 저장.\n- **단축키·AI**: `1–6`, `G/T/L`, `Ctrl+Z/Y/S`, `Alt+F4`, 50+ `ui-act` 제어.\n\n## 설치 및 실행\n- `pkg install dataplot` 후 런처에서 **DataPlot** 실행."
+  },
+  "en": {
+    "name": "DataPlot",
+    "summary": "Pure-integer native data visualization and statistics studio with 6 chart modes, OLS regression, Pearson r, CSV/TSV/JSON import, and SVG/PNG/PDF export",
+    "description": "DataPlot is an MIT-licensed native FreeModOS `uitk` Rust data visualization and statistics studio. Built with zero floats using Q2 fixed-point `i128`/`i64` math, it opens on a multi-series OS benchmark dataset with live KPI cards.\n\n## Key Features\n- **6 Charts & 4 Palettes**: `Bar`, `Line`, `Scatter`, `Histogram`, `Box Plot`, `Heatmap` with `Ocean`, `Sunset`, `Emerald`, `Mono`.\n- **4 Curated Datasets**: `OS Boot & RAM`, `SaaS Rev & MAU`, `LLM Latency`, `CPU/Mem Heat`.\n- **Stats & Editing**: Exact `N`, `Mean`, `Median`, `Min/Max`, `StdDev`, `IQR`, `Pearson r`, `R²`, `y = mx + b`, inline row edit/add/delete, Y-sort, and 16-level Undo/Redo.\n\n## Formats & Controls\n- **Interop**: Auto **CSV/TSV/JSON** loader plus **SVG**, **PNG**, **A4 PDF 1.4**, **CSV**, and `.dataplot.json`.\n- **Keys & AI**: `1-6`, `G/T/L`, `Ctrl+Z/Y/S`, `Alt+F4`, 50+ `ui-act` nodes.\n\n## Install\n- Run `pkg install dataplot` and launch **DataPlot**."
+  }
+}

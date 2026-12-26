@@ -1,0 +1,18 @@
+{
+  "app_id": "boardclub",
+  "category": "games",
+  "target_scope": "game",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 9x9 바둑·8x8 오델로·8x8 체커·커넥트4 통합, 순수 정수 3단계 AI, SGF/.board.json 기보 및 전적 저장 최초 릴리스",
+  "ko": {
+    "name": "BoardClub 4-in-1",
+    "summary": "네이티브 4종 클래식 전략 보드게임 컬렉션 — 9x9 바둑·8x8 오델로·8x8 체커·커넥트4, 3단계 정수 AI 및 SGF/JSON 기보 저장",
+    "description": "BoardClub 4-in-1은 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 전략 보드게임 컬렉션입니다. 순수 정수 연산으로 9×9 바둑(Baduk) 중반 전투 보드로 즉시 열리며 상단 탭에서 4종 게임을 전환합니다.\n\n## 수록 게임 4종\n- **바둑 9×9**: 활로 계산, 다중 따내기, 자충수 금지, 패(Ko), 중국식 계가(`덤 6.5`), 3단계 AI.\n- **오델로 8×8**: 8방향 뒤집기, 착수점 표시, 자동 패스, 코너·기동성 미니맥스 AI.\n- **체커 8×8**: 의무·연속 다중 점프, 킹 승격(`K`), 알파-베타 AI.\n- **커넥트 4 (7×6)**: 중력 낙하, 4목 강조, Depth-4 전술 AI.\n\n## 스튜디오 · 기보\n- **도구**: `Easy`/`Normal`/`Hard`/`2P`, 힌트(`H`), 무르기(`U`), 새 게임(`N`), 전적 저장.\n- **호환**: 바둑 **SGF**(`/home/game.sgf`), `.board.json` 왕복 저장, 50+ `ui-act` 제어.\n\n## 설치\n- `pkg install boardclub` 후 **BoardClub 4-in-1** 실행."
+  },
+  "en": {
+    "name": "BoardClub 4-in-1",
+    "summary": "Native 4-in-1 classic strategy board games studio: Go 9x9, Othello 8x8, Checkers 8x8, and Connect 4 with 3-level pure-integer AI and SGF/JSON replay",
+    "description": "BoardClub 4-in-1 is an MIT-licensed native FreeModOS `uitk` Rust strategy board games suite. Built in pure integer Rust, it opens on a tactical 9x9 Go Goban with instant tabs for four classics.\n\n## Four Real-Rules Games\n- **Go 9x9**: Flood-fill liberties, captures, suicide & Ko guards, Pass (`P`), Chinese scoring (+6.5 Komi), 3-level AI.\n- **Othello 8x8**: 8-direction flips, valid-move dots, auto-pass, corner/mobility minimax AI.\n- **Checkers 8x8**: Mandatory & multi-jump captures, King crown (`K`), alpha-beta AI.\n- **Connect 4 (7x6)**: Gravity drop, 4-in-a-row highlight, depth-4 tactical AI.\n\n## Controls & Replay\n- **Studio**: `Easy`/`Normal`/`Hard`/`2P`, Hint (`H`), Undo (`U`), New (`N`), persistent W/L/D stats.\n- **Interop**: Go `.sgf` (`/home/game.sgf`), `.board.json` save/load, 50+ `ui-act` nodes.\n\n## Install\n- Run `pkg install boardclub` and launch **BoardClub 4-in-1**."
+  }
+}

@@ -442,6 +442,122 @@ def render_icon(kind: str, primary: str, accent: str, badge: str) -> Image.Image
         d.line([(128, 144), (164, 192)], fill=white, width=12)
         for cx, cy in ((128, 106), (128, 144), (82, 122), (176, 90), (96, 194), (164, 192)):
             d.ellipse([cx - 8, cy - 8, cx + 8, cy + 8], fill=(250, 204, 21, 255))
+    elif kind == "totp":
+        # 2FA security shield with radial 30s countdown ring & 6-dot OTP grid
+        d.polygon([(128, 38), (204, 68), (192, 166), (128, 218), (64, 166), (52, 68)], fill=panel, outline=soft, width=8)
+        d.arc([76, 72, 180, 176], start=270, end=170, fill=(74, 222, 128, 255), width=12)
+        for dx in (104, 128, 152):
+            for dy in (110, 136):
+                d.ellipse([dx - 7, dy - 7, dx + 7, dy + 7], fill=white)
+    elif kind == "filecrypt":
+        # Encrypted file vault with padlock & gold AEAD authentication seal
+        d.rounded_rectangle([46, 40, 184, 212], radius=18, fill=panel, outline=soft, width=7)
+        for y in (72, 98, 124):
+            d.rounded_rectangle([66, y, 158, y + 12], radius=5, fill=(*c2, 170))
+        d.arc([128, 114, 192, 178], start=180, end=360, fill=white, width=12)
+        d.rounded_rectangle([116, 144, 204, 214], radius=16, fill=(250, 204, 21, 245), outline=panel, width=5)
+        d.ellipse([150, 166, 170, 186], fill=panel)
+    elif kind == "cert":
+        # X.509 certificate document with verified rosette badge
+        d.rounded_rectangle([42, 46, 214, 184], radius=18, fill=panel, outline=soft, width=7)
+        for y, endx in ((72, 190), (98, 164), (124, 142)):
+            d.rounded_rectangle([64, y, endx, y + 12], radius=5, fill=white)
+        d.polygon([(148, 166), (140, 218), (164, 202), (188, 218), (180, 166)], fill=soft)
+        d.ellipse([136, 122, 194, 180], fill=(74, 222, 128, 255), outline=white, width=6)
+        d.line([(152, 152), (162, 164), (180, 140)], fill=panel, width=8, joint="curve")
+    elif kind == "kanban":
+        # 3-column kanban board with priority colored task cards
+        d.rounded_rectangle([36, 44, 220, 212], radius=20, fill=panel, outline=soft, width=7)
+        cols = [
+            (50, [(62, 100, soft), (110, 146, white), (156, 192, (251, 191, 36, 255))]),
+            (104, [(62, 108, (244, 114, 182, 255)), (118, 158, white)]),
+            (158, [(62, 98, (74, 222, 128, 255)), (108, 144, (74, 222, 128, 255)), (154, 188, soft)]),
+        ]
+        for cx, cards in cols:
+            for y0, y1, col in cards:
+                d.rounded_rectangle([cx, y0, cx + 46, y1], radius=8, fill=col)
+    elif kind == "diagram":
+        # Flowchart nodes (rounded + diamond + DB cylinder) with connectors
+        d.rounded_rectangle([38, 44, 218, 212], radius=20, fill=panel, outline=soft, width=6)
+        d.line([(92, 92), (128, 128)], fill=white, width=7)
+        d.line([(128, 128), (172, 168)], fill=white, width=7)
+        d.line([(128, 128), (176, 86)], fill=soft, width=7)
+        d.rounded_rectangle([50, 62, 114, 102], radius=12, fill=soft, outline=white, width=4)
+        d.polygon([(128, 98), (158, 128), (128, 158), (98, 128)], fill=(250, 204, 21, 255), outline=white, width=4)
+        d.rounded_rectangle([148, 148, 204, 192], radius=14, fill=(74, 222, 128, 255), outline=white, width=4)
+        d.ellipse([158, 62, 200, 104], fill=white)
+    elif kind == "dataplot":
+        # Analytics bars + glowing regression trendline & scatter points
+        d.rounded_rectangle([38, 44, 218, 212], radius=20, fill=panel, outline=soft, width=7)
+        for bx, top, col in ((58, 148, soft), (94, 120, soft), (130, 134, soft), (166, 92, white)):
+            d.rounded_rectangle([bx, top, bx + 24, 192], radius=6, fill=col)
+        d.line([(62, 142), (106, 110), (142, 118), (186, 74)], fill=(250, 204, 21, 255), width=9, joint="curve")
+        for px, py in ((62, 142), (106, 110), (142, 118), (186, 74)):
+            d.ellipse([px - 9, py - 9, px + 9, py + 9], fill=white, outline=(250, 204, 21, 255), width=4)
+    elif kind == "promptbench":
+        # A/B LLM prompt benchmark split cards + winning score meter
+        d.rounded_rectangle([38, 48, 122, 186], radius=16, fill=panel, outline=soft, width=6)
+        d.rounded_rectangle([134, 48, 218, 186], radius=16, fill=panel, outline=(74, 222, 128, 255), width=7)
+        for y in (72, 98, 124):
+            d.rounded_rectangle([54, y, 106, y + 12], radius=5, fill=soft)
+            d.rounded_rectangle([150, y, 202, y + 12], radius=5, fill=white)
+        d.rounded_rectangle([54, 152, 94, 168], radius=6, fill=(251, 191, 36, 255))
+        d.rounded_rectangle([150, 152, 204, 168], radius=6, fill=(74, 222, 128, 255))
+        d.rounded_rectangle([56, 198, 200, 212], radius=6, fill=soft)
+    elif kind == "logscope":
+        # Stacked green/amber/crimson severity histogram + structured log lines
+        d.rounded_rectangle([38, 44, 218, 212], radius=20, fill=panel, outline=soft, width=7)
+        bars = [
+            (58, 44, 16, 0), (80, 56, 24, 12), (102, 34, 14, 0),
+            (124, 40, 26, 36), (146, 48, 20, 18), (168, 52, 12, 0), (190, 38, 14, 8),
+        ]
+        for x, g_h, a_h, r_h in bars:
+            y = 148
+            d.rectangle([x, y - g_h, x + 14, y], fill=(74, 222, 128, 255))
+            y -= g_h
+            if a_h:
+                d.rectangle([x, y - a_h, x + 14, y], fill=(250, 204, 21, 255))
+                y -= a_h
+            if r_h:
+                d.rectangle([x, y - r_h, x + 14, y], fill=(244, 63, 94, 255))
+        d.rounded_rectangle([56, 162, 144, 174], radius=5, fill=white)
+        d.rounded_rectangle([56, 182, 196, 194], radius=5, fill=soft)
+    elif kind == "goban":
+        # Wooden Go board grid with shaded black & white stones
+        d.rounded_rectangle([40, 40, 216, 216], radius=20, fill=(217, 167, 96, 255), outline=white, width=6)
+        for i in range(4):
+            pos = 68 + i * 40
+            d.line([(68, pos), (188, pos)], fill=(60, 40, 20, 230), width=4)
+            d.line([(pos, 68), (pos, 188)], fill=(60, 40, 20, 230), width=4)
+        for cx, cy in ((108, 108), (148, 148), (108, 188)):
+            d.ellipse([cx - 18, cy - 18, cx + 18, cy + 18], fill=(18, 22, 32, 255), outline=(100, 116, 139, 255), width=3)
+        for cx, cy in ((148, 108), (108, 148), (188, 148)):
+            d.ellipse([cx - 18, cy - 18, cx + 18, cy + 18], fill=(248, 250, 252, 255), outline=(148, 163, 184, 255), width=3)
+    elif kind == "dungeon":
+        # Roguelike glowing dungeon arch + crossed sword & ruby gem
+        d.rounded_rectangle([40, 42, 216, 214], radius=22, fill=panel, outline=soft, width=7)
+        d.chord([64, 56, 192, 184], start=180, end=360, fill=(30, 41, 59, 240), outline=soft, width=7)
+        d.rectangle([64, 120, 192, 196], fill=(30, 41, 59, 240), outline=soft, width=6)
+        d.line([(86, 174), (170, 90)], fill=white, width=14)
+        d.line([(86, 90), (170, 174)], fill=white, width=14)
+        d.polygon([(128, 96), (154, 132), (128, 168), (102, 132)], fill=(244, 63, 94, 255), outline=(250, 204, 21, 255), width=5)
+    elif kind == "qrcode":
+        # Crisp high-contrast QR code with 3 finder squares & data modules
+        d.rounded_rectangle([38, 38, 218, 218], radius=22, fill=white, outline=soft, width=7)
+        ink = (15, 23, 42, 255)
+        for fx, fy in ((54, 54), (154, 54), (54, 154)):
+            d.rectangle([fx, fy, fx + 48, fy + 48], outline=ink, width=9)
+            d.rectangle([fx + 16, fy + 16, fx + 32, fy + 32], fill=ink)
+        for mx, my in ((114, 62), (128, 84), (114, 114), (138, 114), (164, 114), (184, 128), (116, 146), (144, 154), (176, 154), (128, 178), (162, 182), (186, 182)):
+            d.rectangle([mx, my, mx + 16, my + 16], fill=ink)
+    elif kind == "pomodoro":
+        # Glowing emerald circular Pomodoro focus ring + timer hand + streak dots
+        d.rounded_rectangle([38, 42, 218, 214], radius=22, fill=panel, outline=soft, width=6)
+        d.ellipse([60, 56, 196, 192], outline=(51, 65, 85, 230), width=14)
+        d.arc([60, 56, 196, 192], start=270, end=195, fill=(52, 211, 153, 255), width=14)
+        d.line([(128, 124), (128, 84)], fill=white, width=10)
+        d.line([(128, 124), (160, 124)], fill=(250, 204, 21, 255), width=10)
+        d.ellipse([118, 114, 138, 134], fill=white)
     else:
         d.rounded_rectangle([44, 44, 212, 212], radius=24, fill=panel, outline=soft, width=8)
 

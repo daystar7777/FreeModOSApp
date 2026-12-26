@@ -1,0 +1,18 @@
+{
+  "app_id": "promptbench",
+  "category": "ai",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 6종 Prompt A/B 벤치마크(B leads 4-1-1), 단어 Diff, 4종 어서션·4축 루브릭, 5모델 10k 비용 추정, CSV·MD·PDF·.bench.json 출력 최초 릴리스",
+  "ko": {
+    "name": "PromptBench",
+    "summary": "네이티브 LLM 프롬프트 A/B 평가·단어 Diff·토큰 비용 벤치마크 스튜디오 — 6종 스위트·4축 루브릭·CSV/MD/PDF/.bench.json 출력",
+    "description": "PromptBench는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 LLM 프롬프트 A/B 평가·Diff·비용 벤치마크 스튜디오입니다. 순수 정수(`no_std`)로 6종 스위트(`Code Refactor`·`SQL Safety`·`Bug Triage`·`JSON Schema`·`Korean Summary`·`Security Audit`)를 오프라인 즉시 실행해 `B leads 4-1-1`을 표시합니다.\n\n## 주요 기능\n- **A/B Diff & 승률**: Prompt A/B·입력·출력 편집, 초록/주황/장미 LCS 단어 Diff, Win-Rate 차트.\n- **어서션 & 루브릭**: `contains`·`json_valid`·`max_tokens`·`no_secret_leak`, 4축(`Accuracy`/`Format`/`Safety`/`Concise` `1–5`), `A`/`Tie`/`B` 판정, 24단계 Undo/Redo.\n- **모델 비용 추정**: `Gemini 2.5 Flash/Pro`, `Claude Sonnet`, `GPT-4o Mini`, `Ollama Local $0` 10k 호출 비용·지연 비교.\n\n## 지원 형식 · 단축키\n- **출력**: CSV·Markdown·A4 PDF 1.4(`/home/prompt_eval.*`), `.bench.json` 왕복 저장.\n- **단축키·AI**: `Ctrl+R/Z/Y/S/E`, `1–5`, `D`, `Alt+F4`, 55+ `ui-act`.\n\n## 설치 및 실행\n- `pkg install promptbench` 후 **PromptBench** 실행."
+  },
+  "en": {
+    "name": "PromptBench",
+    "summary": "Native LLM prompt A/B evaluation, word-diff & token-cost benchmark studio with 6-case suite, 4-axis rubric, and CSV/MD/PDF/.bench.json exports",
+    "description": "PromptBench is an MIT-licensed native FreeModOS `uitk` Rust LLM prompt A/B eval, diff, and cost studio. Built in pure integer Rust, it opens offline on a 6-case suite (`Code Refactor`, `SQL Safety`, `Bug Triage`, `JSON Schema`, `Korean Summary`, `Security Audit`) showing `B leads 4-1-1`.\n\n## Key Features\n- **A/B Diff**: Edit Prompt A/B, input, and output with green/amber/rose word-diff highlights and Win-Rate bars.\n- **Eval & Rubric**: `contains`, `json_valid`, `max_tokens`, `no_secret_leak`, 4-axis (`1-5`) rubric, `A`/`Tie`/`B` override, 24-level Undo/Redo.\n- **Model Cost**: Compare `Gemini 2.5 Flash/Pro`, `Claude Sonnet`, `GPT-4o Mini`, and `Ollama Local $0` 10k-call cost.\n\n## Formats & Keys\n- **Exports**: CSV, Markdown Diff, A4 PDF 1.4 (`/home/prompt_eval.*`), `.bench.json`.\n- **Keys & AI**: `Ctrl+R/Z/Y/S/E`, `1-5`, `D`, `Alt+F4`, 55+ `ui-act`.\n\n## Install\n- Run `pkg install promptbench` and launch **PromptBench**."
+  }
+}

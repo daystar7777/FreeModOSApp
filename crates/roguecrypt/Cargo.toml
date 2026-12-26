@@ -1,0 +1,25 @@
+[package]
+name = "roguecrypt"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "RogueCrypt — MIT-licensed native FreeModOS turn-based procedural dungeon roguelike RPG with OS-Native Semantic UI"
+
+[dependencies]
+gui-core = { path = "../../../appstore-sdk/user/gui-core" }
+app-semantic = { path = "../../shared/app-semantic" }
+studio-io = { path = "../../shared/studio-io" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+abi = { path = "../../../appstore-sdk/shared/abi" }
+winproto = { path = "../../../appstore-sdk/shared/winproto" }
+uitk = { path = "../../../appstore-sdk/user/uitk" }
+userlib = { path = "../../../appstore-sdk/user/userlib", features = ["alloc", "verbose-panic"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = "symbols"

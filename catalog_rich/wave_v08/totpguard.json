@@ -1,0 +1,18 @@
+{
+  "app_id": "totpguard",
+  "category": "security",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — RFC 6238 TOTP·RFC 4226 HOTP, SHA-1/SHA-256, 6/8자리 코드, 30초/60초 원형 카운트다운 링, otpauth:// 파서·QR 매트릭스, ChaCha20+HMAC-SHA256 암호화 볼트 최초 릴리스",
+  "ko": {
+    "name": "TotpGuard",
+    "summary": "오프라인 2FA TOTP/HOTP 인증기 볼트 — RFC 6238/4226·카운트다운 링·otpauth:// QR·ChaCha20+HMAC-SHA256 암호화",
+    "description": "TotpGuard는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 오프라인 2FA 볼트입니다. 순수 정수 Rust 암호 엔진으로 구동되며, 6개 데모 계정(`GitHub Dev`, `Cloudflare Ops`, `AWS Prod`, `FreeModOS Store`, `Google Workspace`, `Tailscale Admin`)을 즉시 열어 검증합니다.\n\n## 주요 기능\n- **표준 OTP**: RFC 6238 TOTP·RFC 4226 HOTP, SHA-1/SHA-256, 6/8자리, 30s/60s 주기, 원형 카운트다운 링·다음 코드 미리보기·`+30s` 스텝.\n- **QR·URI**: `otpauth://` 파서·생성기, Reed-Solomon QR(`Show QR` 토글), 원클릭 복사.\n- **계정 관리**: 검색·카테고리 필터(`All`/`Work`/`Cloud`/`Personal`), 추가·복제·삭제, 16단계 Undo/Redo.\n\n## 제로리크 보안 · 저장\n- **암호화 볼트**: ChaCha20+HMAC-SHA256(`/home/.appdata/totpguard/vault.totp.enc`), 잠금 시 메모리 제로화, 시크릿 제외 JSON 출력.\n\n## 설치 및 실행\n- `pkg install totpguard` 후 런처에서 **TotpGuard** 실행."
+  },
+  "en": {
+    "name": "TotpGuard",
+    "summary": "Offline 2FA TOTP/HOTP authenticator vault with RFC 6238/4226 engine, countdown ring, otpauth:// QR matrix, and ChaCha20+HMAC-SHA256 encryption",
+    "description": "TotpGuard is a 100% original MIT-licensed native FreeModOS `uitk` Rust offline 2FA vault in pure integer Rust. It opens unlocked with 6 demo accounts (`GitHub Dev`, `Cloudflare Ops`, `AWS Prod`, `FreeModOS Store`, `Google Workspace`, `Tailscale Admin`) ready for instant use.\n\n## Key Features\n- **RFC OTP Engine**: RFC 6238 TOTP & RFC 4226 HOTP, SHA-1/SHA-256, 6/8 digits, 30s/60s periods, circular countdown ring, next-code preview, and `+30s` step.\n- **URI & QR**: `otpauth://` parser/generator, on-demand Reed-Solomon QR matrix (`Show QR`), and one-click code copy.\n- **Manager**: Search, `All`/`Work`/`Cloud`/`Personal` filters, Add/Dup/Del, and 16-level Undo/Redo.\n\n## Zero-Leak Security\n- **Encrypted Vault**: ChaCha20+HMAC-SHA256 `.totp.enc` storage, memory zeroization on Lock, masked secrets, and secret-free JSON export.\n\n## Install\n- Run `pkg install totpguard` and launch **TotpGuard**."
+  }
+}

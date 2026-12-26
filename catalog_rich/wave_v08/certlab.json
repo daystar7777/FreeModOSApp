@@ -1,0 +1,18 @@
+{
+  "app_id": "certlab",
+  "category": "security",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 순수 정수 Rust ASN.1 DER X.509/PEM 인증서 분석기, JWT HS256 검증 및 alg:none 탐지, OpenSSH 지문·제로리크 비밀번호 엔트로피 감사기, MD/PDF/JSON 보안 리포트 내보내기 최초 릴리스",
+  "ko": {
+    "name": "CertLab",
+    "summary": "네이티브 X.509/PEM 인증서 분석·JWT HS256 검증·OpenSSH 지문 및 제로리크 비밀번호 엔트로피 보안 워크벤치",
+    "description": "CertLab은 FreeModOS `uitk` 순수 정수 Rust로 제작된 MIT 라이선스 보안 워크벤치입니다. 내장 ASN.1 DER 파서와 암호 모듈로 인증서·토큰·SSH 키·비밀번호를 오프라인에서 즉시 점검합니다.\n\n## 주요 기능\n- **X.509 / PEM 분석**: Base64 PEM·DER 디코딩, 버전·일련번호·서명 OID·발급자/주체 DN·만료 배지·키 비트·SAN DNS·CA 플래그·SHA-256/SHA-1 지문, `/home` 파일 로드.\n- **JWT · HS256 검증**: Header·Claims 정돈 출력, `alg:none` 취약점 경고, 상수시간 **HMAC-SHA256** 검증·재서명.\n- **SSH · 비밀번호 감사**: OpenSSH `SHA256:`·MD5 지문, Ed25519 데모 생성, 정수 `log2` 엔트로피·강도 진단.\n\n## 제로리크 · 내보내기\n- **Zero-Leak**: `********` 마스킹과 `ST_SECRET`로 비밀키 노출 원천 차단.\n- **리포트**: `/home/cert_audit.md`, A4 PDF(`/home/cert_audit.pdf`), JSON(`/home/cert_report.json`), 46+ `ui-act` 제어.\n\n## 설치 및 실행\n- `pkg install certlab` 후 런처에서 **CertLab** 실행."
+  },
+  "en": {
+    "name": "CertLab",
+    "summary": "Native X.509/PEM certificate inspector, JWT HS256 verifier, OpenSSH fingerprint tool, and zero-leak password entropy auditor",
+    "description": "CertLab is an MIT-licensed native FreeModOS `uitk` security workbench in pure integer Rust for offline certificate, token, SSH key, and password auditing.\n\n## Key Features\n- **X.509 / PEM Inspector**: Base64 PEM and ASN.1 DER parser for Version, Serial, OID, DN, expiry badges, key bits, SAN DNS, CA flag, SHA-256/SHA-1 fingerprints, and `/home` files.\n- **JWT & HS256 Verifier**: Pretty JSON decode, `alg:none` alert, constant-time **HMAC-SHA256** verification, and tamper/resign checks.\n- **SSH & Password Audit**: OpenSSH `SHA256:` and MD5 fingerprints, Ed25519 demo keygen, and integer `log2` entropy grading.\n\n## Zero-Leak & Exports\n- **Secret Shield**: Masked `********` inputs (`ST_SECRET`) never leak to `ui-tree`, status, or reports.\n- **Reports**: `/home/cert_audit.md`, A4 PDF `/home/cert_audit.pdf`, `/home/cert_report.json`, 46+ `ui-act` nodes.\n\n## Install\n- Run `pkg install certlab` and launch **CertLab**."
+  }
+}

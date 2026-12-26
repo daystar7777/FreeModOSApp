@@ -1,0 +1,18 @@
+{
+  "app_id": "filecrypt",
+  "category": "security",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — RFC 8439 ChaCha20-Poly1305 AEAD(.fmcrypt), PBKDF2-HMAC-SHA256, SHA-256·SHA-512/256·CRC-32, HMAC-SHA256 분리 서명(.mac), 3패스 보안 파쇄기 및 제로리크 감사 리포트 최초 릴리스",
+  "ko": {
+    "name": "FileCrypt",
+    "summary": "네이티브 AEAD 파일 암호화·체크섬 검증·HMAC 서명·3패스 보안 파쇄 스튜디오 — ChaCha20-Poly1305·SHA-256·SHA-512/256·.fmcrypt",
+    "description": "FileCrypt는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 파일 암호화·무결성 검증·보안 파쇄 스튜디오입니다. 순수 정수 Rust(`no_std`)와 `Role::Password`+`ST_SECRET` 제로리크 마스킹, 휘발성 키 제로화로 비밀을 보호하며 4종의 데모 쇼케이스 파일과 함께 즉시 시작합니다.\n\n## 주요 기능\n- **AEAD 암호화/복호화**: RFC 8439 ChaCha20-Poly1305 및 PBKDF2-HMAC-SHA256(1024/4096)으로 `FMCR1` `.fmcrypt` 컨테이너를 생성·복호화하며 1비트 변조도 즉시 차단합니다.\n- **해시 & HMAC 서명**: SHA-256, SHA-512/256, CRC-32 다중 다이제스트, `MATCH`/`MISMATCH` 비교, `/home/checksums.sha256` 매니페스트, 분리형 `.mac` 서명·검증을 제공합니다.\n- **3패스 파쇄 & 감사**: 명시적 확인 잠금 후 `0x00`→`0xFF`→ChaCha20 PRNG 덮어쓰기와 선택적 삭제(`-u`), `/home/filecrypt_audit.md` 감사 리포트를 지원합니다.\n\n## 설치 및 실행\n- `pkg install filecrypt` 후 런처에서 **FileCrypt** 실행 (`Ctrl+1/2/3`, `Ctrl+E/D/L`, `Alt+F4`)."
+  },
+  "en": {
+    "name": "FileCrypt",
+    "summary": "Native AEAD file encryption, multi-hash checksum verification, HMAC signing, and 3-pass secure shredder studio with ChaCha20-Poly1305 and .fmcrypt",
+    "description": "FileCrypt is an MIT-licensed native FreeModOS `uitk` Rust studio for authenticated file encryption, integrity verification, and secure shredding. Built in pure integer Rust with zero-leak `Role::Password`+`ST_SECRET` masking and volatile key zeroization, it opens with 4 live showcase items.\n\n## Key Features\n- **AEAD Encrypt / Decrypt**: RFC 8439 ChaCha20-Poly1305 + PBKDF2-HMAC-SHA256 (`1024`/`4096`) sealed `FMCR1` `.fmcrypt` containers with header AAD binding, strength meter, and nonce/tag inspector.\n- **Hash & HMAC Sign**: Live SHA-256, SHA-512/256, and CRC-32 digests, `MATCH`/`MISMATCH` comparison, `/home/checksums.sha256` manifests, and detached HMAC-SHA256 `.mac` signing.\n- **3-Pass Shred & Audit**: Guarded `0x00`→`0xFF`→ChaCha20 PRNG overwrite with optional `-u` unlink plus `/home/filecrypt_audit.md` export.\n\n## Install\n- Run `pkg install filecrypt` and launch **FileCrypt** (`Ctrl+1/2/3`, `Ctrl+E/D/L`, `Alt+F4`)."
+  }
+}

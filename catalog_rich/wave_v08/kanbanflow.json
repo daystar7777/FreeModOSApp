@@ -1,0 +1,18 @@
+{
+  "app_id": "kanbanflow",
+  "category": "productivity",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — FreeModOS v0.8 Launch Sprint 10카드 쇼케이스, 4컬럼 보드·WIP 경고, 번다운 스파크라인, 체크리스트 인스펙터, Markdown·CSV·A4 PDF 1.4·.kanban.json 내보내기 최초 릴리스",
+  "ko": {
+    "name": "KanbanFlow",
+    "summary": "Linear 스타일 네이티브 칸반·스프린트 보드 — 4컬럼 WIP 경고·번다운 스파크라인·서브태스크 인스펙터·Markdown/CSV/PDF 출력",
+    "description": "KanbanFlow는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 칸반·스프린트 보드입니다. 다크글래스 UI로 **FreeModOS v0.8 Launch Sprint** 10개 카드 쇼케이스를 즉시 열어 관리합니다.\n\n## 주요 기능\n- **4컬럼 보드·WIP 경고**: `Backlog`, `In Progress`(WIP > 3 경고), `Review`, `Done` 스토리 포인트 합계, `[`/`]` 이동, 우선순위 정렬, 추가(`Ctrl+N`)·복제·삭제.\n- **카드 인스펙터**: 제목·담당자·마감일·노트, 우선순위(`P0`–`P3`), 태그 5종, 포인트(`1/2/3/5/8`), 3개 서브태스크 체크박스.\n- **필터·번다운**: 검색·우선순위(`All/P0/P1`)·태그 필터, 완료율 바, 8일 번다운 스파크라인, 24단계 Undo/Redo.\n\n## 지원 형식 · 단축키\n- **내보내기**: Markdown(`/home/sprint_board.md`), RFC 4180 CSV(`/home/sprint_issues.csv`), A4 PDF 1.4(`/home/sprint_report.pdf`), `.kanban.json` 왕복 저장.\n- **단축키·AI**: `[`/`]`, `Ctrl+N/Z/Y/S`, `1–3`, `Alt+F4`, 69개 `ui-act` 제어.\n\n## 설치 및 실행\n- `pkg install kanbanflow` 후 **KanbanFlow** 실행."
+  },
+  "en": {
+    "name": "KanbanFlow",
+    "summary": "Linear-inspired native kanban and sprint board with WIP limit warnings, burndown sparkline, subtask inspector, and Markdown/CSV/PDF exports",
+    "description": "KanbanFlow is an MIT-licensed native FreeModOS `uitk` Rust kanban & sprint board. Built in pure integer Rust with a dark-glass UI, it opens with a 10-card **FreeModOS v0.8 Launch Sprint** board.\n\n## Key Features\n- **4-Column Board & WIP**: `Backlog`, `In Progress` (WIP > 3 alert), `Review`, `Done` with points, `[`/`]` moves, reorder, Add (`Ctrl+N`), Dup, Del.\n- **Inspector & Subtasks**: Edit Title, Assignee, Due Date, Notes, Priority (`P0`-`P3`), 5 Tags, Points (`1/2/3/5/8`), and 3 subtask checkboxes.\n- **Filters & Burndown**: Search, Priority (`All/P0/P1`) & Tag filters, progress bar, 8-day burndown sparkline, 24-level Undo/Redo.\n\n## Formats & Controls\n- **Exports**: Markdown (`/home/sprint_board.md`), CSV (`/home/sprint_issues.csv`), A4 PDF 1.4 (`/home/sprint_report.pdf`), `.kanban.json`.\n- **Keys & AI**: `[`/`]`, `Ctrl+N/Z/Y/S`, `1-3`, `Alt+F4`, 69 `ui-act` nodes.\n\n## Install\n- Run `pkg install kanbanflow` and open **KanbanFlow**."
+  }
+}

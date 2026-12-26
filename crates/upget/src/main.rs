@@ -70,15 +70,21 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn catalog_has_exact_40_valid_https_recipes_and_valid_sha256_pins() {
-        assert_eq!(RECIPES.len(), 40);
-        assert_eq!(RECIPE_COUNT, 40);
-        assert_eq!(category_count(Category::All), 40);
+    fn catalog_has_exact_52_valid_https_recipes_and_valid_sha256_pins() {
+        assert_eq!(RECIPES.len(), 52);
+        assert_eq!(RECIPE_COUNT, 52);
+        assert_eq!(category_count(Category::All), 52);
         assert_eq!(category_count(Category::LlmAi), 10);
-        assert_eq!(category_count(Category::Dev3d), 6);
-        assert_eq!(category_count(Category::Creator), 15);
+        assert_eq!(category_count(Category::Dev3d), 17);
+        assert_eq!(category_count(Category::Creator), 16);
         assert_eq!(category_count(Category::Browsers), 6);
         assert_eq!(category_count(Category::Runtimes), 3);
+        assert_eq!(Category::Dev3d.label(), "Dev/Tools");
+        assert!(
+            core::mem::size_of::<UpgetState>() < 2048,
+            "UpgetState must stay small on 64 KiB bare-metal stack (got {}B)",
+            core::mem::size_of::<UpgetState>()
+        );
         let mut seen = std::collections::HashSet::new();
         for r in &RECIPES {
             assert!(seen.insert(r.id), "duplicate recipe id {}", r.id);
@@ -117,7 +123,7 @@ mod tests {
         assert!(find_recipe("up-egolite").is_some());
         assert!(!find_recipe("up-runtime-python").unwrap().secondary_url.is_empty());
 
-        // All 15 new Creator recipes present and categorized under Category::Creator
+        // All 16 Creator recipes present and categorized under Category::Creator
         for id in [
             "up-ffmpeg",
             "up-obs",
@@ -134,10 +140,35 @@ mod tests {
             "up-pixelorama",
             "up-tic80",
             "up-love2d",
+            "up-musescore",
         ] {
             let r = find_recipe(id).unwrap_or_else(|| panic!("missing creator recipe {id}"));
             assert_eq!(r.category, Category::Creator);
         }
+
+        // All 11 new v0.5.0 Dev/Tools recipes present with pinned SHA-256
+        for id in [
+            "up-keepassxc",
+            "up-dbeaver",
+            "up-bruno",
+            "up-7zip",
+            "up-notepadpp",
+            "up-sumatrapdf",
+            "up-libreoffice",
+            "up-obsidian",
+            "up-anki",
+            "up-git",
+            "up-qbittorrent",
+        ] {
+            let r = find_recipe(id).unwrap_or_else(|| panic!("missing dev/tools recipe {id}"));
+            assert_eq!(r.category, Category::Dev3d);
+            assert_eq!(r.sha256.len(), 64, "new recipe {id} must pin official 64-hex SHA-256");
+        }
+        assert_eq!(
+            find_recipe("up-musescore").unwrap().sha256.len(),
+            64,
+            "up-musescore must pin official 64-hex SHA-256"
+        );
 
         // Validate 7z magic guard
         assert!(validate_magic(PackageKind::SevenZ, &crate::sevenz::SEVENZ_MAGIC).is_ok());
@@ -396,11 +427,17 @@ mod tests {
         assert_eq!(eff, SemanticEffect::None);
         assert_eq!(st.category, Category::LlmAi);
 
+        let (out, eff) = handle_semantic_act(&mut st, NID_CAT_BASE + 2, SemanticAction::Invoke);
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(eff, SemanticEffect::None);
+        assert_eq!(st.category, Category::Dev3d);
+        assert_eq!(st.filtered_indices().len(), 17);
+
         let (out, eff) = handle_semantic_act(&mut st, NID_CAT_BASE + 3, SemanticAction::Invoke);
         assert_eq!(out, SemanticOutcome::Ok);
         assert_eq!(eff, SemanticEffect::None);
         assert_eq!(st.category, Category::Creator);
-        assert_eq!(st.filtered_indices().len(), 15);
+        assert_eq!(st.filtered_indices().len(), 16);
         assert_eq!(st.selected_recipe().id, "up-ffmpeg");
 
         // Search for blender and verify dependency check
@@ -515,8 +552,8 @@ mod tests {
             .expect("interop targz");
 
         let proof = format!(
-            "UpGet v0.4.0 Streaming Extraction & SHA-256 Interop Proof\n\
-             recipes_count=40\n\
+            "UpGet v0.5.0 Streaming Extraction & SHA-256 Interop Proof\n\
+             recipes_count=52\n\
              zip_sha256={zhex}\n\
              zip_files={} zip_bytes={}\n\
              crx3_sha256={chex}\n\
@@ -536,7 +573,7 @@ mod tests {
     }
 
     #[test]
-    fn all_40_recipes_serialize_valid_info_json_and_pax_long_tar_extracts() {
+    fn all_52_recipes_serialize_valid_info_json_and_pax_long_tar_extracts() {
         for r in &RECIPES {
             let js = UpgetState::format_cli_info(r.id).expect("info json");
             assert!(js.contains(r.id));
@@ -596,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn text_layout_helpers_fit_all_40_recipes_without_overflow_or_utf8_panic() {
+    fn text_layout_helpers_fit_all_52_recipes_without_overflow_or_utf8_panic() {
         let mono_w = |s: &str| (s.chars().count() as i32) * 7;
 
         // 1. UTF-8 safety with multi-byte chars (em-dash, middot, Hangul)

@@ -1,0 +1,18 @@
+{
+  "app_id": "qrstudio",
+  "category": "utilities",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — ISO/IEC 18004 QR 코드(GF(256) Reed-Solomon·자동 마스크)·Code 128B·EAN-13 생성기, 5종 스마트 템플릿, WCAG 대비 검사, SVG/PNG/A4 2×4 PDF 라벨 시트 출력 최초 릴리스",
+  "ko": {
+    "name": "QRStudio",
+    "summary": "표준 QR 코드·Code 128B·EAN-13 바코드 생성 스튜디오 — 5종 템플릿·WCAG 대비 검사·SVG/PNG/A4 라벨 PDF 출력",
+    "description": "QRStudio는 순수 정수 Rust(`uitk`)로 제작된 MIT 라이선스 FreeModOS 네이티브 QR·1D 바코드 스튜디오입니다. 실행 시 스캔 가능한 `https://store.freemodos.com` QR 코드와 `PASS 21:1` 대비 배지를 즉시 표시합니다.\n\n## 표준 인코딩 엔진\n- **ISO/IEC 18004 QR 코드**: GF(256) `0x11D` Reed-Solomon ECC, `L/M/Q/H` 오류 복원, 자동 버전 선택, BCH(15,5) 포맷, 8종 마스크 최적화, 내장 검증.\n- **1D 바코드**: **Code 128B**(모듈로-103 체크섬) 및 **EAN-13**(자동 모듈로-10 체크 디지트·95모듈 가드).\n\n## 템플릿 · 스타일 · 출력\n- **템플릿 5종**: `URL / Link`, `Wi-Fi (WPA)`, `vCard`, `Email / Text`, `EAN-13 Product`.\n- **커스터마이징**: 테마 5종, `Square`/`Rounded`, 콰이어트 존(`2`/`4`), 캡션, WCAG 대비 검사.\n- **출력**: **SVG**, **PNG**, **A4 2×4 라벨 PDF 1.4**, `.qr.json` 왕복 저장.\n\n## 설치 및 실행\n- `pkg install qrstudio` 후 런처에서 **QRStudio** 실행."
+  },
+  "en": {
+    "name": "QRStudio",
+    "summary": "Standards-compliant QR Code, Code 128B, and EAN-13 barcode studio with 5 smart templates, WCAG contrast check, and SVG/PNG/A4 PDF export",
+    "description": "QRStudio is an MIT-licensed native FreeModOS `uitk` Rust QR and linear barcode generator in pure integer Rust. It opens with a scannable `https://store.freemodos.com` QR code and `PASS 21:1` contrast badge.\n\n## Standards Engines\n- **ISO/IEC 18004 QR**: GF(256) `0x11D` Reed-Solomon ECC, `L/M/Q/H` levels, auto version selection, BCH(15,5) format bits, 8-mask optimization, and live verification.\n- **Linear Barcodes**: **Code 128B** (mod-103 checksum) and **EAN-13** (auto mod-10 check digit, 95-module guards).\n\n## Templates, Style & Exports\n- **5 Templates**: `URL / Link`, `Wi-Fi (WPA)`, `vCard`, `Email / Text`, `EAN-13 Product`.\n- **Styling**: 5 themes, `Square`/`Rounded` modules, `2`/`4` quiet zone, caption, WCAG contrast badge.\n- **Exports**: Vector **SVG**, **PNG**, printable **A4 2x4 PDF 1.4**, and `.qr.json` round-trip.\n\n## Install\n- Run `pkg install qrstudio` and launch **QRStudio**."
+  }
+}

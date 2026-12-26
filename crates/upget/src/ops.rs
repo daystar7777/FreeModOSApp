@@ -1939,11 +1939,11 @@ pub fn run_cli(cmd: CliCommand) -> i32 {
     match cmd {
         CliCommand::Help => {
             stdout_str(
-                "UpGet 0.4.0 — FreeModOS Official Upstream App Installer & Runtime Manager\n\
+                "UpGet 0.5.0 — FreeModOS Official Upstream App Installer & Runtime Manager\n\
                  Zero-rehosting policy: downloads directly from official vendor HTTPS URLs.\n\n\
                  Usage:\n\
                    upget                                             Launch GUI studio\n\
-                   upget list                                        List all 40 recipes & installed status\n\
+                   upget list                                        List all 52 recipes & installed status\n\
                    upget info <id>                                   Show JSON recipe details\n\
                    upget resolve <id>                                Resolve live official download URL/SHA-256\n\
                    upget install <id> --accept-license [--local F]   Download, verify & install\n\

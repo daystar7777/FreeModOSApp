@@ -1,0 +1,18 @@
+{
+  "app_id": "chartcraft",
+  "category": "productivity",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — AI 에이전트 아키텍처 프리로드, 4종 다이어그램 프리셋(Flowchart·Sequence·ERD·Architecture), 5종 도형·6종 액센트, 양방향 Mermaid(.mmd) 파서·생성기, SVG·PNG·A4 PDF·.chart.json 출력 최초 릴리스",
+  "ko": {
+    "name": "ChartCraft",
+    "summary": "네이티브 양방향 다이어그램·Mermaid 스튜디오 — 4종 프리셋·5종 도형·직교 라우팅·LR/TD 자동 배치·SVG/PNG/PDF/.mmd 출력",
+    "description": "ChartCraft는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 양방향 다이어그램 및 Mermaid 스튜디오입니다. 순수 정수 렌더링으로 **FreeModOS AI Agent Architecture** 7노드 플로차트를 즉시 열어 캔버스와 `.mmd` 코드를 동시에 편집합니다.\n\n## 주요 기능\n- **4종 프리셋**: `Flowchart`, `Sequence`, `ERD`, `Architecture`.\n- **비주얼 캔버스**: `Rect`·`Rounded`·`Diamond`·`Cylinder`·`Stadium` 5종 도형, 6종 액센트, 16px 격자 스냅(`G`), 노드 드래그·연결, 직교/직선 화살표, `LR`/`TD` 자동 배치, 24단계 Undo/Redo.\n- **양방향 Mermaid**: 라이브 `.mmd` 자동 생성 및 코드 붙여넣기 파싱·자동 정렬.\n\n## 출력 · 제어\n- **표준 포맷**: 벡터 **SVG**, 고해상도 **PNG**, A4 **PDF 1.4**, `.mmd`, `.chart.json` 왕복 저장.\n- **단축키·AI**: `1–4`, `G`, `O`, `L`, `T`, `N`, `C`, `Ctrl+Z/Y/S`, `Alt+F4`, 56+ `ui-act` 제어.\n\n## 설치 및 실행\n- `pkg install chartcraft` 후 런처에서 **ChartCraft** 실행."
+  },
+  "en": {
+    "name": "ChartCraft",
+    "summary": "Native bidirectional diagram and Mermaid studio with 4 presets, 5 node shapes, orthogonal routing, LR/TD auto-layout, and SVG/PNG/PDF/.mmd export",
+    "description": "ChartCraft is an MIT-licensed native FreeModOS `uitk` Rust diagram and Mermaid studio. Built in pure integer Rust, it opens on a 7-node **FreeModOS AI Agent Architecture** flowchart with synced live `.mmd` code and inspector.\n\n## Key Features\n- **4 Presets**: `Flowchart`, `Sequence`, `ERD`, and `Architecture`.\n- **Visual Canvas**: `Rect`, `Rounded`, `Diamond`, `Cylinder`, and `Stadium` shapes, 6 accents, 16px grid snap (`G`), drag/connect/label editing, orthogonal vs direct arrows, `LR`/`TD` auto-layout, and 24-level Undo/Redo.\n- **Bidirectional Mermaid**: Live `.mmd` generation plus instant parsing with topological auto-layout.\n\n## Exports & Controls\n- **Formats**: Vector **SVG**, 2x **PNG**, A4 **PDF 1.4**, `.mmd`, and lossless `.chart.json`.\n- **Keys & AI**: `1-4`, `G`, `O`, `L`, `T`, `N`, `C`, `Ctrl+Z/Y/S`, `Alt+F4`, and 56+ `ui-act` nodes.\n\n## Install\n- Run `pkg install chartcraft` and launch **ChartCraft**."
+  }
+}

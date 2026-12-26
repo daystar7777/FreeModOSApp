@@ -1,0 +1,18 @@
+{
+  "app_id": "roguecrypt",
+  "category": "games",
+  "target_scope": "game",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 시드 절차 던전(32×22·5층+크립트 로드 보스), 순수 정수 횃불 FOV, 16×16 픽셀 스프라이트, 3종 스킬·장비·자동탐험·세이브/명예의 전당 및 40+ AI 시맨틱 제어 최초 릴리스",
+  "ko": {
+    "name": "RogueCrypt",
+    "summary": "순수 정수 Rust 턴제 절차 던전 로그라이크 RPG — 횃불 시야(FOV)·16×16 픽셀 아트·3종 스킬·크립트 로드 보스·AI 시맨틱 플레이",
+    "description": "RogueCrypt는 FreeModOS `uitk` 네이티브 Rust로 제작된 MIT 라이선스 턴제 절차 던전 로그라이크 RPG입니다. 실행 즉시 횃불이 비추는 1층 석실 쇼케이스(보물상자·물약·고블린·해골·미니맵 계단)에서 모험을 시작합니다.\n\n## 주요 기능\n- **결정론적 절차 던전**: 시드 기반 `32×22` 5개 층, BFS 도달성 검증 계단, 문·기둥·가시 함정·치유 분수, 5층 **크립트 로드** 보스전.\n- **횃불 FOV · 픽셀 아트**: 순수 정수 레이캐스트 시야·푸른 안개(Fog of War)와 16×16 맞춤 픽셀 타일·스프라이트 및 실시간 미니맵.\n- **전술 RPG**: 충돌 근접 전투, 스킬 3종(`Fireball`, `Iron Shield`, `Blink Dash`), 장비·물약·마나 스크롤, 레벨업, 자동 탐험(`X`).\n\n## 저장 · AI 제어\n- **영구 저장**: `/home/.appdata/roguecrypt/save.rogue.json` 이어하기, Top-5 명예의 전당, 시드 재현.\n- **단축키·시맨틱**: `WASD`/방향키, `1–3` 스킬, `H/M/F/X/>`, 40+ `ui-act` 제어.\n\n## 설치 및 실행\n- `pkg install roguecrypt` 후 런처에서 **RogueCrypt** 실행."
+  },
+  "en": {
+    "name": "RogueCrypt",
+    "summary": "Pure-integer native Rust turn-based procedural dungeon roguelike RPG with torchlight FOV, 16x16 pixel sprites, 3 skills, Crypt Lord boss, and semantic AI play",
+    "description": "RogueCrypt is an MIT-licensed native FreeModOS `uitk` Rust turn-based roguelike RPG. Built in pure integer Rust, it opens in a torchlit Depth 1 Crypt Showcase with corridors, treasure chest, potion, Goblin, Skeleton, and minimap.\n\n## Key Features\n- **Seeded 5-Depth Crypt**: Deterministic `32x22` maps with BFS-verified stairs, doors, pillars, spike traps, fountains, and the Depth 5 **Crypt Lord** boss.\n- **Torchlight FOV & Sprites**: Pure-integer raycast vision, cool blue fog-of-war, 16x16 pixel sprites, and live minimap.\n- **Tactical RPG**: Bump melee, `Fireball`, `Iron Shield`, `Blink Dash`, gear, potions, scrolls, level-ups, and Auto-Explore (`X`).\n\n## Save & Controls\n- **Persistence**: Save/load runs, Top-5 Hall of Fame, custom seeds.\n- **Keys & AI**: `WASD`/Arrows, `1-3`, `H/M/F/X/>`, 40+ `ui-act` nodes.\n\n## Install\n- Run `pkg install roguecrypt` and launch **RogueCrypt**."
+  }
+}

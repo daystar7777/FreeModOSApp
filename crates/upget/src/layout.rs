@@ -15,25 +15,25 @@ pub const HEADER_BAR: Rect = Rect::from_xywh(0, 32, WIN_W, 38);
 pub const LEFT_PANE: Rect = Rect::from_xywh(12, 74, 332, 494);
 pub const STATUS_BAR: Rect = Rect::from_xywh(0, 572, WIN_W, 28);
 
-// Top bar category pills (6)
+// Top bar category pills (6) — fits "All 52", "LLM/AI 10", "Dev/Tools 17", "Creator 16", "Browsers 6", "Runtimes 3"
 pub const CAT_PILLS: [Rect; 6] = [
     Rect::from_xywh(12, 38, 56, 26),
     Rect::from_xywh(72, 38, 80, 26),
-    Rect::from_xywh(156, 38, 72, 26),
-    Rect::from_xywh(232, 38, 88, 26),
-    Rect::from_xywh(324, 38, 88, 26),
-    Rect::from_xywh(416, 38, 88, 26),
+    Rect::from_xywh(156, 38, 104, 26),
+    Rect::from_xywh(264, 38, 88, 26),
+    Rect::from_xywh(356, 38, 88, 26),
+    Rect::from_xywh(448, 38, 88, 26),
 ];
 
 // Quick runtime jump pills (Node, Python, Mesa)
 pub const RUNTIME_JUMP_PILLS: [Rect; 3] = [
-    Rect::from_xywh(514, 38, 58, 26),
-    Rect::from_xywh(576, 38, 72, 26),
-    Rect::from_xywh(652, 38, 58, 26),
+    Rect::from_xywh(542, 38, 56, 26),
+    Rect::from_xywh(602, 38, 72, 26),
+    Rect::from_xywh(678, 38, 56, 26),
 ];
 
-pub const BTN_REFRESH: Rect = Rect::from_xywh(722, 38, 76, 26);
-pub const BTN_CLEAR_LOG: Rect = Rect::from_xywh(802, 38, 86, 26);
+pub const BTN_REFRESH: Rect = Rect::from_xywh(740, 38, 64, 26);
+pub const BTN_CLEAR_LOG: Rect = Rect::from_xywh(808, 38, 80, 26);
 
 // Left pane controls
 pub const SEARCH_INPUT: Rect = Rect::from_xywh(16, 78, 272, 26);

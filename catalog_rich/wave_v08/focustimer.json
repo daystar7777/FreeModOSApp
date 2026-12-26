@@ -1,0 +1,18 @@
+{
+  "app_id": "focustimer",
+  "category": "productivity",
+  "target_scope": "common",
+  "languages": "common,ko,en",
+  "featured": true,
+  "notes_ko": "v0.1.0 — 순수 정수 원형 포모도로 링, 5개 프로젝트 시간 추적, 12주 에메랄드 히트맵, 7일 차트, CSV·Markdown·PDF 1.4·JSON 저장 최초 릴리스",
+  "ko": {
+    "name": "FocusTimer",
+    "summary": "네이티브 포모도로 워크스테이션·프로젝트 시간 추적·12주 집중 히트맵 스튜디오 — 원형 링·스트릭·CSV/Markdown/PDF 1.4 출력",
+    "description": "FocusTimer는 FreeModOS `uitk` 네이티브 Rust로 만든 MIT 라이선스 포모도로·시간 추적 스튜디오입니다. 순수 정수 LUT 원형 링을 `18:20 / 25:00` 일시정지로 열어 9일 스트릭과 일일 목표 `4 / 6`을 바로 확인합니다.\n\n## 주요 기능\n- **포모도로 링**: `Focus 25m`, `Deep 50m`, `Short 5m`, `Long 15m`, `±5m` 조정, 시작/일시정지(`Space`), 리셋(`R`), 즉시 기록(`Enter`), 일시정지 무부하.\n- **프로젝트·목표**: 5개 컬러 프로젝트 비중 바, 작업 메모, `+15m`/`+25m` 퀵 로그, 일일 목표(`4–12회`).\n- **12주 히트맵**: 7×12 5단계 에메랄드 그리드, 현재·최고 스트릭, 7일 차트, 세션 삭제, 16단계 Undo/Redo.\n\n## 출력 · 제어\n- **표준 파일**: `timesheet.csv`, `focus_report.md`, A4 `focus_report.pdf`, `history.json` 저장·복원.\n- **AI·단축키**: `Space`, `Enter`, `R`, `1–4`, `Ctrl+Z/Y/S`, `Alt+F4`, 53개 `ui-act` 제어.\n\n## 설치\n- `pkg install focustimer` 후 런처에서 **FocusTimer** 실행."
+  },
+  "en": {
+    "name": "FocusTimer",
+    "summary": "Native Pomodoro workstation, multi-project time tracker, and 12-week focus heatmap studio with circular ring, streaks, and CSV/Markdown/PDF 1.4 export",
+    "description": "FocusTimer is an MIT-licensed native FreeModOS `uitk` Rust Pomodoro workstation and time tracker. Rendered with pure integer LUTs, it opens paused at `18:20 / 25:00` with a 9-day streak and `4 / 6` daily goal showcase.\n\n## Key Features\n- **Pomodoro Ring**: `Focus 25m`, `Deep 50m`, `Short 5m`, `Long 15m`, `±5m` tuning, `Space` start/pause, `R` reset, `Enter` complete & log, zero-CPU pause.\n- **Projects & Goal**: 5 color-coded projects with distribution bars, task note, `+15m`/`+25m` quick log, `4-12` daily goal.\n- **12-Week Heatmap**: 7×12 5-level emerald grid, streaks, 7-day bars, session delete, 16-level Undo/Redo.\n\n## Exports & Controls\n- **Formats**: `timesheet.csv`, `focus_report.md`, A4 `focus_report.pdf`, `history.json`.\n- **Keys & AI**: `Space`, `Enter`, `R`, `1-4`, `Ctrl+Z/Y/S`, `Alt+F4`, 53 `ui-act` nodes.\n\n## Install\n- Run `pkg install focustimer` and launch **FocusTimer**."
+  }
+}

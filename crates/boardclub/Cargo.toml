@@ -1,0 +1,25 @@
+[package]
+name = "boardclub"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "BoardClub 4-in-1 — MIT-licensed native FreeModOS classic strategy board games collection (Go 9x9, Othello 8x8, Checkers 8x8, Connect 4) with pure-integer AI and SGF/JSON replay"
+
+[dependencies]
+gui-core = { path = "../../../appstore-sdk/user/gui-core" }
+app-semantic = { path = "../../shared/app-semantic" }
+studio-io = { path = "../../shared/studio-io" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+abi = { path = "../../../appstore-sdk/shared/abi" }
+winproto = { path = "../../../appstore-sdk/shared/winproto" }
+uitk = { path = "../../../appstore-sdk/user/uitk" }
+userlib = { path = "../../../appstore-sdk/user/userlib", features = ["alloc", "verbose-panic"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = "symbols"
