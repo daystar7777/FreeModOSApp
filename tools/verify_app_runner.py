@@ -196,18 +196,65 @@ def gui_sign_in_and_open_terminal(vm: fmos_ctl.FreeModOSClient, work_dir: Path) 
     time.sleep(0.4)
     vm.type_text("minidows")
     vm.key("enter")
-    time.sleep(2.5)
-    # Dismiss input language banner if shown
-    vm.click(849, 161)
-    time.sleep(0.8)
+    # Wait for desktop + any first-boot auto-launched windows (e.g. Settings on gui-release) to settle
+    time.sleep(3.5)
+    for _ in range(5):
+        raw_t = vm.exec("run /bin/fmos-bus.elf ui-tree --force-full", timeout_ms=10000).get("output", "")
+        t_obj = parse_json_from_serial(raw_t)
+        if not t_obj:
+            break
+        stray = [
+            n for n in (t_obj.get("nodes") or [])
+            if n.get("r") == "window" and (n.get("l") or "") not in ("Desktop", "Taskbar", "")
+        ]
+        if not stray:
+            break
+        w = stray[-1]
+        if isinstance(w.get("b"), list) and len(w["b"]) == 4:
+            bx, by, bw, bh = w["b"]
+            # Click window close button (top-right X) first, then Alt+F4 fallback
+            vm.click(bx + bw - 14, by + 14)
+            time.sleep(0.4)
+        vm.key_combo(["alt", "f4"])
+        time.sleep(0.5)
 
     desk_png = work_dir / "00_desktop.png"
     vm.screenshot(str(desk_png))
     desk_img = png_rgb_bytes(desk_png)
 
-    # Open Terminal from taskbar (195, 748) so GUI app launch runs under player's desktop session
-    vm.click(195, 748)
-    time.sleep(1.8)
+    # Open Terminal from taskbar (192, 745) so GUI app launch runs under player's desktop session
+    vm.click(192, 745)
+    time.sleep(2.2)
+    # Close any late-arriving stray window (e.g. Settings) and focus Terminal cleanly
+    for _ in range(4):
+        raw_t = vm.exec("run /bin/fmos-bus.elf ui-tree --force-full", timeout_ms=10000).get("output", "")
+        t_obj = parse_json_from_serial(raw_t)
+        if not t_obj:
+            break
+        nodes = t_obj.get("nodes") or []
+        stray = [
+            n for n in nodes
+            if n.get("r") == "window"
+            and (n.get("l") or "") not in ("Desktop", "Taskbar", "")
+            and "Terminal" not in (n.get("l") or "")
+            and "터미널" not in (n.get("l") or "")
+            and "PowerShell" not in (n.get("l") or "")
+        ]
+        if stray:
+            w = stray[-1]
+            if isinstance(w.get("b"), list) and len(w["b"]) == 4:
+                bx, by, bw, bh = w["b"]
+                vm.click(bx + bw - 14, by + 14)
+                time.sleep(0.5)
+            continue
+        twin = next((n for n in nodes if n.get("r") == "window" and ("Terminal" in (n.get("l") or "") or "터미널" in (n.get("l") or ""))), None)
+        if twin and isinstance(twin.get("b"), list) and len(twin["b"]) == 4:
+            bx, by, bw, bh = twin["b"]
+            vm.click(bx + bw // 2, by + bh // 2)
+            time.sleep(0.4)
+            break
+        vm.click(192, 745)
+        time.sleep(1.5)
     term_png = work_dir / "01_terminal.png"
     vm.screenshot(str(term_png))
     term_img = png_rgb_bytes(term_png)
@@ -269,9 +316,20 @@ def verify_one_app(
         raise RuntimeError(f"pkg install {aid} failed: {r_inst}")
     report["steps"]["pkg_install"] = "ok"
 
-    # 2. Capture fresh pre-launch Terminal screenshot (avoid stale diff from prior app's terminal text)
+    # 2. Capture fresh pre-launch Terminal screenshot & existing window IDs
     pre_png = work_dir / f"pre_{aid}.png"
-    vm.click(420, 320)
+    pre_wids: set[int] = set()
+    pre_probe = parse_json_from_serial(vm.exec("run /bin/fmos-bus.elf ui-tree --force-full", timeout_ms=12000).get("output", ""))
+    term_cx, term_cy = 420, 320
+    if pre_probe and isinstance(pre_probe.get("nodes"), list):
+        for n in pre_probe["nodes"]:
+            if n.get("r") == "window" and n.get("wid") is not None:
+                pre_wids.add(int(n["wid"]))
+                if "Terminal" in (n.get("l") or "") or "터미널" in (n.get("l") or ""):
+                    tb = n.get("b") or []
+                    if len(tb) == 4 and tb[2] > 0 and tb[3] > 0:
+                        term_cx, term_cy = tb[0] + tb[2] // 2, tb[1] + tb[3] // 2
+    vm.click(term_cx, term_cy)
     time.sleep(0.25)
     vm.screenshot(str(pre_png))
     _, _, rgb_pre = png_rgb_bytes(pre_png)
@@ -304,7 +362,8 @@ def verify_one_app(
                 wins = [
                     n for n in cand["nodes"]
                     if n.get("r") == "window"
-                    and (n.get("l") or "") not in ("Taskbar", "")
+                    and (n.get("wid") is not None and int(n["wid"]) not in pre_wids)
+                    and (n.get("l") or "") not in ("Taskbar", "Desktop", "")
                     and "터미널" not in (n.get("l") or "")
                     and "Terminal" not in (n.get("l") or "")
                 ]
@@ -346,7 +405,8 @@ def verify_one_app(
         wins = [n for n in nodes if n.get("r") == "window"]
         app_wins = [
             w for w in wins
-            if (w.get("l") or "") not in ("Taskbar", "")
+            if (w.get("wid") is not None and int(w["wid"]) not in pre_wids)
+            and (w.get("l") or "") not in ("Taskbar", "Desktop", "")
             and "터미널" not in (w.get("l") or "")
             and "Terminal" not in (w.get("l") or "")
         ]
