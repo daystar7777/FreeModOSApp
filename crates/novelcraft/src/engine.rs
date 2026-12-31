@@ -4,6 +4,7 @@
 //! and real publishing exports via `studio_io::FsBackend`.
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use studio_io::FsBackend;
 
 use crate::export::{build_epub_bytes, build_markdown, build_pdf_bytes, parse_project_json, serialize_project_json};
@@ -25,6 +26,19 @@ pub const DEFAULT_PDF_PATH: &str = "/home/manuscript.pdf";
 pub const MAX_BINDER_VISIBLE: usize = 8;
 pub const MAX_CORKBOARD_PER_PAGE: usize = 6;
 pub const MAX_BIBLE_VISIBLE: usize = 8;
+
+/// Monotonic millisecond timestamp on FreeModOS bare-metal; deterministic `0` on host.
+#[inline]
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
 
 pub struct NovelDocument {
     pub title: String,
@@ -54,6 +68,7 @@ pub struct NovelDocument {
     pub redo_stack: Vec<DocSnapshot>,
     pub dirty: bool,
     pub status: String,
+    pub sem_log: SemanticLogger,
 }
 
 impl NovelDocument {
@@ -89,12 +104,29 @@ impl NovelDocument {
             redo_stack: Vec::new(),
             dirty: false,
             status: String::new(),
+            sem_log: SemanticLogger::new("novelcraft"),
         };
         let m = doc.metrics();
         doc.status = format!(
             "Ready — Scene 1.2 open | {}자 (원고지 {}) | Ctrl+Z/Y Undo, EPUB 3/MD/PDF Export",
             format_commas(m.total.chars_with_spaces),
             m.total.format_wongoji()
+        );
+        doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "novelcraft",
+            &format!(
+                "ch={} scenes={} cards={} chars={}",
+                m.chapter_count, m.scene_count, doc.cards.len(), m.total.chars_with_spaces
+            ),
         );
         doc
     }
@@ -355,6 +387,83 @@ impl NovelDocument {
     pub fn toggle_editor_font_size(&mut self) {
         self.editor_font_px = if self.editor_font_px <= 14 { 16 } else { 14 };
         self.status = format!("Manuscript Font Size: {}px", self.editor_font_px);
+    }
+
+    pub fn set_editor_font_size(&mut self, px: u16) {
+        let clamped = if px <= 14 { 14 } else { 16 };
+        self.editor_font_px = clamped;
+        self.status = format!("Manuscript Font Size: {}px", self.editor_font_px);
+    }
+
+    pub fn set_daily_goal(&mut self, goal: usize) {
+        let clamped = goal.clamp(MIN_DAILY_GOAL, MAX_DAILY_GOAL);
+        if clamped != self.daily_goal {
+            self.push_undo();
+            self.daily_goal = clamped;
+            self.dirty = true;
+        }
+        let m = self.metrics();
+        self.status = format!(
+            "Daily Goal: {} chars ({}% complete)",
+            format_commas(self.daily_goal),
+            m.goal_pct
+        );
+    }
+
+    pub fn set_active_scene_chapter(&mut self, chapter_num: u32) -> bool {
+        let Some(idx) = self.active_scene_index() else {
+            return false;
+        };
+        let next = chapter_num.clamp(1, 24);
+        if self.scenes[idx].chapter == next {
+            return true;
+        }
+        self.push_undo();
+        self.scenes[idx].chapter = next;
+        if !self.chapters.iter().any(|c| c.number == next) {
+            self.chapters.push(ChapterMeta {
+                number: next,
+                title: format!("제{next}장 / Ch.{next}"),
+            });
+            self.chapters.sort_by_key(|c| c.number);
+        }
+        self.dirty = true;
+        self.status = format!("Assigned '{}' to Chapter {next}", self.scenes[idx].title);
+        true
+    }
+
+    pub fn rename_chapter(&mut self, chapter_num: u32, title: &str) -> bool {
+        let num = chapter_num.clamp(1, 24);
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.push_undo();
+        if let Some(ch) = self.chapters.iter_mut().find(|c| c.number == num) {
+            ch.title = String::from(trimmed);
+        } else {
+            self.chapters.push(ChapterMeta {
+                number: num,
+                title: String::from(trimmed),
+            });
+            self.chapters.sort_by_key(|c| c.number);
+        }
+        self.dirty = true;
+        self.status = format!("Chapter {num}: {trimmed}");
+        true
+    }
+
+    pub fn set_active_scene_status(&mut self, status: SceneStatus) -> bool {
+        let Some(idx) = self.active_scene_index() else {
+            return false;
+        };
+        if self.scenes[idx].status != status {
+            self.push_undo();
+            self.scenes[idx].status = status;
+            self.dirty = true;
+        }
+        self.status = format!("Scene '{}' status -> {}", self.scenes[idx].title, status.label());
+        true
     }
 
     pub fn adjust_daily_goal(&mut self, delta: i32) {
@@ -814,6 +923,15 @@ impl NovelDocument {
         (start, end)
     }
 
+    pub fn scroll_bible(&mut self, delta: i32) {
+        let max_s = self.cards.len().saturating_sub(MAX_BIBLE_VISIBLE);
+        if delta < 0 {
+            self.bible_scroll = self.bible_scroll.saturating_sub(delta.unsigned_abs() as usize);
+        } else {
+            self.bible_scroll = (self.bible_scroll + delta as usize).min(max_s);
+        }
+    }
+
     pub fn scroll_editor(&mut self, delta: i32) {
         if delta < 0 {
             self.editor_scroll_lines = self
@@ -829,20 +947,55 @@ impl NovelDocument {
     pub fn save_project_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
         let json = serialize_project_json(self);
         let bytes = json.as_bytes();
-        fs.write_file(DEFAULT_PROJECT_PATH, bytes)?;
+        let ts = now_ms();
+        if let Err(e) = fs.write_file(DEFAULT_PROJECT_PATH, bytes) {
+            self.sem_log
+                .log_error(ts, 18, "project.save", DEFAULT_PROJECT_PATH, &e);
+            return Err(e);
+        }
         self.dirty = false;
         self.status = format!(
             "Saved {} ({} B)",
             DEFAULT_PROJECT_PATH,
             format_commas(bytes.len())
         );
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "project.save",
+            DEFAULT_PROJECT_PATH,
+            &format!("{}B {} scenes", bytes.len(), self.scenes.len()),
+        );
         Ok(bytes.len())
     }
 
     pub fn load_project_from_fs(&mut self, fs: &dyn FsBackend) -> Result<(), String> {
-        let raw = fs.read_file(DEFAULT_PROJECT_PATH, 4 * 1024 * 1024)?;
-        let text = core::str::from_utf8(&raw).map_err(|_| String::from("Invalid UTF-8 in project JSON"))?;
-        let parsed = parse_project_json(text)?;
+        let ts = now_ms();
+        let raw = match fs.read_file(DEFAULT_PROJECT_PATH, 4 * 1024 * 1024) {
+            Ok(r) => r,
+            Err(e) => {
+                self.sem_log
+                    .log_error(ts, 19, "project.load", DEFAULT_PROJECT_PATH, &e);
+                return Err(e);
+            }
+        };
+        let text = match core::str::from_utf8(&raw) {
+            Ok(t) => t,
+            Err(_) => {
+                let err = String::from("Invalid UTF-8 in project JSON");
+                self.sem_log
+                    .log_error(ts, 19, "project.load", DEFAULT_PROJECT_PATH, &err);
+                return Err(err);
+            }
+        };
+        let parsed = match parse_project_json(text) {
+            Ok(p) => p,
+            Err(e) => {
+                self.sem_log
+                    .log_error(ts, 19, "project.load", DEFAULT_PROJECT_PATH, &e);
+                return Err(e);
+            }
+        };
         self.push_undo();
         self.title = parsed.title;
         self.author = parsed.author;
@@ -866,16 +1019,35 @@ impl NovelDocument {
             self.scenes.len(),
             self.cards.len()
         );
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "project.load",
+            DEFAULT_PROJECT_PATH,
+            &format!("{} scenes {} cards", self.scenes.len(), self.cards.len()),
+        );
         Ok(())
     }
 
     pub fn export_epub_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
         let bytes = build_epub_bytes(self);
-        fs.write_file(DEFAULT_EPUB_PATH, &bytes)?;
+        let ts = now_ms();
+        if let Err(e) = fs.write_file(DEFAULT_EPUB_PATH, &bytes) {
+            self.sem_log
+                .log_error(ts, 20, "export.epub", DEFAULT_EPUB_PATH, &e);
+            return Err(e);
+        }
         self.status = format!(
             "Exported EPUB 3 e-book -> {} ({} B)",
             DEFAULT_EPUB_PATH,
             format_commas(bytes.len())
+        );
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.epub",
+            DEFAULT_EPUB_PATH,
+            &format!("{}B {} scenes", bytes.len(), self.scenes.len()),
         );
         Ok(bytes.len())
     }
@@ -883,22 +1055,46 @@ impl NovelDocument {
     pub fn export_markdown_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
         let md = build_markdown(self);
         let bytes = md.as_bytes();
-        fs.write_file(DEFAULT_MD_PATH, bytes)?;
+        let ts = now_ms();
+        if let Err(e) = fs.write_file(DEFAULT_MD_PATH, bytes) {
+            self.sem_log
+                .log_error(ts, 21, "export.md", DEFAULT_MD_PATH, &e);
+            return Err(e);
+        }
         self.status = format!(
             "Exported Manuscript MD -> {} ({} B)",
             DEFAULT_MD_PATH,
             format_commas(bytes.len())
+        );
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.md",
+            DEFAULT_MD_PATH,
+            &format!("{}B", bytes.len()),
         );
         Ok(bytes.len())
     }
 
     pub fn export_pdf_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
         let bytes = build_pdf_bytes(self);
-        fs.write_file(DEFAULT_PDF_PATH, &bytes)?;
+        let ts = now_ms();
+        if let Err(e) = fs.write_file(DEFAULT_PDF_PATH, &bytes) {
+            self.sem_log
+                .log_error(ts, 22, "export.pdf", DEFAULT_PDF_PATH, &e);
+            return Err(e);
+        }
         self.status = format!(
             "Exported Print A4 PDF 1.4 -> {} ({} B)",
             DEFAULT_PDF_PATH,
             format_commas(bytes.len())
+        );
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.pdf",
+            DEFAULT_PDF_PATH,
+            &format!("{}B", bytes.len()),
         );
         Ok(bytes.len())
     }

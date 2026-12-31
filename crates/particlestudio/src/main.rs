@@ -20,12 +20,20 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::ParticleDocument::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use alloc::collections::BTreeSet;
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use alloc::{collections::BTreeSet, format};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use studio_io::{decode_image, FsBackend, MemoryFs, RgbaImage};
 
     use crate::engine::{
@@ -42,11 +50,13 @@ mod tests {
         EmitterShape, ParamId, ParticleShape, PresetId, DEFAULT_FRAME, FRAME_COUNT,
     };
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_BLEND_MODE_BASE, NID_COLOR_THEME_BASE,
-        NID_EMITTER_SHAPE_BASE, NID_EXPORT_GIF, NID_EXPORT_PNG, NID_EXPORT_SHEET, NID_FPS_12,
-        NID_FPS_24, NID_FRAME_BASE, NID_LOAD, NID_LOOP, NID_NEXT_FRAME, NID_PARAM_DEC_BASE,
-        NID_PARAM_INC_BASE, NID_PARTICLE_SHAPE_BASE, NID_PATH_INPUT, NID_PLAY_PAUSE,
-        NID_PRESET_BASE, NID_PREV_FRAME, NID_REDO, NID_RESEED, NID_SAVE, NID_STAGE, NID_UNDO,
+        build_semantic_tree, handle_semantic_act, merge_semantic_log, schema_json, COMMANDS,
+        NID_APP_CTL, NID_BLEND_MODE_BASE, NID_COLOR_THEME_BASE, NID_EMITTER_SHAPE_BASE,
+        NID_EXPORT_GIF, NID_EXPORT_PNG, NID_EXPORT_SHEET, NID_FPS_12, NID_FPS_24, NID_FRAME_BASE,
+        NID_LOAD, NID_LOOP, NID_NEXT_FRAME, NID_PARAM_DEC_BASE, NID_PARAM_INC_BASE,
+        NID_PARAM_SLIDER_BASE, NID_PARTICLE_SHAPE_BASE, NID_PATH_INPUT, NID_PLAY_PAUSE,
+        NID_PRESET_BASE, NID_PREV_FRAME, NID_REDO, NID_RESEED, NID_SAVE, NID_STAGE,
+        NID_TIMELINE_SCROLL, NID_UNDO,
     };
     use crate::sim::{render_snapshot_rgba, simulate_frame, RenderBg};
 
@@ -312,17 +322,20 @@ mod tests {
         let mut fs = MemoryFs::new();
 
         let tree = build_semantic_tree(&doc);
-        tree.assert_valid(WIN_W, WIN_H);
-        assert!(tree.len() <= 96, "node count {} exceeds 96", tree.len());
+        tree.assert_valid_v3(WIN_W, WIN_H);
+        assert!(tree.len() <= app_semantic::MAX_NODES, "node count {} exceeds MAX_NODES", tree.len());
         let interactive_cnt = tree
             .nodes()
             .iter()
             .filter(|n| (n.states & ST_INTERACTIVE) != 0)
             .count();
         assert!(
-            (35..=80).contains(&interactive_cnt),
-            "interactive control count {interactive_cnt} must be in 35..=80"
+            (80..=115).contains(&interactive_cnt),
+            "interactive control count {interactive_cnt} must be in 80..=115"
         );
+        assert_eq!(tree.find(NID_STAGE).unwrap().role, Role::Canvas);
+        assert_eq!(tree.find(NID_PARAM_SLIDER_BASE).unwrap().role, Role::Slider);
+        assert_eq!(tree.find(NID_TIMELINE_SCROLL).unwrap().role, Role::ScrollArea);
 
         // Verify semantic actions mutate visible state and return SemanticOutcome::Ok
         assert_eq!(
@@ -474,8 +487,174 @@ mod tests {
 
         // Tree remains completely valid after heavy mutation
         let tree2 = build_semantic_tree(&doc);
-        tree2.assert_valid(WIN_W, WIN_H);
+        tree2.assert_valid_v3(WIN_W, WIN_H);
         assert_ne!(tree.fingerprint(), tree2.fingerprint());
+    }
+
+    #[test]
+    fn semantic_v3_commands_setvalue_fallback_sliders_scroll_and_logger() {
+        let mut doc = ParticleDocument::new();
+        let mut fs = MemoryFs::new();
+        assert_eq!(doc.sem_log.last().unwrap().verb, "app.start");
+
+        // NID_APP_CTL Command + SetValue fallback
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("preset portal")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.preset, PresetId::MagicPortal);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("preset fire")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.preset, PresetId::FireEmbers);
+
+        // Role::Slider Adjust + SetValue on emitter parameters
+        let speed_before = doc.config.speed;
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_PARAM_SLIDER_BASE + ParamId::Speed as u32,
+                SemanticAction::Adjust("+16")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.config.speed, speed_before + 16);
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_PARAM_SLIDER_BASE + ParamId::Speed as u32,
+                SemanticAction::SetValue("=80")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.config.speed, 80);
+
+        // Scroll & Adjust on Timeline ScrollArea + Stage Canvas
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_TIMELINE_SCROLL, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.current_frame, 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_TIMELINE_SCROLL, SemanticAction::Adjust("+4")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.current_frame, 4);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_STAGE, SemanticAction::Scroll("next")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.current_frame, 5);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_STAGE, SemanticAction::Command("bg dark")),
+            SemanticOutcome::Ok
+        );
+        assert!(!doc.checker_bg);
+
+        // Exercise full command surface
+        for cmd in [
+            "preset sparks",
+            "emitter ring",
+            "shape star",
+            "blend alpha",
+            "theme sakura",
+            "param gravity -12",
+            "param drag max",
+            "origin x=64 y=180",
+            "bg checker",
+            "play",
+            "pause",
+            "toggle_play",
+            "pause",
+            "frame 15",
+            "frame prev",
+            "fps 12",
+            "fps 24",
+            "loop off",
+            "loop on",
+            "reseed 123456",
+            "undo",
+            "redo",
+            "path /home/v3_vfx.emitter.json",
+            "save",
+            "load",
+            "export gif",
+            "export sheet",
+            "export png",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "command failed: {cmd}"
+            );
+        }
+        assert!(fs.read_file(DEFAULT_GIF_PATH, 4 * 1024 * 1024).is_ok());
+        assert!(fs.read_file(DEFAULT_SHEET_PATH, 4 * 1024 * 1024).is_ok());
+        assert!(fs.read_file(DEFAULT_FRAME_PATH, 4 * 1024 * 1024).is_ok());
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "unknown", "preset 99", "fps 60", "export mp4", "param bogus +1", "origin x=10"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {bad:?}"
+            );
+        }
+
+        // dispatch_action_logged SetValue fallback + bounded & redacted logger check
+        let tree = build_semantic_tree(&doc);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+        let mut dispatch_log = core::mem::replace(&mut doc.sem_log, SemanticLogger::new("particlestudio"));
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            15,
+            Some(SemanticAction::SetValue("frame 12")),
+            &mut dispatch_log,
+            3000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(doc.current_frame, 11);
+        let dom_log = core::mem::replace(&mut doc.sem_log, dispatch_log);
+        merge_semantic_log(&mut doc.sem_log, &dom_log);
+        assert!(doc.sem_log.entries().iter().any(|e| e.kind == LogKind::Cmd));
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_matches_checked_in_artifact() {
+        let doc = ParticleDocument::new();
+        let js = schema_json(&doc);
+        assert!(
+            js.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            js.len()
+        );
+        assert!(js.contains("\"app_id\":\"particlestudio\""));
+        assert!(js.contains("\"role\":\"canvas\""));
+        assert!(js.contains("\"role\":\"slider\""));
+        assert!(js.contains("\"role\":\"scrollarea\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                js.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, js,
+            "checked-in semantic.schema.json must match schema_json(&ParticleDocument::new())"
+        );
     }
 
     #[test]

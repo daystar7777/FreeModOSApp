@@ -11,6 +11,10 @@ pub const WIN_W: i32 = 880;
 pub const WIN_H: i32 = 580;
 
 pub const TITLEBAR_H: i32 = 32;
+/// Reserved root `NID_APP_CTL` (`id=1`) semantic controller rect in titlebar (strictly disjoint).
+pub const APP_CTL_RECT: Rect = Rect::from_xywh(8, 4, 790, 24);
+/// Non-overlapping right-panel header strip for `NID_JOINTS_LIST` (`Role::ScrollArea` parent).
+pub const JOINTS_LIST_HDR: Rect = Rect::from_xywh(658, 73, 214, 18);
 pub const TOOLBAR_RECT: Rect = Rect::from_xywh(0, TITLEBAR_H, WIN_W, 36);
 pub const LEFT_PANEL_RECT: Rect = Rect::from_xywh(0, 68, 180, 486);
 pub const VIEWPORT_RECT: Rect = Rect::from_xywh(180, 68, 472, 486);

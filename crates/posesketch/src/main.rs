@@ -21,12 +21,21 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::PoseDocument::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use alloc::collections::BTreeSet;
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, SCHEMA_JSON_MAX,
+        ST_INTERACTIVE,
+    };
     use studio_io::{decode_image, FsBackend, MemoryFs};
 
     use crate::engine::{
@@ -37,12 +46,14 @@ mod tests {
     use crate::math3d::{cos_deg, isqrt64, sin_deg, Mat3, Vec3, Q12};
     use crate::render3d::DisplayMode;
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_CAM_PRESET_BASE, NID_CAM_YAW_INC,
-        NID_EXPORT_PNG, NID_EXPORT_SVG, NID_GRID_TOGGLE, NID_HANDLES_TOGGLE, NID_JOINT_BASE,
-        NID_LIGHT_AZ_INC, NID_LIGHT_EL_INC, NID_LIGHT_PRESET_BASE, NID_LOAD, NID_MIRROR,
-        NID_MODE_BASE, NID_PATH_INPUT, NID_PITCH_INC, NID_POSE_PRESET_BASE, NID_REDO,
-        NID_RESET_JOINT, NID_RESET_POSE, NID_ROLL_INC, NID_SAVE, NID_STAGE, NID_STEP_TOGGLE,
-        NID_UNDO, NID_YAW_INC,
+        build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_APP_CTL,
+        NID_CAM_PITCH_SLIDER, NID_CAM_PRESET_BASE, NID_CAM_YAW_INC, NID_CAM_YAW_SLIDER,
+        NID_CAM_ZOOM_SLIDER, NID_EXPORT_PNG, NID_EXPORT_SVG, NID_GRID_TOGGLE, NID_HANDLES_TOGGLE,
+        NID_JOINTS_LIST, NID_JOINT_BASE, NID_LIGHT_AZ_INC, NID_LIGHT_AZ_SLIDER, NID_LIGHT_EL_INC,
+        NID_LIGHT_EL_SLIDER, NID_LIGHT_PRESET_BASE, NID_LOAD, NID_MIRROR, NID_MODE_BASE,
+        NID_PATH_INPUT, NID_PITCH_INC, NID_PITCH_SLIDER, NID_POSE_PRESET_BASE, NID_REDO,
+        NID_RESET_JOINT, NID_RESET_POSE, NID_ROLL_INC, NID_ROLL_SLIDER, NID_SAVE, NID_STAGE,
+        NID_STEP_TOGGLE, NID_UNDO, NID_YAW_INC, NID_YAW_SLIDER,
     };
     use crate::skeleton::{
         EvaluatedPose, PosePreset, JOINT_COUNT, JOINT_SPECS, J_CHEST, J_HEAD, J_L_ANKLE, J_L_ELBOW,
@@ -350,7 +361,7 @@ mod tests {
         let mut doc = PoseDocument::new();
 
         let tree = build_semantic_tree(&doc);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
 
         let total_nodes = tree.len();
         let interactive = tree
@@ -363,6 +374,35 @@ mod tests {
             (35..=80).contains(&interactive),
             "interactive control count {interactive} outside 35..=80"
         );
+
+        let ctl = tree.find(NID_APP_CTL).expect("app_control");
+        assert_eq!(ctl.role, Role::Command);
+        assert_eq!(ctl.label, "PoseSketch Control");
+        assert_ne!(ctl.states & CAP_COMMAND, 0);
+
+        let stage = tree.find(NID_STAGE).expect("stage canvas");
+        assert_eq!(stage.role, Role::Canvas);
+        assert_ne!(stage.states & (CAP_COMMAND | CAP_SCROLL), 0);
+
+        let jlist = tree.find(NID_JOINTS_LIST).expect("joints scrollarea");
+        assert_eq!(jlist.role, Role::ScrollArea);
+        assert_ne!(jlist.states & CAP_SCROLL, 0);
+        assert_eq!(tree.find(NID_JOINT_BASE).unwrap().parent_id, NID_JOINTS_LIST);
+
+        for sid in [
+            NID_CAM_YAW_SLIDER,
+            NID_CAM_PITCH_SLIDER,
+            NID_CAM_ZOOM_SLIDER,
+            NID_LIGHT_AZ_SLIDER,
+            NID_LIGHT_EL_SLIDER,
+            NID_PITCH_SLIDER,
+            NID_YAW_SLIDER,
+            NID_ROLL_SLIDER,
+        ] {
+            let sn = tree.find(sid).expect("slider node");
+            assert_eq!(sn.role, Role::Slider);
+            assert_ne!(sn.states & CAP_ADJUST, 0);
+        }
 
         let ids: BTreeSet<u32> = tree.nodes().iter().map(|n| n.id).collect();
         assert_eq!(ids.len(), total_nodes, "duplicate semantic node IDs");
@@ -493,9 +533,9 @@ mod tests {
             SemanticOutcome::Ok
         );
 
-        // Semantic tree after mutations must remain valid and change fingerprint
+        // Semantic tree after mutations must remain valid v3 and change fingerprint
         let tree2 = build_semantic_tree(&doc);
-        tree2.assert_valid(WIN_W, WIN_H);
+        tree2.assert_valid_v3(WIN_W, WIN_H);
         assert_ne!(tree.fingerprint(), tree2.fingerprint());
     }
 
@@ -506,9 +546,20 @@ mod tests {
         let tree = build_semantic_tree(&doc);
         let nodes = tree.nodes();
 
-        // Check every interactive node center hits a valid UiTarget
+        // Check every pointer-clickable interactive node center hits a valid UiTarget
         for n in nodes {
-            if (n.states & ST_INTERACTIVE) != 0 {
+            if (n.states & ST_INTERACTIVE) != 0
+                && !matches!(
+                    n.id,
+                    NID_APP_CTL
+                        | NID_JOINTS_LIST
+                        | NID_CAM_YAW_SLIDER
+                        | NID_CAM_PITCH_SLIDER
+                        | NID_CAM_ZOOM_SLIDER
+                        | NID_LIGHT_AZ_SLIDER
+                        | NID_LIGHT_EL_SLIDER
+                )
+            {
                 let cx = (n.rect.left + n.rect.right) / 2;
                 let cy = (n.rect.top + n.rect.bottom) / 2;
                 assert!(
@@ -520,15 +571,9 @@ mod tests {
             }
         }
 
-        // Pairwise check that no two buttons/checkboxes/list_items overlap
+        // Pairwise check that NO two nodes overlap anywhere in the window
         for i in 0..nodes.len() {
-            if nodes[i].id == NID_STAGE || (nodes[i].states & ST_INTERACTIVE) == 0 {
-                continue;
-            }
             for j in (i + 1)..nodes.len() {
-                if nodes[j].id == NID_STAGE || (nodes[j].states & ST_INTERACTIVE) == 0 {
-                    continue;
-                }
                 let inter = nodes[i].rect.intersect(nodes[j].rect);
                 assert!(
                     inter.is_empty(),
@@ -551,13 +596,14 @@ mod tests {
         let mut fs = MemoryFs::new();
         let mut doc = PoseDocument::new();
         let tree = build_semantic_tree(&doc);
-        assert_eq!(tree.len(), 68, "expected exactly 68 semantic nodes");
+        tree.assert_valid_v3(WIN_W, WIN_H);
+        assert_eq!(tree.len(), 78, "expected exactly 78 semantic nodes");
         let interactive = tree
             .nodes()
             .iter()
             .filter(|n| (n.states & ST_INTERACTIVE) != 0)
             .count();
-        assert_eq!(interactive, 67, "expected exactly 67 interactive controls");
+        assert_eq!(interactive, 77, "expected exactly 77 interactive controls");
 
         // Verify all NID_STAGE direct commands
         assert_eq!(
@@ -590,5 +636,248 @@ mod tests {
             SemanticOutcome::Ok
         );
         assert_eq!(doc.pose_name, "Crouch");
+    }
+
+    #[test]
+    fn v3_app_ctl_commands_sliders_scroll_and_set_value_fallback() {
+        let mut fs = MemoryFs::new();
+        let mut doc = PoseDocument::new();
+
+        // SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("pose running")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.pose_name, "Running");
+
+        // Joint select, set, adjust, reset, mirror, step
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("joint.select head")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_joint, J_HEAD);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("joint.set head 15 -25 10")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.pose.angles[J_HEAD], crate::skeleton::JointAngles::new(15, -25, 10));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("joint.adjust pitch +10")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.pose.angles[J_HEAD].pitch, 25);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("joint.reset")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.pose.angles[J_HEAD], crate::skeleton::JointAngles::ZERO);
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("mirror")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("step 5")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.angle_step, 5);
+
+        // Camera & Light presets, orbit, zoom, display mode, grid, handles
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("camera.preset side")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.camera.yaw_deg, 85);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("camera.orbit dyaw=-20 dpitch=10")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!((doc.camera.yaw_deg, doc.camera.pitch_deg), (65, 18));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("camera.zoom 140%")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.camera.zoom_pct, 140);
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("light.preset rim")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.light.azimuth_deg, 145);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("light.set daz=-15 del=10")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!((doc.light.azimuth_deg, doc.light.elevation_deg), (130, 38));
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("mode 7.5h")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.display_mode, DisplayMode::AnatomyProportions);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("grid off")),
+            SemanticOutcome::Ok
+        );
+        assert!(!doc.grid_visible);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("handles off")),
+            SemanticOutcome::Ok
+        );
+        assert!(!doc.show_handles);
+
+        // Sliders Adjust & SetValue + Scroll on NID_JOINTS_LIST and NID_STAGE
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_PITCH_SLIDER, SemanticAction::Adjust("=35")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.pose.angles[doc.selected_joint].pitch, 35);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_YAW_SLIDER, SemanticAction::Adjust("-20")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_ROLL_SLIDER, SemanticAction::Adjust("+15")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CAM_YAW_SLIDER, SemanticAction::Adjust("=45")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.camera.yaw_deg, 45);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CAM_PITCH_SLIDER, SemanticAction::Adjust("+10")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CAM_ZOOM_SLIDER, SemanticAction::Adjust("=120%")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.camera.zoom_pct, 120);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_LIGHT_AZ_SLIDER, SemanticAction::Adjust("=30")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.light.azimuth_deg, 30);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_LIGHT_EL_SLIDER, SemanticAction::Adjust("=60")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.light.elevation_deg, 60);
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_JOINTS_LIST, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_STAGE, SemanticAction::Scroll("right")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.camera.yaw_deg, 60);
+
+        // File ops + help, schema, status
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("path /home/cmd_test.pose.json")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("save")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("load")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export.png")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export.svg")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("undo")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("redo")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("help")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("pose"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("schema")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("Schema v3"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("status")),
+            SemanticOutcome::Ok
+        );
+
+        for bad in ["", "unknown", "pose bogus", "joint.select 99", "step 7", "mode xray"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+        build_semantic_tree(&doc).assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_logger_dispatch_bounded_and_redacted() {
+        let mut fs = MemoryFs::new();
+        let mut doc = PoseDocument::new();
+        let tree = build_semantic_tree(&doc);
+        let mut logger = core::mem::replace(&mut doc.sem_log, SemanticLogger::new("posesketch"));
+
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            19,
+            Some(SemanticAction::SetValue("pose jump")),
+            &mut logger,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(doc.pose_name, "Jump");
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().target, "PoseSketch Control");
+
+        assert_logger_bounded_and_redacted(&mut logger);
+        doc.sem_log = logger;
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_matches_checked_in_artifact() {
+        let doc = PoseDocument::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"posesketch\""));
+        for cmd in COMMANDS {
+            let needle = alloc::format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                json.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&PoseDocument::new())"
+        );
     }
 }

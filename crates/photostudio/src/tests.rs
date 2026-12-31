@@ -4,7 +4,11 @@ use std::env;
 use std::fs;
 use std::path::Path;
 
-use app_semantic::{Role, SemanticAction, SemanticOutcome, ST_SELECTED};
+use app_semantic::{
+    assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+    SemanticOutcome, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE, SCHEMA_JSON_MAX,
+    ST_SELECTED,
+};
 use studio_io::{decode_image, encode_bmp, encode_png, FsBackend, MemoryFs};
 
 use crate::canvas::{
@@ -14,10 +18,11 @@ use crate::canvas::{
 use crate::engine::{layout, AdjField, AppState, InspectorTab, WIN_H, WIN_W};
 use crate::psd::{packbits_decode_row, packbits_encode_row, read_psd, write_psd, write_psd_with_compression};
 use crate::semantic::{
-    build_semantic_tree, handle_semantic_act, NID_ADJ_INC_BASE, NID_ADJ_RESET, NID_BLEND_MODE,
-    NID_CANVAS, NID_EXP_BMP, NID_EXP_PDF, NID_EXP_PNG, NID_FILENAME, NID_FILTER_BASE,
-    NID_LAYER_ADD, NID_LAYER_ITEM_BASE, NID_MASK_TOGGLE, NID_OPACITY_MINUS, NID_SAVE_PSD,
-    NID_TAB_ADJUST, NID_TAB_LAYERS, NID_UNDO,
+    build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_ADJ_INC_BASE,
+    NID_ADJ_RESET, NID_ADJ_SLIDER_BASE, NID_APP_CTL, NID_BLEND_MODE, NID_BRUSH_SLIDER, NID_CANVAS,
+    NID_EXP_BMP, NID_EXP_PDF, NID_EXP_PNG, NID_FILENAME, NID_FILE_LIST, NID_FILTER_BASE,
+    NID_LAYER_ADD, NID_LAYER_ITEM_BASE, NID_LAYER_LIST, NID_MASK_TOGGLE, NID_OPACITY_MINUS,
+    NID_OPACITY_SLIDER, NID_SAVE_PSD, NID_TAB_ADJUST, NID_TAB_LAYERS, NID_UNDO, NID_ZOOM_FIT,
 };
 
 #[test]
@@ -349,11 +354,23 @@ fn semantic_tree_invariants_and_agentic_workflow() {
     let mut fs = MemoryFs::new();
     let mut state = AppState::new();
 
-    // Validate tree on Layers tab
+    // Validate tree on Layers tab (Semantic Control v3)
     let tree_layers = build_semantic_tree(&state, &l);
-    tree_layers.assert_valid(WIN_W, WIN_H);
+    tree_layers.assert_valid_v3(WIN_W, WIN_H);
     assert!(tree_layers.len() <= 96);
-    assert_eq!(tree_layers.find(NID_CANVAS).unwrap().role, Role::Document);
+    let ctl = tree_layers.find(NID_APP_CTL).unwrap();
+    assert_eq!(ctl.role, Role::Command);
+    assert_eq!(ctl.label, "PhotoStudio Pro Control");
+    assert_ne!(ctl.states & CAP_COMMAND, 0);
+    assert_ne!(ctl.states & CAP_SET_VALUE, 0);
+    assert_eq!(tree_layers.find(NID_CANVAS).unwrap().role, Role::Canvas);
+    assert_ne!(tree_layers.find(NID_CANVAS).unwrap().states & CAP_SCROLL, 0);
+    assert_eq!(tree_layers.find(NID_ZOOM_FIT).unwrap().role, Role::Slider);
+    assert_ne!(tree_layers.find(NID_ZOOM_FIT).unwrap().states & CAP_ADJUST, 0);
+    assert_eq!(tree_layers.find(NID_BRUSH_SLIDER).unwrap().role, Role::Slider);
+    assert_eq!(tree_layers.find(NID_OPACITY_SLIDER).unwrap().role, Role::Slider);
+    assert_eq!(tree_layers.find(NID_LAYER_LIST).unwrap().role, Role::ScrollArea);
+    assert_eq!(tree_layers.find(NID_LAYER_ITEM_BASE).unwrap().parent_id, NID_LAYER_LIST);
     assert_eq!(tree_layers.find(NID_FILENAME).unwrap().role, Role::Textbox);
 
     // Add a layer, change blend mode, step opacity, toggle mask
@@ -416,16 +433,18 @@ fn semantic_tree_invariants_and_agentic_workflow() {
         SemanticOutcome::Ok
     );
 
-    // Switch to Adjust & Files tab and validate semantic tree
+    // Switch to Adjust & Files tab and validate semantic tree v3
     assert_eq!(
         handle_semantic_act(&mut state, &l, &mut fs, NID_TAB_ADJUST, SemanticAction::Select),
         SemanticOutcome::Ok
     );
     assert_eq!(state.inspector_tab, InspectorTab::AdjustFiles);
     let tree_adj = build_semantic_tree(&state, &l);
-    tree_adj.assert_valid(WIN_W, WIN_H);
+    tree_adj.assert_valid_v3(WIN_W, WIN_H);
     assert!(tree_adj.len() <= 96);
     assert_ne!(tree_adj.find(NID_TAB_ADJUST).unwrap().states & ST_SELECTED, 0);
+    assert_eq!(tree_adj.find(NID_ADJ_SLIDER_BASE).unwrap().role, Role::Slider);
+    assert_eq!(tree_adj.find(NID_FILE_LIST).unwrap().role, Role::ScrollArea);
 
     // Step Brightness + and reset
     assert_eq!(
@@ -476,6 +495,314 @@ fn semantic_tree_invariants_and_agentic_workflow() {
         SemanticOutcome::NotFound
     );
     let _ = (Tool::Brush, AdjField::Gamma);
+}
+
+#[test]
+fn v3_commands_scroll_adjust_and_setvalue_fallback_control_full_studio() {
+    let l = layout();
+    let mut fs = MemoryFs::new();
+    let mut state = AppState::new();
+
+    // SetValue fallback on NID_APP_CTL
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::SetValue("tool ellipse")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.tool, Tool::Ellipse);
+
+    // Brush, color, paint, select, crop, undo
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("brush size=14 hard=on fill=on")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.brush_size, 14);
+    assert!(state.brush_hard);
+    assert!(state.shape_filled);
+
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("color #22D3EE")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.fg_color, pack_argb(0x22, 0xD3, 0xEE, 255));
+
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("paint rect 16,16,40,30")
+        ),
+        SemanticOutcome::Ok
+    );
+
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("select 10,10,120,90")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert!(state.doc.selection.is_some());
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("select crop")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!((state.doc.width, state.doc.height), (120, 90));
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("undo")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!((state.doc.width, state.doc.height), (320, 240));
+
+    // Layers, blend, opacity, mask, lock, filter, adjustments
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("layer.add name=\"Highlights\"")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.doc.active().name, "Highlights");
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("layer.blend overlay")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.doc.active().blend_mode, BlendMode::Overlay);
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("layer.opacity =75")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.doc.active().opacity, 75);
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("layer.mask toggle")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert!(state.doc.active().mask.is_some());
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("layer.mask clear")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert!(state.doc.active().mask.is_none());
+
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("filter sharpen")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("adjust brightness +20")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.doc.active().adjustments.brightness, 20);
+
+    // Slider Adjust actions on Zoom, Brush, Opacity, and Tone sliders
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_ZOOM_FIT, SemanticAction::Adjust("=200")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.zoom_pct, 200);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_BRUSH_SLIDER, SemanticAction::Adjust("+4")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.brush_size, 18);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_OPACITY_SLIDER, SemanticAction::Adjust("-15")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.doc.active().opacity, 60);
+
+    // Scroll on Canvas, Layer Stack (with >6 layers), and Home Files
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_CANVAS, SemanticAction::Scroll("out")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.zoom_pct, 150);
+    for _ in 0..3 {
+        assert_eq!(
+            handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("layer.add")),
+            SemanticOutcome::Ok
+        );
+    }
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_LAYER_LIST, SemanticAction::Scroll("bottom")),
+        SemanticOutcome::Ok
+    );
+    assert!(state.layer_scroll > 0);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_LAYER_LIST, SemanticAction::Scroll("top")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.layer_scroll, 0);
+
+    // Switch to Adjust tab and test tone slider Adjust
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("tab adjust")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_ADJ_SLIDER_BASE + 1, SemanticAction::Adjust("+30")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.doc.active().adjustments.contrast, 30);
+
+    // Filename, export PSD/PNG/BMP/PDF, help, schema, status
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("filename v3_art.psd")),
+        SemanticOutcome::Ok
+    );
+    for fmt in ["psd", "png", "bmp", "pdf"] {
+        let cmd = format!("export {}", fmt);
+        assert_eq!(
+            handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command(&cmd)),
+            SemanticOutcome::Ok
+        );
+    }
+    assert!(fs.read_file("/home/v3_art.psd", 4 * 1024 * 1024).is_ok());
+    assert!(fs.read_file("/home/v3_art.png", 4 * 1024 * 1024).is_ok());
+    assert!(fs.read_file("/home/v3_art.bmp", 4 * 1024 * 1024).is_ok());
+    assert!(fs.read_file("/home/v3_art.pdf", 4 * 1024 * 1024).is_ok());
+
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("help")),
+        SemanticOutcome::Ok
+    );
+    assert!(state.status.contains("layer.*"));
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("schema")),
+        SemanticOutcome::Ok
+    );
+    assert!(state.status.contains("Schema v3"));
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("status")),
+        SemanticOutcome::Ok
+    );
+    assert!(state.status.contains("v3_art.psd"));
+
+    // Malformed commands cleanly return Unsupported
+    for bad in ["", "bogus", "tool laser", "filter warp", "layer.blend neon", "export gif"] {
+        assert_eq!(
+            handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+            SemanticOutcome::Unsupported,
+            "expected Unsupported for {:?}",
+            bad
+        );
+    }
+
+    build_semantic_tree(&state, &l).assert_valid_v3(WIN_W, WIN_H);
+}
+
+#[test]
+fn semantic_logger_dispatch_bounded_and_redacted() {
+    let l = layout();
+    let mut fs = MemoryFs::new();
+    let mut state = AppState::new();
+    let tree = build_semantic_tree(&state, &l);
+    let mut logger = state.sem_log.clone();
+
+    let out = dispatch_action_logged(
+        NID_APP_CTL,
+        33,
+        Some(SemanticAction::SetValue("layer.opacity =80")),
+        &mut logger,
+        1000,
+        Some(&tree),
+        |nid, act| handle_semantic_act(&mut state, &l, &mut fs, nid, act),
+    );
+    assert_eq!(out, SemanticOutcome::Ok);
+    assert_eq!(state.doc.active().opacity, 80);
+    assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+    assert_eq!(logger.last().unwrap().target, "PhotoStudio Pro Control");
+
+    state.sem_log = logger;
+    assert_logger_bounded_and_redacted(&mut state.sem_log);
+}
+
+#[test]
+fn schema_json_valid_bounded_and_synced() {
+    let state = AppState::new();
+    let l = layout();
+    let json = schema_json(&state, &l);
+    assert!(
+        json.len() <= SCHEMA_JSON_MAX,
+        "schema_json exceeded 8 KiB: {} bytes",
+        json.len()
+    );
+    assert!(json.contains("\"app_id\":\"photostudio\""));
+    for cmd in COMMANDS {
+        let needle = format!("\"verb\":\"{}\"", cmd.verb);
+        assert!(
+            json.contains(&needle),
+            "schema_json missing command verb {}",
+            cmd.verb
+        );
+    }
+    let disk = include_str!("../semantic.schema.json").trim();
+    assert!(disk.len() <= SCHEMA_JSON_MAX);
+    assert_eq!(
+        disk, json,
+        "checked-in semantic.schema.json must match schema_json(&AppState::new(), &layout())"
+    );
 }
 
 #[test]

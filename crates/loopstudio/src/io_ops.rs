@@ -5,10 +5,11 @@
 #![cfg_attr(not(target_os = "none"), allow(dead_code))]
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::LogActor;
 use studio_io::{encode_wav_stereo_i16, FsBackend};
 
 use crate::dsp::{render_project, WaveTables};
-use crate::model::{FileListEntry, PlayMode, Project};
+use crate::model::{now_ms, FileListEntry, PlayMode, Project};
 
 pub const HOME_DIR: &str = "/home";
 pub const APPDATA_DIR: &str = "/home/.appdata/loopstudio";
@@ -56,7 +57,10 @@ pub fn export_wav_to_fs<F: FsBackend>(
     let path = format!("{}/{}.wav", HOME_DIR, stem);
     let rendered = render_project(proj, wt, proj.play_mode == PlayMode::Song);
     let wav_bytes = encode_wav_stereo_i16(&rendered.left, &rendered.right, rendered.sample_rate);
-    fs.write_file(&path, &wav_bytes)?;
+    if let Err(e) = fs.write_file(&path, &wav_bytes) {
+        proj.sem_log.log_error(now_ms(), 0, "export.wav", &path, &e);
+        return Err(e);
+    }
     proj.master_peak = rendered.peak;
     proj.master_rms = rendered.rms;
     rendered.sample_scope(0, &mut proj.scope_l, &mut proj.scope_r);
@@ -67,6 +71,13 @@ pub fn export_wav_to_fs<F: FsBackend>(
         rendered.sample_rate
     );
     proj.status_ok = true;
+    proj.sem_log.log_file(
+        now_ms(),
+        LogActor::App,
+        "export.wav",
+        &path,
+        &format!("{}B {}Hz", wav_bytes.len(), rendered.sample_rate),
+    );
     refresh_files(proj, fs);
     Ok(path)
 }
@@ -76,9 +87,19 @@ pub fn export_midi_to_fs<F: FsBackend>(proj: &mut Project, fs: &mut F) -> Result
     let stem = proj.sanitized_stem();
     let path = format!("{}/{}.mid", HOME_DIR, stem);
     let midi_bytes = proj.export_midi_bytes(proj.play_mode == PlayMode::Song);
-    fs.write_file(&path, &midi_bytes)?;
+    if let Err(e) = fs.write_file(&path, &midi_bytes) {
+        proj.sem_log.log_error(now_ms(), 0, "export.midi", &path, &e);
+        return Err(e);
+    }
     proj.status = format!("Exported MIDI: {} ({} B)", path, midi_bytes.len());
     proj.status_ok = true;
+    proj.sem_log.log_file(
+        now_ms(),
+        LogActor::App,
+        "export.midi",
+        &path,
+        &format!("{}B", midi_bytes.len()),
+    );
     refresh_files(proj, fs);
     Ok(path)
 }
@@ -108,8 +129,29 @@ pub fn import_midi_from_fs<F: FsBackend>(proj: &mut Project, fs: &F) -> Result<u
     } else {
         primary
     };
-    let bytes = fs.read_file(&path, MAX_READ_BYTES)?;
-    proj.import_midi_bytes(&bytes)
+    let bytes = match fs.read_file(&path, MAX_READ_BYTES) {
+        Ok(b) => b,
+        Err(e) => {
+            proj.sem_log.log_error(now_ms(), 0, "import.midi", &path, &e);
+            return Err(e);
+        }
+    };
+    match proj.import_midi_bytes(&bytes) {
+        Ok(n) => {
+            proj.sem_log.log_file(
+                now_ms(),
+                LogActor::App,
+                "import.midi",
+                &path,
+                &format!("{} notes", n),
+            );
+            Ok(n)
+        }
+        Err(e) => {
+            proj.sem_log.log_error(now_ms(), 0, "import.midi", &path, &e);
+            Err(e)
+        }
+    }
 }
 
 /// Save `.loop.json` project to `/home/<stem>.loop.json`.
@@ -117,9 +159,19 @@ pub fn save_project_to_fs<F: FsBackend>(proj: &mut Project, fs: &mut F) -> Resul
     let stem = proj.sanitized_stem();
     let path = format!("{}/{}.loop.json", HOME_DIR, stem);
     let json_text = proj.serialize_json();
-    fs.write_file(&path, json_text.as_bytes())?;
+    if let Err(e) = fs.write_file(&path, json_text.as_bytes()) {
+        proj.sem_log.log_error(now_ms(), 0, "project.save", &path, &e);
+        return Err(e);
+    }
     proj.status = format!("Saved project: {} ({} B)", path, json_text.len());
     proj.status_ok = true;
+    proj.sem_log.log_file(
+        now_ms(),
+        LogActor::App,
+        "project.save",
+        &path,
+        &format!("{}B", json_text.len()),
+    );
     refresh_files(proj, fs);
     Ok(path)
 }
@@ -149,9 +201,32 @@ pub fn load_project_from_fs<F: FsBackend>(proj: &mut Project, fs: &F) -> Result<
     } else {
         primary
     };
-    let bytes = fs.read_file(&path, MAX_READ_BYTES)?;
-    let text = String::from_utf8(bytes).map_err(|_| String::from("Project file is not UTF-8"))?;
-    proj.deserialize_json(&text)?;
+    let bytes = match fs.read_file(&path, MAX_READ_BYTES) {
+        Ok(b) => b,
+        Err(e) => {
+            proj.sem_log.log_error(now_ms(), 0, "project.load", &path, &e);
+            return Err(e);
+        }
+    };
+    let text = match String::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(_) => {
+            let e = String::from("Project file is not UTF-8");
+            proj.sem_log.log_error(now_ms(), 0, "project.load", &path, &e);
+            return Err(e);
+        }
+    };
+    if let Err(e) = proj.deserialize_json(&text) {
+        proj.sem_log.log_error(now_ms(), 0, "project.load", &path, &e);
+        return Err(e);
+    }
+    proj.sem_log.log_file(
+        now_ms(),
+        LogActor::App,
+        "project.load",
+        &path,
+        &format!("{} BPM", proj.bpm),
+    );
     Ok(path)
 }
 

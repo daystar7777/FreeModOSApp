@@ -244,6 +244,25 @@ impl ColorThemeId {
     pub fn from_index(idx: usize) -> Option<Self> {
         Self::ALL.get(idx).copied()
     }
+
+    pub fn from_str_id(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("inferno") || t.eq_ignore_ascii_case("fire") {
+            Some(Self::Inferno)
+        } else if t.eq_ignore_ascii_case("plasma") || t.eq_ignore_ascii_case("arcane") {
+            Some(Self::Plasma)
+        } else if t.eq_ignore_ascii_case("gold") || t.eq_ignore_ascii_case("goldspark") {
+            Some(Self::GoldSpark)
+        } else if t.eq_ignore_ascii_case("emerald") || t.eq_ignore_ascii_case("heal") {
+            Some(Self::Emerald)
+        } else if t.eq_ignore_ascii_case("frost") || t.eq_ignore_ascii_case("ice") {
+            Some(Self::Frost)
+        } else if t.eq_ignore_ascii_case("sakura") || t.eq_ignore_ascii_case("neon") {
+            Some(Self::Sakura)
+        } else {
+            t.parse::<usize>().ok().and_then(Self::from_index)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,6 +340,34 @@ impl ParamId {
 
     pub fn from_index(idx: usize) -> Option<Self> {
         Self::ALL.get(idx).copied()
+    }
+
+    pub fn from_str_id(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("spawn") || t.eq_ignore_ascii_case("spawn_rate") {
+            Some(Self::SpawnRate)
+        } else if t.eq_ignore_ascii_case("life") || t.eq_ignore_ascii_case("lifetime") {
+            Some(Self::Lifetime)
+        } else if t.eq_ignore_ascii_case("speed") {
+            Some(Self::Speed)
+        } else if t.eq_ignore_ascii_case("spread") || t.eq_ignore_ascii_case("spread_deg") {
+            Some(Self::SpreadDeg)
+        } else if t.eq_ignore_ascii_case("dir")
+            || t.eq_ignore_ascii_case("dir_deg")
+            || t.eq_ignore_ascii_case("direction")
+        {
+            Some(Self::DirDeg)
+        } else if t.eq_ignore_ascii_case("gravity") || t.eq_ignore_ascii_case("gravity_y") {
+            Some(Self::GravityY)
+        } else if t.eq_ignore_ascii_case("drag") {
+            Some(Self::Drag)
+        } else if t.eq_ignore_ascii_case("size_start") || t.eq_ignore_ascii_case("start_size") {
+            Some(Self::SizeStart)
+        } else if t.eq_ignore_ascii_case("size_end") || t.eq_ignore_ascii_case("end_size") {
+            Some(Self::SizeEnd)
+        } else {
+            None
+        }
     }
 }
 

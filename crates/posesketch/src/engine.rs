@@ -2,6 +2,7 @@
 //! joint handle picking, and industry format I/O (`PNG`, `SVG`, `.pose.json`).
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::SemanticLogger;
 use studio_io::{FsBackend, RgbaImage};
 
 use crate::export::{
@@ -122,6 +123,7 @@ pub struct PoseDocument {
     pub file_path: String,
     pub focus: FocusField,
     pub status: String,
+    pub sem_log: SemanticLogger,
 
     pub undo_stack: Vec<Snapshot>,
     pub redo_stack: Vec<Snapshot>,
@@ -159,6 +161,7 @@ impl PoseDocument {
             file_path: String::from(DEFAULT_POSE_PATH),
             focus: FocusField::None,
             status: String::from("Hero Action ready — drag stage to orbit, click joint or adjust FK"),
+            sem_log: SemanticLogger::new("posesketch"),
             undo_stack: Vec::with_capacity(MAX_UNDO),
             redo_stack: Vec::with_capacity(MAX_UNDO),
             evaluated,
@@ -416,6 +419,120 @@ impl PoseDocument {
         self.status = format!("FK step increment: ±{}°", self.angle_step);
     }
 
+    pub fn set_angle_step(&mut self, step: i16) -> bool {
+        if step != 5 && step != 15 {
+            return false;
+        }
+        self.angle_step = step;
+        self.status = format!("FK step increment: ±{}°", self.angle_step);
+        true
+    }
+
+    pub fn select_joint_by_query(&mut self, query: &str) -> bool {
+        let q = query.trim();
+        if q.is_empty() {
+            return false;
+        }
+        if let Ok(idx) = q.parse::<usize>() {
+            if idx < JOINT_COUNT {
+                self.select_joint(idx);
+                return true;
+            }
+            return false;
+        }
+        let q_low: String = q.chars().map(|c| c.to_ascii_lowercase()).collect();
+        if let Some(pos) = JOINT_SPECS.iter().position(|spec| {
+            let n: String = spec.name.chars().map(|c| c.to_ascii_lowercase()).collect();
+            n == q_low || n.contains(q_low.as_str())
+        }) {
+            self.select_joint(pos);
+            return true;
+        }
+        false
+    }
+
+    pub fn set_selected_axis_with_undo(&mut self, axis: Axis, deg: i16) {
+        self.push_undo();
+        self.set_selected_axis_value(axis, deg);
+    }
+
+    pub fn set_camera_yaw(&mut self, yaw: i32, record_undo: bool) {
+        if record_undo {
+            self.push_undo();
+        }
+        self.camera.yaw_deg = yaw;
+        self.camera.clamp();
+        self.render_dirty = true;
+        self.status = format!(
+            "Camera Yaw:{}° Pitch:{}° Zoom:{}%",
+            self.camera.yaw_deg, self.camera.pitch_deg, self.camera.zoom_pct
+        );
+    }
+
+    pub fn set_camera_pitch(&mut self, pitch: i32, record_undo: bool) {
+        if record_undo {
+            self.push_undo();
+        }
+        self.camera.pitch_deg = pitch;
+        self.camera.clamp();
+        self.render_dirty = true;
+        self.status = format!(
+            "Camera Yaw:{}° Pitch:{}° Zoom:{}%",
+            self.camera.yaw_deg, self.camera.pitch_deg, self.camera.zoom_pct
+        );
+    }
+
+    pub fn set_camera_zoom(&mut self, zoom_pct: i32) {
+        self.camera.zoom_pct = zoom_pct;
+        self.camera.clamp();
+        self.render_dirty = true;
+        self.status = format!("Camera Zoom: {}%", self.camera.zoom_pct);
+    }
+
+    pub fn set_light_azimuth(&mut self, az: i32, record_undo: bool) {
+        if record_undo {
+            self.push_undo();
+        }
+        self.light.azimuth_deg = az;
+        self.light.clamp();
+        self.render_dirty = true;
+        self.status = format!(
+            "Key Light Az:{}° El:{}°",
+            self.light.azimuth_deg, self.light.elevation_deg
+        );
+    }
+
+    pub fn set_light_elevation(&mut self, el: i32, record_undo: bool) {
+        if record_undo {
+            self.push_undo();
+        }
+        self.light.elevation_deg = el;
+        self.light.clamp();
+        self.render_dirty = true;
+        self.status = format!(
+            "Key Light Az:{}° El:{}°",
+            self.light.azimuth_deg, self.light.elevation_deg
+        );
+    }
+
+    pub fn set_grid_visible(&mut self, visible: bool) {
+        self.grid_visible = visible;
+        self.render_dirty = true;
+        self.status = format!(
+            "Studio floor grid: {}",
+            if self.grid_visible { "ON" } else { "OFF" }
+        );
+    }
+
+    pub fn set_show_handles(&mut self, show: bool) {
+        self.show_handles = show;
+        self.render_dirty = true;
+        self.status = format!(
+            "Joint handles: {}",
+            if self.show_handles { "ON" } else { "OFF" }
+        );
+    }
+
     pub fn orbit_camera(&mut self, dyaw: i32, dpitch: i32, record_undo: bool) {
         if record_undo {
             self.push_undo();
@@ -576,66 +693,5 @@ impl PoseDocument {
         fs.write_file(DEFAULT_SVG_PATH, bytes)?;
         self.status = format!("Exported SVG {} ({} B)", DEFAULT_SVG_PATH, bytes.len());
         Ok(bytes.len())
-    }
-
-    /// Direct command interface for OS-Native Semantic `SetValue` on `NID_STAGE`:
-    /// - `orbit <yaw> <pitch>`
-    /// - `light <az> <el>`
-    /// - `joint <idx> <pitch> <yaw> <roll>`
-    /// - `pose <name>`
-    /// - `mode <clay|wire|silh|7.5h>`
-    pub fn exec_stage_command(&mut self, cmd: &str) -> Result<(), String> {
-        let parts: Vec<&str> = cmd.split_whitespace().collect();
-        let Some(&verb) = parts.first() else {
-            return Err(String::from("Empty stage command"));
-        };
-        if verb.eq_ignore_ascii_case("orbit") && parts.len() >= 3 {
-            let yaw = parts[1].parse::<i32>().map_err(|_| String::from("Invalid yaw"))?;
-            let pitch = parts[2].parse::<i32>().map_err(|_| String::from("Invalid pitch"))?;
-            self.push_undo();
-            self.camera.yaw_deg = yaw;
-            self.camera.pitch_deg = pitch;
-            self.camera.clamp();
-            self.render_dirty = true;
-            self.status = format!("Camera set Yaw:{}° Pitch:{}°", self.camera.yaw_deg, self.camera.pitch_deg);
-            return Ok(());
-        }
-        if verb.eq_ignore_ascii_case("light") && parts.len() >= 3 {
-            let az = parts[1].parse::<i32>().map_err(|_| String::from("Invalid azimuth"))?;
-            let el = parts[2].parse::<i32>().map_err(|_| String::from("Invalid elevation"))?;
-            self.push_undo();
-            self.light.azimuth_deg = az;
-            self.light.elevation_deg = el;
-            self.light.clamp();
-            self.render_dirty = true;
-            self.status = format!("Light set Az:{}° El:{}°", self.light.azimuth_deg, self.light.elevation_deg);
-            return Ok(());
-        }
-        if verb.eq_ignore_ascii_case("joint") && parts.len() >= 5 {
-            let idx = parts[1].parse::<usize>().map_err(|_| String::from("Invalid joint index"))?;
-            if idx >= JOINT_COUNT {
-                return Err(String::from("Joint index out of range"));
-            }
-            let p = parts[2].parse::<i16>().map_err(|_| String::from("Invalid pitch"))?;
-            let y = parts[3].parse::<i16>().map_err(|_| String::from("Invalid yaw"))?;
-            let r = parts[4].parse::<i16>().map_err(|_| String::from("Invalid roll"))?;
-            self.set_joint_angles(idx, p, y, r);
-            return Ok(());
-        }
-        if verb.eq_ignore_ascii_case("pose") && parts.len() >= 2 {
-            let joined = parts[1..].join(" ");
-            let preset = PosePreset::from_name_fuzzy(&joined)
-                .ok_or_else(|| format!("Unknown pose preset '{joined}'"))?;
-            self.apply_pose_preset(preset);
-            return Ok(());
-        }
-        if verb.eq_ignore_ascii_case("mode") && parts.len() >= 2 {
-            let joined = parts[1..].join(" ");
-            let mode = DisplayMode::from_key(&joined)
-                .ok_or_else(|| format!("Unknown display mode '{joined}'"))?;
-            self.set_display_mode(mode);
-            return Ok(());
-        }
-        Err(format!("Unsupported stage command: {cmd}"))
     }
 }

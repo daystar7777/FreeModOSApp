@@ -24,6 +24,10 @@ mod ui;
 #[cfg(target_os = "none")]
 mod app {
     use alloc::boxed::Box;
+    use alloc::format;
+    use app_semantic::{
+        dispatch_semantic_act_logged, LogActor, LogKind, LogLevel, SemanticLogger,
+    };
     use gui_core::Font8x16;
     use studio_io::NativeFs;
     use uitk::{key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
@@ -35,14 +39,39 @@ mod app {
     };
 
     use crate::engine::{
-        FocusTarget, HitTarget, MindStudioState, Ribbon1Btn, Ribbon2Btn, UiLayout, WIN_H, WIN_W,
-        WIN_X, WIN_Y,
+        now_ms, FocusTarget, HitTarget, MindStudioState, ProgressBtn, Ribbon1Btn, Ribbon2Btn,
+        UiLayout, WIN_H, WIN_W, WIN_X, WIN_Y,
     };
-    use crate::model::LayoutMode;
-    use crate::semantic::{self, SemanticEffects};
+    use crate::model::{LayoutMode, Priority, ThemeId};
+    use crate::semantic::{
+        self, SemanticEffects, ID_BTN_ADD_CHILD, ID_BTN_ADD_SIBLING, ID_BTN_COLLAPSE_ALL,
+        ID_BTN_CYCLE_THEME, ID_BTN_DELETE, ID_BTN_EXPAND_ALL, ID_BTN_FIT, ID_BTN_FOLD,
+        ID_BTN_MOVE_DOWN, ID_BTN_MOVE_UP, ID_BTN_REDO, ID_BTN_SEARCH_CLEAR, ID_BTN_SEARCH_NEXT,
+        ID_BTN_UNDO, ID_BTN_ZOOM_IN, ID_BTN_ZOOM_OUT, ID_CHK_FOLD, ID_COLOR_BASE, ID_DOC_CANVAS,
+        ID_INPUT_LABEL, ID_INPUT_NOTE, ID_INPUT_PATH, ID_INPUT_SEARCH, ID_OUTLINE_LIST,
+        ID_PRIORITY_BASE, ID_PROGRESS_BASE, ID_TAB_FISHBONE, ID_TAB_LOGIC, ID_TAB_ORG,
+        ID_TAB_RADIAL, ID_THEME_BASE, NID_APP_CTL,
+    };
     use crate::ui::{self, PointerUi};
 
     const VK_F2: u16 = 0x71;
+
+    fn log_exit(state: &mut MindStudioState, client: &mut GuiClient, wid: u32, reason: &str) {
+        state.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "mindstudio",
+            reason,
+        );
+        let _ = state.sem_log.flush_to_os(client, wid);
+    }
 
     fn decode_printable(vk: u16, mods: u32, input: u32) -> Option<char> {
         if let Some(ch) = key_char(vk, mods, input) {
@@ -73,94 +102,210 @@ mod app {
     }
 
     fn handle_ribbon1(state: &mut MindStudioState, fs: &mut NativeFs, btn: Ribbon1Btn) {
+        let ts = now_ms();
         match btn {
             Ribbon1Btn::Save => {
-                state.save_project(fs);
+                state.save_project_as(fs, LogActor::Human);
             }
             Ribbon1Btn::Load => {
-                state.load_project(fs);
+                state.load_project_as(fs, LogActor::Human);
             }
             Ribbon1Btn::ImportOpml => {
-                state.import_opml_file(fs, None);
+                state.import_opml_file_as(fs, None, LogActor::Human);
             }
             Ribbon1Btn::ExportOpml => {
-                state.export_opml_file(fs);
+                state.export_opml_file_as(fs, LogActor::Human);
             }
             Ribbon1Btn::ExportMermaid => {
-                state.export_mermaid_file(fs);
+                state.export_mermaid_file_as(fs, LogActor::Human);
             }
             Ribbon1Btn::ExportSvg => {
-                state.export_svg_file(fs);
+                state.export_svg_file_as(fs, LogActor::Human);
             }
             Ribbon1Btn::ExportPng => {
-                state.export_png_file(fs);
+                state.export_png_file_as(fs, LogActor::Human);
             }
             Ribbon1Btn::ExportPdf => {
-                state.export_pdf_file(fs);
+                state.export_pdf_file_as(fs, LogActor::Human);
             }
             Ribbon1Btn::Undo => {
                 state.undo();
+                state
+                    .sem_log
+                    .log_human(ts, ID_BTN_UNDO, "undo", "Mindmap", "ok");
             }
             Ribbon1Btn::Redo => {
                 state.redo();
+                state
+                    .sem_log
+                    .log_human(ts, ID_BTN_REDO, "redo", "Mindmap", "ok");
             }
             Ribbon1Btn::CycleTheme => {
                 state.cycle_theme();
+                let d = state.map.theme.short_name();
+                state
+                    .sem_log
+                    .log_human(ts, ID_BTN_CYCLE_THEME, "theme", "Theme", d);
             }
         }
     }
 
     fn handle_ribbon2(state: &mut MindStudioState, btn: Ribbon2Btn) {
+        let ts = now_ms();
         match btn {
-            Ribbon2Btn::LayoutRadial => state.set_layout_mode(LayoutMode::Radial),
-            Ribbon2Btn::LayoutLogic => state.set_layout_mode(LayoutMode::LogicRight),
-            Ribbon2Btn::LayoutOrg => state.set_layout_mode(LayoutMode::OrgDown),
-            Ribbon2Btn::LayoutFishbone => state.set_layout_mode(LayoutMode::Fishbone),
+            Ribbon2Btn::LayoutRadial => {
+                state.set_layout_mode(LayoutMode::Radial);
+                state
+                    .sem_log
+                    .log_human(ts, ID_TAB_RADIAL, "layout", "Radial", "select");
+            }
+            Ribbon2Btn::LayoutLogic => {
+                state.set_layout_mode(LayoutMode::LogicRight);
+                state
+                    .sem_log
+                    .log_human(ts, ID_TAB_LOGIC, "layout", "Logic", "select");
+            }
+            Ribbon2Btn::LayoutOrg => {
+                state.set_layout_mode(LayoutMode::OrgDown);
+                state
+                    .sem_log
+                    .log_human(ts, ID_TAB_ORG, "layout", "Org", "select");
+            }
+            Ribbon2Btn::LayoutFishbone => {
+                state.set_layout_mode(LayoutMode::Fishbone);
+                state
+                    .sem_log
+                    .log_human(ts, ID_TAB_FISHBONE, "layout", "Fishbone", "select");
+            }
             Ribbon2Btn::AddChild => {
-                state.add_child(None);
+                if let Some(id) = state.add_child(None) {
+                    let d = format!("id={id}");
+                    state
+                        .sem_log
+                        .log_human(ts, ID_BTN_ADD_CHILD, "node.add_child", "Topic", &d);
+                }
             }
             Ribbon2Btn::AddSibling => {
-                state.add_sibling(None);
+                if let Some(id) = state.add_sibling(None) {
+                    let d = format!("id={id}");
+                    state
+                        .sem_log
+                        .log_human(ts, ID_BTN_ADD_SIBLING, "node.add_sibling", "Topic", &d);
+                }
             }
             Ribbon2Btn::Fold => {
                 state.toggle_fold(state.selected_id);
+                let d = format!("id={}", state.selected_id);
+                state
+                    .sem_log
+                    .log_human(ts, ID_BTN_FOLD, "node.fold", "Branch", &d);
             }
             Ribbon2Btn::Delete => {
-                state.delete_selected_subtree();
+                if state.delete_selected_subtree() {
+                    state
+                        .sem_log
+                        .log_human(ts, ID_BTN_DELETE, "node.delete", "Subtree", "ok");
+                }
             }
             Ribbon2Btn::MoveUp => {
                 state.reorder_selected(true);
+                state
+                    .sem_log
+                    .log_human(ts, ID_BTN_MOVE_UP, "node.move", "Branch", "up");
             }
             Ribbon2Btn::MoveDown => {
                 state.reorder_selected(false);
+                state
+                    .sem_log
+                    .log_human(ts, ID_BTN_MOVE_DOWN, "node.move", "Branch", "down");
             }
-            Ribbon2Btn::ZoomOut => state.zoom_step(-15),
+            Ribbon2Btn::ZoomOut => {
+                state.zoom_step(-15);
+                let d = format!("{}%", state.zoom_pct);
+                state
+                    .sem_log
+                    .log_human(ts, ID_BTN_ZOOM_OUT, "zoom", "Canvas", &d);
+            }
             Ribbon2Btn::Fit => {
                 state.fit_view();
                 state.set_status("Fitted canvas to view", false);
+                let d = format!("{}%", state.zoom_pct);
+                state
+                    .sem_log
+                    .log_human(ts, ID_BTN_FIT, "zoom.fit", "Canvas", &d);
             }
-            Ribbon2Btn::ZoomIn => state.zoom_step(15),
+            Ribbon2Btn::ZoomIn => {
+                state.zoom_step(15);
+                let d = format!("{}%", state.zoom_pct);
+                state
+                    .sem_log
+                    .log_human(ts, ID_BTN_ZOOM_IN, "zoom", "Canvas", &d);
+            }
             Ribbon2Btn::SearchNext => {
                 state.jump_next_search_match();
+                let d = format!("id={}", state.selected_id);
+                state
+                    .sem_log
+                    .log_human(ts, ID_BTN_SEARCH_NEXT, "search.next", "Search", &d);
             }
-            Ribbon2Btn::SearchClear => state.clear_search(),
+            Ribbon2Btn::SearchClear => {
+                state.clear_search();
+                state
+                    .sem_log
+                    .log_human(ts, ID_BTN_SEARCH_CLEAR, "search.clear", "Search", "ok");
+            }
         }
     }
 
     fn handle_click(state: &mut MindStudioState, fs: &mut NativeFs, target: HitTarget) {
+        let ts = now_ms();
         match target {
             HitTarget::Ribbon1(b) => handle_ribbon1(state, fs, b),
             HitTarget::Ribbon2(b) => handle_ribbon2(state, b),
-            HitTarget::PathInput => state.focus = FocusTarget::PathInput,
-            HitTarget::SearchInput => state.focus = FocusTarget::SearchInput,
-            HitTarget::LabelInput => state.focus = FocusTarget::LabelInput,
-            HitTarget::NoteInput => state.focus = FocusTarget::NoteInput,
-            HitTarget::ExpandAll => state.expand_all(),
-            HitTarget::CollapseAll => state.collapse_all(),
+            HitTarget::PathInput => {
+                state.focus = FocusTarget::PathInput;
+                state
+                    .sem_log
+                    .log_human(ts, ID_INPUT_PATH, "focus", "Project Path", "edit");
+            }
+            HitTarget::SearchInput => {
+                state.focus = FocusTarget::SearchInput;
+                state
+                    .sem_log
+                    .log_human(ts, ID_INPUT_SEARCH, "focus", "Search Topics", "edit");
+            }
+            HitTarget::LabelInput => {
+                state.focus = FocusTarget::LabelInput;
+                state
+                    .sem_log
+                    .log_human(ts, ID_INPUT_LABEL, "focus", "Topic Label", "edit");
+            }
+            HitTarget::NoteInput => {
+                state.focus = FocusTarget::NoteInput;
+                state
+                    .sem_log
+                    .log_human(ts, ID_INPUT_NOTE, "focus", "Topic Note", "edit");
+            }
+            HitTarget::ExpandAll => {
+                state.expand_all();
+                state
+                    .sem_log
+                    .log_human(ts, ID_BTN_EXPAND_ALL, "expand_all", "Outline", "all");
+            }
+            HitTarget::CollapseAll => {
+                state.collapse_all();
+                state
+                    .sem_log
+                    .log_human(ts, ID_BTN_COLLAPSE_ALL, "collapse_all", "Outline", "all");
+            }
             HitTarget::OutlineFold(idx) => {
                 let rows = state.visible_outline();
                 if let Some(r) = rows.get(idx) {
                     state.toggle_fold(r.id);
+                    let d = format!("id={}", r.id);
+                    state
+                        .sem_log
+                        .log_human(ts, ID_OUTLINE_LIST, "node.fold", "Outline", &d);
                 }
             }
             HitTarget::OutlineRow(idx) => {
@@ -168,24 +313,80 @@ mod app {
                 if let Some(r) = rows.get(idx) {
                     state.select_node(r.id, true);
                     state.focus = FocusTarget::Canvas;
+                    let d = format!("id={}", r.id);
+                    state
+                        .sem_log
+                        .log_human(ts, ID_OUTLINE_LIST, "node.select", "Outline", &d);
                 }
             }
             HitTarget::CanvasNode(id) => {
                 state.select_node(id, false);
                 state.focus = FocusTarget::Canvas;
+                let d = format!("id={id}");
+                state
+                    .sem_log
+                    .log_human(ts, ID_DOC_CANVAS, "node.select", "Canvas", &d);
             }
             HitTarget::CanvasFold(id) => {
                 state.toggle_fold(id);
+                let d = format!("id={id}");
+                state
+                    .sem_log
+                    .log_human(ts, ID_DOC_CANVAS, "node.fold", "Canvas", &d);
             }
             HitTarget::CanvasEmpty => {
                 state.focus = FocusTarget::Canvas;
             }
-            HitTarget::PriorityBtn(p) => state.set_selected_priority(p),
-            HitTarget::ProgressBtn(b) => state.apply_progress_btn(b),
-            HitTarget::BranchColor(ci) => state.set_selected_branch_color(ci),
-            HitTarget::ThemeBtn(th) => state.set_theme(th),
+            HitTarget::PriorityBtn(p) => {
+                state.set_selected_priority(p);
+                let idx = Priority::ALL.iter().position(|&x| x == p).unwrap_or(0) as u32;
+                state.sem_log.log_human(
+                    ts,
+                    ID_PRIORITY_BASE + idx,
+                    "node.priority",
+                    "Priority",
+                    p.label(),
+                );
+            }
+            HitTarget::ProgressBtn(b) => {
+                state.apply_progress_btn(b);
+                let idx = ProgressBtn::ALL.iter().position(|&x| x == b).unwrap_or(0) as u32;
+                let d = format!(
+                    "{}%",
+                    state
+                        .map
+                        .node(state.selected_id)
+                        .map(|n| n.progress)
+                        .unwrap_or(0)
+                );
+                state
+                    .sem_log
+                    .log_human(ts, ID_PROGRESS_BASE + idx, "node.progress", "Progress", &d);
+            }
+            HitTarget::BranchColor(ci) => {
+                state.set_selected_branch_color(ci);
+                let d = format!("color={ci}");
+                state
+                    .sem_log
+                    .log_human(ts, ID_COLOR_BASE + ci as u32, "node.color", "Branch", &d);
+            }
+            HitTarget::ThemeBtn(th) => {
+                state.set_theme(th);
+                let idx = ThemeId::ALL.iter().position(|&x| x == th).unwrap_or(0) as u32;
+                state.sem_log.log_human(
+                    ts,
+                    ID_THEME_BASE + idx,
+                    "theme",
+                    "Theme",
+                    th.short_name(),
+                );
+            }
             HitTarget::InspectorFoldCheck => {
                 state.toggle_fold(state.selected_id);
+                let d = format!("id={}", state.selected_id);
+                state
+                    .sem_log
+                    .log_human(ts, ID_CHK_FOLD, "node.fold", "Inspector", &d);
             }
         }
     }
@@ -210,34 +411,60 @@ mod app {
         }
 
         if ctrl {
+            let ts = now_ms();
             match vk {
                 0x53 => {
                     // Ctrl+S
-                    state.save_project(fs);
+                    state.save_project_as(fs, LogActor::Human);
                     return true;
                 }
                 0x4F => {
                     // Ctrl+O
-                    state.load_project(fs);
+                    state.load_project_as(fs, LogActor::Human);
                     return true;
                 }
                 0x46 => {
                     // Ctrl+F
                     state.focus = FocusTarget::SearchInput;
+                    state
+                        .sem_log
+                        .log_human(ts, ID_INPUT_SEARCH, "key.search", "Ctrl+F", "focus");
                     return true;
                 }
-                0x5A if shift => return state.redo(),
-                0x5A => return state.undo(),
-                0x59 => return state.redo(),
+                0x5A if shift => {
+                    let ok = state.redo();
+                    state
+                        .sem_log
+                        .log_human(ts, ID_BTN_REDO, "key.redo", "Ctrl+Shift+Z", "ok");
+                    return ok;
+                }
+                0x5A => {
+                    let ok = state.undo();
+                    state
+                        .sem_log
+                        .log_human(ts, ID_BTN_UNDO, "key.undo", "Ctrl+Z", "ok");
+                    return ok;
+                }
+                0x59 => {
+                    let ok = state.redo();
+                    state
+                        .sem_log
+                        .log_human(ts, ID_BTN_REDO, "key.redo", "Ctrl+Y", "ok");
+                    return ok;
+                }
                 0x30 => {
                     // Ctrl+0 Fit
                     state.fit_view();
+                    state
+                        .sem_log
+                        .log_human(ts, ID_BTN_FIT, "key.fit", "Ctrl+0", "fit");
                     return true;
                 }
                 _ => return false,
             }
         }
 
+        let ts = now_ms();
         match vk {
             VK_ESCAPE => {
                 state.focus = FocusTarget::Canvas;
@@ -245,6 +472,9 @@ mod app {
             }
             VK_F2 => {
                 state.focus = FocusTarget::LabelInput;
+                state
+                    .sem_log
+                    .log_human(ts, ID_INPUT_LABEL, "key.rename", "F2", "focus");
                 return true;
             }
             VK_BACK => {
@@ -253,13 +483,27 @@ mod app {
                 }
             }
             VK_TAB => {
-                state.add_child(None);
+                if let Some(id) = state.add_child(None) {
+                    let d = format!("id={id}");
+                    state
+                        .sem_log
+                        .log_human(ts, ID_BTN_ADD_CHILD, "key.add_child", "Tab", &d);
+                }
                 state.focus = FocusTarget::Canvas;
                 return true;
             }
             VK_RETURN => match state.focus {
                 FocusTarget::Canvas => {
-                    state.add_sibling(None);
+                    if let Some(id) = state.add_sibling(None) {
+                        let d = format!("id={id}");
+                        state.sem_log.log_human(
+                            ts,
+                            ID_BTN_ADD_SIBLING,
+                            "key.add_sibling",
+                            "Enter",
+                            &d,
+                        );
+                    }
                     return true;
                 }
                 FocusTarget::SearchInput => {
@@ -267,12 +511,20 @@ mod app {
                     return true;
                 }
                 FocusTarget::PathInput => {
-                    state.save_project(fs);
+                    state.save_project_as(fs, LogActor::Human);
                     state.focus = FocusTarget::Canvas;
                     return true;
                 }
                 FocusTarget::LabelInput => {
+                    let lbl = state
+                        .map
+                        .node(state.selected_id)
+                        .map(|n| n.label.clone())
+                        .unwrap_or_default();
                     state.focus = FocusTarget::Canvas;
+                    state
+                        .sem_log
+                        .log_human(ts, ID_INPUT_LABEL, "label.commit", "Topic Label", &lbl);
                     return true;
                 }
                 FocusTarget::NoteInput => {
@@ -280,10 +532,21 @@ mod app {
                 }
             },
             VK_SPACE if state.focus == FocusTarget::Canvas => {
-                return state.toggle_fold(state.selected_id);
+                let ok = state.toggle_fold(state.selected_id);
+                let d = format!("id={}", state.selected_id);
+                state
+                    .sem_log
+                    .log_human(ts, ID_BTN_FOLD, "key.fold", "Space", &d);
+                return ok;
             }
             VK_DELETE if state.focus == FocusTarget::Canvas => {
-                return state.delete_selected_subtree();
+                let ok = state.delete_selected_subtree();
+                if ok {
+                    state
+                        .sem_log
+                        .log_human(ts, ID_BTN_DELETE, "key.delete", "Delete", "ok");
+                }
+                return ok;
             }
             _ => {}
         }
@@ -355,6 +618,7 @@ mod app {
             &win,
             &mut semantic_hash,
         );
+        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -366,42 +630,56 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
+                        log_exit(&mut state, &mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
                     UiEvent::SemanticAct(act) => {
+                        let ts = now_ms();
+                        let pre_tree = semantic::build_semantic_tree(&state);
+                        let act_id = act.act_id;
                         let mut fx = SemanticEffects::default();
-                        let mutated = app_semantic::dispatch_semantic_act(
+                        let mut log_for_dispatch = core::mem::replace(
+                            &mut state.sem_log,
+                            SemanticLogger::new("mindstudio"),
+                        );
+                        let mutated = dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut log_for_dispatch,
+                            ts,
+                            Some(&pre_tree),
                             |nid, action| {
                                 semantic::handle_semantic_act(&mut state, nid, action, &mut fx)
                             },
                         );
+                        let inner_logs =
+                            core::mem::replace(&mut state.sem_log, log_for_dispatch);
+                        semantic::merge_semantic_log(&mut state.sem_log, &inner_logs, act_id);
                         if fx.save_project {
-                            state.save_project(&mut fs);
+                            state.save_project_as(&mut fs, LogActor::Agent);
                         }
                         if fx.load_project {
-                            state.load_project(&fs);
+                            state.load_project_as(&fs, LogActor::Agent);
                         }
                         if fx.import_opml {
-                            state.import_opml_file(&fs, None);
+                            state.import_opml_file_as(&fs, None, LogActor::Agent);
                         }
                         if fx.export_opml {
-                            state.export_opml_file(&mut fs);
+                            state.export_opml_file_as(&mut fs, LogActor::Agent);
                         }
                         if fx.export_mermaid {
-                            state.export_mermaid_file(&mut fs);
+                            state.export_mermaid_file_as(&mut fs, LogActor::Agent);
                         }
                         if fx.export_svg {
-                            state.export_svg_file(&mut fs);
+                            state.export_svg_file_as(&mut fs, LogActor::Agent);
                         }
                         if fx.export_png {
-                            state.export_png_file(&mut fs);
+                            state.export_png_file_as(&mut fs, LogActor::Agent);
                         }
                         if fx.export_pdf {
-                            state.export_pdf_file(&mut fs);
+                            state.export_pdf_file_as(&mut fs, LogActor::Agent);
                         }
                         if mutated {
                             redraw = true;
@@ -419,6 +697,7 @@ mod app {
                     UiEvent::Key(k) => {
                         if k.flags & KEY_FLAG_DOWN != 0 {
                             if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                                log_exit(&mut state, &mut client, win.wid, "alt_f4");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -428,6 +707,7 @@ mod app {
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                log_exit(&mut state, &mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -467,6 +747,14 @@ mod app {
                         POINTER_KIND_UP => {
                             if state.pan_drag.is_some() {
                                 state.end_pan();
+                                let d = format!("({},{})", state.pan_x, state.pan_y);
+                                state.sem_log.log_human(
+                                    now_ms(),
+                                    ID_DOC_CANVAS,
+                                    "pan.commit",
+                                    "Mindmap Canvas",
+                                    &d,
+                                );
                                 ptr.pressed = None;
                                 redraw = true;
                             } else if let Some(target) = ptr.pressed.take() {
@@ -480,6 +768,7 @@ mod app {
                             drag_win = None;
                         }
                         POINTER_KIND_WHEEL => {
+                            let ts = now_ms();
                             if UiLayout::outline_panel().contains_point(p.x, p.y) {
                                 let total = state.visible_outline().len();
                                 if p.wheel > 0 {
@@ -487,13 +776,37 @@ mod app {
                                 } else if p.wheel < 0 && state.outline_scroll + 1 < total {
                                     state.outline_scroll += 1;
                                 }
+                                let d = format!("offset={}", state.outline_scroll);
+                                state.sem_log.log_human(
+                                    ts,
+                                    ID_OUTLINE_LIST,
+                                    "wheel.scroll",
+                                    "Topic Outline",
+                                    &d,
+                                );
                                 redraw = true;
                             } else if UiLayout::canvas_rect().contains_point(p.x, p.y) {
                                 if p.wheel > 0 {
                                     state.zoom_step(15);
+                                    let d = format!("{}%", state.zoom_pct);
+                                    state.sem_log.log_human(
+                                        ts,
+                                        ID_DOC_CANVAS,
+                                        "wheel.zoom",
+                                        "Mindmap Canvas",
+                                        &d,
+                                    );
                                     redraw = true;
                                 } else if p.wheel < 0 {
                                     state.zoom_step(-15);
+                                    let d = format!("{}%", state.zoom_pct);
+                                    state.sem_log.log_human(
+                                        ts,
+                                        ID_DOC_CANVAS,
+                                        "wheel.zoom",
+                                        "Mindmap Canvas",
+                                        &d,
+                                    );
                                     redraw = true;
                                 }
                             }
@@ -515,6 +828,7 @@ mod app {
                     &mut semantic_hash,
                 );
             }
+            let _ = state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -526,11 +840,20 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let state = engine::MindStudioState::new();
+        println!("{}", semantic::schema_json(&state));
+    }
+}
 
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, SCHEMA_JSON_MAX,
+        ST_INTERACTIVE,
+    };
     use studio_io::{decode_png, parse_xml, FsBackend, MemoryFs};
 
     use crate::engine::{MindStudioState, ProgressBtn, MAX_UNDO, WIN_H, WIN_W};
@@ -541,13 +864,14 @@ mod tests {
     use crate::layout::compute_layout;
     use crate::model::{LayoutMode, MindMap, Priority, ThemeId};
     use crate::semantic::{
-        self, SemanticEffects, ID_BTN_ADD_CHILD, ID_BTN_ADD_SIBLING, ID_BTN_DELETE,
+        self, SemanticEffects, COMMANDS, ID_BTN_ADD_CHILD, ID_BTN_ADD_SIBLING, ID_BTN_DELETE,
         ID_BTN_EXPORT_MERMAID, ID_BTN_EXPORT_OPML, ID_BTN_EXPORT_PDF, ID_BTN_EXPORT_PNG,
         ID_BTN_EXPORT_SVG, ID_BTN_FIT, ID_BTN_FOLD, ID_BTN_IMPORT_OPML, ID_BTN_LOAD,
         ID_BTN_MOVE_DOWN, ID_BTN_MOVE_UP, ID_BTN_REDO, ID_BTN_SAVE, ID_BTN_UNDO, ID_BTN_ZOOM_IN,
-        ID_COLOR_BASE, ID_INPUT_LABEL, ID_INPUT_NOTE, ID_INPUT_SEARCH, ID_OUTLINE_ROW_BASE,
-        ID_PRIORITY_BASE, ID_PROGRESS_BASE, ID_TAB_FISHBONE, ID_TAB_LOGIC, ID_TAB_ORG,
-        ID_TAB_RADIAL, ID_THEME_BASE,
+        ID_COLOR_BASE, ID_DOC_CANVAS, ID_INPUT_LABEL, ID_INPUT_NOTE, ID_INPUT_SEARCH,
+        ID_OUTLINE_LIST, ID_OUTLINE_ROW_BASE, ID_PRIORITY_BASE, ID_PROGRESS_BASE,
+        ID_SLIDER_PROGRESS, ID_TAB_FISHBONE, ID_TAB_LOGIC, ID_TAB_ORG, ID_TAB_RADIAL,
+        ID_THEME_BASE, NID_APP_CTL,
     };
 
     #[test]
@@ -874,7 +1198,16 @@ mod tests {
     fn semantic_ui_45_plus_controls_invariants_and_dispatch() {
         let mut st = MindStudioState::new();
         let tree = semantic::build_semantic_tree(&st);
-        tree.assert_valid(WIN_W as i32, WIN_H as i32);
+        tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+        assert_eq!(tree.find(NID_APP_CTL).unwrap().role, Role::Command);
+        assert_eq!(tree.find(ID_DOC_CANVAS).unwrap().role, Role::Canvas);
+        assert_eq!(tree.find(ID_BTN_FIT).unwrap().role, Role::Slider);
+        assert_eq!(tree.find(ID_SLIDER_PROGRESS).unwrap().role, Role::Slider);
+        assert_eq!(tree.find(ID_OUTLINE_LIST).unwrap().role, Role::ScrollArea);
+        assert_eq!(
+            tree.find(ID_OUTLINE_ROW_BASE).unwrap().parent_id,
+            ID_OUTLINE_LIST
+        );
 
         let interactive = tree
             .nodes()
@@ -1027,7 +1360,418 @@ mod tests {
 
         // Re-validate semantic tree after all mutations
         let tree2 = semantic::build_semantic_tree(&st);
-        tree2.assert_valid(WIN_W as i32, WIN_H as i32);
+        tree2.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+    }
+
+    fn assert_valid_json(s: &str) {
+        struct P<'a> {
+            b: &'a [u8],
+            i: usize,
+        }
+        impl<'a> P<'a> {
+            fn ws(&mut self) {
+                while self.i < self.b.len()
+                    && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t')
+                {
+                    self.i += 1;
+                }
+            }
+            fn peek(&self) -> Option<u8> {
+                self.b.get(self.i).copied()
+            }
+            fn val(&mut self) {
+                self.ws();
+                match self.peek() {
+                    Some(b'{') => self.obj(),
+                    Some(b'[') => self.arr(),
+                    Some(b'"') => self.str(),
+                    Some(b'0'..=b'9' | b'-') => self.num(),
+                    Some(b't') if self.b[self.i..].starts_with(b"true") => self.i += 4,
+                    Some(b'f') if self.b[self.i..].starts_with(b"false") => self.i += 5,
+                    Some(b'n') if self.b[self.i..].starts_with(b"null") => self.i += 4,
+                    other => panic!("unexpected JSON byte {:?} at {}", other, self.i),
+                }
+            }
+            fn obj(&mut self) {
+                self.i += 1;
+                self.ws();
+                if self.peek() == Some(b'}') {
+                    self.i += 1;
+                    return;
+                }
+                loop {
+                    self.ws();
+                    self.str();
+                    self.ws();
+                    assert_eq!(self.peek(), Some(b':'));
+                    self.i += 1;
+                    self.val();
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b'}') => {
+                            self.i += 1;
+                            return;
+                        }
+                        other => panic!("expected ',' or '}}' at {}: {:?}", self.i, other),
+                    }
+                }
+            }
+            fn arr(&mut self) {
+                self.i += 1;
+                self.ws();
+                if self.peek() == Some(b']') {
+                    self.i += 1;
+                    return;
+                }
+                loop {
+                    self.val();
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b']') => {
+                            self.i += 1;
+                            return;
+                        }
+                        other => panic!("expected ',' or ']' at {}: {:?}", self.i, other),
+                    }
+                }
+            }
+            fn str(&mut self) {
+                assert_eq!(self.peek(), Some(b'"'));
+                self.i += 1;
+                while self.i < self.b.len() {
+                    match self.b[self.i] {
+                        b'"' => {
+                            self.i += 1;
+                            return;
+                        }
+                        b'\\' => {
+                            self.i += 1;
+                            match self.peek() {
+                                Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
+                                    self.i += 1
+                                }
+                                Some(b'u') => self.i += 5,
+                                other => panic!("bad escape {:?} at {}", other, self.i),
+                            }
+                        }
+                        c if c < 0x20 => panic!("control char {} at {}", c, self.i),
+                        _ => self.i += 1,
+                    }
+                }
+                panic!("unterminated JSON string");
+            }
+            fn num(&mut self) {
+                if self.peek() == Some(b'-') {
+                    self.i += 1;
+                }
+                let start = self.i;
+                while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                    self.i += 1;
+                }
+                assert!(self.i > start, "bad JSON number at {}", self.i);
+            }
+        }
+        let mut p = P {
+            b: s.as_bytes(),
+            i: 0,
+        };
+        p.val();
+        p.ws();
+        assert_eq!(p.i, p.b.len(), "trailing bytes in JSON at {}", p.i);
+    }
+
+    #[test]
+    fn semantic_v3_commands_sliders_scroll_and_setvalue_fallback() {
+        let mut st = MindStudioState::new();
+        let mut fx = SemanticEffects::default();
+
+        let tree = semantic::build_semantic_tree(&st);
+        tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+        assert_ne!(tree.find(NID_APP_CTL).unwrap().states & CAP_COMMAND, 0);
+        assert_ne!(tree.find(ID_BTN_FIT).unwrap().states & CAP_ADJUST, 0);
+        assert_ne!(tree.find(ID_SLIDER_PROGRESS).unwrap().states & CAP_ADJUST, 0);
+        assert_ne!(tree.find(ID_OUTLINE_LIST).unwrap().states & CAP_SCROLL, 0);
+        assert_ne!(tree.find(ID_DOC_CANVAS).unwrap().states & CAP_SCROLL, 0);
+
+        // Layout, theme, node CRUD, priority, progress, color, fold, reorder
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("layout org"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.map.layout, LayoutMode::OrgDown);
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::SetValue("theme ocean"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.map.theme, ThemeId::OceanSlate);
+
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("node.add_child Semantic v3"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        let child_id = st.selected_id;
+        assert_eq!(st.map.node(child_id).unwrap().label, "Semantic v3");
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("node.note Full control"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.map.node(child_id).unwrap().note, "Full control");
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("node.priority p1"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.map.node(child_id).unwrap().priority, Priority::P1);
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                ID_SLIDER_PROGRESS,
+                SemanticAction::Adjust("=50"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.map.node(child_id).unwrap().progress, 50);
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                ID_SLIDER_PROGRESS,
+                SemanticAction::Adjust("+25"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.map.node(child_id).unwrap().progress, 75);
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("node.color amber"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.map.node(child_id).unwrap().color_idx, 3);
+
+        // Zoom slider Adjust + Canvas Scroll/Adjust + Outline ScrollArea Scroll
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                ID_BTN_FIT,
+                SemanticAction::Adjust("=120"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.zoom_pct, 120);
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                ID_DOC_CANVAS,
+                SemanticAction::Adjust("+15"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.zoom_pct, 135);
+        let pan_before = (st.pan_x, st.pan_y);
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                ID_DOC_CANVAS,
+                SemanticAction::Scroll("dx=40 dy=-20"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!((st.pan_x, st.pan_y), (pan_before.0 + 40, pan_before.1 - 20));
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                ID_OUTLINE_LIST,
+                SemanticAction::Scroll("top"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.outline_scroll, 0);
+
+        // Add sibling, search, fold, expand_all, collapse_all, exports, help/schema/status
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("node.add_sibling Sibling v3"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("node.move up"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("search Kernel"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("collapse_all"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("expand_all"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        for cmd in [
+            "save",
+            "load",
+            "import_opml",
+            "export opml",
+            "export mermaid",
+            "export svg",
+            "export png",
+            "export pdf",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                semantic::handle_semantic_act(
+                    &mut st,
+                    NID_APP_CTL,
+                    SemanticAction::Command(cmd),
+                    &mut fx
+                ),
+                SemanticOutcome::Ok,
+                "command {:?} should succeed",
+                cmd
+            );
+        }
+        assert!(
+            fx.save_project
+                && fx.load_project
+                && fx.import_opml
+                && fx.export_opml
+                && fx.export_mermaid
+                && fx.export_svg
+                && fx.export_png
+                && fx.export_pdf
+        );
+
+        for bad in ["", "unknown", "layout spiral", "theme neon99", "node.priority p9", "export docx"]
+        {
+            assert_eq!(
+                semantic::handle_semantic_act(
+                    &mut st,
+                    NID_APP_CTL,
+                    SemanticAction::Command(bad),
+                    &mut fx
+                ),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+
+        semantic::build_semantic_tree(&st).assert_valid_v3(WIN_W as i32, WIN_H as i32);
+    }
+
+    #[test]
+    fn semantic_logger_bounded_and_redacted_contract() {
+        let mut st = MindStudioState::new();
+        assert!(!st.sem_log.is_empty());
+        assert_eq!(st.sem_log.entries()[0].verb, "app.start");
+
+        let tree = semantic::build_semantic_tree(&st);
+        let mut fx = SemanticEffects::default();
+        let mut logger =
+            core::mem::replace(&mut st.sem_log, SemanticLogger::new("mindstudio"));
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            55,
+            Some(SemanticAction::SetValue("layout fishbone")),
+            &mut logger,
+            1000,
+            Some(&tree),
+            |nid, act| semantic::handle_semantic_act(&mut st, nid, act, &mut fx),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(st.map.layout, LayoutMode::Fishbone);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().verb, "command");
+        assert_eq!(logger.last().unwrap().target, "MindStudio Control");
+
+        assert_logger_bounded_and_redacted(&mut logger);
+    }
+
+    #[test]
+    fn semantic_schema_json_valid_bounded_and_synced() {
+        let st = MindStudioState::new();
+        let json = semantic::schema_json(&st);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert_valid_json(&json);
+        assert!(json.contains("\"app_id\":\"mindstudio\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(json.contains(&needle), "schema_json missing verb {}", cmd.verb);
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert_valid_json(disk);
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "semantic.schema.json on disk must match semantic::schema_json(&MindStudioState::new())"
+        );
     }
 
     #[test]

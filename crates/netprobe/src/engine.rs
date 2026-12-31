@@ -8,6 +8,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 
 use crate::layout;
 
@@ -782,6 +783,7 @@ pub struct AppState {
     pub status_msg: String,
     pub dirty: bool,
     pub live_probes_run: u32,
+    pub sem_log: SemanticLogger,
 }
 
 fn make_sample_trace(
@@ -1048,6 +1050,20 @@ pub fn default_targets() -> Vec<TargetProfile> {
 impl AppState {
     pub fn new(loaded_cfg: Option<&str>) -> Self {
         let targets = default_targets();
+        let mut sem_log = SemanticLogger::new("netprobe");
+        sem_log.record(
+            0,
+            0,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            false,
+            "app.start",
+            "netprobe",
+            "NetProbe started (offline starter traces)",
+        );
         let mut st = Self {
             tab: AppTab::Latency,
             focus: FocusField::None,
@@ -1078,6 +1094,7 @@ impl AppState {
             status_msg: "Ready (offline starter traces) • Click Probe Live or Scan Live for on-demand network tests".to_string(),
             dirty: false,
             live_probes_run: 0,
+            sem_log,
             targets,
         };
         st.recalc_cidr();

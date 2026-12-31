@@ -5,6 +5,7 @@
 //! `uitk::fonts::text_width` zero-overflow measurement.
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut};
 use studio_io::NativeFs;
 use uitk::{
@@ -19,7 +20,7 @@ use winproto::{
     VK_RETURN, VK_TAB, VK_UP, WS_VISIBLE,
 };
 
-use crate::engine::LogDocument;
+use crate::engine::{now_ms, LogDocument};
 use crate::layout::{
     self, UiTarget, COL_LAT_W, COL_LAT_X, COL_LVL_W, COL_LVL_X, COL_MARK_W, COL_MARK_X, COL_MSG_W,
     COL_MSG_X, COL_SVC_W, COL_SVC_X, COL_TIME_W, COL_TIME_X, FILTER_BAR_RECT, HIST_BUCKETS,
@@ -27,7 +28,14 @@ use crate::layout::{
     TOOLBAR_RECT, VISIBLE_LOG_ROWS, WIN_H, WIN_W, WIN_X, WIN_Y,
 };
 use crate::model::{format_axis_time, FocusField, InspectorTab, LogFormat, Severity};
-use crate::semantic;
+use crate::semantic::{
+    self, NID_APP_CTL, NID_BOOKMARKS_ONLY, NID_BUCKET_BASE, NID_CLEAR_BUCKET, NID_CLEAR_SEARCH,
+    NID_EXPORT_CSV, NID_EXPORT_JSONL, NID_EXPORT_MD, NID_LOAD_LOG, NID_LOG_ROW_BASE,
+    NID_LOG_SCROLL, NID_NEXT_BOOKMARK, NID_NEXT_ERROR, NID_PATH_INPUT, NID_PREV_ERROR,
+    NID_RELOAD_DEMO, NID_RESET_FILTERS, NID_SAVE_SESSION, NID_SCROLL_DOWN, NID_SCROLL_UP,
+    NID_SEARCH_INPUT, NID_SEV_ALL, NID_SEV_BASE, NID_SVC_ALL, NID_SVC_BASE, NID_TAB_FIELDS,
+    NID_TAB_RAW, NID_TOGGLE_BOOKMARK,
+};
 
 // High-contrast observability severity & badge colors
 const COL_FATAL: Color = Color::rgb(232, 121, 249);
@@ -262,16 +270,36 @@ impl App {
         tree.commit_if_changed(client, win, &mut self.semantic_hash);
     }
 
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "logscope",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
     fn handle_ui_click(&mut self, target: UiTarget) {
+        let ts = now_ms();
         match target {
             UiTarget::SearchInput => {
                 self.set_focus(FocusField::Search);
                 self.doc.status = String::from("Filter: substring, *wildcard*, or !negate");
+                self.doc.sem_log.log_human(ts, NID_SEARCH_INPUT, "focus", "Search Filter", "edit");
                 return;
             }
             UiTarget::PathInput => {
                 self.set_focus(FocusField::FilePath);
                 self.doc.status = String::from("Edit log/session path — Enter to load");
+                self.doc.sem_log.log_human(ts, NID_PATH_INPUT, "focus", "File Path", "edit");
                 return;
             }
             _ => {
@@ -284,69 +312,147 @@ impl App {
                 if let Err(e) = self.doc.load_file_from_fs(&self.fs) {
                     self.doc.status = format!("Load failed: {e}");
                 }
+                self.doc.sem_log.log_human(ts, NID_LOAD_LOG, "click", "Load Log", &self.doc.status);
             }
             UiTarget::SaveSession => {
                 if let Err(e) = self.doc.save_session_to_fs(&mut self.fs) {
                     self.doc.status = format!("Session save failed: {e}");
                 }
+                self.doc.sem_log.log_human(ts, NID_SAVE_SESSION, "click", "Save Session", &self.doc.status);
             }
-            UiTarget::ReloadDemo => self.doc.reload_demo(),
+            UiTarget::ReloadDemo => {
+                self.doc.reload_demo();
+                self.doc.sem_log.log_human(ts, NID_RELOAD_DEMO, "click", "Reload Demo", "48 events");
+            }
             UiTarget::ExportCsv => {
                 if let Err(e) = self.doc.export_csv_to_fs(&mut self.fs) {
                     self.doc.status = format!("CSV export failed: {e}");
                 }
+                self.doc.sem_log.log_human(ts, NID_EXPORT_CSV, "click", "Export CSV", &self.doc.status);
             }
             UiTarget::ExportMd => {
                 if let Err(e) = self.doc.export_markdown_to_fs(&mut self.fs) {
                     self.doc.status = format!("Report export failed: {e}");
                 }
+                self.doc.sem_log.log_human(ts, NID_EXPORT_MD, "click", "Export MD", &self.doc.status);
             }
             UiTarget::ExportJsonl => {
                 if let Err(e) = self.doc.export_jsonl_to_fs(&mut self.fs) {
                     self.doc.status = format!("JSONL export failed: {e}");
                 }
+                self.doc.sem_log.log_human(ts, NID_EXPORT_JSONL, "click", "Export JSONL", &self.doc.status);
             }
             UiTarget::NextError => {
                 self.doc.jump_next_error();
+                self.doc.sem_log.log_human(ts, NID_NEXT_ERROR, "jump", "Next Error", &self.doc.status);
             }
             UiTarget::ToggleBookmark => {
                 self.doc.toggle_bookmark_selected();
+                self.doc.sem_log.log_human(ts, NID_TOGGLE_BOOKMARK, "toggle", "Bookmark", &self.doc.status);
             }
-            UiTarget::BookmarksOnly => self.doc.toggle_bookmarks_only(),
-            UiTarget::ResetFilters => self.doc.reset_all_filters(),
-            UiTarget::ClearSearch => self.doc.clear_search(),
-            UiTarget::SevAll => self.doc.set_all_severities(),
+            UiTarget::BookmarksOnly => {
+                self.doc.toggle_bookmarks_only();
+                self.doc.sem_log.log_human(ts, NID_BOOKMARKS_ONLY, "toggle", "Bookmarks Only", &self.doc.status);
+            }
+            UiTarget::ResetFilters => {
+                self.doc.reset_all_filters();
+                self.doc.sem_log.log_human(ts, NID_RESET_FILTERS, "click", "Reset Filters", "all");
+            }
+            UiTarget::ClearSearch => {
+                self.doc.clear_search();
+                self.doc.sem_log.log_human(ts, NID_CLEAR_SEARCH, "click", "Clear Search", "cleared");
+            }
+            UiTarget::SevAll => {
+                self.doc.set_all_severities();
+                self.doc.sem_log.log_human(ts, NID_SEV_ALL, "filter", "Severity ALL", &self.doc.status);
+            }
             UiTarget::SevLevel(i) => {
                 if let Some(&sev) = Severity::ALL.get(i) {
                     self.doc.toggle_severity(sev);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_SEV_BASE + i as u32,
+                        "toggle",
+                        sev.label(),
+                        if self.doc.severity_enabled(sev) { "on" } else { "off" },
+                    );
                 }
             }
-            UiTarget::SvcAll => self.doc.select_service_all(),
-            UiTarget::SvcSlot(i) => self.doc.select_service_slot(i),
-            UiTarget::ClearBucket => self.doc.clear_bucket(),
-            UiTarget::Bucket(b) => self.doc.toggle_bucket(b),
+            UiTarget::SvcAll => {
+                self.doc.select_service_all();
+                self.doc.sem_log.log_human(ts, NID_SVC_ALL, "filter", "Service All", &self.doc.status);
+            }
+            UiTarget::SvcSlot(i) => {
+                self.doc.select_service_slot(i);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_SVC_BASE + i as u32,
+                    "filter",
+                    "Service",
+                    self.doc.service_filter.as_deref().unwrap_or("all"),
+                );
+            }
+            UiTarget::ClearBucket => {
+                self.doc.clear_bucket();
+                self.doc.sem_log.log_human(ts, NID_CLEAR_BUCKET, "filter", "Time Bucket", "all");
+            }
+            UiTarget::Bucket(b) => {
+                self.doc.toggle_bucket(b);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_BUCKET_BASE + b as u32,
+                    "bucket",
+                    &format!("Bin {}", b + 1),
+                    &self.doc.status,
+                );
+            }
             UiTarget::LogRow(r) => {
                 self.doc.select_visible_row(r);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_LOG_ROW_BASE + r as u32,
+                    "select",
+                    "Log Row",
+                    &self.doc.status,
+                );
             }
             UiTarget::ScrollUp => {
                 self.doc.scroll_list(-4);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_SCROLL_UP,
+                    "scroll",
+                    "Log Stream",
+                    &format!("offset={}", self.doc.list_scroll),
+                );
             }
             UiTarget::ScrollDown => {
                 self.doc.scroll_list(4);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_SCROLL_DOWN,
+                    "scroll",
+                    "Log Stream",
+                    &format!("offset={}", self.doc.list_scroll),
+                );
             }
             UiTarget::TabFields => {
                 self.doc.inspector_tab = InspectorTab::Fields;
                 self.doc.status = String::from("Inspector: Structured Fields");
+                self.doc.sem_log.log_human(ts, NID_TAB_FIELDS, "tab", "Inspector", "fields");
             }
             UiTarget::TabRaw => {
                 self.doc.inspector_tab = InspectorTab::Raw;
                 self.doc.status = String::from("Inspector: Raw Line & Surrounding Context");
+                self.doc.sem_log.log_human(ts, NID_TAB_RAW, "tab", "Inspector", "raw");
             }
             UiTarget::PrevError => {
                 self.doc.jump_prev_error();
+                self.doc.sem_log.log_human(ts, NID_PREV_ERROR, "jump", "Prev Error", &self.doc.status);
             }
             UiTarget::NextBookmark => {
                 self.doc.jump_next_bookmark();
+                self.doc.sem_log.log_human(ts, NID_NEXT_BOOKMARK, "jump", "Next Bookmark", &self.doc.status);
             }
             UiTarget::SearchInput | UiTarget::PathInput => {}
         }
@@ -1858,6 +1964,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed state guarantees minimal bare-metal 64 KiB user stack usage
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1872,6 +1979,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1884,20 +1992,37 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
+                    let prev_focus = app.doc.focus;
                     if app.handle_key(k.vk, k.modifiers, k.input) {
+                        let ts = now_ms();
+                        let nid = match prev_focus {
+                            FocusField::Search => NID_SEARCH_INPUT,
+                            FocusField::FilePath => NID_PATH_INPUT,
+                            FocusField::None => NID_LOG_SCROLL,
+                        };
+                        app.doc.sem_log.log_human(ts, nid, "key", "LogScope", &app.doc.status);
                         redraw = true;
                         publish_sem = true;
                     }
                 }
                 UiEvent::SemanticAct(act) => {
                     app.flush_ime();
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let tree = semantic::build_semantic_tree(&app.doc);
+                    let mut logger = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("logscope"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut logger,
+                        now_ms(),
+                        Some(&tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -1908,6 +2033,23 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let inner_log = core::mem::replace(&mut app.doc.sem_log, logger);
+                    for e in inner_log.entries() {
+                        app.doc.sem_log.record(
+                            e.ts_ms,
+                            e.node_id,
+                            e.act_id,
+                            e.kind,
+                            e.level,
+                            e.actor,
+                            e.sensitive,
+                            e.no_coalesce,
+                            &e.verb,
+                            &e.target,
+                            &e.detail,
+                        );
+                    }
+                    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
                     if mutated {
                         redraw = true;
                         publish_sem = true;
@@ -1917,6 +2059,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1967,6 +2110,13 @@ pub fn run_main(_args: &[u8]) -> i32 {
                                 false
                             };
                             if changed {
+                                app.doc.sem_log.log_human(
+                                    now_ms(),
+                                    NID_LOG_SCROLL,
+                                    "wheel.scroll",
+                                    "Log Stream",
+                                    &format!("offset={}", app.doc.list_scroll),
+                                );
                                 redraw = true;
                                 publish_sem = true;
                             }
@@ -1986,6 +2136,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             last_win_pos = (win.x, win.y);
         }
 
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {
             return 0;

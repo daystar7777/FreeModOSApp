@@ -15,6 +15,12 @@ pub const WIN_W: i32 = 1008;
 pub const WIN_H: i32 = 660;
 pub const FILES_VISIBLE: usize = 3;
 
+/// Reserved root `NID_APP_CTL` (`id=1`) rect in window titlebar band.
+#[inline]
+pub fn app_control_rect() -> Rect {
+    Rect::from_xywh(8, 4, WIN_W - 88, 24)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
     PlayStop,

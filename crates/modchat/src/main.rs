@@ -25,6 +25,7 @@ mod ui;
 mod app {
     use alloc::format;
     use alloc::string::String;
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
     use gui_core::Font8x16;
     use uitk::{clipboard, key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use userlib::syscall;
@@ -36,6 +37,10 @@ mod app {
     };
 
     const STARTUP_SETTLE_NS: u64 = 1_800_000_000;
+
+    fn now_ms() -> u64 {
+        syscall::clock_ns() / 1_000_000
+    }
 
     use crate::engine::{
         build_chat_request_json, AppState, ProviderKind, TransportMode, QUICK_PROMPTS,
@@ -61,6 +66,13 @@ mod app {
         fn new() -> Self {
             let mut state = AppState::new_with_starters();
             storage::load_all(&mut state);
+            state.sem_log.log_file(
+                now_ms(),
+                LogActor::App,
+                "load",
+                "/home/.appdata/modchat",
+                "hydrated config & history",
+            );
             Self {
                 state,
                 lay: Layout::compute(),
@@ -69,6 +81,84 @@ mod app {
                 font: Font8x16::embedded(),
                 semantic_hash: 0,
             }
+        }
+
+        fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+            self.state.sem_log.record(
+                now_ms(),
+                0,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::Human,
+                false,
+                true,
+                "app.exit",
+                "modchat",
+                reason,
+            );
+            let _ = self.state.sem_log.flush_to_os(client, wid);
+        }
+
+        fn persist_config(&mut self, actor: LogActor) {
+            let ts = now_ms();
+            if storage::save_config(&self.state) {
+                self.state
+                    .sem_log
+                    .log_file(ts, actor, "save_config", "/home/.appdata/modchat/config.txt", "ok");
+            } else {
+                self.state.sem_log.log_error(
+                    ts,
+                    semantic::NODE_SAVE_CONFIG,
+                    "save_config",
+                    "/home/.appdata/modchat/config.txt",
+                    "write failed",
+                );
+            }
+        }
+
+        fn persist_history(&mut self, actor: LogActor) {
+            let ts = now_ms();
+            if storage::save_history(&self.state) {
+                self.state.sem_log.log_file(
+                    ts,
+                    actor,
+                    "save_history",
+                    "/home/.appdata/modchat/history.txt",
+                    &format!("{} chats", self.state.conversations.len()),
+                );
+            } else {
+                self.state.sem_log.log_error(
+                    ts,
+                    semantic::NODE_SAVE_NOW,
+                    "save_history",
+                    "/home/.appdata/modchat/history.txt",
+                    "write failed",
+                );
+            }
+        }
+
+        fn persist_all_logged(&mut self, actor: LogActor) -> bool {
+            let ts = now_ms();
+            let ok = storage::save_all(&mut self.state);
+            if ok {
+                self.state.sem_log.log_file(
+                    ts,
+                    actor,
+                    "save_all",
+                    "/home/.appdata/modchat",
+                    &format!("{} chats", self.state.conversations.len()),
+                );
+            } else {
+                self.state.sem_log.log_error(
+                    ts,
+                    semantic::NODE_SAVE_NOW,
+                    "save_all",
+                    "/home/.appdata/modchat",
+                    "write failed",
+                );
+            }
+            ok
         }
 
         fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
@@ -91,18 +181,49 @@ mod app {
             self.publish_semantic(client, win);
         }
 
-        fn execute_live_prompt(&mut self, client: &mut GuiClient, win: &mut ShmWindow) {
+        fn execute_live_prompt(
+            &mut self,
+            client: &mut GuiClient,
+            win: &mut ShmWindow,
+            actor: LogActor,
+        ) {
             self.draw(client, win);
             let json_body = build_chat_request_json(&self.state, self.state.current_conv());
             let profile = self.state.active_profile().clone();
+            let prov_name = profile.provider.short_name();
             let res = net::send_chat_request(&profile, &json_body);
+            let ts = now_ms();
+            if let Some(err) = res.transport_err {
+                self.state.sem_log.log_error(
+                    ts,
+                    semantic::NODE_SEND_BTN,
+                    "net.chat",
+                    prov_name,
+                    &format!("{} ({}ms)", err, res.rtt_ms),
+                );
+            } else if res.status_code >= 200 && res.status_code < 400 {
+                self.state.sem_log.log_net(
+                    ts,
+                    "chat.post",
+                    prov_name,
+                    &format!("HTTP {} ({}ms)", res.status_code, res.rtt_ms),
+                );
+            } else {
+                self.state.sem_log.log_error(
+                    ts,
+                    semantic::NODE_SEND_BTN,
+                    "chat.post",
+                    prov_name,
+                    &format!("HTTP {} ({}ms)", res.status_code, res.rtt_ms),
+                );
+            }
             self.state.apply_live_reply(
                 res.status_code,
                 res.rtt_ms,
                 &res.body,
                 res.transport_err,
             );
-            let _ = storage::save_history(&self.state);
+            self.persist_history(actor);
         }
 
         fn apply_semantic_side_effect(
@@ -114,13 +235,13 @@ mod app {
             match effect {
                 SemanticSideEffect::None => {}
                 SemanticSideEffect::PersistConfig => {
-                    let _ = storage::save_config(&self.state);
+                    self.persist_config(LogActor::Agent);
                 }
                 SemanticSideEffect::PersistHistory => {
-                    let _ = storage::save_history(&self.state);
+                    self.persist_history(LogActor::Agent);
                 }
                 SemanticSideEffect::PersistAll => {
-                    if !storage::save_all(&mut self.state) {
+                    if !self.persist_all_logged(LogActor::Agent) {
                         self.state.set_status(
                             String::from("Could not write /home/.appdata/modchat (read-only fs?)"),
                             true,
@@ -128,7 +249,7 @@ mod app {
                     }
                 }
                 SemanticSideEffect::SendLivePrompt => {
-                    self.execute_live_prompt(client, win);
+                    self.execute_live_prompt(client, win, LogActor::Agent);
                 }
                 SemanticSideEffect::RunEndpointProbe => {
                     self.run_endpoint_probe(client, win);
@@ -166,17 +287,24 @@ mod app {
             self.state.tab = Tab::Chat;
             self.state.composer_focused = true;
             self.state.sidebar_focused = false;
+            self.state.sem_log.log_human(
+                now_ms(),
+                semantic::NODE_SEND_BTN,
+                "chat.send",
+                self.state.active_provider.short_name(),
+                &format!("{} chars ({})", prompt.chars().count(), self.state.transport.as_str()),
+            );
 
             match self.state.transport {
                 TransportMode::OfflineDemo => {
                     self.state.finish_demo_reply(&prompt);
-                    let _ = storage::save_history(&self.state);
+                    self.persist_history(LogActor::Human);
                 }
                 TransportMode::LiveHttp => {
                     let prov_name = self.state.active_provider.title();
                     self.state
                         .set_status(format!("Sending request to {prov_name} (5s timeout)..."), false);
-                    self.execute_live_prompt(client, win);
+                    self.execute_live_prompt(client, win, LogActor::Human);
                 }
             }
         }
@@ -190,6 +318,7 @@ mod app {
             self.draw(client, win);
 
             let res = net::test_endpoint(&profile);
+            let ts = now_ms();
             self.state.last_rtt_ms = Some(res.rtt_ms);
             if let Some(err) = res.transport_err {
                 self.state.last_http_status = String::from("Probe Err");
@@ -198,6 +327,13 @@ mod app {
                     .set_status(format!("Endpoint probe failed: {err}"), true);
                 self.state
                     .push_trace("PROBE", format!("{probe_url} -> err: {err}"));
+                self.state.sem_log.log_error(
+                    ts,
+                    semantic::NODE_TEST_ENDPOINT,
+                    "net.probe",
+                    profile.provider.short_name(),
+                    &format!("{} ({}ms)", err, res.rtt_ms),
+                );
             } else {
                 self.state.last_http_status = format!("HTTP {}", res.status_code);
                 self.state.last_response_raw = res.body.clone();
@@ -221,6 +357,22 @@ mod app {
                     "PROBE",
                     format!("{probe_url} -> HTTP {} ({} ms)", res.status_code, res.rtt_ms),
                 );
+                if ok {
+                    self.state.sem_log.log_net(
+                        ts,
+                        "probe",
+                        profile.provider.short_name(),
+                        &format!("HTTP {} ({}ms)", res.status_code, res.rtt_ms),
+                    );
+                } else {
+                    self.state.sem_log.log_error(
+                        ts,
+                        semantic::NODE_TEST_ENDPOINT,
+                        "probe",
+                        profile.provider.short_name(),
+                        &format!("HTTP {} ({}ms)", res.status_code, res.rtt_ms),
+                    );
+                }
             }
         }
 
@@ -237,46 +389,127 @@ mod app {
             } else {
                 self.state
                     .set_status(String::from("Clipboard unavailable"), true);
+                self.state.sem_log.log_error(
+                    now_ms(),
+                    0,
+                    "clipboard.copy",
+                    label,
+                    "clipboard unavailable",
+                );
             }
         }
 
         fn handle_click(&mut self, hit: Hit, client: &mut GuiClient, win: &mut ShmWindow) {
+            let ts = now_ms();
             match hit {
                 Hit::Tab(tab) => {
                     self.state.switch_tab(tab);
+                    let (nid, name) = match tab {
+                        Tab::Chat => (semantic::NODE_TAB_CHAT, "Chat Tab"),
+                        Tab::Endpoints => (semantic::NODE_TAB_ENDPOINTS, "Endpoints Tab"),
+                        Tab::Inspector => (semantic::NODE_TAB_INSPECTOR, "Inspector Tab"),
+                    };
+                    self.state.sem_log.log_human(ts, nid, "select", name, "click");
                 }
                 Hit::QuickProviderCycle => {
                     let next = self.state.active_provider.next();
                     self.state.set_provider(next);
-                    let _ = storage::save_config(&self.state);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_PROVIDER_CYCLE,
+                        "provider",
+                        next.short_name(),
+                        "click",
+                    );
+                    self.persist_config(LogActor::Human);
                 }
                 Hit::TransportToggle => {
                     self.state.toggle_transport();
-                    let _ = storage::save_config(&self.state);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_TRANSPORT_TOGGLE,
+                        "toggle",
+                        "Live HTTP Mode",
+                        self.state.transport.as_str(),
+                    );
+                    self.persist_config(LogActor::Human);
                 }
                 Hit::NewChat => {
                     self.state.new_conversation();
-                    let _ = storage::save_history(&self.state);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_NEW_CHAT,
+                        "chat.new",
+                        "New Chat",
+                        "click",
+                    );
+                    self.persist_history(LogActor::Human);
                 }
-                Hit::ThreadPrevPage => self.state.page_threads(false),
-                Hit::ThreadNextPage => self.state.page_threads(true),
+                Hit::ThreadPrevPage => {
+                    self.state.page_threads(false);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_THREAD_PREV,
+                        "scroll",
+                        "Conversation List",
+                        "prev",
+                    );
+                }
+                Hit::ThreadNextPage => {
+                    self.state.page_threads(true);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_THREAD_NEXT,
+                        "scroll",
+                        "Conversation List",
+                        "next",
+                    );
+                }
                 Hit::ThreadRow(vis_i) => {
                     let (start, _) = self.state.visible_thread_range();
                     self.state.select_conversation(start + vis_i);
                     self.state.tab = Tab::Chat;
                     self.state.composer_focused = true;
                     self.state.sidebar_focused = false;
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_THREAD_ROW_BASE + vis_i as u32,
+                        "select",
+                        "Conversation",
+                        &format!("idx={}", start + vis_i),
+                    );
                 }
                 Hit::ThreadDelete(vis_i) => {
                     let (start, _) = self.state.visible_thread_range();
                     self.state.delete_conversation(start + vis_i);
-                    let _ = storage::save_history(&self.state);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_THREAD_DELETE_ACTIVE,
+                        "chat.delete",
+                        "Active Chat",
+                        "click",
+                    );
+                    self.persist_history(LogActor::Human);
                 }
                 Hit::Preset(idx) => {
                     self.state.apply_preset(idx);
-                    let _ = storage::save_history(&self.state);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_PRESET_BASE + idx as u32,
+                        "preset",
+                        "System Preset",
+                        &format!("idx={idx}"),
+                    );
+                    self.persist_history(LogActor::Human);
                 }
                 Hit::CopyLast => {
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_COPY_LAST,
+                        "copy",
+                        "Last Reply",
+                        "click",
+                    );
                     if let Some(reply) = self.state.current_conv().last_assistant_reply() {
                         let owned = String::from(reply);
                         self.copy_to_clipboard(&owned, "last assistant reply");
@@ -287,10 +520,23 @@ mod app {
                 }
                 Hit::ClearChat => {
                     self.state.clear_current_messages();
-                    let _ = storage::save_history(&self.state);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_CLEAR_CHAT,
+                        "chat.clear",
+                        "Active Chat",
+                        "click",
+                    );
+                    self.persist_history(LogActor::Human);
                 }
                 Hit::SaveNow | Hit::SaveConfig => {
-                    if storage::save_all(&mut self.state) {
+                    let nid = if matches!(hit, Hit::SaveNow) {
+                        semantic::NODE_SAVE_NOW
+                    } else {
+                        semantic::NODE_SAVE_CONFIG
+                    };
+                    self.state.sem_log.log_human(ts, nid, "save", "Save", "click");
+                    if self.persist_all_logged(LogActor::Human) {
                         self.state.set_status(
                             String::from("Saved config & conversations to /home/.appdata/modchat"),
                             false,
@@ -305,6 +551,13 @@ mod app {
                 Hit::ChatScrollUp => {
                     self.state.chat_stick_bottom = false;
                     self.state.chat_scroll_px = (self.state.chat_scroll_px - 64).max(0);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_CHAT_SCROLL_UP,
+                        "scroll",
+                        "Conversation Feed",
+                        "up",
+                    );
                 }
                 Hit::ChatScrollDown => {
                     self.state.chat_scroll_px =
@@ -312,13 +565,34 @@ mod app {
                     if self.state.chat_scroll_px >= self.state.chat_scroll_max {
                         self.state.chat_stick_bottom = true;
                     }
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_CHAT_SCROLL_DOWN,
+                        "scroll",
+                        "Conversation Feed",
+                        "down",
+                    );
                 }
                 Hit::ChatFeed => {
                     self.state.composer_focused = true;
                     self.state.sidebar_focused = false;
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_CHAT_FEED_DOC,
+                        "focus",
+                        "Conversation Feed",
+                        "click",
+                    );
                 }
                 Hit::QuickChip(idx) => {
-                    if let Some((_, prompt)) = QUICK_PROMPTS.get(idx) {
+                    if let Some((label, prompt)) = QUICK_PROMPTS.get(idx) {
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_QUICK_CHIP_BASE + idx as u32,
+                            "chat.quick",
+                            label,
+                            "click",
+                        );
                         self.send_prompt(prompt, client, win);
                     }
                 }
@@ -326,6 +600,13 @@ mod app {
                     self.state.composer_focused = true;
                     self.state.sidebar_focused = false;
                     self.state.composer_cursor = self.state.composer.chars().count();
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_COMPOSER,
+                        "focus",
+                        "Message Composer",
+                        "click",
+                    );
                 }
                 Hit::SendBtn => {
                     let text = core::mem::take(&mut self.state.composer);
@@ -341,14 +622,29 @@ mod app {
                     }
                 }
                 Hit::ProviderCard(idx) => {
-                    self.state.set_provider(ProviderKind::from_index(idx));
-                    let _ = storage::save_config(&self.state);
+                    let prov = ProviderKind::from_index(idx);
+                    self.state.set_provider(prov);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_PROVIDER_CARD_BASE + idx as u32,
+                        "provider",
+                        prov.short_name(),
+                        "click",
+                    );
+                    self.persist_config(LogActor::Human);
                 }
                 Hit::ModeOffline => {
                     self.state.transport = TransportMode::OfflineDemo;
                     self.state
                         .set_status(String::from("Switched to Offline Demo mode"), false);
-                    let _ = storage::save_config(&self.state);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_MODE_OFFLINE,
+                        "transport",
+                        "Offline Demo",
+                        "click",
+                    );
+                    self.persist_config(LogActor::Human);
                 }
                 Hit::ModeLive => {
                     self.state.transport = TransportMode::LiveHttp;
@@ -356,7 +652,14 @@ mod app {
                         String::from("Switched to Live HTTP/HTTPS mode (5s timeout)"),
                         false,
                     );
-                    let _ = storage::save_config(&self.state);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_MODE_LIVE,
+                        "transport",
+                        "Live HTTP",
+                        "click",
+                    );
+                    self.persist_config(LogActor::Human);
                 }
                 Hit::InsecureTlsToggle => {
                     let cur = self.state.active_profile().insecure_tls;
@@ -368,42 +671,172 @@ mod app {
                         ),
                         false,
                     );
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_INSECURE_TLS,
+                        "toggle",
+                        "Insecure TLS Bypass",
+                        if !cur { "on" } else { "off" },
+                    );
                 }
                 Hit::EndpointInput(field) => {
                     self.state.focus_endpoint_field(field);
+                    match field {
+                        EndpointField::ApiKey => {
+                            self.state.sem_log.log_secret(
+                                ts,
+                                LogActor::Human,
+                                semantic::NODE_EP_API_KEY,
+                                "focus",
+                                "API Key",
+                            );
+                        }
+                        EndpointField::Url => self.state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_EP_URL,
+                            "focus",
+                            "Endpoint URL",
+                            "click",
+                        ),
+                        EndpointField::Model => self.state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_EP_MODEL,
+                            "focus",
+                            "Model ID",
+                            "click",
+                        ),
+                        EndpointField::SystemPrompt => self.state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_EP_SYSTEM,
+                            "focus",
+                            "System Prompt",
+                            "click",
+                        ),
+                    }
                 }
                 Hit::ToggleShowKey => {
                     self.state.show_api_key = !self.state.show_api_key;
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_TOGGLE_SHOW_KEY,
+                        "toggle",
+                        "Show API Key",
+                        if self.state.show_api_key { "shown" } else { "masked" },
+                    );
                 }
-                Hit::TempDec => self.state.step_temperature(-1),
-                Hit::TempInc => self.state.step_temperature(1),
-                Hit::MaxTokDec => self.state.step_max_tokens(false),
-                Hit::MaxTokInc => self.state.step_max_tokens(true),
+                Hit::TempDec => {
+                    self.state.step_temperature(-1);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_TEMP_DEC,
+                        "adjust",
+                        "Temperature",
+                        &format!("{}.{}", self.state.temp_tenths / 10, self.state.temp_tenths % 10),
+                    );
+                }
+                Hit::TempInc => {
+                    self.state.step_temperature(1);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_TEMP_INC,
+                        "adjust",
+                        "Temperature",
+                        &format!("{}.{}", self.state.temp_tenths / 10, self.state.temp_tenths % 10),
+                    );
+                }
+                Hit::MaxTokDec => {
+                    self.state.step_max_tokens(false);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_MAX_TOK_DEC,
+                        "adjust",
+                        "Max Tokens",
+                        &format!("{}", self.state.max_tokens),
+                    );
+                }
+                Hit::MaxTokInc => {
+                    self.state.step_max_tokens(true);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_MAX_TOK_INC,
+                        "adjust",
+                        "Max Tokens",
+                        &format!("{}", self.state.max_tokens),
+                    );
+                }
                 Hit::TestEndpoint => {
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_TEST_ENDPOINT,
+                        "endpoint.test",
+                        self.state.active_provider.short_name(),
+                        "click",
+                    );
                     self.run_endpoint_probe(client, win);
                 }
                 Hit::ResetProvider => {
                     self.state.reset_active_provider();
-                    let _ = storage::save_config(&self.state);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_RESET_PROVIDER,
+                        "endpoint.reset",
+                        self.state.active_provider.short_name(),
+                        "click",
+                    );
+                    self.persist_config(LogActor::Human);
                 }
                 Hit::JumpInspector => {
                     self.state.switch_tab(Tab::Inspector);
                     self.state.inspector_scroll_lines = 0;
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_JUMP_INSPECTOR,
+                        "select",
+                        "Inspector Tab",
+                        "click",
+                    );
                 }
                 Hit::InspectorSub(sub) => {
                     self.state.select_inspector_sub(sub);
+                    let (nid, name) = match sub {
+                        InspectorSubTab::Request => (semantic::NODE_INSP_SUB_REQUEST, "Request JSON"),
+                        InspectorSubTab::Response => (semantic::NODE_INSP_SUB_RESPONSE, "Last Response"),
+                        InspectorSubTab::Trace => (semantic::NODE_INSP_SUB_TRACE, "HTTP Trace"),
+                    };
+                    self.state.sem_log.log_human(ts, nid, "select", name, "click");
                 }
                 Hit::CopyInspector => {
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_COPY_INSPECTOR,
+                        "copy",
+                        "Inspector Output",
+                        "click",
+                    );
                     let payload = self.state.build_inspector_text();
                     self.copy_to_clipboard(&payload, "inspector wire view");
                 }
                 Hit::InspectorScrollUp => {
                     self.state.inspector_scroll_lines =
                         self.state.inspector_scroll_lines.saturating_sub(4);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_INSP_SCROLL_UP,
+                        "scroll",
+                        "Inspector Wire View",
+                        "up",
+                    );
                 }
                 Hit::InspectorScrollDown => {
                     self.state.inspector_scroll_lines =
                         self.state.inspector_scroll_lines.saturating_add(4);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_INSP_SCROLL_DOWN,
+                        "scroll",
+                        "Inspector Wire View",
+                        "down",
+                    );
                 }
                 Hit::InspectorBody => {}
             }
@@ -430,17 +863,21 @@ mod app {
             }
 
             if ctrl {
+                let ts = now_ms();
                 match vk {
                     0x31 => {
                         self.state.switch_tab(Tab::Chat);
+                        self.state.sem_log.log_human(ts, semantic::NODE_TAB_CHAT, "shortcut", "ctrl+1", "chat");
                         return true;
                     }
                     0x32 => {
                         self.state.switch_tab(Tab::Endpoints);
+                        self.state.sem_log.log_human(ts, semantic::NODE_TAB_ENDPOINTS, "shortcut", "ctrl+2", "endpoints");
                         return true;
                     }
                     0x33 => {
                         self.state.switch_tab(Tab::Inspector);
+                        self.state.sem_log.log_human(ts, semantic::NODE_TAB_INSPECTOR, "shortcut", "ctrl+3", "inspector");
                         return true;
                     }
                     VK_TAB => {
@@ -453,6 +890,7 @@ mod app {
                             (Tab::Inspector, true) => Tab::Endpoints,
                         };
                         self.state.switch_tab(next);
+                        self.state.sem_log.log_human(ts, semantic::NID_APP_CTL, "shortcut", "ctrl+tab", "switch tab");
                         return true;
                     }
                     0x46 => {
@@ -468,30 +906,35 @@ mod app {
                             }),
                             false,
                         );
+                        self.state.sem_log.log_human(ts, semantic::NODE_THREAD_SCROLL, "shortcut", "ctrl+f", "toggle focus");
                         return true;
                     }
                     0x4E => {
                         // Ctrl+N: New chat
                         self.state.new_conversation();
-                        let _ = storage::save_history(&self.state);
+                        self.state.sem_log.log_human(ts, semantic::NODE_NEW_CHAT, "shortcut", "ctrl+n", "chat.new");
+                        self.persist_history(LogActor::Human);
                         return true;
                     }
                     0x50 => {
                         // Ctrl+P: Cycle AI provider
                         let next = self.state.active_provider.next();
                         self.state.set_provider(next);
-                        let _ = storage::save_config(&self.state);
+                        self.state.sem_log.log_human(ts, semantic::NODE_PROVIDER_CYCLE, "shortcut", "ctrl+p", next.short_name());
+                        self.persist_config(LogActor::Human);
                         return true;
                     }
                     0x4D => {
                         // Ctrl+M: Toggle Demo / Live HTTP transport mode
                         self.state.toggle_transport();
-                        let _ = storage::save_config(&self.state);
+                        self.state.sem_log.log_human(ts, semantic::NODE_TRANSPORT_TOGGLE, "shortcut", "ctrl+m", self.state.transport.as_str());
+                        self.persist_config(LogActor::Human);
                         return true;
                     }
                     0x53 => {
                         // Ctrl+S: Save all
-                        let ok = storage::save_all(&mut self.state);
+                        self.state.sem_log.log_human(ts, semantic::NODE_SAVE_NOW, "shortcut", "ctrl+s", "save");
+                        let ok = self.persist_all_logged(LogActor::Human);
                         self.state.set_status(
                             if ok {
                                 String::from("Saved to /home/.appdata/modchat")
@@ -504,6 +947,7 @@ mod app {
                     }
                     0x43 => {
                         // Ctrl+C: Copy active reply or inspector view
+                        self.state.sem_log.log_human(ts, semantic::NODE_COPY_LAST, "shortcut", "ctrl+c", "copy");
                         if self.state.tab == Tab::Inspector {
                             let txt = self.state.build_inspector_text();
                             self.copy_to_clipboard(&txt, "inspector payload");
@@ -520,7 +964,29 @@ mod app {
                                 self.state.composer_focused = true;
                                 self.state.sidebar_focused = false;
                             }
-                            return self.state.paste_text_active(&clip);
+                            let changed = self.state.paste_text_active(&clip);
+                            if changed {
+                                if self.state.tab == Tab::Endpoints
+                                    && self.state.active_ep_field == Some(EndpointField::ApiKey)
+                                {
+                                    self.state.sem_log.log_secret(
+                                        ts,
+                                        LogActor::Human,
+                                        semantic::NODE_EP_API_KEY,
+                                        "paste",
+                                        "API Key",
+                                    );
+                                } else {
+                                    self.state.sem_log.log_human(
+                                        ts,
+                                        semantic::NODE_COMPOSER,
+                                        "paste",
+                                        "input",
+                                        &format!("{} chars", clip.chars().count()),
+                                    );
+                                }
+                            }
+                            return changed;
                         }
                         return false;
                     }
@@ -535,6 +1001,7 @@ mod app {
                                 .set_status(String::from("Cleared message composer"), false);
                         }
                         self.state.composer_focused = true;
+                        self.state.sem_log.log_human(ts, semantic::NODE_COMPOSER, "shortcut", "ctrl+l", "focus/clear");
                         return true;
                     }
                     _ => return false,
@@ -620,20 +1087,58 @@ mod app {
                         return true;
                     }
                     if self.state.tab == Tab::Endpoints && self.state.active_ep_field.is_some() {
+                        let was_secret = self.state.active_ep_field == Some(EndpointField::ApiKey);
                         self.state.active_ep_field = None;
-                        let _ = storage::save_all(&mut self.state);
+                        self.persist_all_logged(LogActor::Human);
+                        if was_secret {
+                            self.state.sem_log.log_secret(
+                                now_ms(),
+                                LogActor::Human,
+                                semantic::NODE_EP_API_KEY,
+                                "commit",
+                                "API Key",
+                            );
+                        }
                         self.state
                             .set_status(String::from("Endpoint field updated & saved"), false);
                         return true;
                     }
                     return false;
                 }
-                VK_BACK => return self.state.backspace_active(),
+                VK_BACK => {
+                    let changed = self.state.backspace_active();
+                    if changed {
+                        let ts = now_ms();
+                        if self.state.tab == Tab::Endpoints
+                            && self.state.active_ep_field == Some(EndpointField::ApiKey)
+                        {
+                            self.state.sem_log.log_secret(
+                                ts,
+                                LogActor::Human,
+                                semantic::NODE_EP_API_KEY,
+                                "edit",
+                                "API Key",
+                            );
+                        } else {
+                            self.state
+                                .sem_log
+                                .log_human(ts, semantic::NODE_COMPOSER, "edit", "input", "backspace");
+                        }
+                    }
+                    return changed;
+                }
                 VK_DELETE => {
                     if self.state.tab == Tab::Chat && self.state.sidebar_focused {
                         let idx = self.state.active_conv;
                         self.state.delete_conversation(idx);
-                        let _ = storage::save_history(&self.state);
+                        self.state.sem_log.log_human(
+                            now_ms(),
+                            semantic::NODE_THREAD_DELETE_ACTIVE,
+                            "chat.delete",
+                            "Active Chat",
+                            "key",
+                        );
+                        self.persist_history(LogActor::Human);
                         return true;
                     }
                     return self.state.delete_active();
@@ -692,7 +1197,26 @@ mod app {
                     self.state.sidebar_focused = false;
                     self.state.composer_focused = true;
                 }
-                return self.state.insert_char_active(c);
+                let changed = self.state.insert_char_active(c);
+                if changed {
+                    let ts = now_ms();
+                    if self.state.tab == Tab::Endpoints
+                        && self.state.active_ep_field == Some(EndpointField::ApiKey)
+                    {
+                        self.state.sem_log.log_secret(
+                            ts,
+                            LogActor::Human,
+                            semantic::NODE_EP_API_KEY,
+                            "type",
+                            "API Key",
+                        );
+                    } else {
+                        self.state
+                            .sem_log
+                            .log_human(ts, semantic::NODE_COMPOSER, "type", "input", "char");
+                    }
+                }
+                return changed;
             }
             false
         }
@@ -728,6 +1252,7 @@ mod app {
         };
 
         app.draw(&mut client, &mut win);
+        let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -740,7 +1265,8 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
-                        let _ = storage::save_all(&mut app.state);
+                        let _ = app.persist_all_logged(LogActor::Human);
+                        app.log_exit(&mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -753,11 +1279,28 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::SemanticAct(act) => {
+                        let ts = now_ms();
+                        let act_id = act.act_id;
+                        let arg_len = (act.arg_len as usize).min(act.arg.len());
+                        let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
+                        let pre_tree = semantic::build_semantic_tree_for_dispatch(
+                            &app.state,
+                            &app.lay,
+                            act.node_id,
+                            arg_str,
+                        );
                         let mut side_effect = SemanticSideEffect::None;
-                        let handled = app_semantic::dispatch_semantic_act(
+                        let mut log_for_dispatch = core::mem::replace(
+                            &mut app.state.sem_log,
+                            SemanticLogger::new("modchat"),
+                        );
+                        let handled = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut log_for_dispatch,
+                            ts,
+                            Some(&pre_tree),
                             |nid, action| {
                                 let (outcome, fx) = semantic::handle_semantic_act_with_effect(
                                     &mut app.state,
@@ -768,14 +1311,19 @@ mod app {
                                 outcome
                             },
                         );
+                        let inner_logs =
+                            core::mem::replace(&mut app.state.sem_log, log_for_dispatch);
+                        semantic::merge_semantic_log(&mut app.state.sem_log, &inner_logs, act_id);
                         if handled {
                             app.apply_semantic_side_effect(side_effect, &mut client, &mut win);
                             redraw = true;
                         }
+                        let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
-                            let _ = storage::save_all(&mut app.state);
+                            let _ = app.persist_all_logged(LogActor::Human);
+                            app.log_exit(&mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -784,7 +1332,8 @@ mod app {
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
-                                let _ = storage::save_all(&mut app.state);
+                                let _ = app.persist_all_logged(LogActor::Human);
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -829,6 +1378,7 @@ mod app {
                         }
                         POINTER_KIND_WHEEL => {
                             if p.wheel != 0 {
+                                let ts = now_ms();
                                 if app.state.tab == Tab::Chat {
                                     if p.wheel > 0 {
                                         app.state.chat_stick_bottom = false;
@@ -841,6 +1391,13 @@ mod app {
                                             app.state.chat_stick_bottom = true;
                                         }
                                     }
+                                    app.state.sem_log.log_human(
+                                        ts,
+                                        semantic::NODE_CHAT_FEED_DOC,
+                                        "scroll",
+                                        "Conversation Feed",
+                                        &format!("px={}", app.state.chat_scroll_px),
+                                    );
                                     redraw = true;
                                 } else if app.state.tab == Tab::Inspector {
                                     if p.wheel > 0 {
@@ -850,6 +1407,13 @@ mod app {
                                         app.state.inspector_scroll_lines =
                                             app.state.inspector_scroll_lines.saturating_add(3);
                                     }
+                                    app.state.sem_log.log_human(
+                                        ts,
+                                        semantic::NODE_INSP_BODY_DOC,
+                                        "scroll",
+                                        "Inspector Wire View",
+                                        &format!("line={}", app.state.inspector_scroll_lines),
+                                    );
                                     redraw = true;
                                 }
                             }
@@ -864,6 +1428,7 @@ mod app {
             } else if (win.x, win.y) != prev_pos {
                 app.publish_semantic(&mut client, &win);
             }
+            let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -875,4 +1440,10 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let st = engine::AppState::new_with_starters();
+        let lay = layout::Layout::compute();
+        println!("{}", semantic::schema_json(&st, &lay));
+    }
+}

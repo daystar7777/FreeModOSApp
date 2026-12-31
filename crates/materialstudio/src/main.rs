@@ -27,7 +27,9 @@ mod ui;
 mod app {
     use alloc::format;
 
-    use app_semantic::{is_alt_f4, SemanticAction, SemanticOutcome};
+    use app_semantic::{
+        dispatch_semantic_act_logged, is_alt_f4, LogActor, LogKind, LogLevel, SemanticLogger,
+    };
     use gui_core::Font8x16;
     use studio_io::NativeFs;
     use uitk::{vk_to_ascii, GuiClient, UiEvent};
@@ -38,10 +40,17 @@ mod app {
     };
 
     use crate::engine::{
-        hit_test, layout, AppState, FocusArea, Hit, Layout, WIN_H, WIN_W, WIN_X, WIN_Y,
+        hit_test, layout, now_ms, AppState, FocusArea, Hit, Layout, WIN_H, WIN_W, WIN_X, WIN_Y,
     };
-    use crate::graph::PresetKind;
-    use crate::semantic::{build_semantic_tree, handle_semantic_act};
+    use crate::graph::{NodeKind, ParamField, PresetKind};
+    use crate::proc_eval::PbrChannel;
+    use crate::semantic::{
+        build_semantic_tree, handle_semantic_act, merge_semantic_log, NID_ADD_FLT_BASE,
+        NID_ADD_GEN_BASE, NID_APP_CTL, NID_AUTO_LAYOUT, NID_CHANNEL_BASE, NID_CLEAR_WIRES,
+        NID_CYCLE_MODE, NID_CYCLE_PALETTE, NID_DEL_NODE, NID_FILENAME, NID_GRAPH, NID_LIGHT_DEC,
+        NID_LIGHT_INC, NID_NEXT_NODE, NID_PARAM_DEC_BASE, NID_PARAM_INC_BASE, NID_PRESET_BASE,
+        NID_REDO, NID_SPHERE_PREVIEW, NID_TILE_2X2, NID_TOGGLE_RES, NID_UNDO, NID_WIRE_TO_OUT,
+    };
     use crate::ui::draw_app;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,46 +61,221 @@ mod app {
         SphereLight(i32),          // last_x
     }
 
+    fn param_idx(field: ParamField) -> u32 {
+        match field {
+            ParamField::Scale => 0,
+            ParamField::Octaves => 1,
+            ParamField::Seed => 2,
+            ParamField::Contrast => 3,
+            ParamField::Roughness => 4,
+            ParamField::Metallic => 5,
+            ParamField::NormalStrength => 6,
+        }
+    }
+
+    fn log_exit(state: &mut AppState, client: &mut GuiClient, wid: u32, reason: &str) {
+        state.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "materialstudio",
+            reason,
+        );
+        let _ = state.sem_log.flush_to_os(client, wid);
+    }
+
     fn handle_click(state: &mut AppState, hit: Hit, fs: &mut NativeFs) -> bool {
+        let ts = now_ms();
         if hit != Hit::FilenameBox {
+            if state.focus == FocusArea::Filename {
+                let name = state.filename.clone();
+                state
+                    .sem_log
+                    .log_human(ts, NID_FILENAME, "name.commit", "Material Name", &name);
+            }
             state.focus = FocusArea::Graph;
         }
         match hit {
             Hit::SaveGraph => {
-                if let Err(e) = state.save_mgraph(fs) {
+                if let Err(e) = state.save_mgraph_as(fs, LogActor::Human) {
                     state.status = format!("Save failed: {}", e);
                 }
             }
             Hit::LoadGraph => {
-                if let Err(e) = state.load_mgraph(fs) {
+                if let Err(e) = state.load_mgraph_as(fs, LogActor::Human) {
                     state.status = format!("Load failed: {}", e);
                 }
             }
             Hit::ExportPbrPack => {
-                if let Err(e) = state.export_pbr_png_pack(fs) {
+                if let Err(e) = state.export_pbr_png_pack_as(fs, LogActor::Human) {
                     state.status = format!("Export failed: {}", e);
                 }
             }
-            Hit::Undo => { state.undo(); }
-            Hit::Redo => { state.redo(); }
-            Hit::AutoLayout => state.auto_layout(),
-            Hit::ToggleRes => state.toggle_resolution(),
-            Hit::FilenameBox => state.focus = FocusArea::Filename,
-            Hit::Preset(p) => state.load_preset(p),
-            Hit::DeleteNode => { state.delete_selected_node(); }
-            Hit::ClearWires => { state.clear_selected_wires(); }
-            Hit::AddGenerator(k) => { state.add_node(k); }
-            Hit::AddFilter(k) => { state.add_node(k); }
-            Hit::WireToOutput => { state.wire_selected_to_output(); }
-            Hit::SelectNextNode => state.select_next_node(),
-            Hit::CycleMode => state.cycle_mode(),
-            Hit::CyclePalette => state.cycle_palette(),
-            Hit::ParamDec(f) => state.step_param(f, -1),
-            Hit::ParamInc(f) => state.step_param(f, 1),
-            Hit::LightYawDec => state.step_light_yaw(-25),
-            Hit::LightYawInc => state.step_light_yaw(25),
-            Hit::Channel(ch) => state.set_channel(ch),
-            Hit::ToggleTile2x2 => state.toggle_tile_2x2(),
+            Hit::Undo => {
+                state.undo();
+                let st = state.status.clone();
+                state.sem_log.log_human(ts, NID_UNDO, "undo", "Graph", &st);
+            }
+            Hit::Redo => {
+                state.redo();
+                let st = state.status.clone();
+                state.sem_log.log_human(ts, NID_REDO, "redo", "Graph", &st);
+            }
+            Hit::AutoLayout => {
+                state.auto_layout();
+                state
+                    .sem_log
+                    .log_human(ts, NID_AUTO_LAYOUT, "layout", "Graph", "auto");
+            }
+            Hit::ToggleRes => {
+                state.toggle_resolution();
+                let detail = format!("{}x{}", state.graph.map_size, state.graph.map_size);
+                state
+                    .sem_log
+                    .log_human(ts, NID_TOGGLE_RES, "res", "Resolution", &detail);
+            }
+            Hit::FilenameBox => {
+                state.focus = FocusArea::Filename;
+                state
+                    .sem_log
+                    .log_human(ts, NID_FILENAME, "focus", "Material Name", "edit");
+            }
+            Hit::Preset(p) => {
+                state.load_preset(p);
+                let idx = PresetKind::ALL
+                    .iter()
+                    .position(|&x| x == p)
+                    .unwrap_or(0) as u32;
+                state
+                    .sem_log
+                    .log_human(ts, NID_PRESET_BASE + idx, "preset", p.label(), "load");
+            }
+            Hit::DeleteNode => {
+                state.delete_selected_node();
+                let st = state.status.clone();
+                state
+                    .sem_log
+                    .log_human(ts, NID_DEL_NODE, "node.delete", "Graph", &st);
+            }
+            Hit::ClearWires => {
+                state.clear_selected_wires();
+                let st = state.status.clone();
+                state
+                    .sem_log
+                    .log_human(ts, NID_CLEAR_WIRES, "wire.clear", "Graph", &st);
+            }
+            Hit::AddGenerator(k) => {
+                state.add_node(k);
+                let idx = NodeKind::GENERATORS
+                    .iter()
+                    .position(|&x| x == k)
+                    .unwrap_or(0) as u32;
+                let st = state.status.clone();
+                state
+                    .sem_log
+                    .log_human(ts, NID_ADD_GEN_BASE + idx, "node.add", k.label(), &st);
+            }
+            Hit::AddFilter(k) => {
+                state.add_node(k);
+                let idx = NodeKind::FILTERS
+                    .iter()
+                    .position(|&x| x == k)
+                    .unwrap_or(0) as u32;
+                let st = state.status.clone();
+                state
+                    .sem_log
+                    .log_human(ts, NID_ADD_FLT_BASE + idx, "node.add", k.label(), &st);
+            }
+            Hit::WireToOutput => {
+                state.wire_selected_to_output();
+                let st = state.status.clone();
+                state
+                    .sem_log
+                    .log_human(ts, NID_WIRE_TO_OUT, "wire.output", "PBR Output", &st);
+            }
+            Hit::SelectNextNode => {
+                state.select_next_node();
+                let st = state.status.clone();
+                state
+                    .sem_log
+                    .log_human(ts, NID_NEXT_NODE, "node.select", "Next Node", &st);
+            }
+            Hit::CycleMode => {
+                state.cycle_mode();
+                let st = state.status.clone();
+                state
+                    .sem_log
+                    .log_human(ts, NID_CYCLE_MODE, "mode", "Selected Node", &st);
+            }
+            Hit::CyclePalette => {
+                state.cycle_palette();
+                let st = state.status.clone();
+                state
+                    .sem_log
+                    .log_human(ts, NID_CYCLE_PALETTE, "palette", "ColorRamp", &st);
+            }
+            Hit::ParamDec(f) => {
+                state.step_param(f, -1);
+                let st = state.status.clone();
+                state.sem_log.log_human(
+                    ts,
+                    NID_PARAM_DEC_BASE + param_idx(f),
+                    "param.dec",
+                    "Param",
+                    &st,
+                );
+            }
+            Hit::ParamInc(f) => {
+                state.step_param(f, 1);
+                let st = state.status.clone();
+                state.sem_log.log_human(
+                    ts,
+                    NID_PARAM_INC_BASE + param_idx(f),
+                    "param.inc",
+                    "Param",
+                    &st,
+                );
+            }
+            Hit::LightYawDec => {
+                state.step_light_yaw(-25);
+                let d = format!("{} deg", state.light_yaw_deg);
+                state
+                    .sem_log
+                    .log_human(ts, NID_LIGHT_DEC, "light.dec", "Light Yaw", &d);
+            }
+            Hit::LightYawInc => {
+                state.step_light_yaw(25);
+                let d = format!("{} deg", state.light_yaw_deg);
+                state
+                    .sem_log
+                    .log_human(ts, NID_LIGHT_INC, "light.inc", "Light Yaw", &d);
+            }
+            Hit::Channel(ch) => {
+                state.set_channel(ch);
+                let idx = PbrChannel::ALL
+                    .iter()
+                    .position(|&x| x == ch)
+                    .unwrap_or(0) as u32;
+                state
+                    .sem_log
+                    .log_human(ts, NID_CHANNEL_BASE + idx, "channel", ch.label(), "select");
+            }
+            Hit::ToggleTile2x2 => {
+                state.toggle_tile_2x2();
+                state.sem_log.log_human(
+                    ts,
+                    NID_TILE_2X2,
+                    "tile",
+                    "2x2 Tile Check",
+                    if state.tile_2x2 { "on" } else { "off" },
+                );
+            }
             Hit::GraphCanvas => {
                 state.pending_wire_from = None;
                 state.drag_wire_cursor = None;
@@ -102,6 +286,7 @@ mod app {
     }
 
     fn handle_key(state: &mut AppState, vk: u16, mods: u32, fs: &mut NativeFs) -> bool {
+        let ts = now_ms();
         let alt = (mods & MOD_ALT) != 0;
         let ctrl = (mods & MOD_CTRL) != 0;
         if alt {
@@ -112,22 +297,34 @@ mod app {
                 return false;
             };
             match ch.to_ascii_lowercase() {
-                b'z' => { state.undo(); return true; }
-                b'y' => { state.redo(); return true; }
+                b'z' => {
+                    state.undo();
+                    state
+                        .sem_log
+                        .log_human(ts, NID_UNDO, "key.undo", "Shortcut", "Ctrl+Z");
+                    return true;
+                }
+                b'y' => {
+                    state.redo();
+                    state
+                        .sem_log
+                        .log_human(ts, NID_REDO, "key.redo", "Shortcut", "Ctrl+Y");
+                    return true;
+                }
                 b's' => {
-                    if let Err(e) = state.save_mgraph(fs) {
+                    if let Err(e) = state.save_mgraph_as(fs, LogActor::Human) {
                         state.status = format!("Save failed: {}", e);
                     }
                     return true;
                 }
                 b'o' => {
-                    if let Err(e) = state.load_mgraph(fs) {
+                    if let Err(e) = state.load_mgraph_as(fs, LogActor::Human) {
                         state.status = format!("Load failed: {}", e);
                     }
                     return true;
                 }
                 b'e' => {
-                    if let Err(e) = state.export_pbr_png_pack(fs) {
+                    if let Err(e) = state.export_pbr_png_pack_as(fs, LogActor::Human) {
                         state.status = format!("Export failed: {}", e);
                     }
                     return true;
@@ -140,6 +337,10 @@ mod app {
             match vk {
                 VK_ESCAPE | VK_RETURN => {
                     state.focus = FocusArea::Graph;
+                    let name = state.filename.clone();
+                    state
+                        .sem_log
+                        .log_human(ts, NID_FILENAME, "name.commit", "Material Name", &name);
                     return true;
                 }
                 VK_BACK => {
@@ -164,10 +365,18 @@ mod app {
             }
             VK_TAB => {
                 state.select_next_node();
+                let st = state.status.clone();
+                state
+                    .sem_log
+                    .log_human(ts, NID_NEXT_NODE, "key.next", "Node", &st);
                 return true;
             }
             VK_DELETE | VK_BACK => {
                 state.delete_selected_node();
+                let st = state.status.clone();
+                state
+                    .sem_log
+                    .log_human(ts, NID_DEL_NODE, "key.delete", "Node", &st);
                 return true;
             }
             _ => {}
@@ -177,16 +386,72 @@ mod app {
             return false;
         };
         match ch.to_ascii_lowercase() {
-            b'1' => state.load_preset(PresetKind::BrushedSteel),
-            b'2' => state.load_preset(PresetKind::RedBrickWall),
-            b'3' => state.load_preset(PresetKind::OakWoodPlanks),
-            b'4' => state.load_preset(PresetKind::CarraraMarble),
-            b'5' => state.load_preset(PresetKind::CarbonFiberWeave),
-            b'6' => state.load_preset(PresetKind::SciFiVoronoiArmor),
-            b't' => state.toggle_tile_2x2(),
-            b'l' => state.auto_layout(),
-            b'[' => state.step_light_yaw(-20),
-            b']' => state.step_light_yaw(20),
+            b'1' => {
+                state.load_preset(PresetKind::BrushedSteel);
+                state
+                    .sem_log
+                    .log_human(ts, NID_PRESET_BASE, "key.preset", "Brushed Steel", "1");
+            }
+            b'2' => {
+                state.load_preset(PresetKind::RedBrickWall);
+                state
+                    .sem_log
+                    .log_human(ts, NID_PRESET_BASE + 1, "key.preset", "Red Brick Wall", "2");
+            }
+            b'3' => {
+                state.load_preset(PresetKind::OakWoodPlanks);
+                state
+                    .sem_log
+                    .log_human(ts, NID_PRESET_BASE + 2, "key.preset", "Oak Wood Planks", "3");
+            }
+            b'4' => {
+                state.load_preset(PresetKind::CarraraMarble);
+                state
+                    .sem_log
+                    .log_human(ts, NID_PRESET_BASE + 3, "key.preset", "Carrara Marble", "4");
+            }
+            b'5' => {
+                state.load_preset(PresetKind::CarbonFiberWeave);
+                state
+                    .sem_log
+                    .log_human(ts, NID_PRESET_BASE + 4, "key.preset", "Carbon Fiber", "5");
+            }
+            b'6' => {
+                state.load_preset(PresetKind::SciFiVoronoiArmor);
+                state
+                    .sem_log
+                    .log_human(ts, NID_PRESET_BASE + 5, "key.preset", "Sci-Fi Armor", "6");
+            }
+            b't' => {
+                state.toggle_tile_2x2();
+                state.sem_log.log_human(
+                    ts,
+                    NID_TILE_2X2,
+                    "key.tile",
+                    "2x2 Tile Check",
+                    if state.tile_2x2 { "on" } else { "off" },
+                );
+            }
+            b'l' => {
+                state.auto_layout();
+                state
+                    .sem_log
+                    .log_human(ts, NID_AUTO_LAYOUT, "key.layout", "Graph", "auto");
+            }
+            b'[' => {
+                state.step_light_yaw(-20);
+                let d = format!("{} deg", state.light_yaw_deg);
+                state
+                    .sem_log
+                    .log_human(ts, NID_LIGHT_DEC, "key.light", "Light Yaw", &d);
+            }
+            b']' => {
+                state.step_light_yaw(20);
+                let d = format!("{} deg", state.light_yaw_deg);
+                state
+                    .sem_log
+                    .log_human(ts, NID_LIGHT_INC, "key.light", "Light Yaw", &d);
+            }
             _ => return false,
         }
         true
@@ -222,6 +487,7 @@ mod app {
 
         draw_app(&mut client, &mut win, &font, &state, &l, hovered);
         build_semantic_tree(&state, &l).commit_if_changed(&mut client, &win, &mut semantic_hash);
+        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -235,6 +501,7 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
+                        log_exit(&mut state, &mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -251,59 +518,38 @@ mod app {
                         }
                     }
                     UiEvent::SemanticAct(act) => {
-                        if act.wid != win.wid {
-                            let _ = client.reply_semantic_act(
-                                act.act_id,
-                                act.wid,
-                                winproto::SEM_ACT_STATUS_NOT_FOUND,
-                                winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
+                        let ts = now_ms();
+                        let pre_tree = build_semantic_tree(&state, &l);
+                        let act_id = act.act_id;
+                        let mut log_for_dispatch = core::mem::replace(
+                            &mut state.sem_log,
+                            SemanticLogger::new("materialstudio"),
+                        );
+                        let mutated = dispatch_semantic_act_logged(
+                            act,
+                            &win,
+                            &mut client,
+                            &mut log_for_dispatch,
+                            ts,
+                            Some(&pre_tree),
+                            |nid, action| handle_semantic_act(&mut state, &l, &mut fs, nid, action),
+                        );
+                        let inner_logs = core::mem::replace(&mut state.sem_log, log_for_dispatch);
+                        merge_semantic_log(&mut state.sem_log, &inner_logs, act_id);
+                        if mutated {
+                            draw_app(&mut client, &mut win, &font, &state, &l, hovered);
+                            last_win_pos = (win.x, win.y);
+                            build_semantic_tree(&state, &l).commit_if_changed(
+                                &mut client,
+                                &win,
+                                &mut semantic_hash,
                             );
-                        } else {
-                            let arg_len = (act.arg_len as usize).min(act.arg.len());
-                            let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
-                            let parsed = match act.action {
-                                winproto::SEM_ACT_INVOKE => Some(SemanticAction::Invoke),
-                                winproto::SEM_ACT_SET_VALUE => Some(SemanticAction::SetValue(arg_str)),
-                                winproto::SEM_ACT_TOGGLE => Some(SemanticAction::Toggle),
-                                winproto::SEM_ACT_SELECT => Some(SemanticAction::Select),
-                                winproto::SEM_ACT_FOCUS => Some(SemanticAction::Focus),
-                                _ => None,
-                            };
-                            let outcome = match parsed {
-                                Some(a) => handle_semantic_act(&mut state, &l, &mut fs, act.node_id, a),
-                                None => SemanticOutcome::Unsupported,
-                            };
-                            let (status, flags) = match outcome {
-                                SemanticOutcome::Ok => {
-                                    // Commit updated pixels + semantic tree BEFORE replying so
-                                    // callers immediately observe updated 256px/state frames!
-                                    draw_app(&mut client, &mut win, &font, &state, &l, hovered);
-                                    last_win_pos = (win.x, win.y);
-                                    build_semantic_tree(&state, &l).commit_if_changed(
-                                        &mut client,
-                                        &win,
-                                        &mut semantic_hash,
-                                    );
-                                    redraw = false;
-                                    (
-                                        winproto::SEM_ACT_STATUS_OK,
-                                        winproto::SEM_ACT_RES_WIN32_NATIVE,
-                                    )
-                                }
-                                SemanticOutcome::Unsupported => (
-                                    winproto::SEM_ACT_STATUS_UNSUPPORTED,
-                                    winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
-                                ),
-                                SemanticOutcome::NotFound => (
-                                    winproto::SEM_ACT_STATUS_NOT_FOUND,
-                                    winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
-                                ),
-                            };
-                            let _ = client.reply_semantic_act(act.act_id, act.wid, status, flags);
+                            redraw = false;
                         }
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if is_alt_f4(k.vk, k.modifiers) {
+                            log_exit(&mut state, &mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -311,7 +557,9 @@ mod app {
                     }
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
+                            let ts = now_ms();
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                log_exit(&mut state, &mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -329,12 +577,28 @@ mod app {
                                         state.focus = FocusArea::Graph;
                                         if let Some(from_id) = state.pending_wire_from.take() {
                                             state.drag_wire_cursor = None;
-                                            state.connect_pins(from_id, to_id, pin);
+                                            if state.connect_pins(from_id, to_id, pin) {
+                                                state.sem_log.log_human(
+                                                    ts,
+                                                    NID_GRAPH,
+                                                    "wire.connect",
+                                                    "Graph",
+                                                    &format!("#{}->#{} p{}", from_id, to_id, pin),
+                                                );
+                                            }
                                         } else {
                                             state.push_undo();
                                             if state.graph.disconnect_input(to_id, pin) {
                                                 state.reevaluate();
-                                                state.status = format!("Disconnected #{} pin {}", to_id, pin);
+                                                state.status =
+                                                    format!("Disconnected #{} pin {}", to_id, pin);
+                                                state.sem_log.log_human(
+                                                    ts,
+                                                    NID_GRAPH,
+                                                    "wire.disconnect",
+                                                    "Graph",
+                                                    &format!("#{} p{}", to_id, pin),
+                                                );
                                             }
                                         }
                                         redraw = true;
@@ -344,10 +608,22 @@ mod app {
                                         state.pending_wire_from = None;
                                         state.drag_wire_cursor = None;
                                         state.select_node(nid);
+                                        state.sem_log.log_human(
+                                            ts,
+                                            NID_GRAPH,
+                                            "node.select",
+                                            "Graph",
+                                            &format!("id={}", nid),
+                                        );
                                         if let Some(n) = state.graph.find_node(nid) {
                                             let gx = p.x - l.graph_canvas.left;
                                             let gy = p.y - l.graph_canvas.top;
-                                            drag = Some(DragMode::Node(nid, gx - n.x, gy - n.y, false));
+                                            drag = Some(DragMode::Node(
+                                                nid,
+                                                gx - n.x,
+                                                gy - n.y,
+                                                false,
+                                            ));
                                         }
                                         redraw = true;
                                     }
@@ -390,6 +666,13 @@ mod app {
                                 let delta = p.x - lx;
                                 if delta.abs() >= 4 {
                                     state.step_light_yaw(delta * 2);
+                                    state.sem_log.log_human(
+                                        now_ms(),
+                                        NID_SPHERE_PREVIEW,
+                                        "light.drag",
+                                        "3D PBR Sphere",
+                                        &format!("{} deg", state.light_yaw_deg),
+                                    );
                                     drag = Some(DragMode::SphereLight(p.x));
                                     redraw = true;
                                 }
@@ -403,17 +686,38 @@ mod app {
                             }
                         },
                         POINTER_KIND_UP => {
-                            if let Some(DragMode::Wire(from_id)) = drag.take() {
-                                if let Some(Hit::NodeInputPin(to_id, pin)) =
-                                    hit_test(&l, &state, p.x, p.y)
-                                {
-                                    state.connect_pins(from_id, to_id, pin);
-                                    state.pending_wire_from = None;
+                            let ts = now_ms();
+                            match drag.take() {
+                                Some(DragMode::Wire(from_id)) => {
+                                    if let Some(Hit::NodeInputPin(to_id, pin)) =
+                                        hit_test(&l, &state, p.x, p.y)
+                                    {
+                                        if state.connect_pins(from_id, to_id, pin) {
+                                            state.sem_log.log_human(
+                                                ts,
+                                                NID_GRAPH,
+                                                "wire.connect",
+                                                "Graph",
+                                                &format!("#{}->#{} p{}", from_id, to_id, pin),
+                                            );
+                                        }
+                                        state.pending_wire_from = None;
+                                    }
+                                    state.drag_wire_cursor = None;
+                                    redraw = true;
                                 }
-                                state.drag_wire_cursor = None;
-                                redraw = true;
-                            } else {
-                                drag = None;
+                                Some(DragMode::Node(nid, _, _, true)) => {
+                                    if let Some(n) = state.graph.find_node(nid) {
+                                        state.sem_log.log_human(
+                                            ts,
+                                            NID_GRAPH,
+                                            "node.move",
+                                            &n.name,
+                                            &format!("id={} ({},{})", nid, n.x, n.y),
+                                        );
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         _ => {}
@@ -432,6 +736,7 @@ mod app {
                     &mut semantic_hash,
                 );
             }
+            let _ = state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -443,7 +748,13 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let state = engine::AppState::new();
+        let l = engine::layout();
+        println!("{}", semantic::schema_json(&state, &l));
+    }
+}
 
 #[cfg(all(test, not(target_os = "none")))]
 mod tests;

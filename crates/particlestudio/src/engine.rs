@@ -3,7 +3,21 @@
 //! single-frame RGBA PNG, and round-trip `.emitter.json`).
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use studio_io::{encode_animated_gif, encode_png, FsBackend, RgbaImage};
+
+/// Monotonic millisecond timestamp on FreeModOS bare-metal; deterministic `0` on host.
+#[inline]
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
 
 use crate::layout::{STAGE_DRAW_H, STAGE_DRAW_W};
 use crate::math::{fnv1a_mix_u32, xorshift32};
@@ -45,6 +59,7 @@ pub struct ParticleDocument {
     pub focus: FocusField,
     pub config_path: String,
     pub status: String,
+    pub sem_log: SemanticLogger,
 
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
@@ -78,6 +93,7 @@ impl ParticleDocument {
             status: String::from(
                 "Fire & Embers (Frame 12/24) — Click stage to move emitter, Space to play",
             ),
+            sem_log: SemanticLogger::new("particlestudio"),
             undo_stack: Vec::with_capacity(MAX_UNDO),
             redo_stack: Vec::with_capacity(MAX_UNDO),
             stage_cache_key: 0,
@@ -87,6 +103,25 @@ impl ParticleDocument {
             frame_activity: [0u8; FRAME_COUNT],
         };
         doc.ensure_stage_cached();
+        doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "particlestudio",
+            &format!(
+                "preset={} frame={}/{} particles={}",
+                doc.preset.as_json(),
+                doc.current_frame + 1,
+                FRAME_COUNT,
+                doc.stage_particle_count
+            ),
+        );
         doc
     }
 
@@ -347,12 +382,39 @@ impl ParticleDocument {
     }
 
     pub fn toggle_play(&mut self) {
-        self.playing = !self.playing;
+        self.set_playing(!self.playing);
+    }
+
+    pub fn set_playing(&mut self, playing: bool) {
+        self.playing = playing;
         self.status = if self.playing {
             format!("Playing {} FPS ({})", self.fps, if self.loop_playback { "Loop" } else { "Once" })
         } else {
             format!("Paused at Frame {}/{}", self.current_frame + 1, FRAME_COUNT)
         };
+    }
+
+    pub fn set_seed(&mut self, seed: u32) {
+        self.push_undo();
+        self.config.seed = if seed == 0 { 1 } else { seed };
+        self.dirty = true;
+        self.ensure_stage_cached();
+        self.status = format!("Seed set: #{:08X}", self.config.seed);
+    }
+
+    pub fn set_checker_bg(&mut self, checker: bool) {
+        if self.checker_bg != checker {
+            self.checker_bg = checker;
+            self.ensure_stage_cached();
+        }
+        self.status = format!(
+            "Stage Background: {}",
+            if self.checker_bg { "Checkerboard" } else { "Pitch Dark" }
+        );
+    }
+
+    pub fn cached_particle_count(&self) -> usize {
+        self.stage_particle_count
     }
 
     pub fn set_fps(&mut self, fps: u8) {
@@ -419,12 +481,27 @@ impl ParticleDocument {
             }
             "seed" if parts.len() >= 2 => {
                 let s = parts[1].parse::<u32>().map_err(|_| String::from("Bad seed"))?;
-                self.push_undo();
-                self.config.seed = if s == 0 { 1 } else { s };
-                self.dirty = true;
-                self.ensure_stage_cached();
-                self.status = format!("Seed set: #{:08X}", self.config.seed);
+                self.set_seed(s);
                 Ok(())
+            }
+            "center" => {
+                self.set_origin(128, 128, true);
+                Ok(())
+            }
+            "bg" => {
+                let mode = parts.get(1).copied().unwrap_or("toggle");
+                if mode.eq_ignore_ascii_case("checker") {
+                    self.set_checker_bg(true);
+                    Ok(())
+                } else if mode.eq_ignore_ascii_case("dark") {
+                    self.set_checker_bg(false);
+                    Ok(())
+                } else if mode.eq_ignore_ascii_case("toggle") {
+                    self.toggle_checker_bg();
+                    Ok(())
+                } else {
+                    Err(format!("Unknown bg mode: {mode}"))
+                }
             }
             _ => Err(format!("Unsupported stage command: {trimmed}")),
         }
@@ -446,9 +523,20 @@ impl ParticleDocument {
             loop_playback: self.loop_playback,
             config: self.config.clone(),
         });
-        fs.write_file(&path, payload.as_bytes())?;
+        let ts = now_ms();
+        if let Err(e) = fs.write_file(&path, payload.as_bytes()) {
+            self.sem_log.log_error(ts, 10, "emitter.save", &path, &e);
+            return Err(e);
+        }
         self.dirty = false;
         self.status = format!("Saved emitter JSON ({} B) -> {}", payload.len(), path);
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "emitter.save",
+            &path,
+            &format!("{}B preset={}", payload.len(), self.preset.as_json()),
+        );
         Ok(payload.len())
     }
 
@@ -458,9 +546,29 @@ impl ParticleDocument {
         } else {
             self.config_path.clone()
         };
-        let raw = fs.read_file(&path, 256 * 1024)?;
-        let text = core::str::from_utf8(&raw).map_err(|_| String::from("Invalid UTF-8 JSON"))?;
-        let loaded = from_emitter_json(text)?;
+        let ts = now_ms();
+        let raw = match fs.read_file(&path, 256 * 1024) {
+            Ok(r) => r,
+            Err(e) => {
+                self.sem_log.log_error(ts, 11, "emitter.load", &path, &e);
+                return Err(e);
+            }
+        };
+        let text = match core::str::from_utf8(&raw) {
+            Ok(t) => t,
+            Err(_) => {
+                let err = String::from("Invalid UTF-8 JSON");
+                self.sem_log.log_error(ts, 11, "emitter.load", &path, &err);
+                return Err(err);
+            }
+        };
+        let loaded = match from_emitter_json(text) {
+            Ok(l) => l,
+            Err(e) => {
+                self.sem_log.log_error(ts, 11, "emitter.load", &path, &e);
+                return Err(e);
+            }
+        };
         self.push_undo();
         self.preset = loaded.preset;
         self.fps = loaded.fps;
@@ -469,6 +577,13 @@ impl ParticleDocument {
         self.dirty = false;
         self.ensure_stage_cached();
         self.status = format!("Loaded emitter JSON <- {} ({})", path, self.preset.name());
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "emitter.load",
+            &path,
+            &format!("preset={}", self.preset.as_json()),
+        );
         Ok(())
     }
 
@@ -489,15 +604,28 @@ impl ParticleDocument {
         let delay_cs: u16 = if self.fps <= 12 { 8 } else { 4 };
         let refs: Vec<(&RgbaImage, u16)> = rendered.iter().map(|img| (img, delay_cs)).collect();
         let bytes = encode_animated_gif(&refs, self.loop_playback);
+        let ts = now_ms();
         if bytes.is_empty() {
-            return Err(String::from("GIF encoder produced empty output"));
+            let err = String::from("GIF encoder produced empty output");
+            self.sem_log.log_error(ts, 12, "export.gif", DEFAULT_GIF_PATH, &err);
+            return Err(err);
         }
-        fs.write_file(DEFAULT_GIF_PATH, &bytes)?;
+        if let Err(e) = fs.write_file(DEFAULT_GIF_PATH, &bytes) {
+            self.sem_log.log_error(ts, 12, "export.gif", DEFAULT_GIF_PATH, &e);
+            return Err(e);
+        }
         self.status = format!(
             "Exported {}f GIF89a ({} KB) -> {}",
             FRAME_COUNT,
             (bytes.len() + 512) / 1024,
             DEFAULT_GIF_PATH
+        );
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.gif",
+            DEFAULT_GIF_PATH,
+            &format!("{}B {}f", bytes.len(), FRAME_COUNT),
         );
         Ok(bytes.len())
     }
@@ -533,13 +661,24 @@ impl ParticleDocument {
     pub fn export_spritesheet_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
         let sheet = self.build_spritesheet_image();
         let bytes = encode_png(&sheet);
-        fs.write_file(DEFAULT_SHEET_PATH, &bytes)?;
+        let ts = now_ms();
+        if let Err(e) = fs.write_file(DEFAULT_SHEET_PATH, &bytes) {
+            self.sem_log.log_error(ts, 13, "export.sheet", DEFAULT_SHEET_PATH, &e);
+            return Err(e);
+        }
         self.status = format!(
             "Exported 6x4 PNG Sheet ({}x{}, {} KB) -> {}",
             sheet.width,
             sheet.height,
             (bytes.len() + 512) / 1024,
             DEFAULT_SHEET_PATH
+        );
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.sheet",
+            DEFAULT_SHEET_PATH,
+            &format!("{}B {}x{}", bytes.len(), sheet.width, sheet.height),
         );
         Ok(bytes.len())
     }
@@ -555,7 +694,11 @@ impl ParticleDocument {
             RenderBg::Transparent,
         );
         let bytes = encode_png(&img);
-        fs.write_file(DEFAULT_FRAME_PATH, &bytes)?;
+        let ts = now_ms();
+        if let Err(e) = fs.write_file(DEFAULT_FRAME_PATH, &bytes) {
+            self.sem_log.log_error(ts, 14, "export.png", DEFAULT_FRAME_PATH, &e);
+            return Err(e);
+        }
         self.status = format!(
             "Exported Frame {} PNG ({}x{}, {} KB) -> {}",
             self.current_frame + 1,
@@ -563,6 +706,13 @@ impl ParticleDocument {
             img.height,
             (bytes.len() + 512) / 1024,
             DEFAULT_FRAME_PATH
+        );
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.png",
+            DEFAULT_FRAME_PATH,
+            &format!("{}B f={}", bytes.len(), self.current_frame + 1),
         );
         Ok(bytes.len())
     }

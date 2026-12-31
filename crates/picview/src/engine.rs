@@ -5,6 +5,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use app_semantic::SemanticLogger;
 use gui_core::Rect;
 
 use crate::decode::{
@@ -72,6 +73,7 @@ impl GalleryItem {
 /// Deterministic integer UI layout for the 840x580 PicView window.
 #[derive(Debug, Clone, Copy)]
 pub struct Layout {
+    pub app_ctl: Rect,
     pub toolbar: Rect,
     pub btn_prev: Rect,
     pub btn_next: Rect,
@@ -100,6 +102,7 @@ pub struct Layout {
 }
 
 pub fn layout() -> Layout {
+    let app_ctl = Rect::from_xywh(8, 4, 760, 24);
     let toolbar = Rect::from_xywh(8, 36, 824, 36);
     let y = 41;
     let h = 26;
@@ -136,6 +139,7 @@ pub fn layout() -> Layout {
     let status_bar = Rect::from_xywh(8, 552, 824, 22);
 
     Layout {
+        app_ctl,
         toolbar,
         btn_prev,
         btn_next,
@@ -256,8 +260,11 @@ pub struct AppState {
     pub flip_v: bool,
     pub filter: ScaleFilter,
     pub show_hud: bool,
+    pub slideshow_active: bool,
+    pub slideshow_interval_ms: u32,
     pub focus: FocusArea,
     pub status: String,
+    pub sem_log: SemanticLogger,
 }
 
 impl AppState {
@@ -298,8 +305,11 @@ impl AppState {
             flip_v: false,
             filter: ScaleFilter::Bilinear,
             show_hud: true,
+            slideshow_active: false,
+            slideshow_interval_ms: 3000,
             focus: FocusArea::Canvas,
             status: String::new(),
+            sem_log: SemanticLogger::new("picview"),
         };
         st.refresh_status(layout().canvas);
         st
@@ -377,6 +387,9 @@ impl AppState {
         }
         if self.flip_v {
             xform.push_str(" FlipV");
+        }
+        if self.slideshow_active {
+            xform.push_str(&format!(" Slide({}ms)", self.slideshow_interval_ms));
         }
         self.status = format!(
             "{}/{} | {} ({}x{} {}) | {} | {}{}",
@@ -491,6 +504,116 @@ impl AppState {
         self.pan_x = 0;
         self.pan_y = 0;
         self.refresh_status(canvas);
+    }
+
+    pub fn set_zoom_pct(&mut self, pct: u32, canvas: Rect) {
+        self.zoom_mode = ZoomMode::Manual(pct.clamp(25, 400));
+        self.clamp_pan(canvas);
+        self.refresh_status(canvas);
+    }
+
+    fn rebuild_transformed_view(&mut self) {
+        let Some(item) = self.gallery.get(self.selected) else {
+            return;
+        };
+        let mut img = item.original.clone();
+        let turns = (self.rotation_deg / 90) % 4;
+        for _ in 0..turns {
+            img = rotate_90_cw(&img);
+        }
+        if self.flip_h {
+            img = flip_horizontal(&img);
+        }
+        if self.flip_v {
+            img = flip_vertical(&img);
+        }
+        self.histogram = compute_histogram(&img);
+        self.view_image = img;
+    }
+
+    pub fn set_rotation_deg(&mut self, deg: u16, canvas: Rect) {
+        let norm = ((deg / 90) * 90) % 360;
+        self.rotation_deg = norm;
+        self.rebuild_transformed_view();
+        self.clamp_pan(canvas);
+        self.refresh_status(canvas);
+    }
+
+    pub fn reset_flips(&mut self, canvas: Rect) {
+        self.flip_h = false;
+        self.flip_v = false;
+        self.rebuild_transformed_view();
+        self.refresh_status(canvas);
+    }
+
+    pub fn set_filter(&mut self, filter: ScaleFilter, canvas: Rect) {
+        self.filter = filter;
+        self.refresh_status(canvas);
+    }
+
+    pub fn set_hud(&mut self, show: bool, canvas: Rect) {
+        self.show_hud = show;
+        self.refresh_status(canvas);
+    }
+
+    pub fn set_slideshow(&mut self, active: bool, interval_ms: Option<u32>, canvas: Rect) {
+        self.slideshow_active = active;
+        if let Some(ms) = interval_ms {
+            self.slideshow_interval_ms = ms.clamp(500, 30_000);
+        }
+        self.refresh_status(canvas);
+    }
+
+    pub fn toggle_slideshow(&mut self, canvas: Rect) {
+        self.slideshow_active = !self.slideshow_active;
+        self.refresh_status(canvas);
+    }
+
+    pub fn select_by_query(&mut self, query: &str, canvas: Rect) -> bool {
+        let q = query.trim();
+        if q.is_empty() || self.gallery.is_empty() {
+            return false;
+        }
+        if let Ok(idx) = q.parse::<usize>() {
+            if idx < self.gallery.len() {
+                self.select_index(idx, canvas);
+                return true;
+            }
+            return false;
+        }
+        let q_low: String = q.chars().map(|c| c.to_ascii_lowercase()).collect();
+        if let Some(pos) = self.gallery.iter().position(|g| {
+            let n_low: String = g.name.chars().map(|c| c.to_ascii_lowercase()).collect();
+            let p_low: String = g.path.chars().map(|c| c.to_ascii_lowercase()).collect();
+            n_low.contains(q_low.as_str()) || p_low.contains(q_low.as_str())
+        }) {
+            self.select_index(pos, canvas);
+            return true;
+        }
+        false
+    }
+
+    pub fn exif_info_summary(&self, canvas: Rect) -> String {
+        let Some(item) = self.active_item() else {
+            return String::from("EXIF: No active image");
+        };
+        let zoom_pct = self.effective_zoom_pct(canvas);
+        format!(
+            "EXIF {} | {} ({}x{}, {}) | Zoom {}% | R{} H:{} V:{} | RGB {}/{}/{} Y:{}",
+            item.name,
+            item.format.label(),
+            self.view_image.width,
+            self.view_image.height,
+            format_bytes(item.file_bytes),
+            zoom_pct,
+            self.rotation_deg,
+            if self.flip_h { 1 } else { 0 },
+            if self.flip_v { 1 } else { 0 },
+            self.histogram.mean_r,
+            self.histogram.mean_g,
+            self.histogram.mean_b,
+            self.histogram.mean_luma
+        )
     }
 
     pub fn rotate_cw(&mut self, canvas: Rect) {

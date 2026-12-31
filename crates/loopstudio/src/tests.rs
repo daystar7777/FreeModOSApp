@@ -1,6 +1,10 @@
 //! Host unit tests & interop artifact verification for LoopStudio Pro.
 
-use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+use app_semantic::{
+    assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+    SemanticLogger, SemanticOutcome, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE,
+    SCHEMA_JSON_MAX, ST_INTERACTIVE,
+};
 use studio_io::{decode_midi, decode_wav, encode_wav_stereo_i16, FsBackend, MemoryFs};
 
 use crate::dsp::{
@@ -14,13 +18,15 @@ use crate::model::{
     TRACK_BASS, TRACK_KICK, TRACK_LEAD, TRACK_PAD, TRACK_SNARE,
 };
 use crate::semantic::{
-    build_semantic_tree, handle_semantic_act, NID_ARR_BASE, NID_BPM_DEC, NID_BPM_INC,
-    NID_CLEAR_PAT, NID_DLY_MIX_INC, NID_DLY_TOGGLE, NID_EXPORT_MIDI, NID_EXPORT_WAV, NID_FILENAME,
-    NID_GRID_DOC, NID_IMPORT_MIDI, NID_LOAD_PROJ, NID_LPF_CUT_DEC, NID_LPF_TOGGLE, NID_PAT_BASE,
+    build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_APP_CTL, NID_ARR_BASE,
+    NID_BPM_DEC, NID_BPM_INC, NID_BPM_SLIDER, NID_CLEAR_PAT, NID_DLY_FB_SLIDER, NID_DLY_MIX_INC,
+    NID_DLY_MIX_SLIDER, NID_DLY_TOGGLE, NID_EXPORT_MIDI, NID_EXPORT_WAV, NID_FILENAME,
+    NID_FILES_SCROLL, NID_GRID_DOC, NID_IMPORT_MIDI, NID_LOAD_PROJ, NID_LPF_CUT_DEC,
+    NID_LPF_CUT_SLIDER, NID_LPF_RES_SLIDER, NID_LPF_TOGGLE, NID_MIXER_LIST, NID_PAT_BASE,
     NID_PLAY_MODE, NID_PLAY_STOP, NID_PRESET_BASE, NID_RAND_PAT, NID_REDO, NID_SAMPLE_RATE,
-    NID_SAVE_PROJ, NID_SEL_PAN_INC, NID_SEL_VOL_DEC, NID_SEL_WAVE, NID_STEP_BASE, NID_SWING_INC,
-    NID_TAB_PIANO, NID_TAB_SEQ, NID_TRACK_MUTE_BASE, NID_TRACK_SEL_BASE, NID_TRACK_SOLO_BASE,
-    NID_UNDO,
+    NID_SAVE_PROJ, NID_SEL_PAN_INC, NID_SEL_VOL_DEC, NID_SEL_WAVE, NID_STATUS, NID_STEP_BASE,
+    NID_SWING_INC, NID_SWING_SLIDER, NID_TAB_PIANO, NID_TAB_SEQ, NID_TRACK_MUTE_BASE,
+    NID_TRACK_SEL_BASE, NID_TRACK_SOLO_BASE, NID_UNDO,
 };
 
 fn peak_i32(buf: &[i32]) -> i32 {
@@ -249,9 +255,21 @@ fn test_semantic_tree_and_all_actions_with_memory_fs() {
     let mut fs = MemoryFs::new();
     let mut proj = Project::new_default();
 
-    // Validate Sequencer tree: <= 96 nodes, >= 40 interactive controls, all in bounds
+    // Validate Sequencer tree v3: NID_APP_CTL, CAP_* bits, parents, <= MAX_NODES, in-bounds
     let seq_tree = build_semantic_tree(&proj, &l);
-    seq_tree.assert_valid(WIN_W, WIN_H);
+    seq_tree.assert_valid_v3(WIN_W, WIN_H);
+    let ctl = seq_tree.find(NID_APP_CTL).expect("NID_APP_CTL");
+    assert_eq!(ctl.role, Role::Command);
+    assert_eq!(ctl.label, "LoopStudio Control");
+    assert_ne!(ctl.states & CAP_COMMAND, 0);
+    assert_ne!(ctl.states & CAP_SET_VALUE, 0);
+    assert_eq!(seq_tree.find(NID_GRID_DOC).unwrap().role, Role::Canvas);
+    assert_eq!(seq_tree.find(NID_STEP_BASE).unwrap().parent_id, NID_GRID_DOC);
+    assert_eq!(seq_tree.find(NID_TRACK_SEL_BASE).unwrap().parent_id, NID_MIXER_LIST);
+    assert_eq!(seq_tree.find(NID_BPM_SLIDER).unwrap().role, Role::Slider);
+    assert_ne!(seq_tree.find(NID_BPM_SLIDER).unwrap().states & CAP_ADJUST, 0);
+    assert_eq!(seq_tree.find(NID_FILES_SCROLL).unwrap().role, Role::ScrollArea);
+    assert_ne!(seq_tree.find(NID_FILES_SCROLL).unwrap().states & CAP_SCROLL, 0);
     let interactive_cnt = seq_tree
         .nodes()
         .iter()
@@ -262,11 +280,11 @@ fn test_semantic_tree_and_all_actions_with_memory_fs() {
         "Expected >= 60 interactive controls, found {interactive_cnt}"
     );
 
-    // Switch to Piano Roll and validate tree there too
+    // Switch to Piano Roll and validate tree v3 there too
     assert_eq!(handle_semantic_act(&mut proj, &wt, &mut fs, NID_TAB_PIANO, SemanticAction::Invoke), SemanticOutcome::Ok);
     assert_eq!(proj.view_mode, ViewMode::PianoRoll);
     let piano_tree = build_semantic_tree(&proj, &l);
-    piano_tree.assert_valid(WIN_W, WIN_H);
+    piano_tree.assert_valid_v3(WIN_W, WIN_H);
 
     // Exercise transport, tempo, swing, pattern, arrangement, preset, track & FX actions
     assert_eq!(handle_semantic_act(&mut proj, &wt, &mut fs, NID_TAB_SEQ, SemanticAction::Invoke), SemanticOutcome::Ok);
@@ -351,4 +369,209 @@ fn test_generate_verified_interop_artifacts() {
     assert!(!notes.is_empty());
     let mut probe = Project::new_default();
     probe.deserialize_json(&json_text).expect("valid loop.json");
+}
+
+#[test]
+fn test_v3_commands_sliders_scroll_logger_and_schema_json_synced() {
+    let wt = WaveTables::new();
+    let l = build_layout();
+    let mut fs = MemoryFs::new();
+    let mut proj = Project::new_default();
+    assert!(!proj.sem_log.is_empty());
+    assert_eq!(proj.sem_log.entries()[0].verb, "app.start");
+
+    // SetValue fallback on NID_APP_CTL
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_APP_CTL, SemanticAction::SetValue("bpm 132")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(proj.bpm, 132);
+
+    // Full DAW command coverage on NID_APP_CTL
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_APP_CTL, SemanticAction::Command("transport play")),
+        SemanticOutcome::Ok
+    );
+    assert!(proj.playing);
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_APP_CTL, SemanticAction::Command("transport stop")),
+        SemanticOutcome::Ok
+    );
+    assert!(!proj.playing);
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_APP_CTL, SemanticAction::Command("mode song")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(proj.play_mode, PlayMode::Song);
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_APP_CTL, SemanticAction::Command("view piano")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(proj.view_mode, ViewMode::PianoRoll);
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_APP_CTL, SemanticAction::Command("view sequencer")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_APP_CTL, SemanticAction::Command("swing 18")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(proj.swing, 18);
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_APP_CTL, SemanticAction::Command("pattern B")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(proj.active_pattern, 1);
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_APP_CTL, SemanticAction::Command("chain A-B-C-D")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(proj.arrangement, [0, 1, 2, 3]);
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_APP_CTL, SemanticAction::Command("track bass mute vol=75 pan=-20")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(proj.selected_track, TRACK_BASS);
+    assert!(proj.tracks[TRACK_BASS].muted);
+    assert_eq!(proj.tracks[TRACK_BASS].volume, 75);
+    assert_eq!(proj.tracks[TRACK_BASS].pan, -20);
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_APP_CTL, SemanticAction::Command("wave triangle")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(proj.tracks[TRACK_BASS].wave, SynthWave::Triangle);
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_APP_CTL, SemanticAction::Command("step 0 3 accent")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(proj.pattern().steps[0][3].level, StepLevel::Accent);
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_APP_CTL, SemanticAction::Command("filter cutoff=60 res=40")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!((proj.fx.filter_cutoff, proj.fx.filter_res), (60, 40));
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_APP_CTL, SemanticAction::Command("delay mix=42 fb=50")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!((proj.fx.delay_mix, proj.fx.delay_feedback), (42, 50));
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_APP_CTL, SemanticAction::Command("samplerate 44100")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(proj.sample_rate, 44_100);
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_APP_CTL, SemanticAction::Command("export.wav v3_beat")),
+        SemanticOutcome::Ok
+    );
+    assert!(fs.read_file("/home/v3_beat.wav", 64).is_ok());
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_APP_CTL, SemanticAction::Command("export.midi v3_beat")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_APP_CTL, SemanticAction::Command("save v3_beat")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_APP_CTL, SemanticAction::Command("files.refresh")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_APP_CTL, SemanticAction::Command("help")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_APP_CTL, SemanticAction::Command("schema")),
+        SemanticOutcome::Ok
+    );
+    assert!(proj.status.contains("Schema v3"));
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_APP_CTL, SemanticAction::Command("status")),
+        SemanticOutcome::Ok
+    );
+
+    // Adjust & Scroll on Sliders, Canvas, and Files ScrollArea
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_BPM_SLIDER, SemanticAction::Adjust("+8")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(proj.bpm, 140);
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_SWING_SLIDER, SemanticAction::Adjust("dec")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(proj.swing, 13);
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_LPF_CUT_SLIDER, SemanticAction::Adjust("=80%")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(proj.fx.filter_cutoff, 80);
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_LPF_RES_SLIDER, SemanticAction::Adjust("+5")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_DLY_MIX_SLIDER, SemanticAction::Adjust("-4")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_DLY_FB_SLIDER, SemanticAction::Adjust("=35")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_GRID_DOC, SemanticAction::Scroll("down")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_FILES_SCROLL, SemanticAction::Scroll("bottom")),
+        SemanticOutcome::Ok
+    );
+
+    // Unsupported & NotFound
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_APP_CTL, SemanticAction::Command("bad_cmd")),
+        SemanticOutcome::Unsupported
+    );
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, NID_STATUS, SemanticAction::Invoke),
+        SemanticOutcome::Unsupported
+    );
+    assert_eq!(
+        handle_semantic_act(&mut proj, &wt, &mut fs, 999999, SemanticAction::Invoke),
+        SemanticOutcome::NotFound
+    );
+
+    // Logged dispatch + bounded/redacted semantic logger contract
+    let tree = build_semantic_tree(&proj, &l);
+    tree.assert_valid_v3(WIN_W, WIN_H);
+    let mut logger = SemanticLogger::new("loopstudio");
+    let out = dispatch_action_logged(
+        NID_APP_CTL,
+        19,
+        Some(SemanticAction::SetValue("preset techno")),
+        &mut logger,
+        2000,
+        Some(&tree),
+        |nid, act| handle_semantic_act(&mut proj, &wt, &mut fs, nid, act),
+    );
+    assert_eq!(out, SemanticOutcome::Ok);
+    assert_eq!(proj.bpm, 128);
+    assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+    assert_eq!(logger.last().unwrap().target, "LoopStudio Control");
+    assert_logger_bounded_and_redacted(&mut logger);
+    assert_logger_bounded_and_redacted(&mut proj.sem_log);
+
+    // Schema JSON bounded <= 8 KiB, valid JSON, synced with disk
+    let fresh = Project::new_default();
+    let json = schema_json(&fresh, &l);
+    assert!(json.len() <= SCHEMA_JSON_MAX, "schema_json too large: {}", json.len());
+    assert!(json.contains("\"app_id\":\"loopstudio\""));
+    for cmd in COMMANDS {
+        let needle = format!("\"verb\":\"{}\"", cmd.verb);
+        assert!(json.contains(&needle), "schema_json missing verb {}", cmd.verb);
+    }
+    let disk = include_str!("../semantic.schema.json").trim();
+    assert!(disk.len() <= SCHEMA_JSON_MAX);
+    assert_eq!(disk, json, "checked-in semantic.schema.json must match schema_json(&Project::new_default(), &build_layout())");
 }

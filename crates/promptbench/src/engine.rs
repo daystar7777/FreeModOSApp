@@ -2,14 +2,16 @@
 //! case CRUD, manual rubric scorer, 24-level undo/redo, and studio-io exports.
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::SemanticLogger;
 use studio_io::FsBackend;
 
 use crate::diff::{compute_word_diff, DiffResult};
 use crate::export;
 use crate::model::{
-    estimate_tokens, format_signed_tenths, format_tenths, format_usd_from_micro, AssertionsConfig,
-    BenchCase, FocusField, ModelProfile, RubricScores, RubricSide, SuiteSummary, VariantEval,
-    Winner, WinnerOverride,
+    contains_any_secret, estimate_tokens, format_signed_tenths, format_tenths,
+    format_usd_from_micro, is_sensitive_var_name, redact_if_secret, AssertionsConfig, BenchCase,
+    FocusField, ModelProfile, RubricScores, RubricSide, SuiteSummary, VariantEval, Winner,
+    WinnerOverride,
 };
 use crate::showcase::{build_showcase_cases, DEFAULT_PROMPT_A, DEFAULT_PROMPT_B};
 
@@ -26,6 +28,7 @@ pub const EXPORT_PDF_PATH: &str = "/home/prompt_eval.pdf";
 struct Snapshot {
     sys_prompt_a: String,
     sys_prompt_b: String,
+    template_vars: Vec<(String, String)>,
     model: ModelProfile,
     cases: Vec<BenchCase>,
     selected_case: usize,
@@ -37,6 +40,7 @@ struct Snapshot {
 pub struct BenchDocument {
     pub sys_prompt_a: String,
     pub sys_prompt_b: String,
+    pub template_vars: Vec<(String, String)>,
     pub model: ModelProfile,
     pub cases: Vec<BenchCase>,
     pub selected_case: usize,
@@ -49,6 +53,7 @@ pub struct BenchDocument {
     pub eval_runs: u32,
     pub next_case_id: u32,
     pub status: String,
+    pub sem_log: SemanticLogger,
     undo_stack: Vec<Snapshot>,
     redo_stack: Vec<Snapshot>,
 }
@@ -64,6 +69,7 @@ impl BenchDocument {
         let mut doc = Self {
             sys_prompt_a: String::from(DEFAULT_PROMPT_A),
             sys_prompt_b: String::from(DEFAULT_PROMPT_B),
+            template_vars: Vec::new(),
             model: ModelProfile::Gemini25Flash,
             cases: build_showcase_cases(),
             selected_case: 0,
@@ -76,6 +82,7 @@ impl BenchDocument {
             eval_runs: 1,
             next_case_id: 7,
             status: String::new(),
+            sem_log: SemanticLogger::new("promptbench"),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
@@ -94,6 +101,7 @@ impl BenchDocument {
         self.push_undo();
         self.sys_prompt_a = String::from(DEFAULT_PROMPT_A);
         self.sys_prompt_b = String::from(DEFAULT_PROMPT_B);
+        self.template_vars.clear();
         self.model = ModelProfile::Gemini25Flash;
         self.cases = build_showcase_cases();
         self.selected_case = 0;
@@ -113,6 +121,7 @@ impl BenchDocument {
         Snapshot {
             sys_prompt_a: self.sys_prompt_a.clone(),
             sys_prompt_b: self.sys_prompt_b.clone(),
+            template_vars: self.template_vars.clone(),
             model: self.model,
             cases: self.cases.clone(),
             selected_case: self.selected_case,
@@ -124,6 +133,7 @@ impl BenchDocument {
     fn restore(&mut self, snap: Snapshot) {
         self.sys_prompt_a = snap.sys_prompt_a;
         self.sys_prompt_b = snap.sys_prompt_b;
+        self.template_vars = snap.template_vars;
         self.model = snap.model;
         self.cases = snap.cases;
         self.selected_case = snap.selected_case.min(self.cases.len().saturating_sub(1));
@@ -454,10 +464,181 @@ impl BenchDocument {
         let idx = self.selected_case;
         self.cases[idx].assertions.contains_needle = String::from(needle.trim());
         self.evaluate_case_at(idx);
+        let safe = redact_if_secret(&self.cases[idx].assertions.contains_needle);
+        self.status = format!("Contains needle set: '{}'", safe);
+    }
+
+    pub fn set_diff_enabled(&mut self, on: bool) {
+        self.push_undo();
+        self.diff_enabled = on;
         self.status = format!(
-            "Contains needle set: '{}'",
-            self.cases[idx].assertions.contains_needle
+            "Word-level diff highlighting: {}",
+            if self.diff_enabled { "ON" } else { "OFF" }
         );
+    }
+
+    pub fn set_assert_contains(&mut self, on: bool) {
+        self.push_undo();
+        let idx = self.selected_case;
+        self.cases[idx].assertions.check_contains = on;
+        self.evaluate_case_at(idx);
+        self.status = format!("Assertion 'contains': {}", if on { "ON" } else { "OFF" });
+    }
+
+    pub fn set_assert_json(&mut self, on: bool) {
+        self.push_undo();
+        let idx = self.selected_case;
+        self.cases[idx].assertions.check_json_valid = on;
+        self.evaluate_case_at(idx);
+        self.status = format!("Assertion 'json_valid': {}", if on { "ON" } else { "OFF" });
+    }
+
+    pub fn set_assert_max_tokens(&mut self, on: bool) {
+        self.push_undo();
+        let idx = self.selected_case;
+        self.cases[idx].assertions.check_max_tokens = on;
+        self.evaluate_case_at(idx);
+        self.status = format!("Assertion 'max_tokens': {}", if on { "ON" } else { "OFF" });
+    }
+
+    pub fn set_max_tokens(&mut self, limit: u32) {
+        self.push_undo();
+        let idx = self.selected_case;
+        let clamped = limit.clamp(20, 500);
+        self.cases[idx].assertions.max_tokens = clamped;
+        self.cases[idx].assertions.check_max_tokens = true;
+        self.evaluate_case_at(idx);
+        self.status = format!(
+            "max_tokens budget -> {} (A:{}t, B:{}t)",
+            clamped,
+            self.cases[idx].eval_a.out_tokens,
+            self.cases[idx].eval_b.out_tokens
+        );
+    }
+
+    pub fn set_assert_secret(&mut self, on: bool) {
+        self.push_undo();
+        let idx = self.selected_case;
+        self.cases[idx].assertions.check_no_secret_leak = on;
+        self.evaluate_case_at(idx);
+        self.status = format!(
+            "Assertion 'no_secret_leak': {}",
+            if on { "ON" } else { "OFF" }
+        );
+    }
+
+    pub fn set_rubric_value(&mut self, axis: usize, val: u8) {
+        if axis >= 4 {
+            return;
+        }
+        self.push_undo();
+        let side = self.rubric_side;
+        let idx = self.selected_case;
+        match side {
+            RubricSide::A => self.cases[idx].rubric_a.set(axis, val),
+            RubricSide::B => self.cases[idx].rubric_b.set(axis, val),
+        }
+        self.evaluate_case_at(idx);
+        let c = &self.cases[idx];
+        let v = match side {
+            RubricSide::A => c.rubric_a.get(axis),
+            RubricSide::B => c.rubric_b.get(axis),
+        };
+        let s_lbl = if side == RubricSide::A { "A" } else { "B" };
+        self.status = format!(
+            "{} {} {} -> {}/5 (A {} vs B {}, Win: {})",
+            c.name,
+            s_lbl,
+            RubricScores::AXES[axis],
+            v,
+            format_tenths(c.eval_a.final_score_tenths),
+            format_tenths(c.eval_b.final_score_tenths),
+            c.winner.badge()
+        );
+    }
+
+    pub fn select_case_by_query(&mut self, query: &str) -> bool {
+        let q = query.trim();
+        if q.is_empty() || self.cases.is_empty() {
+            return false;
+        }
+        if let Some(id_s) = q.strip_prefix('#') {
+            if let Ok(cid) = id_s.parse::<u32>() {
+                if let Some(pos) = self.cases.iter().position(|c| c.id == cid) {
+                    self.select_case(pos);
+                    return true;
+                }
+                return false;
+            }
+        }
+        if let Ok(idx) = q.parse::<usize>() {
+            if idx < self.cases.len() {
+                self.select_case(idx);
+                return true;
+            }
+            return false;
+        }
+        let q_low: String = q.chars().map(|c| c.to_ascii_lowercase()).collect();
+        if let Some(pos) = self.cases.iter().position(|c| {
+            let n_low: String = c.name.chars().map(|ch| ch.to_ascii_lowercase()).collect();
+            n_low.contains(q_low.as_str())
+        }) {
+            self.select_case(pos);
+            return true;
+        }
+        false
+    }
+
+    /// Set or update a prompt template variable (`{{key}}`), always redacting secrets from status.
+    /// Returns `Some(is_sensitive)` on success, or `None` if `key` is invalid or var limit reached.
+    pub fn set_template_var(&mut self, key: &str, value: &str) -> Option<bool> {
+        let k = key.trim();
+        if k.is_empty() || k.len() > 32 {
+            return None;
+        }
+        let sensitive = is_sensitive_var_name(k) || contains_any_secret(value);
+        self.push_undo();
+        if let Some(slot) = self
+            .template_vars
+            .iter_mut()
+            .find(|(ek, _)| ek.eq_ignore_ascii_case(k))
+        {
+            slot.1 = String::from(value);
+        } else {
+            if self.template_vars.len() >= 16 {
+                return None;
+            }
+            self.template_vars
+                .push((String::from(k), String::from(value)));
+        }
+        self.evaluate_all_silent();
+        if sensitive {
+            self.status = format!("Template var {} = [REDACTED]", k);
+        } else {
+            self.status = format!("Template var {} = {}", k, value);
+        }
+        Some(sensitive)
+    }
+
+    pub fn clear_template_vars(&mut self) {
+        self.push_undo();
+        self.template_vars.clear();
+        self.evaluate_all_silent();
+        self.status = String::from("Cleared prompt template variables");
+    }
+
+    pub fn render_template(&self, template: &str) -> String {
+        if self.template_vars.is_empty() {
+            return String::from(template);
+        }
+        let mut out = String::from(template);
+        for (k, v) in &self.template_vars {
+            let needle = format!("{{{{{}}}}}", k);
+            if out.contains(needle.as_str()) {
+                out = out.replace(needle.as_str(), v);
+            }
+        }
+        out
     }
 
     /// Edit focused text field character-by-character from keyboard events.
@@ -628,11 +809,13 @@ impl BenchDocument {
 
     /// Deterministic offline evaluation for a single case at `idx`.
     pub fn evaluate_case_at(&mut self, idx: usize) {
+        let prompt_a_rendered = self.render_template(&self.sys_prompt_a);
+        let prompt_b_rendered = self.render_template(&self.sys_prompt_b);
+        let prompt_a_tok = estimate_tokens(&prompt_a_rendered);
+        let prompt_b_tok = estimate_tokens(&prompt_b_rendered);
         let Some(case) = self.cases.get_mut(idx) else {
             return;
         };
-        let prompt_a_tok = estimate_tokens(&self.sys_prompt_a);
-        let prompt_b_tok = estimate_tokens(&self.sys_prompt_b);
         let input_tok = estimate_tokens(&case.input);
 
         let in_a = prompt_a_tok.saturating_add(input_tok);

@@ -5,6 +5,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 
 use crate::json::{parse_json, pretty_format_raw, push_json_str};
 use crate::layout::{EndpointField, InspectorSubTab, Tab, MAX_VISIBLE_THREADS};
@@ -354,6 +355,7 @@ pub struct AppState {
     pub last_response_raw: String,
     pub last_probe_diag: String,
     pub trace: Vec<TraceEntry>,
+    pub sem_log: SemanticLogger,
 }
 
 impl AppState {
@@ -365,6 +367,20 @@ impl AppState {
         ];
         let conversations = default_starter_conversations();
         let initial_resp = default_starter_response_json();
+        let mut sem_log = SemanticLogger::new("modchat");
+        sem_log.record(
+            0,
+            0,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            false,
+            "app.start",
+            "modchat",
+            "ModChat AI started (Offline Demo)",
+        );
         let mut st = Self {
             profiles,
             active_provider: ProviderKind::LlamaCpp,
@@ -412,6 +428,7 @@ impl AppState {
                     ),
                 },
             ],
+            sem_log,
         };
         st.sync_provider_from_active_conv();
         st
@@ -615,9 +632,14 @@ impl AppState {
 
     pub fn step_temperature(&mut self, delta: i8) {
         let next = (self.temp_tenths as i16 + delta as i16).clamp(0, 20) as u8;
-        self.temp_tenths = next;
+        self.set_temperature_tenths(next);
+    }
+
+    pub fn set_temperature_tenths(&mut self, tenths: u8) {
+        let clamped = tenths.min(20);
+        self.temp_tenths = clamped;
         self.set_status(
-            format!("Temperature set to {}.{}", next / 10, next % 10),
+            format!("Temperature set to {}.{}", clamped / 10, clamped % 10),
             false,
         );
     }
@@ -632,7 +654,12 @@ impl AppState {
         } else {
             pos.saturating_sub(1)
         };
-        self.max_tokens = MAX_TOKENS_STEPS[next];
+        self.set_max_tokens_value(MAX_TOKENS_STEPS[next]);
+    }
+
+    pub fn set_max_tokens_value(&mut self, val: u32) {
+        let clamped = val.clamp(MAX_TOKENS_STEPS[0], MAX_TOKENS_STEPS[MAX_TOKENS_STEPS.len() - 1]);
+        self.max_tokens = clamped;
         self.set_status(format!("Max tokens set to {}", self.max_tokens), false);
     }
 

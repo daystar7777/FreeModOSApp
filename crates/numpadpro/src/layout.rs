@@ -11,6 +11,14 @@ pub const WIN_W: i32 = 880;
 pub const WIN_H: i32 = 580;
 
 pub const TITLEBAR_H: i32 = 32;
+
+/// Titlebar command-controller region for `NID_APP_CTL` (`id=1`), strictly disjoint from toolbar.
+pub fn app_control_rect() -> Rect { Rect::from_xywh(8, 4, 780, 24) }
+
+/// Column-header scroll region for `NID_SHEET_SCROLL` (`Role::ScrollArea`), strictly disjoint
+/// from both `SNIPPET_BAR_RECT` and sheet rows (`y >= 125`).
+pub fn sheet_scroll_rect() -> Rect { Rect::from_xywh(10, 99, 860, 22) }
+
 pub const TOOLBAR_RECT: Rect = Rect::from_xywh(0, TITLEBAR_H, WIN_W, 34);
 pub const SNIPPET_BAR_RECT: Rect = Rect::from_xywh(0, 66, WIN_W, 32);
 pub const HEADER_RECT: Rect = Rect::from_xywh(0, 98, WIN_W, 24);

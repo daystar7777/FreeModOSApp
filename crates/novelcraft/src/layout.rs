@@ -13,6 +13,10 @@ pub const WIN_W: i32 = 880;
 pub const WIN_H: i32 = 580;
 pub const TITLEBAR_H: i32 = 32;
 
+/// Titlebar command-controller region for `NID_APP_CTL` (`id=1`), strictly disjoint from
+/// toolbar controls (`y >= 32`) and window caption buttons on the right.
+pub const fn app_control_rect() -> Rect { Rect::from_xywh(8, 4, 780, 24) }
+
 pub const TOOLBAR_RECT: Rect = Rect::from_xywh(0, TITLEBAR_H, WIN_W, 36);
 pub const WORKSPACE_RECT: Rect = Rect::from_xywh(0, 68, 880, 484);
 pub const STATUS_RECT: Rect = Rect::from_xywh(0, 552, 880, 28);
@@ -56,6 +60,9 @@ pub const fn demo_btn_rect() -> Rect { Rect::from_xywh(814, 37, 56, 26) }
 // ============================================================================
 // Editor Mode — Left Binder Rects
 // ============================================================================
+
+/// Non-overlapping Binder header strip used as `Role::ScrollArea` parent for scene items.
+pub const fn binder_list_rect() -> Rect { Rect::from_xywh(8, 70, 180, 22) }
 
 pub const fn binder_book_card_rect() -> Rect { Rect::from_xywh(8, 94, 180, 38) }
 
@@ -142,12 +149,17 @@ pub const fn insp_snap_save_rect() -> Rect { Rect::from_xywh(666, 280, 98, 24) }
 pub const fn insp_snap_restore_rect() -> Rect { Rect::from_xywh(772, 280, 98, 24) }
 pub const fn insp_metrics_rect() -> Rect { Rect::from_xywh(666, 312, 204, 132) }
 pub const fn insp_goal_card_rect() -> Rect { Rect::from_xywh(666, 452, 204, 92) }
+/// Daily goal progress gauge / adjustable slider region inside the goal card (above `-500`/`+500`).
+pub const fn insp_goal_slider_rect() -> Rect { Rect::from_xywh(674, 456, 188, 54) }
 pub const fn insp_goal_dec_rect() -> Rect { Rect::from_xywh(674, 516, 90, 22) }
 pub const fn insp_goal_inc_rect() -> Rect { Rect::from_xywh(772, 516, 90, 22) }
 
 // ============================================================================
 // Corkboard Mode Rects (2 rows x 3 cols)
 // ============================================================================
+
+/// Non-overlapping Corkboard header strip used as `Role::ScrollArea` parent for cards.
+pub const fn cork_list_rect() -> Rect { Rect::from_xywh(12, 76, 320, 26) }
 
 pub const fn cork_add_rect() -> Rect { Rect::from_xywh(340, 76, 62, 26) }
 pub const fn cork_dup_rect() -> Rect { Rect::from_xywh(406, 76, 48, 26) }
@@ -180,6 +192,9 @@ pub const fn cork_card_body_rect(slot: usize) -> Rect {
 // ============================================================================
 // Story Bible Mode Rects
 // ============================================================================
+
+/// Non-overlapping Story Bible header strip used as `Role::ScrollArea` parent for dossier rows.
+pub const fn bible_list_rect() -> Rect { Rect::from_xywh(10, 74, 256, 24) }
 
 pub const fn bible_card_row_rect(slot: usize) -> Rect {
     Rect::from_xywh(10, 102 + (slot as i32) * 46, 256, 42)
@@ -251,6 +266,7 @@ pub enum UiTarget {
     InspChNext,
     InspSnapSave,
     InspSnapRestore,
+    InspGoalSlider,
     InspGoalDec,
     InspGoalInc,
 
@@ -327,6 +343,7 @@ pub fn hit_ui(x: i32, y: i32, doc: &NovelDocument) -> Option<UiTarget> {
                 if insp_ch_next_rect().contains_point(x, y) { return Some(UiTarget::InspChNext); }
                 if insp_snap_save_rect().contains_point(x, y) { return Some(UiTarget::InspSnapSave); }
                 if insp_snap_restore_rect().contains_point(x, y) { return Some(UiTarget::InspSnapRestore); }
+                if insp_goal_slider_rect().contains_point(x, y) { return Some(UiTarget::InspGoalSlider); }
                 if insp_goal_dec_rect().contains_point(x, y) { return Some(UiTarget::InspGoalDec); }
                 if insp_goal_inc_rect().contains_point(x, y) { return Some(UiTarget::InspGoalInc); }
             }

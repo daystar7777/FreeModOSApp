@@ -1,9 +1,15 @@
-//! Cross-target OS-Native Semantic UI builder and `OP_SEMANTIC_ACT` router for ModChat AI.
+//! Cross-target OS-Native Semantic Control v3 tree builder, command schema, and
+//! `OP_SEMANTIC_ACT` router for ModChat AI.
 //! Compiles on BOTH host (`cargo test`) and bare-metal FreeModOS (`x86_64-unknown-none`).
 
 use alloc::format;
 use alloc::string::String;
-use app_semantic::{SemanticAction, SemanticOutcome, SemanticTree};
+use app_semantic::{
+    contains_secret_pattern, format_schema_json, parse_adjust_delta, parse_command_line,
+    parse_kv_arg, verb_eq, CommandSpec, LogActor, SemanticAction, SemanticLogger, SemanticOutcome,
+    SemanticTree, ST_SECRET,
+};
+pub use app_semantic::NID_APP_CTL;
 use gui_core::Rect;
 
 use crate::engine::{
@@ -12,10 +18,11 @@ use crate::engine::{
 };
 use crate::layout::{
     truncate_ellipsis, EndpointField, InspectorSubTab, Layout, Tab, MAIN_LEFT, MAX_VISIBLE_THREADS,
+    TOOLBAR_Y, WIN_W,
 };
 
 // ---------------------------------------------------------------------------
-// Stable, readable semantic node IDs
+// Stable, readable semantic node IDs (NID_APP_CTL = 1 is reserved)
 // ---------------------------------------------------------------------------
 
 // Tabs & sub-navigation (10..29)
@@ -61,18 +68,19 @@ pub const NODE_SAVE_CONFIG: u32 = 57;
 pub const NODE_RESET_PROVIDER: u32 = 58;
 pub const NODE_JUMP_INSPECTOR: u32 = 59;
 
-// Textboxes & inputs (60..79)
+// Textboxes, inputs & containers (60..79)
 pub const NODE_COMPOSER: u32 = 60;
 pub const NODE_EP_URL: u32 = 61;
 pub const NODE_EP_MODEL: u32 = 62;
 pub const NODE_EP_API_KEY: u32 = 63; // Password role (ST_SECRET, always empty value)
 pub const NODE_EP_SYSTEM: u32 = 64;
+pub const NODE_THREAD_SCROLL: u32 = 70; // ScrollArea parent for visible thread list rows
 
 // Visible list items (80..119)
 pub const NODE_THREAD_ROW_BASE: u32 = 80; // 80..=84
 pub const NODE_PRESET_BASE: u32 = 90; // 90..=93
 
-// Readouts, panels & status outputs (120..139)
+// Readouts, sliders, panels & status outputs (120..139)
 pub const NODE_STATUS_BAR: u32 = 120;
 pub const NODE_ACTIVE_SESSION: u32 = 121;
 pub const NODE_CHAT_HEADER: u32 = 122;
@@ -81,14 +89,168 @@ pub const NODE_CHAT_TOKEN_BUDGET: u32 = 124;
 pub const NODE_CHAT_FEED_DOC: u32 = 125;
 pub const NODE_CHAT_LAST_REPLY: u32 = 126;
 pub const NODE_CHAT_LAST_USER: u32 = 127;
-pub const NODE_EP_TEMP_VAL: u32 = 128;
-pub const NODE_EP_MAX_TOK_VAL: u32 = 129;
+pub const NODE_EP_TEMP_VAL: u32 = 128; // Role::Slider (CAP_ADJUST | CAP_SET_VALUE)
+pub const NODE_EP_MAX_TOK_VAL: u32 = 129; // Role::Slider (CAP_ADJUST | CAP_SET_VALUE)
 pub const NODE_EP_DIAG: u32 = 130;
 pub const NODE_INSP_KPI_PROTO: u32 = 131;
 pub const NODE_INSP_KPI_MSGS: u32 = 132;
 pub const NODE_INSP_KPI_CTX: u32 = 133;
 pub const NODE_INSP_KPI_STATUS: u32 = 134;
 pub const NODE_INSP_BODY_DOC: u32 = 135;
+
+/// Complete declarative Semantic Control v3 command catalog on `NID_APP_CTL` (`id=1`).
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        verb: "tab",
+        args: "<chat|endpoints|inspector>",
+        summary: "Switch active ModChat workspace tab",
+    },
+    CommandSpec {
+        verb: "provider",
+        args: "<llamacpp|openai|gemini|next>",
+        summary: "Select active AI provider profile",
+    },
+    CommandSpec {
+        verb: "transport",
+        args: "<demo|live|toggle>",
+        summary: "Switch Offline Demo or Live HTTP transport",
+    },
+    CommandSpec {
+        verb: "chat.new",
+        args: "[title]",
+        summary: "Create a new conversation thread",
+    },
+    CommandSpec {
+        verb: "chat.select",
+        args: "<idx>",
+        summary: "Select conversation thread by 0-based index",
+    },
+    CommandSpec {
+        verb: "chat.delete",
+        args: "[idx]",
+        summary: "Delete active or indexed conversation thread",
+    },
+    CommandSpec {
+        verb: "chat.clear",
+        args: "",
+        summary: "Clear messages in active conversation",
+    },
+    CommandSpec {
+        verb: "chat.send",
+        args: "<PROMPT>",
+        summary: "Send prompt in active conversation",
+    },
+    CommandSpec {
+        verb: "chat.draft",
+        args: "<TEXT>",
+        summary: "Set message composer draft text",
+    },
+    CommandSpec {
+        verb: "chat.quick",
+        args: "<0..2>",
+        summary: "Send quick-prompt chip by index",
+    },
+    CommandSpec {
+        verb: "chat.copy",
+        args: "",
+        summary: "Copy last assistant reply to clipboard",
+    },
+    CommandSpec {
+        verb: "preset",
+        args: "<0..3|general|systems|review|brief>",
+        summary: "Apply system prompt preset",
+    },
+    CommandSpec {
+        verb: "endpoint.url",
+        args: "<URL>",
+        summary: "Set active provider endpoint URL",
+    },
+    CommandSpec {
+        verb: "endpoint.model",
+        args: "<MODEL>",
+        summary: "Set active provider model ID",
+    },
+    CommandSpec {
+        verb: "endpoint.system",
+        args: "<TEXT>",
+        summary: "Set active thread system prompt",
+    },
+    CommandSpec {
+        verb: "endpoint.api_key",
+        args: "api_key=<SECRET>",
+        summary: "Set active provider API key (strictly redacted)",
+    },
+    CommandSpec {
+        verb: "endpoint.api_key_clear",
+        args: "",
+        summary: "Clear active provider API key",
+    },
+    CommandSpec {
+        verb: "endpoint.show_key",
+        args: "<on|off|toggle>",
+        summary: "Toggle API key on-screen masking",
+    },
+    CommandSpec {
+        verb: "endpoint.tls_insecure",
+        args: "<on|off|toggle>",
+        summary: "Toggle insecure TLS verify bypass",
+    },
+    CommandSpec {
+        verb: "endpoint.test",
+        args: "",
+        summary: "Run bounded 5s HTTP/TLS endpoint probe",
+    },
+    CommandSpec {
+        verb: "endpoint.reset",
+        args: "",
+        summary: "Reset active provider profile defaults",
+    },
+    CommandSpec {
+        verb: "temp",
+        args: "<0.0..2.0|+N|-N|inc|dec|min|max>",
+        summary: "Set or adjust sampling temperature",
+    },
+    CommandSpec {
+        verb: "max_tokens",
+        args: "<128..4096|+N|-N|inc|dec|min|max>",
+        summary: "Set or adjust max completion tokens",
+    },
+    CommandSpec {
+        verb: "inspector.sub",
+        args: "<request|response|trace>",
+        summary: "Select Inspector wire sub-tab",
+    },
+    CommandSpec {
+        verb: "inspector.copy",
+        args: "",
+        summary: "Copy Inspector wire view to clipboard",
+    },
+    CommandSpec {
+        verb: "scroll",
+        args: "<up|down|top|bottom|page_up|page_down> [target=chat|threads|inspector]",
+        summary: "Scroll chat feed, thread list, or inspector",
+    },
+    CommandSpec {
+        verb: "save",
+        args: "",
+        summary: "Persist config and history to appdata",
+    },
+    CommandSpec {
+        verb: "help",
+        args: "",
+        summary: "Show ModChat command list in status",
+    },
+    CommandSpec {
+        verb: "schema",
+        args: "",
+        summary: "Report Semantic Control v3 schema metrics",
+    },
+    CommandSpec {
+        verb: "status",
+        args: "",
+        summary: "Refresh active session and log summary",
+    },
+];
 
 /// Optional host/OS side-effect requested after a pure semantic state mutation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,12 +265,102 @@ pub enum SemanticSideEffect {
     CopyInspector,
 }
 
-/// Builds the complete OS-native semantic tree matching the painted layout for `state`.
+/// Format compact Semantic Control v3 JSON schema (`<= 8 KiB`) for ModChat AI.
+pub fn schema_json(state: &AppState, lay: &Layout) -> String {
+    let tree = build_semantic_tree(state, lay);
+    format_schema_json("modchat", env!("CARGO_PKG_VERSION"), COMMANDS, &tree)
+}
+
+/// Returns `true` when an incoming command or argument carries credentials / API key material
+/// so `dispatch_semantic_act_logged` / `dispatch_action_logged` unconditionally redacts it.
+pub fn is_sensitive_command_text(raw: &str) -> bool {
+    let (verb, _) = parse_command_line(raw);
+    if verb_eq(verb, "endpoint.api_key")
+        || verb_eq(verb, "api_key")
+        || verb_eq(verb, "set_api_key")
+    {
+        return true;
+    }
+    contains_secret_pattern(raw)
+}
+
+/// Build a semantic tree snapshot for `dispatch_action_logged` / `dispatch_semantic_act_logged`,
+/// marking the target node `ST_SECRET` if the raw payload contains API key / credential text so
+/// that zero plaintext secrets ever enter `SemanticLogger` or OS semantic logs.
+pub fn build_semantic_tree_for_dispatch(
+    state: &AppState,
+    lay: &Layout,
+    node_id: u32,
+    raw_arg: &str,
+) -> SemanticTree {
+    let base = build_semantic_tree(state, lay);
+    if node_id == NODE_EP_API_KEY || !is_sensitive_command_text(raw_arg) {
+        return base;
+    }
+    let mut masked = SemanticTree::new();
+    for n in base.nodes() {
+        let states = if n.id == node_id {
+            n.states | ST_SECRET
+        } else {
+            n.states
+        };
+        masked.push_child(n.id, n.parent_id, n.role, states, n.rect, &n.label, &n.value);
+    }
+    masked
+}
+
+/// Merge inner domain log entries recorded during a semantic handler back into the main logger.
+pub fn merge_semantic_log(dst: &mut SemanticLogger, src: &SemanticLogger, act_id: u32) {
+    for e in src.entries() {
+        dst.record(
+            e.ts_ms,
+            e.node_id,
+            if e.act_id != 0 { e.act_id } else { act_id },
+            e.kind,
+            e.level,
+            e.actor,
+            e.sensitive,
+            e.no_coalesce,
+            &e.verb,
+            &e.target,
+            &e.detail,
+        );
+    }
+}
+
+fn tab_name(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Chat => "chat",
+        Tab::Endpoints => "endpoints",
+        Tab::Inspector => "inspector",
+    }
+}
+
+/// Builds the complete OS-native Semantic Control v3 tree matching the painted layout for `state`.
 pub fn build_semantic_tree(state: &AppState, lay: &Layout) -> SemanticTree {
     let mut tree = SemanticTree::new();
+    let prof = state.active_profile();
+
+    // 0. Root Command/Action Controller (`NID_APP_CTL = 1`, strictly in-bounds titlebar rect)
+    let ctl_summary = format!(
+        "{} | {} | {} | tab={} | {} chats",
+        state.active_provider.short_name(),
+        prof.model,
+        if state.transport == TransportMode::LiveHttp {
+            "live"
+        } else {
+            "demo"
+        },
+        tab_name(state.tab),
+        state.conversations.len()
+    );
+    tree.app_control(
+        Rect::from_xywh(0, 0, WIN_W as i32, TOOLBAR_Y),
+        "ModChat AI Control",
+        &ctl_summary,
+    );
 
     // 1. Top Toolbar: Session readout + Tabs + Provider Switch + Transport Mode
-    let prof = state.active_profile();
     let session_val = format!(
         "{} | {} | {}",
         state.active_provider.short_name(),
@@ -126,7 +378,13 @@ pub fn build_semantic_tree(state: &AppState, lay: &Layout) -> SemanticTree {
         &session_val,
     );
 
-    tree.tab(NODE_TAB_CHAT, lay.tabs[0], "Chat Tab", state.tab == Tab::Chat, false);
+    tree.tab(
+        NODE_TAB_CHAT,
+        lay.tabs[0],
+        "Chat Tab",
+        state.tab == Tab::Chat,
+        false,
+    );
     tree.tab(
         NODE_TAB_ENDPOINTS,
         lay.tabs[1],
@@ -143,7 +401,13 @@ pub fn build_semantic_tree(state: &AppState, lay: &Layout) -> SemanticTree {
     );
 
     let prov_btn_label = format!("Switch Provider: {}", state.active_provider.short_name());
-    tree.button(NODE_PROVIDER_CYCLE, lay.quick_provider, &prov_btn_label, true, false);
+    tree.button(
+        NODE_PROVIDER_CYCLE,
+        lay.quick_provider,
+        &prov_btn_label,
+        true,
+        false,
+    );
     tree.checkbox(
         NODE_TRANSPORT_TOGGLE,
         lay.transport_toggle,
@@ -152,7 +416,7 @@ pub fn build_semantic_tree(state: &AppState, lay: &Layout) -> SemanticTree {
         true,
     );
 
-    // 2. Sidebar: Conversation pager, New Chat, Visible Threads, Active Delete, System Presets
+    // 2. Sidebar: Conversation pager, New Chat, ScrollArea + Visible Threads, Active Delete, Presets
     let (start, end) = state.visible_thread_range();
     let has_prev = start > 0;
     let has_next = end < state.conversations.len();
@@ -173,6 +437,19 @@ pub fn build_semantic_tree(state: &AppState, lay: &Layout) -> SemanticTree {
     );
     tree.button(NODE_NEW_CHAT, lay.new_chat, "New Chat", true, false);
 
+    let threads_summary = format!(
+        "{}-{} of {} chats",
+        start + 1,
+        end.max(start + 1),
+        state.conversations.len()
+    );
+    tree.scrollarea(
+        NODE_THREAD_SCROLL,
+        lay.thread_list_box,
+        "Conversation List",
+        &threads_summary,
+    );
+
     let active_vis = state.active_visible_row();
     for vis_i in 0..(end - start).min(MAX_VISIBLE_THREADS) {
         let abs_i = start + vis_i;
@@ -184,8 +461,9 @@ pub fn build_semantic_tree(state: &AppState, lay: &Layout) -> SemanticTree {
             conv.messages.len(),
             conv.estimated_tokens()
         );
-        tree.list_item(
+        tree.list_item_in(
             NODE_THREAD_ROW_BASE + vis_i as u32,
+            NODE_THREAD_SCROLL,
             lay.thread_rows[vis_i],
             &label,
             &val,
@@ -256,7 +534,13 @@ fn build_chat_nodes(state: &AppState, lay: &Layout, tree: &mut SemanticTree) {
     );
 
     let has_reply = conv.last_assistant_reply().is_some();
-    tree.button(NODE_COPY_LAST, lay.copy_last, "Copy Last Reply", has_reply, false);
+    tree.button(
+        NODE_COPY_LAST,
+        lay.copy_last,
+        "Copy Last Reply",
+        has_reply,
+        false,
+    );
     tree.button(
         NODE_CLEAR_CHAT,
         lay.clear_chat,
@@ -358,7 +642,12 @@ fn build_chat_nodes(state: &AppState, lay: &Layout, tree: &mut SemanticTree) {
     } else {
         format!("~{} ctx tok", conv.estimated_tokens())
     };
-    tree.label_val(NODE_CHAT_TOKEN_BUDGET, lay.token_pill, "Token Estimate", &tok_label);
+    tree.label_val(
+        NODE_CHAT_TOKEN_BUDGET,
+        lay.token_pill,
+        "Token Estimate",
+        &tok_label,
+    );
 }
 
 fn build_endpoints_nodes(state: &AppState, lay: &Layout, tree: &mut SemanticTree) {
@@ -377,8 +666,20 @@ fn build_endpoints_nodes(state: &AppState, lay: &Layout, tree: &mut SemanticTree
     }
 
     let is_demo = state.transport == TransportMode::OfflineDemo;
-    tree.button(NODE_MODE_OFFLINE, lay.mode_offline, "Offline Demo Mode", true, is_demo);
-    tree.button(NODE_MODE_LIVE, lay.mode_live, "Live HTTP Mode (5s)", true, !is_demo);
+    tree.button(
+        NODE_MODE_OFFLINE,
+        lay.mode_offline,
+        "Offline Demo Mode",
+        true,
+        is_demo,
+    );
+    tree.button(
+        NODE_MODE_LIVE,
+        lay.mode_live,
+        "Live HTTP Mode (5s)",
+        true,
+        !is_demo,
+    );
     tree.checkbox(
         NODE_INSECURE_TLS,
         lay.insecure_tls,
@@ -431,7 +732,7 @@ fn build_endpoints_nodes(state: &AppState, lay: &Layout, tree: &mut SemanticTree
         false,
     );
     let temp_val = format!("{}.{}", state.temp_tenths / 10, state.temp_tenths % 10);
-    tree.label_val(NODE_EP_TEMP_VAL, lay.temp_val, "Temperature", &temp_val);
+    tree.slider(NODE_EP_TEMP_VAL, lay.temp_val, "Temperature", &temp_val, true, false);
     tree.button(
         NODE_TEMP_INC,
         lay.temp_inc,
@@ -448,7 +749,14 @@ fn build_endpoints_nodes(state: &AppState, lay: &Layout, tree: &mut SemanticTree
         false,
     );
     let tok_val = format!("{}", state.max_tokens);
-    tree.label_val(NODE_EP_MAX_TOK_VAL, lay.max_tok_val, "Max Tokens", &tok_val);
+    tree.slider(
+        NODE_EP_MAX_TOK_VAL,
+        lay.max_tok_val,
+        "Max Tokens",
+        &tok_val,
+        true,
+        false,
+    );
     tree.button(
         NODE_MAX_TOK_INC,
         lay.max_tok_inc,
@@ -457,8 +765,20 @@ fn build_endpoints_nodes(state: &AppState, lay: &Layout, tree: &mut SemanticTree
         false,
     );
 
-    tree.button(NODE_TEST_ENDPOINT, lay.test_endpoint, "Test Endpoint (5s)", true, false);
-    tree.button(NODE_SAVE_CONFIG, lay.save_config, "Save Config", true, false);
+    tree.button(
+        NODE_TEST_ENDPOINT,
+        lay.test_endpoint,
+        "Test Endpoint (5s)",
+        true,
+        false,
+    );
+    tree.button(
+        NODE_SAVE_CONFIG,
+        lay.save_config,
+        "Save Config",
+        true,
+        false,
+    );
     tree.button(
         NODE_RESET_PROVIDER,
         lay.reset_provider,
@@ -576,6 +896,196 @@ fn build_inspector_nodes(state: &AppState, lay: &Layout, tree: &mut SemanticTree
     );
 }
 
+// ---------------------------------------------------------------------------
+// Parsing helpers (zero-float, no_std)
+// ---------------------------------------------------------------------------
+
+fn parse_temp_arg(arg: &str, current_tenths: u8) -> Option<u8> {
+    let s = arg.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let dec_candidate = s.strip_prefix('=').map(|r| r.trim()).unwrap_or(s);
+    if let Some((whole_s, frac_s)) = dec_candidate.split_once('.') {
+        if whole_s.is_empty() || frac_s.is_empty() {
+            return None;
+        }
+        if !whole_s.bytes().all(|b| b.is_ascii_digit())
+            || !frac_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let whole = whole_s.parse::<u32>().ok()?;
+        let first_frac = (frac_s.as_bytes()[0] - b'0') as u32;
+        let tenths = whole.saturating_mul(10).saturating_add(first_frac).min(20);
+        return Some(tenths as u8);
+    }
+    parse_adjust_delta(s, current_tenths as i32, 1, 0, 20).map(|v| v as u8)
+}
+
+fn parse_max_tokens_arg(arg: &str, current: u32) -> Option<u32> {
+    let s = arg.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.eq_ignore_ascii_case("inc") {
+        let pos = MAX_TOKENS_STEPS
+            .iter()
+            .position(|&v| v >= current)
+            .unwrap_or(3);
+        let next = (pos + 1).min(MAX_TOKENS_STEPS.len() - 1);
+        return Some(MAX_TOKENS_STEPS[next]);
+    }
+    if s.eq_ignore_ascii_case("dec") {
+        let pos = MAX_TOKENS_STEPS
+            .iter()
+            .position(|&v| v >= current)
+            .unwrap_or(3);
+        let next = pos.saturating_sub(1);
+        return Some(MAX_TOKENS_STEPS[next]);
+    }
+    parse_adjust_delta(
+        s,
+        current as i32,
+        128,
+        MAX_TOKENS_STEPS[0] as i32,
+        MAX_TOKENS_STEPS[MAX_TOKENS_STEPS.len() - 1] as i32,
+    )
+    .map(|v| v as u32)
+}
+
+fn parse_on_off_toggle(arg: &str, current: bool) -> Option<bool> {
+    let s = arg.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("toggle") {
+        Some(!current)
+    } else if s.eq_ignore_ascii_case("on")
+        || s.eq_ignore_ascii_case("true")
+        || s == "1"
+    {
+        Some(true)
+    } else if s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("false")
+        || s == "0"
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn apply_chat_scroll(state: &mut AppState, dir: &str) -> bool {
+    let s = dir.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if s.eq_ignore_ascii_case("up") || s.eq_ignore_ascii_case("dec") {
+        state.chat_stick_bottom = false;
+        state.chat_scroll_px = (state.chat_scroll_px - 64).max(0);
+        return true;
+    }
+    if s.eq_ignore_ascii_case("down") || s.eq_ignore_ascii_case("inc") {
+        state.chat_scroll_px = (state.chat_scroll_px + 64).min(state.chat_scroll_max);
+        if state.chat_scroll_px >= state.chat_scroll_max {
+            state.chat_stick_bottom = true;
+        }
+        return true;
+    }
+    if s.eq_ignore_ascii_case("page_up") || s.eq_ignore_ascii_case("pgup") {
+        state.chat_stick_bottom = false;
+        state.chat_scroll_px = (state.chat_scroll_px - 180).max(0);
+        return true;
+    }
+    if s.eq_ignore_ascii_case("page_down") || s.eq_ignore_ascii_case("pgdn") {
+        state.chat_scroll_px = (state.chat_scroll_px + 180).min(state.chat_scroll_max);
+        if state.chat_scroll_px >= state.chat_scroll_max {
+            state.chat_stick_bottom = true;
+        }
+        return true;
+    }
+    if s.eq_ignore_ascii_case("top") || s.eq_ignore_ascii_case("home") || s.eq_ignore_ascii_case("min") {
+        state.chat_stick_bottom = false;
+        state.chat_scroll_px = 0;
+        return true;
+    }
+    if s.eq_ignore_ascii_case("bottom") || s.eq_ignore_ascii_case("end") || s.eq_ignore_ascii_case("max") {
+        state.chat_scroll_px = state.chat_scroll_max;
+        state.chat_stick_bottom = true;
+        return true;
+    }
+    if let Some(next) = parse_adjust_delta(s, state.chat_scroll_px, 64, 0, state.chat_scroll_max) {
+        state.chat_scroll_px = next;
+        state.chat_stick_bottom = next >= state.chat_scroll_max;
+        return true;
+    }
+    false
+}
+
+fn apply_thread_scroll(state: &mut AppState, dir: &str) -> bool {
+    let s = dir.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let max_off = state.conversations.len().saturating_sub(MAX_VISIBLE_THREADS);
+    if s.eq_ignore_ascii_case("up") || s.eq_ignore_ascii_case("dec") || s.eq_ignore_ascii_case("page_up") {
+        state.page_threads(false);
+        return true;
+    }
+    if s.eq_ignore_ascii_case("down") || s.eq_ignore_ascii_case("inc") || s.eq_ignore_ascii_case("page_down") {
+        state.page_threads(true);
+        return true;
+    }
+    if s.eq_ignore_ascii_case("top") || s.eq_ignore_ascii_case("home") || s.eq_ignore_ascii_case("min") {
+        state.thread_page_offset = 0;
+        return true;
+    }
+    if s.eq_ignore_ascii_case("bottom") || s.eq_ignore_ascii_case("end") || s.eq_ignore_ascii_case("max") {
+        state.thread_page_offset = max_off;
+        return true;
+    }
+    if let Some(next) = parse_adjust_delta(s, state.thread_page_offset as i32, 1, 0, max_off as i32) {
+        state.thread_page_offset = next as usize;
+        return true;
+    }
+    false
+}
+
+fn apply_inspector_scroll(state: &mut AppState, dir: &str) -> bool {
+    let s = dir.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if s.eq_ignore_ascii_case("up") || s.eq_ignore_ascii_case("dec") {
+        state.inspector_scroll_lines = state.inspector_scroll_lines.saturating_sub(4);
+        return true;
+    }
+    if s.eq_ignore_ascii_case("down") || s.eq_ignore_ascii_case("inc") {
+        state.inspector_scroll_lines = state.inspector_scroll_lines.saturating_add(4);
+        return true;
+    }
+    if s.eq_ignore_ascii_case("page_up") || s.eq_ignore_ascii_case("pgup") {
+        state.inspector_scroll_lines = state.inspector_scroll_lines.saturating_sub(12);
+        return true;
+    }
+    if s.eq_ignore_ascii_case("page_down") || s.eq_ignore_ascii_case("pgdn") {
+        state.inspector_scroll_lines = state.inspector_scroll_lines.saturating_add(12);
+        return true;
+    }
+    if s.eq_ignore_ascii_case("top") || s.eq_ignore_ascii_case("home") || s.eq_ignore_ascii_case("min") {
+        state.inspector_scroll_lines = 0;
+        return true;
+    }
+    if s.eq_ignore_ascii_case("bottom") || s.eq_ignore_ascii_case("end") || s.eq_ignore_ascii_case("max") {
+        let total = state.build_inspector_text().lines().count();
+        state.inspector_scroll_lines = total.saturating_sub(4);
+        return true;
+    }
+    if let Some(next) = parse_adjust_delta(s, state.inspector_scroll_lines as i32, 4, 0, 4096) {
+        state.inspector_scroll_lines = next as usize;
+        return true;
+    }
+    false
+}
+
 /// Pure host-testable semantic action handler (convenience wrapper discarding side effects).
 #[allow(dead_code)]
 pub fn handle_semantic_act(
@@ -586,6 +1096,388 @@ pub fn handle_semantic_act(
     handle_semantic_act_with_effect(state, node_id, action).0
 }
 
+fn handle_app_command(state: &mut AppState, raw: &str) -> (SemanticOutcome, SemanticSideEffect) {
+    let (verb, args) = parse_command_line(raw);
+    if verb.is_empty() {
+        return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "tab") {
+        let target = match args.trim().to_ascii_lowercase().as_str() {
+            "chat" => Some(Tab::Chat),
+            "endpoints" | "endpoint" | "config" => Some(Tab::Endpoints),
+            "inspector" | "wire" | "trace" => Some(Tab::Inspector),
+            _ => None,
+        };
+        return match target {
+            Some(t) => {
+                state.switch_tab(t);
+                (SemanticOutcome::Ok, SemanticSideEffect::None)
+            }
+            None => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
+        };
+    }
+
+    if verb_eq(verb, "provider") {
+        let prov = match args.trim().to_ascii_lowercase().as_str() {
+            "llamacpp" | "llama" | "llama.cpp" | "0" => Some(ProviderKind::LlamaCpp),
+            "openai" | "1" => Some(ProviderKind::OpenAi),
+            "gemini" | "google" | "2" => Some(ProviderKind::Gemini),
+            "next" | "cycle" => Some(state.active_provider.next()),
+            _ => None,
+        };
+        return match prov {
+            Some(p) => {
+                state.set_provider(p);
+                (SemanticOutcome::Ok, SemanticSideEffect::PersistConfig)
+            }
+            None => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
+        };
+    }
+
+    if verb_eq(verb, "transport") {
+        let mode = match args.trim().to_ascii_lowercase().as_str() {
+            "demo" | "offline" => Some(TransportMode::OfflineDemo),
+            "live" | "http" | "https" => Some(TransportMode::LiveHttp),
+            "" | "toggle" => Some(match state.transport {
+                TransportMode::OfflineDemo => TransportMode::LiveHttp,
+                TransportMode::LiveHttp => TransportMode::OfflineDemo,
+            }),
+            _ => None,
+        };
+        return match mode {
+            Some(m) => {
+                if state.transport != m {
+                    state.toggle_transport();
+                } else {
+                    state.set_status(format!("Transport mode: {}", m.as_str()), false);
+                }
+                (SemanticOutcome::Ok, SemanticSideEffect::PersistConfig)
+            }
+            None => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
+        };
+    }
+
+    if verb_eq(verb, "chat.new") {
+        state.new_conversation();
+        let custom_title = parse_kv_arg(args, "title").unwrap_or(args).trim();
+        if !custom_title.is_empty() {
+            state.current_conv_mut().title = String::from(custom_title);
+        }
+        return (SemanticOutcome::Ok, SemanticSideEffect::PersistHistory);
+    }
+
+    if verb_eq(verb, "chat.select") {
+        let raw_idx = parse_kv_arg(args, "idx").unwrap_or(args).trim();
+        let Ok(idx) = raw_idx.parse::<usize>() else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        if idx >= state.conversations.len() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        state.select_conversation(idx);
+        state.tab = Tab::Chat;
+        state.composer_focused = true;
+        state.sidebar_focused = false;
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "chat.delete") {
+        let raw_idx = parse_kv_arg(args, "idx").unwrap_or(args).trim();
+        let idx = if raw_idx.is_empty() {
+            state.active_conv
+        } else {
+            match raw_idx.parse::<usize>() {
+                Ok(i) if i < state.conversations.len() => i,
+                _ => return (SemanticOutcome::Unsupported, SemanticSideEffect::None),
+            }
+        };
+        state.delete_conversation(idx);
+        return (SemanticOutcome::Ok, SemanticSideEffect::PersistHistory);
+    }
+
+    if verb_eq(verb, "chat.clear") {
+        state.clear_current_messages();
+        return (SemanticOutcome::Ok, SemanticSideEffect::PersistHistory);
+    }
+
+    if verb_eq(verb, "chat.send") {
+        let prompt = parse_kv_arg(args, "prompt").unwrap_or(args).trim();
+        if prompt.is_empty() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        return dispatch_prompt_submission(state, prompt);
+    }
+
+    if verb_eq(verb, "chat.draft") {
+        let text = parse_kv_arg(args, "text").unwrap_or(args);
+        state.set_composer_text(text);
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "chat.quick") {
+        let raw_idx = parse_kv_arg(args, "idx").unwrap_or(args).trim();
+        let Ok(idx) = raw_idx.parse::<usize>() else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        let Some((_, prompt)) = QUICK_PROMPTS.get(idx) else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        return dispatch_prompt_submission(state, prompt);
+    }
+
+    if verb_eq(verb, "chat.copy") {
+        return if state.current_conv().last_assistant_reply().is_some() {
+            state.set_status(String::from("Copied last assistant reply"), false);
+            (SemanticOutcome::Ok, SemanticSideEffect::CopyLastReply)
+        } else {
+            state.set_status(String::from("No assistant reply in current thread"), false);
+            (SemanticOutcome::Ok, SemanticSideEffect::None)
+        };
+    }
+
+    if verb_eq(verb, "preset") {
+        let sel = args.trim().to_ascii_lowercase();
+        let idx = match sel.as_str() {
+            "0" | "general" => Some(0),
+            "1" | "systems" | "rust" => Some(1),
+            "2" | "review" => Some(2),
+            "3" | "brief" | "concise" => Some(3),
+            _ => None,
+        };
+        return match idx {
+            Some(i) => {
+                state.apply_preset(i);
+                (SemanticOutcome::Ok, SemanticSideEffect::PersistHistory)
+            }
+            None => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
+        };
+    }
+
+    if verb_eq(verb, "endpoint.url") {
+        let url = parse_kv_arg(args, "url").unwrap_or(args).trim();
+        if url.is_empty() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        state.set_endpoint_field_text(EndpointField::Url, url);
+        return (SemanticOutcome::Ok, SemanticSideEffect::PersistConfig);
+    }
+
+    if verb_eq(verb, "endpoint.model") {
+        let model = parse_kv_arg(args, "model").unwrap_or(args).trim();
+        if model.is_empty() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        state.set_endpoint_field_text(EndpointField::Model, model);
+        return (SemanticOutcome::Ok, SemanticSideEffect::PersistConfig);
+    }
+
+    if verb_eq(verb, "endpoint.system") {
+        let sys = parse_kv_arg(args, "text").unwrap_or(args).trim();
+        if sys.is_empty() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        state.set_endpoint_field_text(EndpointField::SystemPrompt, sys);
+        return (SemanticOutcome::Ok, SemanticSideEffect::PersistHistory);
+    }
+
+    if verb_eq(verb, "endpoint.api_key") {
+        let secret = parse_kv_arg(args, "api_key")
+            .or_else(|| parse_kv_arg(args, "key"))
+            .unwrap_or(args)
+            .trim();
+        if secret.is_empty() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        state.set_endpoint_field_text(EndpointField::ApiKey, secret);
+        state
+            .sem_log
+            .log_secret(0, LogActor::Agent, NODE_EP_API_KEY, "endpoint.api_key", "API Key");
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "endpoint.api_key_clear") {
+        state.set_endpoint_field_text(EndpointField::ApiKey, "");
+        state.set_status(String::from("Cleared API Key"), false);
+        state
+            .sem_log
+            .log_secret(0, LogActor::Agent, NODE_EP_API_KEY, "endpoint.api_key_clear", "API Key");
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "endpoint.show_key") {
+        let Some(next) = parse_on_off_toggle(args, state.show_api_key) else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        state.show_api_key = next;
+        state.set_status(
+            String::from(if next {
+                "API Key visibility: shown on screen (still redacted in Semantic UI)"
+            } else {
+                "API Key visibility: masked"
+            }),
+            false,
+        );
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "endpoint.tls_insecure") {
+        let cur = state.active_profile().insecure_tls;
+        let Some(next) = parse_on_off_toggle(args, cur) else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        state.active_profile_mut().insecure_tls = next;
+        state.set_status(
+            format!(
+                "Insecure TLS verify bypass: {}",
+                if next { "ON" } else { "OFF" }
+            ),
+            false,
+        );
+        return (SemanticOutcome::Ok, SemanticSideEffect::PersistConfig);
+    }
+
+    if verb_eq(verb, "endpoint.test") {
+        let probe_url = state.active_profile().probe_url();
+        state.set_status(format!("Probing {probe_url} (5s timeout)..."), false);
+        state.last_probe_diag = format!("Testing {probe_url}...");
+        return (SemanticOutcome::Ok, SemanticSideEffect::RunEndpointProbe);
+    }
+
+    if verb_eq(verb, "endpoint.reset") {
+        state.reset_active_provider();
+        return (SemanticOutcome::Ok, SemanticSideEffect::PersistConfig);
+    }
+
+    if verb_eq(verb, "temp") || verb_eq(verb, "temperature") {
+        let Some(next) = parse_temp_arg(args, state.temp_tenths) else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        state.set_temperature_tenths(next);
+        return (SemanticOutcome::Ok, SemanticSideEffect::PersistConfig);
+    }
+
+    if verb_eq(verb, "max_tokens") {
+        let Some(next) = parse_max_tokens_arg(args, state.max_tokens) else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        state.set_max_tokens_value(next);
+        return (SemanticOutcome::Ok, SemanticSideEffect::PersistConfig);
+    }
+
+    if verb_eq(verb, "inspector.sub") {
+        let sub = match args.trim().to_ascii_lowercase().as_str() {
+            "request" | "req" => Some(InspectorSubTab::Request),
+            "response" | "resp" => Some(InspectorSubTab::Response),
+            "trace" => Some(InspectorSubTab::Trace),
+            _ => None,
+        };
+        return match sub {
+            Some(s) => {
+                state.tab = Tab::Inspector;
+                state.select_inspector_sub(s);
+                (SemanticOutcome::Ok, SemanticSideEffect::None)
+            }
+            None => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
+        };
+    }
+
+    if verb_eq(verb, "inspector.copy") {
+        state.set_status(String::from("Copied inspector wire view"), false);
+        return (SemanticOutcome::Ok, SemanticSideEffect::CopyInspector);
+    }
+
+    if verb_eq(verb, "scroll") {
+        let target = parse_kv_arg(args, "target").unwrap_or("");
+        let (dir_tok, _) = parse_command_line(args);
+        let dir = parse_kv_arg(args, "dir").unwrap_or(dir_tok);
+        let ok = if target.eq_ignore_ascii_case("threads") || target.eq_ignore_ascii_case("chats") {
+            apply_thread_scroll(state, dir)
+        } else if target.eq_ignore_ascii_case("inspector") {
+            apply_inspector_scroll(state, dir)
+        } else if target.eq_ignore_ascii_case("chat") {
+            apply_chat_scroll(state, dir)
+        } else {
+            match state.tab {
+                Tab::Chat if state.sidebar_focused => apply_thread_scroll(state, dir),
+                Tab::Chat => apply_chat_scroll(state, dir),
+                Tab::Inspector => apply_inspector_scroll(state, dir),
+                Tab::Endpoints => apply_thread_scroll(state, dir),
+            }
+        };
+        return if ok {
+            (SemanticOutcome::Ok, SemanticSideEffect::None)
+        } else {
+            (SemanticOutcome::Unsupported, SemanticSideEffect::None)
+        };
+    }
+
+    if verb_eq(verb, "save") {
+        state.set_status(
+            String::from("Saved config & conversations to /home/.appdata/modchat"),
+            false,
+        );
+        return (SemanticOutcome::Ok, SemanticSideEffect::PersistAll);
+    }
+
+    if verb_eq(verb, "help") {
+        state.set_status(
+            format!(
+                "Commands ({}): tab, provider, transport, chat.new/select/delete/clear/send/draft/quick/copy, preset, endpoint.*, temp, max_tokens, inspector.*, scroll, save, schema, status",
+                COMMANDS.len()
+            ),
+            false,
+        );
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "schema") {
+        let lay = Layout::compute();
+        let js = schema_json(state, &lay);
+        let tree = build_semantic_tree(state, &lay);
+        state.set_status(
+            format!(
+                "Schema v3: {} cmds, {} nodes, {} B",
+                COMMANDS.len(),
+                tree.len(),
+                js.len()
+            ),
+            false,
+        );
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "status") {
+        let conv = state.current_conv();
+        let prof = state.active_profile();
+        let log_sum = state.sem_log.summary_text();
+        let summary = if log_sum.is_empty() {
+            format!(
+                "{} ({}) | {} | tab={} | {} msgs (~{} tok)",
+                state.active_provider.short_name(),
+                prof.model,
+                state.transport.as_str(),
+                tab_name(state.tab),
+                conv.messages.len(),
+                conv.estimated_tokens()
+            )
+        } else {
+            format!(
+                "{} ({}) | {} | {} msgs | log: {}",
+                state.active_provider.short_name(),
+                prof.model,
+                state.transport.as_str(),
+                conv.messages.len(),
+                log_sum
+            )
+        };
+        state.set_status(summary, false);
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    (SemanticOutcome::Unsupported, SemanticSideEffect::None)
+}
+
 /// Dispatches an incoming `OP_SEMANTIC_ACT` against `AppState`, returning both the
 /// protocol outcome and any OS-level side effect (persistence, live HTTP, clipboard).
 pub fn handle_semantic_act_with_effect(
@@ -593,6 +1485,30 @@ pub fn handle_semantic_act_with_effect(
     node_id: u32,
     action: SemanticAction<'_>,
 ) -> (SemanticOutcome, SemanticSideEffect) {
+    // 0. Root Command/Action Controller (`NID_APP_CTL = 1`)
+    if node_id == NID_APP_CTL {
+        return match action {
+            SemanticAction::Command(cmd) | SemanticAction::SetValue(cmd) => {
+                handle_app_command(state, cmd)
+            }
+            SemanticAction::Invoke | SemanticAction::Select | SemanticAction::Focus => {
+                handle_app_command(state, "status")
+            }
+            SemanticAction::Toggle => {
+                state.toggle_transport();
+                (SemanticOutcome::Ok, SemanticSideEffect::PersistConfig)
+            }
+            SemanticAction::Scroll(dir) => handle_app_command(state, &format!("scroll {dir}")),
+            SemanticAction::Adjust(delta) => {
+                if state.tab == Tab::Endpoints {
+                    handle_app_command(state, &format!("temp {delta}"))
+                } else {
+                    handle_app_command(state, &format!("scroll {delta}"))
+                }
+            }
+        };
+    }
+
     // 1. Always-visible Toolbar & Sidebar nodes
     match node_id {
         NODE_TAB_CHAT => {
@@ -670,6 +1586,23 @@ pub fn handle_semantic_act_with_effect(
                 _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
             };
         }
+        NODE_THREAD_SCROLL => {
+            return match action {
+                SemanticAction::Scroll(dir) | SemanticAction::Adjust(dir) => {
+                    if apply_thread_scroll(state, dir) {
+                        (SemanticOutcome::Ok, SemanticSideEffect::None)
+                    } else {
+                        (SemanticOutcome::Unsupported, SemanticSideEffect::None)
+                    }
+                }
+                SemanticAction::Focus | SemanticAction::Invoke => {
+                    state.sidebar_focused = true;
+                    state.composer_focused = false;
+                    (SemanticOutcome::Ok, SemanticSideEffect::None)
+                }
+                _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
+            };
+        }
         NODE_THREAD_DELETE_ACTIVE => {
             let Some(vis_i) = state.active_visible_row() else {
                 return (SemanticOutcome::NotFound, SemanticSideEffect::None);
@@ -698,6 +1631,13 @@ pub fn handle_semantic_act_with_effect(
                     state.composer_focused = true;
                     state.sidebar_focused = false;
                     (SemanticOutcome::Ok, SemanticSideEffect::None)
+                }
+                SemanticAction::Scroll(dir) => {
+                    if apply_thread_scroll(state, dir) {
+                        (SemanticOutcome::Ok, SemanticSideEffect::None)
+                    } else {
+                        (SemanticOutcome::Unsupported, SemanticSideEffect::None)
+                    }
                 }
                 _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
             };
@@ -804,8 +1744,7 @@ fn handle_chat_act(
         },
         NODE_CHAT_SCROLL_DOWN => match action {
             SemanticAction::Invoke => {
-                state.chat_scroll_px =
-                    (state.chat_scroll_px + 64).min(state.chat_scroll_max);
+                state.chat_scroll_px = (state.chat_scroll_px + 64).min(state.chat_scroll_max);
                 if state.chat_scroll_px >= state.chat_scroll_max {
                     state.chat_stick_bottom = true;
                 }
@@ -818,6 +1757,13 @@ fn handle_chat_act(
                 state.composer_focused = true;
                 state.sidebar_focused = false;
                 (SemanticOutcome::Ok, SemanticSideEffect::None)
+            }
+            SemanticAction::Scroll(dir) | SemanticAction::Adjust(dir) => {
+                if apply_chat_scroll(state, dir) {
+                    (SemanticOutcome::Ok, SemanticSideEffect::None)
+                } else {
+                    (SemanticOutcome::Unsupported, SemanticSideEffect::None)
+                }
             }
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
@@ -986,6 +1932,18 @@ fn handle_endpoints_act(
             }
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
+        NODE_EP_TEMP_VAL => match action {
+            SemanticAction::Adjust(arg) | SemanticAction::SetValue(arg) => {
+                if let Some(next) = parse_temp_arg(arg, state.temp_tenths) {
+                    state.set_temperature_tenths(next);
+                    (SemanticOutcome::Ok, SemanticSideEffect::PersistConfig)
+                } else {
+                    (SemanticOutcome::Unsupported, SemanticSideEffect::None)
+                }
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticSideEffect::None),
+            _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
+        },
         NODE_MAX_TOK_DEC => match action {
             SemanticAction::Invoke => {
                 state.step_max_tokens(false);
@@ -998,6 +1956,18 @@ fn handle_endpoints_act(
                 state.step_max_tokens(true);
                 (SemanticOutcome::Ok, SemanticSideEffect::PersistConfig)
             }
+            _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
+        },
+        NODE_EP_MAX_TOK_VAL => match action {
+            SemanticAction::Adjust(arg) | SemanticAction::SetValue(arg) => {
+                if let Some(next) = parse_max_tokens_arg(arg, state.max_tokens) {
+                    state.set_max_tokens_value(next);
+                    (SemanticOutcome::Ok, SemanticSideEffect::PersistConfig)
+                } else {
+                    (SemanticOutcome::Unsupported, SemanticSideEffect::None)
+                }
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticSideEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
         NODE_TEST_ENDPOINT => match action {
@@ -1034,9 +2004,7 @@ fn handle_endpoints_act(
             }
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
-        NODE_EP_TEMP_VAL | NODE_EP_MAX_TOK_VAL | NODE_EP_DIAG => {
-            (SemanticOutcome::Unsupported, SemanticSideEffect::None)
-        }
+        NODE_EP_DIAG => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         _ => (SemanticOutcome::NotFound, SemanticSideEffect::None),
     }
 }
@@ -1093,6 +2061,13 @@ fn handle_inspector_act(
             SemanticAction::Focus | SemanticAction::Invoke => {
                 (SemanticOutcome::Ok, SemanticSideEffect::None)
             }
+            SemanticAction::Scroll(dir) | SemanticAction::Adjust(dir) => {
+                if apply_inspector_scroll(state, dir) {
+                    (SemanticOutcome::Ok, SemanticSideEffect::None)
+                } else {
+                    (SemanticOutcome::Unsupported, SemanticSideEffect::None)
+                }
+            }
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
         NODE_INSP_KPI_PROTO | NODE_INSP_KPI_MSGS | NODE_INSP_KPI_CTX | NODE_INSP_KPI_STATUS => {
@@ -1106,7 +2081,11 @@ fn handle_inspector_act(
 mod tests {
     use super::*;
     use alloc::vec::Vec;
-    use app_semantic::{Role as SemRole, ST_CHECKED, ST_FOCUSED, ST_INTERACTIVE, ST_SECRET, ST_SELECTED};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role as SemRole,
+        SCHEMA_JSON_MAX, ST_CHECKED, ST_FOCUSED, ST_INTERACTIVE, ST_SECRET, ST_SELECTED,
+    };
+    use crate::json::parse_json;
     use crate::layout::{wrap_composer_with_caret, WIN_H, WIN_W};
 
     fn assert_unique_interactive_labels(tree: &SemanticTree) {
@@ -1131,8 +2110,13 @@ mod tests {
 
         // 1. Default Chat tab
         let t_chat = build_semantic_tree(&st, &lay);
-        t_chat.assert_valid(WIN_W as i32, WIN_H as i32);
+        t_chat.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert_unique_interactive_labels(&t_chat);
+        assert_eq!(t_chat.find(NID_APP_CTL).unwrap().label, "ModChat AI Control");
+        assert_eq!(
+            t_chat.find(NODE_THREAD_ROW_BASE).unwrap().parent_id,
+            NODE_THREAD_SCROLL
+        );
         assert!(t_chat.find(NODE_COMPOSER).unwrap().states & ST_FOCUSED != 0);
         assert!(t_chat.find(NODE_TAB_CHAT).unwrap().states & ST_SELECTED != 0);
         assert!(!t_chat.find(NODE_CHAT_LAST_REPLY).unwrap().value.is_empty());
@@ -1143,7 +2127,7 @@ mod tests {
             st.new_conversation();
         }
         let t_empty = build_semantic_tree(&st, &lay);
-        t_empty.assert_valid(WIN_W as i32, WIN_H as i32);
+        t_empty.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert_unique_interactive_labels(&t_empty);
 
         // 3. Endpoints tab with sensitive API key & show_api_key toggled ON
@@ -1154,8 +2138,10 @@ mod tests {
         st.focus_endpoint_field(EndpointField::ApiKey);
 
         let t_ep = build_semantic_tree(&st, &lay);
-        t_ep.assert_valid(WIN_W as i32, WIN_H as i32);
+        t_ep.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert_unique_interactive_labels(&t_ep);
+        assert_eq!(t_ep.find(NODE_EP_TEMP_VAL).unwrap().role, SemRole::Slider);
+        assert_eq!(t_ep.find(NODE_EP_MAX_TOK_VAL).unwrap().role, SemRole::Slider);
         let key_node = t_ep.find(NODE_EP_API_KEY).expect("API Key node present");
         assert_eq!(key_node.role, SemRole::Password);
         assert_ne!(key_node.states & ST_SECRET, 0);
@@ -1177,7 +2163,7 @@ mod tests {
         ] {
             st.select_inspector_sub(sub);
             let t_insp = build_semantic_tree(&st, &lay);
-            t_insp.assert_valid(WIN_W as i32, WIN_H as i32);
+            t_insp.assert_valid_v3(WIN_W as i32, WIN_H as i32);
             assert_unique_interactive_labels(&t_insp);
             for n in t_insp.nodes() {
                 assert!(
@@ -1212,7 +2198,11 @@ mod tests {
 
         // SetValue on Message Composer + Invoke Send Message
         assert_eq!(
-            handle_semantic_act(&mut st, NODE_COMPOSER, SemanticAction::SetValue("What is 15 * 4?")),
+            handle_semantic_act(
+                &mut st,
+                NODE_COMPOSER,
+                SemanticAction::SetValue("What is 15 * 4?")
+            ),
             SemanticOutcome::Ok
         );
         assert_eq!(st.composer, "What is 15 * 4?");
@@ -1254,7 +2244,10 @@ mod tests {
         );
         assert_eq!(st.transport, TransportMode::LiveHttp);
         let t_live = build_semantic_tree(&st, &lay);
-        assert_ne!(t_live.find(NODE_TRANSPORT_TOGGLE).unwrap().states & ST_CHECKED, 0);
+        assert_ne!(
+            t_live.find(NODE_TRANSPORT_TOGGLE).unwrap().states & ST_CHECKED,
+            0
+        );
 
         // Select Endpoints tab, Focus & SetValue on inputs, Toggle Insecure TLS, SetValue on API Key
         assert_eq!(
@@ -1268,13 +2261,21 @@ mod tests {
         );
         assert_eq!(st.active_ep_field, Some(EndpointField::Model));
         assert_eq!(
-            handle_semantic_act(&mut st, NODE_EP_MODEL, SemanticAction::SetValue("llama-3.3-70b")),
+            handle_semantic_act(
+                &mut st,
+                NODE_EP_MODEL,
+                SemanticAction::SetValue("llama-3.3-70b")
+            ),
             SemanticOutcome::Ok
         );
         assert_eq!(st.active_profile().model, "llama-3.3-70b");
 
         assert_eq!(
-            handle_semantic_act(&mut st, NODE_EP_API_KEY, SemanticAction::SetValue("sk-secret-xyz-123456")),
+            handle_semantic_act(
+                &mut st,
+                NODE_EP_API_KEY,
+                SemanticAction::SetValue("sk-secret-xyz-123456")
+            ),
             SemanticOutcome::Ok
         );
         assert!(!st.status_text.contains("sk-secret-xyz-123456"));
@@ -1292,7 +2293,29 @@ mod tests {
         );
         assert_eq!(st.temp_tenths, 8);
 
-        // Switch to Inspector tab & select sub-tab
+        // Adjust & SetValue on Temperature & Max Tokens sliders
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_EP_TEMP_VAL, SemanticAction::Adjust("+4")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.temp_tenths, 12);
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_EP_TEMP_VAL, SemanticAction::SetValue("1.5")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.temp_tenths, 15);
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_EP_MAX_TOK_VAL, SemanticAction::Adjust("inc")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.max_tokens, 2048);
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_EP_MAX_TOK_VAL, SemanticAction::SetValue("512")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.max_tokens, 512);
+
+        // Switch to Inspector tab & select sub-tab + scroll
         assert_eq!(
             handle_semantic_act(&mut st, NODE_JUMP_INSPECTOR, SemanticAction::Invoke),
             SemanticOutcome::Ok
@@ -1303,6 +2326,224 @@ mod tests {
             SemanticOutcome::Ok
         );
         assert_eq!(st.inspector_sub, InspectorSubTab::Trace);
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_INSP_BODY_DOC, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.inspector_scroll_lines, 4);
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_INSP_BODY_DOC, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.inspector_scroll_lines, 0);
+    }
+
+    #[test]
+    fn semantic_v3_commands_set_value_fallback_and_scroll() {
+        let lay = Layout::compute();
+        let mut st = AppState::new_with_starters();
+        st.chat_scroll_max = 500;
+
+        // Command + SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("provider openai")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.active_provider, ProviderKind::OpenAi);
+
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::SetValue("tab endpoints")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.tab, Tab::Endpoints);
+
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("temp 1.3")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.temp_tenths, 13);
+
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("max_tokens 2048")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.max_tokens, 2048);
+
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("endpoint.model gpt-4.1-mini")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.active_profile().model, "gpt-4.1-mini");
+
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("endpoint.tls_insecure on")),
+            SemanticOutcome::Ok
+        );
+        assert!(st.active_profile().insecure_tls);
+
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("chat.new title=\"Kernel Q&A\"")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.current_conv().title, "Kernel Q&A");
+        assert_eq!(st.tab, Tab::Chat);
+
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("chat.send What is 7 * 9?")),
+            SemanticOutcome::Ok
+        );
+        assert!(st.current_conv().last_assistant_reply().unwrap().contains("63"));
+
+        // Direct Scroll actions on chat feed & thread list scrollarea
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_CHAT_FEED_DOC, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.chat_scroll_px, 0);
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_CHAT_FEED_DOC, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.chat_scroll_px, 64);
+
+        for _ in 0..4 {
+            st.new_conversation();
+        }
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_THREAD_SCROLL, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.thread_page_offset, 1);
+
+        // help, schema, status
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("help")),
+            SemanticOutcome::Ok
+        );
+        assert!(st.status_text.contains("Commands"));
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("schema")),
+            SemanticOutcome::Ok
+        );
+        assert!(st.status_text.contains("Schema v3"));
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("status")),
+            SemanticOutcome::Ok
+        );
+
+        // Invalid commands return Unsupported
+        for bad in ["", "bogus", "tab unknown", "provider x", "temp nope", "chat.select 99"] {
+            assert_eq!(
+                handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+
+        build_semantic_tree(&st, &lay).assert_valid_v3(WIN_W as i32, WIN_H as i32);
+    }
+
+    #[test]
+    fn semantic_logger_bounded_and_zero_api_key_leak_canary() {
+        let lay = Layout::compute();
+        let mut st = AppState::new_with_starters();
+        st.switch_tab(Tab::Endpoints);
+
+        let canary_password = "custom-canary-no-prefix-998877";
+        let canary_bearer = "sk-modchat-live-canary-445566";
+
+        let mut logger = SemanticLogger::new("modchat");
+        let tree_ep = build_semantic_tree_for_dispatch(&st, &lay, NODE_EP_API_KEY, canary_password);
+        let out1 = dispatch_action_logged(
+            NODE_EP_API_KEY,
+            10,
+            Some(SemanticAction::SetValue(canary_password)),
+            &mut logger,
+            1000,
+            Some(&tree_ep),
+            |nid, act| handle_semantic_act(&mut st, nid, act),
+        );
+        assert_eq!(out1, SemanticOutcome::Ok);
+        assert_eq!(st.active_profile().api_key, canary_password);
+        assert!(logger.last().unwrap().sensitive);
+        assert_eq!(logger.last().unwrap().detail, "[REDACTED]");
+
+        let cmd_secret = format!("endpoint.api_key api_key={canary_bearer}");
+        let tree_cmd = build_semantic_tree_for_dispatch(&st, &lay, NID_APP_CTL, &cmd_secret);
+        let out2 = dispatch_action_logged(
+            NID_APP_CTL,
+            11,
+            Some(SemanticAction::SetValue(&cmd_secret)),
+            &mut logger,
+            1100,
+            Some(&tree_cmd),
+            |nid, act| handle_semantic_act(&mut st, nid, act),
+        );
+        assert_eq!(out2, SemanticOutcome::Ok);
+        assert_eq!(st.active_profile().api_key, canary_bearer);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert!(logger.last().unwrap().sensitive);
+        assert_eq!(logger.last().unwrap().detail, "[REDACTED]");
+
+        // Even a non-prefixed command secret on endpoint.api_key must be redacted via build_semantic_tree_for_dispatch
+        let cmd_raw = format!("endpoint.api_key {canary_password}");
+        let tree_cmd2 = build_semantic_tree_for_dispatch(&st, &lay, NID_APP_CTL, &cmd_raw);
+        let out3 = dispatch_action_logged(
+            NID_APP_CTL,
+            12,
+            Some(SemanticAction::Command(&cmd_raw)),
+            &mut logger,
+            1200,
+            Some(&tree_cmd2),
+            |nid, act| handle_semantic_act(&mut st, nid, act),
+        );
+        assert_eq!(out3, SemanticOutcome::Ok);
+        assert!(logger.last().unwrap().sensitive);
+        assert_eq!(logger.last().unwrap().detail, "[REDACTED]");
+
+        for e in logger.entries() {
+            assert!(!e.detail.contains(canary_password) && !e.target.contains(canary_password));
+            assert!(!e.detail.contains(canary_bearer) && !e.target.contains(canary_bearer));
+        }
+        for e in st.sem_log.entries() {
+            assert!(!e.detail.contains(canary_password) && !e.target.contains(canary_password));
+            assert!(!e.detail.contains(canary_bearer) && !e.target.contains(canary_bearer));
+        }
+
+        // Standard bounded ring + coalescing + secret redaction contract
+        assert_logger_bounded_and_redacted(&mut logger);
+        assert_logger_bounded_and_redacted(&mut st.sem_log);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_synced_with_file() {
+        let lay = Layout::compute();
+        let st = AppState::new_with_starters();
+        let json = schema_json(&st, &lay);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        parse_json(&json).expect("schema_json must be strictly valid JSON");
+        assert!(json.contains("\"app_id\":\"modchat\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                json.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+
+        let disk = include_str!("../semantic.schema.json").trim();
+        parse_json(disk).expect("checked-in semantic.schema.json must be valid JSON");
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&default_state, &lay)"
+        );
     }
 
     #[test]

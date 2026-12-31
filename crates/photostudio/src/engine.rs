@@ -5,14 +5,15 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use app_semantic::SemanticLogger;
 use gui_core::Rect;
 use studio_io::{
     decode_image, encode_bmp, encode_png, FsBackend, PdfColor, PdfDoc, PdfFont, PdfPage, RgbaImage,
 };
 
 use crate::canvas::{
-    pack_argb, unpack_argb, Document, FilterKind, Histogram, Layer, SelectionRect, Tool,
-    DEFAULT_CANVAS_H, DEFAULT_CANVAS_W,
+    pack_argb, unpack_argb, BlendMode, Document, FilterKind, Histogram, Layer, SelectionRect, Tool,
+    DEFAULT_CANVAS_H, DEFAULT_CANVAS_W, MAX_CANVAS_DIM,
 };
 use crate::psd::{read_psd, write_psd};
 
@@ -127,6 +128,9 @@ pub enum Hit {
 
 #[derive(Debug, Clone)]
 pub struct Layout {
+    // Titlebar Command Controller Band (`NID_APP_CTL = 1`)
+    pub app_ctl: Rect,
+
     // Row 1: Main Toolbar
     pub toolbar: Rect,
     pub btn_new: Rect,
@@ -199,6 +203,8 @@ pub struct Layout {
 }
 
 pub fn layout() -> Layout {
+    let app_ctl = Rect::from_xywh(8, 4, WIN_W - 80, 24);
+
     // Row 1: Main Toolbar (y = 36..68)
     let toolbar = Rect::new(8, 36, 892, 68);
     let y1 = 40;
@@ -335,6 +341,7 @@ pub fn layout() -> Layout {
     let status_bar = Rect::new(8, 570, 892, 594);
 
     Layout {
+        app_ctl,
         toolbar,
         btn_new,
         btn_open,
@@ -509,6 +516,7 @@ pub struct AppState {
     pub cursor_canvas: Option<(u32, u32, u32)>,
     pub shape_preview: Option<(Tool, i32, i32, i32, i32)>,
     pub status: String,
+    pub sem_log: SemanticLogger,
 }
 
 impl AppState {
@@ -537,6 +545,7 @@ impl AppState {
             cursor_canvas: None,
             shape_preview: None,
             status: String::from("Ready — 4-layer showcase loaded (320x240)"),
+            sem_log: SemanticLogger::new("photostudio"),
         }
     }
 
@@ -632,12 +641,89 @@ impl AppState {
     // ------------------------------------------------------------------------
 
     pub fn new_blank_doc(&mut self) {
-        self.doc = Document::new_blank(DEFAULT_CANVAS_W, DEFAULT_CANVAS_H, pack_argb(24, 30, 44, 255));
+        self.new_blank_doc_sized(DEFAULT_CANVAS_W, DEFAULT_CANVAS_H);
+    }
+
+    pub fn new_blank_doc_sized(&mut self, w: u32, h: u32) {
+        let cw = w.clamp(16, MAX_CANVAS_DIM);
+        let ch = h.clamp(16, MAX_CANVAS_DIM);
+        self.doc = Document::new_blank(cw, ch, pack_argb(24, 30, 44, 255));
         self.filename = String::from("untitled.psd");
         self.zoom_fit = true;
         self.layer_scroll = 0;
         self.recomposite();
-        self.status = String::from("Created new 320x240 canvas");
+        self.status = format!("Created new {}x{} canvas", cw, ch);
+    }
+
+    pub fn set_zoom_pct(&mut self, pct: u16) {
+        let next = pct.clamp(25, 400);
+        self.zoom_fit = false;
+        self.zoom_pct = next;
+        self.status = format!("Zoom {}%", next);
+    }
+
+    pub fn set_brush_size(&mut self, sz: u8) {
+        let next = sz.clamp(1, 32);
+        self.brush_size = next;
+        self.status = format!("Brush size: {}px", next);
+    }
+
+    pub fn set_blend_mode(&mut self, mode: BlendMode) {
+        self.doc.push_undo_active_layer();
+        self.doc.active_mut().blend_mode = mode;
+        self.recomposite();
+        self.status = format!("Blend mode: {}", mode.label());
+    }
+
+    pub fn set_opacity(&mut self, pct: u8) {
+        self.doc.push_undo_active_layer();
+        let next = pct.min(100);
+        self.doc.active_mut().opacity = next;
+        self.recomposite();
+        self.status = format!("Layer opacity: {}%", next);
+    }
+
+    pub fn set_adjustment(&mut self, field: AdjField, value: i16) {
+        self.doc.push_undo_active_layer();
+        let adj = &mut self.doc.active_mut().adjustments;
+        match field {
+            AdjField::Brightness => {
+                adj.brightness = value.clamp(-100, 100);
+                let v = adj.brightness;
+                self.recomposite();
+                self.status = format!("Brightness: {:+}", v);
+            }
+            AdjField::Contrast => {
+                adj.contrast = value.clamp(-100, 100);
+                let v = adj.contrast;
+                self.recomposite();
+                self.status = format!("Contrast: {:+}", v);
+            }
+            AdjField::Saturation => {
+                adj.saturation = value.clamp(-100, 100);
+                let v = adj.saturation;
+                self.recomposite();
+                self.status = format!("Saturation: {:+}", v);
+            }
+            AdjField::Hue => {
+                let mut h = value;
+                while h > 180 {
+                    h -= 360;
+                }
+                while h < -180 {
+                    h += 360;
+                }
+                adj.hue_shift = h;
+                self.recomposite();
+                self.status = format!("Hue shift: {:+} deg", h);
+            }
+            AdjField::Gamma => {
+                adj.gamma_pct = (value as i32).clamp(20, 300) as u16;
+                let v = adj.gamma_pct;
+                self.recomposite();
+                self.status = format!("Gamma: {}.{:02}", v / 100, v % 100);
+            }
+        }
     }
 
     pub fn reset_showcase_doc(&mut self) {

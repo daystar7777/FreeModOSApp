@@ -19,12 +19,20 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = doc::NumPadDoc::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use alloc::string::String;
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use alloc::{format, string::String};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, SemanticAction,
+        SemanticLogger, SemanticOutcome, SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use studio_io::{FsBackend, MemoryFs};
 
     use crate::doc::{
@@ -38,11 +46,12 @@ mod tests {
     };
     use crate::layout::{WIN_H, WIN_W};
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_ADD_LINE, NID_CLEAR, NID_COPY_ALL,
-        NID_COPY_SEL, NID_CSS_BASE, NID_DEL_LINE, NID_DUP_LINE, NID_EXPORT_MD, NID_EXPORT_TXT,
-        NID_INSERT_SUM, NID_LINE_ANS_BASE, NID_LINE_EXPR_BASE, NID_LOAD_JSON, NID_MOVE_DOWN,
-        NID_MOVE_UP, NID_PATH_INPUT, NID_PRESET_BASE, NID_REDO, NID_SAVE_JSON, NID_SNIPPET_BASE,
-        NID_UNDO,
+        build_semantic_tree, handle_semantic_act, merge_semantic_log, schema_json, COMMANDS,
+        NID_ADD_LINE, NID_APP_CTL, NID_CLEAR, NID_COPY_ALL, NID_COPY_SEL, NID_CSS_BASE,
+        NID_DEL_LINE, NID_DUP_LINE, NID_EXPORT_MD, NID_EXPORT_TXT, NID_INSERT_SUM,
+        NID_LINE_ANS_BASE, NID_LINE_EXPR_BASE, NID_LOAD_JSON, NID_MOVE_DOWN, NID_MOVE_UP,
+        NID_PATH_INPUT, NID_PRESET_BASE, NID_REDO, NID_SAVE_JSON, NID_SHEET_SCROLL,
+        NID_SNIPPET_BASE, NID_UNDO,
     };
 
     fn eval_lines(lines: &[&str]) -> alloc::vec::Vec<crate::eval::LineEval> {
@@ -344,7 +353,7 @@ mod tests {
         let mut fs = MemoryFs::new();
 
         let tree = build_semantic_tree(&doc);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
         assert!(tree.len() <= app_semantic::MAX_NODES);
 
         let interactive = tree
@@ -420,9 +429,168 @@ mod tests {
 
         // Re-check semantic tree after mutations
         let after = build_semantic_tree(&doc);
-        after.assert_valid(WIN_W, WIN_H);
+        after.assert_valid_v3(WIN_W, WIN_H);
         assert!(after.len() <= app_semantic::MAX_NODES);
         assert_ne!(tree.fingerprint(), after.fingerprint());
+    }
+
+    #[test]
+    fn semantic_v3_commands_setvalue_fallback_scroll_adjust_and_logger() {
+        let mut doc = NumPadDoc::new();
+        let mut fs = MemoryFs::new();
+        assert_eq!(doc.sem_log.last().unwrap().verb, "app.start");
+
+        // Command + SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("eval $450 * 1.1 in KRW")).0,
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("₩668,250"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("preset budget")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.preset_idx, 1);
+
+        // Adjust & SetValue on CSS Base slider
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CSS_BASE, SemanticAction::Adjust("+4")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.css_base_px, 20);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CSS_BASE, SemanticAction::SetValue("=16")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.css_base_px, 16);
+
+        // Add lines so ScrollArea scrolling moves scroll_top
+        for i in 0..8 {
+            assert_eq!(
+                handle_semantic_act(
+                    &mut doc,
+                    &mut fs,
+                    NID_APP_CTL,
+                    SemanticAction::Command(&format!("line.add {} + 1", i + 10))
+                ).0,
+                SemanticOutcome::Ok
+            );
+        }
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_SHEET_SCROLL, SemanticAction::Scroll("top")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.scroll_top, 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_SHEET_SCROLL, SemanticAction::Scroll("down")).0,
+            SemanticOutcome::Ok
+        );
+        assert!(doc.scroll_top > 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_LINE_EXPR_BASE, SemanticAction::Scroll("top")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.scroll_top, 0);
+
+        // Exercise full command set
+        for cmd in [
+            "preset mix",
+            "var.set discount=15%",
+            "vars",
+            "convert 100 EUR in KRW",
+            "line.set idx=2 expr=\"tax = 12%\"",
+            "line.select 3",
+            "line.dup",
+            "line.move up",
+            "line.move down",
+            "line.delete",
+            "snippet 4",
+            "sum",
+            "css_base +2",
+            "css_base cycle",
+            "scroll bottom",
+            "scroll top",
+            "path /home/v3_test.numpad.json",
+            "save",
+            "export md",
+            "export txt",
+            "clear",
+            "load",
+            "undo",
+            "redo",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)).0,
+                SemanticOutcome::Ok,
+                "command failed: {cmd}"
+            );
+        }
+        let (out_copy, clip) = handle_semantic_act(
+            &mut doc,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("copy all"),
+        );
+        assert_eq!(out_copy, SemanticOutcome::Ok);
+        assert!(clip.as_deref().map(|s| !s.is_empty()).unwrap_or(false));
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "unknown", "preset 99", "snippet 99", "export pdf", "css_base nope", "var.set bad"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)).0,
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {bad:?}"
+            );
+        }
+
+        // dispatch_action_logged SetValue fallback + bounded & redacted logger check
+        let tree = build_semantic_tree(&doc);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+        let mut dispatch_log = core::mem::replace(&mut doc.sem_log, SemanticLogger::new("numpadpro"));
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            9,
+            Some(SemanticAction::SetValue("eval 2^10")),
+            &mut dispatch_log,
+            2000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act).0,
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert!(doc.status.contains("1,024"));
+        let dom_log = core::mem::replace(&mut doc.sem_log, dispatch_log);
+        merge_semantic_log(&mut doc.sem_log, &dom_log);
+        assert!(doc.sem_log.entries().iter().any(|e| e.kind == LogKind::Cmd));
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_matches_checked_in_artifact() {
+        let doc = NumPadDoc::new();
+        let js = schema_json(&doc);
+        assert!(
+            js.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            js.len()
+        );
+        assert!(js.contains("\"app_id\":\"numpadpro\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                js.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, js,
+            "checked-in semantic.schema.json must match schema_json(&NumPadDoc::new())"
+        );
     }
 
     #[test]

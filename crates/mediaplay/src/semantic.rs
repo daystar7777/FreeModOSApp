@@ -1,28 +1,35 @@
-//! OS-Native Semantic UI tree builder and direct `OP_SEMANTIC_ACT` router for MediaPlay Studio.
+//! OS-Native Semantic Control v3 tree builder, declarative command schema, and
+//! direct `OP_SEMANTIC_ACT` router for MediaPlay Studio.
 //!
 //! Compiles on BOTH host (`cargo test`) and bare-metal FreeModOS (`target_os = "none"`),
-//! ensuring zero-coordinate LLM accessibility and deterministic layout/action verification.
+//! exposing `NID_APP_CTL` (`id=1`), complete transport/slider/scrollarea/canvas controls
+//! with `CAP_*` bits, `parent_id` list hierarchy, all 8 `SemanticAction` variants,
+//! compact `schema_json` (`<= 8 KiB`), and Bounded Semantic Log v1 integration.
 
 #![cfg_attr(not(target_os = "none"), allow(dead_code))]
 
 use alloc::format;
 use alloc::string::String;
 use app_semantic::{
-    Role, SemanticAction, SemanticOutcome, SemanticTree, ST_ENABLED, ST_INTERACTIVE, ST_SELECTED,
+    format_schema_json, parse_adjust_delta, parse_command_line, verb_eq, CommandSpec, LogActor,
+    Role, SemanticAction, SemanticLogger, SemanticOutcome, SemanticTree, CAP_ADJUST, CAP_COMMAND,
+    CAP_INVOKE, CAP_SCROLL, CAP_SET_VALUE, CAP_TOGGLE, ST_ENABLED, ST_INTERACTIVE, ST_SELECTED,
     ST_VISIBLE,
 };
+pub use app_semantic::NID_APP_CTL;
 use gui_core::Rect;
 
 use crate::engine::{
-    format_clock_ms, format_short_clock_ms, format_srt_ts, parse_srt_ts, AbLoop, EditFocus,
-    LoopMode, PlayerState,
+    format_clock_ms, format_short_clock_ms, format_srt_ts, now_ms, parse_srt_ts, AbLoop,
+    EditFocus, LoopMode, PlayerState,
 };
 use crate::layout::{
     InspectorTab, Layout, CHAPTER_VISIBLE_ROWS, PLAYLIST_VISIBLE_ROWS, SUBTITLE_VISIBLE_ROWS,
+    TITLEBAR_H, WIN_W,
 };
 
 // ---------------------------------------------------------------------------
-// Stable Semantic Node IDs
+// Stable Semantic Node IDs (NID_APP_CTL = 1 reserved by app_semantic)
 // ---------------------------------------------------------------------------
 
 // 10..19: Inspector Tabs
@@ -68,7 +75,7 @@ pub const NODE_BTN_SUB_SHIFT_BACK: u32 = 57;
 pub const NODE_BTN_SUB_SHIFT_FWD: u32 = 58;
 pub const NODE_BTN_SUB_EXPORT: u32 = 59;
 
-// 60..63: Sliders & Inline Textboxes (accept SetValue / Focus)
+// 60..63: Sliders & Inline Textboxes (accept Adjust / SetValue / Focus)
 pub const NODE_SCRUBBER: u32 = 60;
 pub const NODE_VOLUME_BAR: u32 = 61;
 pub const NODE_SUB_TEXT_INPUT: u32 = 62;
@@ -84,12 +91,12 @@ pub const NODE_BTN_CH_ADD: u32 = 70;
 pub const NODE_BTN_CH_DEL: u32 = 71;
 pub const NODE_BTN_CH_APPLY: u32 = 72;
 
-// 80..119: Visible Inspector List Items
+// 80..119: Visible Inspector List Items (parent_id = NODE_ACTIVE_LIST)
 pub const NODE_PL_ROW_BASE: u32 = 80; // 80..88 (PLAYLIST_VISIBLE_ROWS = 9)
 pub const NODE_SUB_ROW_BASE: u32 = 90; // 90..95 (SUBTITLE_VISIBLE_ROWS = 6)
 pub const NODE_CH_ROW_BASE: u32 = 100; // 100..106 (CHAPTER_VISIBLE_ROWS = 7)
 
-// 120..139: Readable State / Diagnostics / Output Readouts
+// 120..139: Viewport Canvas, ScrollArea, Sliders, & Readable State Readouts
 pub const NODE_VIEWPORT: u32 = 120;
 pub const NODE_NOW_PLAYING: u32 = 121;
 pub const NODE_PLAYBACK_STATE: u32 = 122;
@@ -99,6 +106,170 @@ pub const NODE_ACTIVE_SUBTITLE: u32 = 125;
 pub const NODE_ACTIVE_LIST: u32 = 126;
 pub const NODE_INSPECTOR_META: u32 = 127;
 pub const NODE_STATUS: u32 = 128;
+
+/// Complete declarative Semantic Control v3 command catalog exposed on `NID_APP_CTL` (`id=1`).
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        verb: "play",
+        args: "",
+        summary: "Start or resume playback",
+    },
+    CommandSpec {
+        verb: "pause",
+        args: "",
+        summary: "Pause playback",
+    },
+    CommandSpec {
+        verb: "toggle",
+        args: "",
+        summary: "Toggle play/pause",
+    },
+    CommandSpec {
+        verb: "seek",
+        args: "<MM:SS|N%|+Ns|-Ns|ms>",
+        summary: "Seek playhead position",
+    },
+    CommandSpec {
+        verb: "frame",
+        args: "<prev|next>",
+        summary: "Step one video frame",
+    },
+    CommandSpec {
+        verb: "speed",
+        args: "<0.5..2.0|faster|slower|cycle>",
+        summary: "Set or step playback speed",
+    },
+    CommandSpec {
+        verb: "loop",
+        args: "<off|one|all|cycle>",
+        summary: "Set or cycle loop mode",
+    },
+    CommandSpec {
+        verb: "ab",
+        args: "<cycle|clear>",
+        summary: "Cycle or clear A-B loop",
+    },
+    CommandSpec {
+        verb: "volume",
+        args: "<+N|-N|=N|0..100|min|max>",
+        summary: "Set or adjust volume %",
+    },
+    CommandSpec {
+        verb: "mute",
+        args: "<on|off|toggle>",
+        summary: "Toggle or set audio mute",
+    },
+    CommandSpec {
+        verb: "osd",
+        args: "<0..2|off|compact|stats|cycle>",
+        summary: "Set or cycle OSD overlay",
+    },
+    CommandSpec {
+        verb: "tab",
+        args: "<playlist|subtitles|chapters>",
+        summary: "Switch right inspector tab",
+    },
+    CommandSpec {
+        verb: "track",
+        args: "<prev|next|idx|add|up|down|remove>",
+        summary: "Navigate or edit playlist",
+    },
+    CommandSpec {
+        verb: "shuffle",
+        args: "<on|off|toggle>",
+        summary: "Toggle playlist shuffle",
+    },
+    CommandSpec {
+        verb: "sub.toggle",
+        args: "<on|off|toggle>",
+        summary: "Toggle SRT captions overlay",
+    },
+    CommandSpec {
+        verb: "sub.delay",
+        args: "<+N|-N|=N|ms>",
+        summary: "Adjust subtitle delay ms",
+    },
+    CommandSpec {
+        verb: "sub.select",
+        args: "<idx>",
+        summary: "Select SRT cue by index",
+    },
+    CommandSpec {
+        verb: "sub.add",
+        args: "",
+        summary: "Insert SRT cue at playhead",
+    },
+    CommandSpec {
+        verb: "sub.delete",
+        args: "",
+        summary: "Delete selected SRT cue",
+    },
+    CommandSpec {
+        verb: "sub.shift",
+        args: "<+N|-N>",
+        summary: "Shift all SRT cues by ms",
+    },
+    CommandSpec {
+        verb: "sub.sync",
+        args: "",
+        summary: "Sync cue to playhead",
+    },
+    CommandSpec {
+        verb: "sub.text",
+        args: "<TEXT>",
+        summary: "Set selected SRT cue text",
+    },
+    CommandSpec {
+        verb: "sub.export",
+        args: "",
+        summary: "Export active SRT file",
+    },
+    CommandSpec {
+        verb: "chapter",
+        args: "<prev|next|idx|add|delete>",
+        summary: "Navigate or edit chapters",
+    },
+    CommandSpec {
+        verb: "chapter.rename",
+        args: "<TEXT>",
+        summary: "Rename selected chapter",
+    },
+    CommandSpec {
+        verb: "scroll",
+        args: "<up|down|page_up|page_down|top|bottom>",
+        summary: "Scroll active inspector list",
+    },
+    CommandSpec {
+        verb: "scan",
+        args: "",
+        summary: "Scan /home media folders",
+    },
+    CommandSpec {
+        verb: "save",
+        args: "",
+        summary: "Save session, M3U & SRT",
+    },
+    CommandSpec {
+        verb: "info",
+        args: "",
+        summary: "Show media codec & info",
+    },
+    CommandSpec {
+        verb: "help",
+        args: "",
+        summary: "List commands in status",
+    },
+    CommandSpec {
+        verb: "schema",
+        args: "",
+        summary: "Report Semantic v3 schema",
+    },
+    CommandSpec {
+        verb: "status",
+        args: "",
+        summary: "Refresh full playback status",
+    },
+];
 
 /// OS-side effect requested by a semantic action (executed by `app::main` on FreeModOS).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,8 +289,9 @@ fn push_btn_val(
     value: &str,
     enabled: bool,
     selected: bool,
+    extra_caps: u16,
 ) {
-    let mut st = ST_VISIBLE | ST_INTERACTIVE;
+    let mut st = ST_VISIBLE | ST_INTERACTIVE | CAP_INVOKE | extra_caps;
     if enabled {
         st |= ST_ENABLED;
     }
@@ -129,7 +301,32 @@ fn push_btn_val(
     tree.push(id, Role::Button, st, rect, label, value);
 }
 
-/// Build the complete deterministic OS-native Semantic UI tree for the current state.
+/// Merge entries recorded on a temporary domain logger back into the main `SemanticLogger`.
+pub fn merge_semantic_log(dst: &mut SemanticLogger, src: &SemanticLogger, act_id: u32) {
+    for e in src.entries() {
+        dst.record(
+            e.ts_ms,
+            e.node_id,
+            if e.act_id != 0 { e.act_id } else { act_id },
+            e.kind,
+            e.level,
+            e.actor,
+            e.sensitive,
+            e.no_coalesce,
+            &e.verb,
+            &e.target,
+            &e.detail,
+        );
+    }
+}
+
+/// Format compact Semantic Control v3 JSON schema (`<= 8 KiB`) for MediaPlay Studio.
+pub fn schema_json(lo: &Layout, st: &PlayerState) -> String {
+    let tree = build_semantic_tree(lo, st);
+    format_schema_json("mediaplay", env!("CARGO_PKG_VERSION"), COMMANDS, &tree)
+}
+
+/// Build the complete deterministic OS-native Semantic UI v3 tree for the current state.
 pub fn build_semantic_tree(lo: &Layout, st: &PlayerState) -> SemanticTree {
     let mut tree = SemanticTree::new();
 
@@ -144,8 +341,30 @@ pub fn build_semantic_tree(lo: &Layout, st: &PlayerState) -> SemanticTree {
         format_clock_ms(st.position_ms)
     };
 
+    // --- 0. Reserved Root Command/Action Controller (NID_APP_CTL = 1) ---
+    let ctl_summary = format!(
+        "{} | {} {}/{} | {} | vol:{}% | {}",
+        if st.playing { "PLAY" } else { "PAUSE" },
+        st.current_title(),
+        time_str,
+        format_short_clock_ms(dur_ms),
+        st.speed_label(),
+        if st.muted { 0 } else { st.volume },
+        st.status_msg
+    );
+    tree.app_control(
+        Rect::from_xywh(0, 0, WIN_W as i32, TITLEBAR_H),
+        "MediaPlay Control",
+        &ctl_summary,
+    );
+
     // --- Top Toolbar Info & Controls ---
-    let now_playing_rect = Rect::new(12, lo.toolbar.top + 4, lo.btn_scan.left - 8, lo.toolbar.bottom - 4);
+    let now_playing_rect = Rect::new(
+        12,
+        lo.toolbar.top + 4,
+        lo.btn_scan.left - 8,
+        lo.toolbar.bottom - 4,
+    );
     let now_playing_val = if let Some(c) = cur {
         format!("[{}] {} ({} · {})", c.kind.badge(), c.title, c.codec, c.resolution)
     } else {
@@ -167,6 +386,7 @@ pub fn build_semantic_tree(lo: &Layout, st: &PlayerState) -> SemanticTree {
         osd_val,
         true,
         st.osd_level > 0,
+        CAP_TOGGLE,
     );
     tree.checkbox(
         NODE_CHK_CAPTIONS,
@@ -177,7 +397,7 @@ pub fn build_semantic_tree(lo: &Layout, st: &PlayerState) -> SemanticTree {
     );
     tree.button(NODE_BTN_SAVE, lo.btn_save, "Save Session", true, st.dirty);
 
-    // --- Left Media Viewport & Timeline Readouts ---
+    // --- Left Media Viewport Canvas & Timeline Readouts ---
     let (ch_idx, ch_total, ch_title) = if let Some(c) = cur {
         let ci = c.active_chapter_index(st.position_ms).unwrap_or(0);
         let name = c.chapters.get(ci).map(|ch| ch.title.as_str()).unwrap_or("Main");
@@ -200,7 +420,14 @@ pub fn build_semantic_tree(lo: &Layout, st: &PlayerState) -> SemanticTree {
     } else {
         String::from("Idle")
     };
-    tree.panel(NODE_VIEWPORT, lo.viewport, "Media Viewport", &vp_val);
+    tree.push(
+        NODE_VIEWPORT,
+        Role::Canvas,
+        ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_INVOKE | CAP_TOGGLE | CAP_SCROLL | CAP_COMMAND,
+        lo.viewport,
+        "Media Viewport",
+        &vp_val,
+    );
 
     let ab_short = match st.ab_loop {
         AbLoop::Off => String::from("Off"),
@@ -223,14 +450,17 @@ pub fn build_semantic_tree(lo: &Layout, st: &PlayerState) -> SemanticTree {
     tree.label_val(NODE_PLAYBACK_STATE, lo.timeline_info, "Playback State", &playback_val);
 
     let scrub_val = format!("{} / {} ({}%)", time_str, format_short_clock_ms(dur_ms), pct);
-    push_btn_val(
-        &mut tree,
+    let mut scrub_st = ST_VISIBLE | ST_INTERACTIVE | CAP_ADJUST | CAP_SET_VALUE | CAP_INVOKE | CAP_SCROLL;
+    if cur.is_some() {
+        scrub_st |= ST_ENABLED;
+    }
+    tree.push(
         NODE_SCRUBBER,
+        Role::Slider,
+        scrub_st,
         lo.scrubber,
         "Timeline Scrubber",
         &scrub_val,
-        cur.is_some(),
-        false,
     );
 
     // --- Transport Row 1 ---
@@ -244,6 +474,7 @@ pub fn build_semantic_tree(lo: &Layout, st: &PlayerState) -> SemanticTree {
         if st.playing { "Playing" } else { "Paused" },
         !st.items.is_empty(),
         st.playing,
+        CAP_TOGGLE,
     );
     tree.button(NODE_BTN_SEEK_FWD, lo.btn_seek_fwd, "Seek Forward 10s", cur.is_some(), false);
     tree.button(NODE_BTN_NEXT_TRACK, lo.btn_next_track, "Next Track", !st.items.is_empty(), false);
@@ -257,6 +488,7 @@ pub fn build_semantic_tree(lo: &Layout, st: &PlayerState) -> SemanticTree {
         st.speed_label(),
         true,
         st.speed_pct() != 100,
+        CAP_ADJUST | CAP_SET_VALUE,
     );
     push_btn_val(
         &mut tree,
@@ -266,6 +498,7 @@ pub fn build_semantic_tree(lo: &Layout, st: &PlayerState) -> SemanticTree {
         st.loop_mode.label(),
         true,
         st.loop_mode != LoopMode::Off,
+        CAP_TOGGLE,
     );
     push_btn_val(
         &mut tree,
@@ -275,6 +508,7 @@ pub fn build_semantic_tree(lo: &Layout, st: &PlayerState) -> SemanticTree {
         &ab_short,
         cur.is_some(),
         !matches!(st.ab_loop, AbLoop::Off),
+        CAP_TOGGLE,
     );
 
     // --- Transport Row 2 ---
@@ -284,21 +518,27 @@ pub fn build_semantic_tree(lo: &Layout, st: &PlayerState) -> SemanticTree {
     } else {
         format!("{}%", st.volume)
     };
-    push_btn_val(
-        &mut tree,
+    tree.push(
         NODE_VOLUME_BAR,
+        Role::Slider,
+        ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_ADJUST | CAP_SET_VALUE | CAP_INVOKE | CAP_SCROLL,
         lo.volume_bar,
         "Volume Slider",
         &vol_val,
-        true,
-        false,
     );
     tree.label_val(NODE_VOLUME_READOUT, lo.volume_label, "Volume", &vol_val);
     tree.button(NODE_BTN_FRAME_BACK, lo.btn_frame_back, "Previous Frame", cur.is_some(), false);
     tree.button(NODE_BTN_FRAME_FWD, lo.btn_frame_fwd, "Next Frame", cur.is_some(), false);
     tree.button(NODE_BTN_SUB_DELAY_MINUS, lo.btn_sub_delay_minus, "Subtitle Delay -100ms", true, false);
     let delay_val = format!("{:+}ms", st.sub_delay_ms);
-    tree.label_val(NODE_SUB_DELAY_READOUT, lo.sub_delay_label, "Subtitle Delay", &delay_val);
+    tree.slider(
+        NODE_SUB_DELAY_READOUT,
+        lo.sub_delay_label,
+        "Subtitle Delay",
+        &delay_val,
+        true,
+        false,
+    );
     tree.button(NODE_BTN_SUB_DELAY_PLUS, lo.btn_sub_delay_plus, "Subtitle Delay +100ms", true, false);
     tree.checkbox(
         NODE_CHK_SUB_SMALL,
@@ -365,7 +605,7 @@ pub fn build_semantic_tree(lo: &Layout, st: &PlayerState) -> SemanticTree {
         tab_focused && st.tab == InspectorTab::Chapters,
     );
 
-    // --- Active Inspector Tab Body ---
+    // --- Active Inspector Tab Body (ScrollArea container + parent_id rows) ---
     match st.tab {
         InspectorTab::Playlist => {
             tree.button(NODE_BTN_PL_ADD, lo.btn_pl_add, "Add Studio Clip", true, false);
@@ -404,7 +644,7 @@ pub fn build_semantic_tree(lo: &Layout, st: &PlayerState) -> SemanticTree {
                     st.active_idx + 1
                 )
             };
-            tree.list(NODE_ACTIVE_LIST, lo.pl_list, "Playlist Items", &list_summary);
+            tree.scrollarea(NODE_ACTIVE_LIST, lo.pl_list, "Playlist Items", &list_summary);
 
             for vis in 0..PLAYLIST_VISIBLE_ROWS {
                 let idx = st.pl_scroll + vis;
@@ -421,8 +661,9 @@ pub fn build_semantic_tree(lo: &Layout, st: &PlayerState) -> SemanticTree {
                     item.chapters.len(),
                     item.subtitles.len()
                 );
-                tree.list_item(
+                tree.list_item_in(
                     NODE_PL_ROW_BASE + vis as u32,
+                    NODE_ACTIVE_LIST,
                     lo.playlist_row_rect(vis),
                     &lbl,
                     &val,
@@ -485,7 +726,7 @@ pub fn build_semantic_tree(lo: &Layout, st: &PlayerState) -> SemanticTree {
                     st.selected_cue + 1
                 )
             };
-            tree.list(NODE_ACTIVE_LIST, lo.sub_list, "SRT Subtitle Cues", &list_summary);
+            tree.scrollarea(NODE_ACTIVE_LIST, lo.sub_list, "SRT Subtitle Cues", &list_summary);
 
             if let Some(c) = cur {
                 for vis in 0..SUBTITLE_VISIBLE_ROWS {
@@ -501,8 +742,9 @@ pub fn build_semantic_tree(lo: &Layout, st: &PlayerState) -> SemanticTree {
                         format_short_clock_ms(cue.end_ms)
                     );
                     let val = cue.text.replace('\n', " / ");
-                    tree.list_item(
+                    tree.list_item_in(
                         NODE_SUB_ROW_BASE + vis as u32,
+                        NODE_ACTIVE_LIST,
                         lo.subtitle_row_rect(vis),
                         &lbl,
                         &val,
@@ -575,7 +817,7 @@ pub fn build_semantic_tree(lo: &Layout, st: &PlayerState) -> SemanticTree {
                     st.selected_chapter + 1
                 )
             };
-            tree.list(NODE_ACTIVE_LIST, lo.ch_list, "Chapter Markers", &list_summary);
+            tree.scrollarea(NODE_ACTIVE_LIST, lo.ch_list, "Chapter Markers", &list_summary);
 
             if let Some(c) = cur {
                 for vis in 0..CHAPTER_VISIBLE_ROWS {
@@ -591,8 +833,9 @@ pub fn build_semantic_tree(lo: &Layout, st: &PlayerState) -> SemanticTree {
                         format_short_clock_ms(ch.start_ms),
                         format_short_clock_ms(span)
                     );
-                    tree.list_item(
+                    tree.list_item_in(
                         NODE_CH_ROW_BASE + vis as u32,
+                        NODE_ACTIVE_LIST,
                         lo.chapter_row_rect(vis),
                         &lbl,
                         &val,
@@ -711,12 +954,538 @@ fn parse_volume_value(raw: &str) -> Option<u8> {
     Some(v as u8)
 }
 
+fn parse_speed_pct(raw: &str) -> Option<u32> {
+    let s = raw
+        .trim()
+        .trim_end_matches('x')
+        .trim_end_matches('X')
+        .trim_end_matches('%')
+        .trim();
+    match s {
+        "0.5" | "0.50" | "50" => Some(50),
+        "0.75" | "75" => Some(75),
+        "1" | "1.0" | "1.00" | "100" => Some(100),
+        "1.25" | "125" => Some(125),
+        "1.5" | "1.50" | "150" => Some(150),
+        "2" | "2.0" | "2.00" | "200" => Some(200),
+        _ => None,
+    }
+}
+
+fn handle_seek_adjust(st: &mut PlayerState, raw: &str) -> (SemanticOutcome, SemanticEffect) {
+    let Some(dur) = st.current().map(|c| c.duration_ms) else {
+        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    };
+    let s = raw.trim();
+    if s.is_empty() {
+        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    }
+    if verb_eq(s, "inc") || verb_eq(s, "right") || verb_eq(s, "down") {
+        st.seek_rel(5_000);
+        return (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock);
+    }
+    if verb_eq(s, "dec") || verb_eq(s, "left") || verb_eq(s, "up") {
+        st.seek_rel(-5_000);
+        return (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock);
+    }
+    if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        st.seek_rel(30_000);
+        return (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock);
+    }
+    if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        st.seek_rel(-30_000);
+        return (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock);
+    }
+    if verb_eq(s, "min") || verb_eq(s, "start") || verb_eq(s, "home") {
+        st.seek_to(0);
+        st.status_msg = format!("Seek -> {}", format_clock_ms(st.position_ms));
+        return (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock);
+    }
+    if verb_eq(s, "max") || verb_eq(s, "end") {
+        st.seek_to(dur);
+        st.status_msg = format!("Seek -> {}", format_clock_ms(st.position_ms));
+        return (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock);
+    }
+    if let Some(rest) = s.strip_prefix('+').or_else(|| s.strip_prefix('-')) {
+        let sign: i64 = if s.starts_with('-') { -1 } else { 1 };
+        let r = rest.trim();
+        let delta_ms: i64 = if let Some(p_s) = r.strip_suffix('%') {
+            let Ok(p) = p_s.trim().parse::<u64>() else {
+                return (SemanticOutcome::Unsupported, SemanticEffect::None);
+            };
+            (((dur as u128 * p.min(100) as u128) / 100) as i64).saturating_mul(sign)
+        } else if let Some(ms_s) = r.strip_suffix("ms").or_else(|| r.strip_suffix("MS")) {
+            let Ok(v) = ms_s.trim().parse::<i64>() else {
+                return (SemanticOutcome::Unsupported, SemanticEffect::None);
+            };
+            v.saturating_mul(sign)
+        } else if let Some(sec_s) = r.strip_suffix('s').or_else(|| r.strip_suffix('S')) {
+            let Ok(v) = sec_s.trim().parse::<i64>() else {
+                return (SemanticOutcome::Unsupported, SemanticEffect::None);
+            };
+            v.saturating_mul(1000).saturating_mul(sign)
+        } else {
+            let Ok(v) = r.parse::<i64>() else {
+                return (SemanticOutcome::Unsupported, SemanticEffect::None);
+            };
+            v.saturating_mul(sign)
+        };
+        st.seek_rel(delta_ms);
+        return (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock);
+    }
+    let clean = s.strip_prefix('=').unwrap_or(s);
+    let Some(target) = parse_seek_value(clean, dur) else {
+        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    };
+    st.seek_to(target);
+    st.status_msg = format!("Seek -> {}", format_clock_ms(st.position_ms));
+    (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock)
+}
+
+fn handle_volume_adjust(st: &mut PlayerState, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    if verb_eq(s, "up") || verb_eq(s, "right") {
+        st.adjust_volume(5);
+        return SemanticOutcome::Ok;
+    }
+    if verb_eq(s, "down") || verb_eq(s, "left") {
+        st.adjust_volume(-5);
+        return SemanticOutcome::Ok;
+    }
+    let clean = s.strip_suffix('%').unwrap_or(s).trim();
+    let Some(next) = parse_adjust_delta(clean, st.volume as i32, 5, 0, 100) else {
+        return SemanticOutcome::Unsupported;
+    };
+    st.set_volume(next as u8);
+    SemanticOutcome::Ok
+}
+
+fn handle_sub_delay_adjust(st: &mut PlayerState, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    if verb_eq(s, "reset") {
+        st.set_sub_delay_ms(0);
+        return SemanticOutcome::Ok;
+    }
+    let clean = s
+        .strip_suffix("ms")
+        .or_else(|| s.strip_suffix("MS"))
+        .unwrap_or(s)
+        .trim();
+    let Some(next) = parse_adjust_delta(clean, st.sub_delay_ms as i32, 100, -30_000, 30_000) else {
+        return SemanticOutcome::Unsupported;
+    };
+    st.set_sub_delay_ms(next as i64);
+    SemanticOutcome::Ok
+}
+
+fn handle_list_scroll(st: &mut PlayerState, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let (cur, max_s, page) = st.scroll_active_list_bounds();
+    if verb_eq(s, "up") {
+        st.set_active_list_scroll(cur.saturating_sub(1));
+    } else if verb_eq(s, "down") {
+        st.set_active_list_scroll((cur + 1).min(max_s));
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        st.set_active_list_scroll(cur.saturating_sub(page));
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        st.set_active_list_scroll((cur + page).min(max_s));
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        st.set_active_list_scroll(0);
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        st.set_active_list_scroll(max_s);
+    } else if let Some(v) = parse_adjust_delta(s, cur as i32, 1, 0, max_s as i32) {
+        st.set_active_list_scroll(v.max(0) as usize);
+    } else {
+        return SemanticOutcome::Unsupported;
+    }
+    let (after, _, _) = st.scroll_active_list_bounds();
+    st.status_msg = format!("List scroll {}/{}", after, max_s);
+    SemanticOutcome::Ok
+}
+
+/// Execute a Semantic Control v3 command string against MediaPlay Studio state.
+pub fn execute_command(st: &mut PlayerState, raw: &str) -> (SemanticOutcome, SemanticEffect) {
+    let (verb, args) = parse_command_line(raw);
+    if verb.is_empty() {
+        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "play") {
+        st.edit_focus = EditFocus::None;
+        st.set_playing(true);
+        return (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock);
+    }
+    if verb_eq(verb, "pause") {
+        st.edit_focus = EditFocus::None;
+        st.set_playing(false);
+        return (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock);
+    }
+    if verb_eq(verb, "toggle") || verb_eq(verb, "play_pause") {
+        st.edit_focus = EditFocus::None;
+        st.toggle_play();
+        return (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock);
+    }
+    if verb_eq(verb, "seek") {
+        return handle_seek_adjust(st, args);
+    }
+    if verb_eq(verb, "frame") {
+        let a = args.trim();
+        if verb_eq(a, "next") || verb_eq(a, "fwd") || a == "+1" {
+            st.frame_step(true);
+            return (SemanticOutcome::Ok, SemanticEffect::None);
+        }
+        if verb_eq(a, "prev") || verb_eq(a, "back") || a == "-1" {
+            st.frame_step(false);
+            return (SemanticOutcome::Ok, SemanticEffect::None);
+        }
+        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    }
+    if verb_eq(verb, "speed") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "cycle") {
+            st.cycle_speed();
+            return (SemanticOutcome::Ok, SemanticEffect::None);
+        }
+        if verb_eq(a, "faster") || verb_eq(a, "inc") || a == "+" {
+            st.step_speed(true);
+            return (SemanticOutcome::Ok, SemanticEffect::None);
+        }
+        if verb_eq(a, "slower") || verb_eq(a, "dec") || a == "-" {
+            st.step_speed(false);
+            return (SemanticOutcome::Ok, SemanticEffect::None);
+        }
+        if let Some(pct) = parse_speed_pct(a) {
+            if st.set_speed_pct(pct) {
+                return (SemanticOutcome::Ok, SemanticEffect::None);
+            }
+        }
+        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    }
+    if verb_eq(verb, "loop") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "cycle") {
+            st.cycle_loop_mode();
+        } else if verb_eq(a, "off") {
+            st.set_loop_mode(LoopMode::Off);
+        } else if verb_eq(a, "one") || a == "1" {
+            st.set_loop_mode(LoopMode::One);
+        } else if verb_eq(a, "all") {
+            st.set_loop_mode(LoopMode::All);
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+    if verb_eq(verb, "ab") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "cycle") {
+            st.cycle_ab_loop();
+        } else if verb_eq(a, "clear") || verb_eq(a, "off") {
+            st.clear_ab_loop();
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+    if verb_eq(verb, "volume") || verb_eq(verb, "vol") {
+        return (handle_volume_adjust(st, args), SemanticEffect::None);
+    }
+    if verb_eq(verb, "mute") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "toggle") {
+            st.toggle_mute();
+        } else if verb_eq(a, "on") || a == "1" || verb_eq(a, "true") {
+            st.set_muted(true);
+        } else if verb_eq(a, "off") || a == "0" || verb_eq(a, "false") {
+            st.set_muted(false);
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+    if verb_eq(verb, "osd") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "cycle") {
+            st.cycle_osd();
+        } else if a == "0" || verb_eq(a, "off") {
+            st.set_osd_level(0);
+        } else if a == "1" || verb_eq(a, "compact") {
+            st.set_osd_level(1);
+        } else if a == "2" || verb_eq(a, "stats") {
+            st.set_osd_level(2);
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+    if verb_eq(verb, "tab") {
+        let a = args.trim();
+        if verb_eq(a, "playlist") || a == "0" || a == "1" {
+            st.switch_tab(InspectorTab::Playlist);
+        } else if verb_eq(a, "subtitles") || verb_eq(a, "subs") || verb_eq(a, "srt") || a == "2" {
+            st.switch_tab(InspectorTab::Subtitles);
+        } else if verb_eq(a, "chapters") || verb_eq(a, "ch") || a == "3" {
+            st.switch_tab(InspectorTab::Chapters);
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+    if verb_eq(verb, "track") {
+        let a = args.trim();
+        if verb_eq(a, "next") {
+            st.next_track();
+            return (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock);
+        }
+        if verb_eq(a, "prev") {
+            st.prev_track();
+            return (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock);
+        }
+        if verb_eq(a, "add") {
+            st.add_sample_item();
+            return (SemanticOutcome::Ok, SemanticEffect::None);
+        }
+        if verb_eq(a, "up") {
+            st.move_active_track(true);
+            return (SemanticOutcome::Ok, SemanticEffect::None);
+        }
+        if verb_eq(a, "down") {
+            st.move_active_track(false);
+            return (SemanticOutcome::Ok, SemanticEffect::None);
+        }
+        if verb_eq(a, "remove") || verb_eq(a, "del") {
+            st.remove_active_track();
+            return (SemanticOutcome::Ok, SemanticEffect::None);
+        }
+        if let Ok(idx) = a.parse::<usize>() {
+            if idx < st.items.len() {
+                st.select_track(idx);
+                return (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock);
+            }
+            return (SemanticOutcome::NotFound, SemanticEffect::None);
+        }
+        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    }
+    if verb_eq(verb, "shuffle") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "toggle") {
+            st.toggle_shuffle();
+        } else if verb_eq(a, "on") || a == "1" || verb_eq(a, "true") {
+            st.set_shuffle(true);
+        } else if verb_eq(a, "off") || a == "0" || verb_eq(a, "false") {
+            st.set_shuffle(false);
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+    if verb_eq(verb, "sub.toggle") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "toggle") {
+            st.toggle_subtitles();
+        } else if verb_eq(a, "on") || a == "1" || verb_eq(a, "true") {
+            st.set_subtitles_enabled(true);
+        } else if verb_eq(a, "off") || a == "0" || verb_eq(a, "false") {
+            st.set_subtitles_enabled(false);
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+    if verb_eq(verb, "sub.delay") {
+        return (handle_sub_delay_adjust(st, args), SemanticEffect::None);
+    }
+    if verb_eq(verb, "sub.select") {
+        let Ok(idx) = args.trim().parse::<usize>() else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        let len = st.current().map(|c| c.subtitles.len()).unwrap_or(0);
+        if idx >= len {
+            return (SemanticOutcome::NotFound, SemanticEffect::None);
+        }
+        st.select_cue(idx);
+        return (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock);
+    }
+    if verb_eq(verb, "sub.add") {
+        st.add_cue_at_playhead();
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+    if verb_eq(verb, "sub.delete") {
+        st.delete_selected_cue();
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+    if verb_eq(verb, "sub.shift") {
+        let clean = args
+            .trim()
+            .strip_suffix("ms")
+            .or_else(|| args.trim().strip_suffix("MS"))
+            .unwrap_or(args.trim());
+        let Ok(delta) = clean.parse::<i64>() else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        st.shift_all_cues(delta);
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+    if verb_eq(verb, "sub.sync") {
+        st.sync_selected_cue_to_playhead();
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+    if verb_eq(verb, "sub.text") {
+        if args.trim().is_empty() {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        return if st.set_subtitle_text_direct(args) {
+            (SemanticOutcome::Ok, SemanticEffect::None)
+        } else {
+            (SemanticOutcome::Unsupported, SemanticEffect::None)
+        };
+    }
+    if verb_eq(verb, "sub.export") {
+        st.status_msg = String::from("Exporting active SRT subtitle track...");
+        return (SemanticOutcome::Ok, SemanticEffect::ExportSrt);
+    }
+    if verb_eq(verb, "chapter") {
+        let a = args.trim();
+        if verb_eq(a, "next") {
+            st.next_chapter();
+            return (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock);
+        }
+        if verb_eq(a, "prev") {
+            st.prev_chapter();
+            return (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock);
+        }
+        if verb_eq(a, "add") {
+            st.add_chapter_at_playhead();
+            return (SemanticOutcome::Ok, SemanticEffect::None);
+        }
+        if verb_eq(a, "delete") || verb_eq(a, "del") {
+            st.delete_selected_chapter();
+            return (SemanticOutcome::Ok, SemanticEffect::None);
+        }
+        if let Ok(idx) = a.parse::<usize>() {
+            let len = st.current().map(|c| c.chapters.len()).unwrap_or(0);
+            if idx < len {
+                st.jump_to_chapter(idx);
+                return (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock);
+            }
+            return (SemanticOutcome::NotFound, SemanticEffect::None);
+        }
+        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    }
+    if verb_eq(verb, "chapter.rename") {
+        if args.trim().is_empty() {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        return if st.set_chapter_title_direct(args) {
+            (SemanticOutcome::Ok, SemanticEffect::None)
+        } else {
+            (SemanticOutcome::Unsupported, SemanticEffect::None)
+        };
+    }
+    if verb_eq(verb, "scroll") {
+        return (handle_list_scroll(st, args), SemanticEffect::None);
+    }
+    if verb_eq(verb, "scan") {
+        st.status_msg = String::from("Scanning /home media folders...");
+        return (SemanticOutcome::Ok, SemanticEffect::ScanHome);
+    }
+    if verb_eq(verb, "save") {
+        st.dirty = false;
+        st.status_msg = String::from("Saved MediaPlay Studio session");
+        return (SemanticOutcome::Ok, SemanticEffect::SaveSession);
+    }
+    if verb_eq(verb, "info") {
+        let info_data = st.current().map(|c| {
+            let msg = format!(
+                "[{}] {} | {} {} {}fps | {} | {}ch {}srt | {}",
+                c.kind.badge(),
+                c.title,
+                c.codec,
+                c.resolution,
+                c.fps,
+                format_short_clock_ms(c.duration_ms),
+                c.chapters.len(),
+                c.subtitles.len(),
+                c.path
+            );
+            (c.title.clone(), msg)
+        });
+        if let Some((title, msg)) = info_data {
+            st.status_msg = msg.clone();
+            st.sem_log
+                .log_cmd(now_ms(), LogActor::Agent, 0, "info", &title, &msg);
+        } else {
+            st.status_msg = String::from("No media loaded");
+        }
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+    if verb_eq(verb, "help") {
+        st.status_msg = String::from(
+            "Cmds: play pause toggle seek frame speed loop ab volume mute osd tab track shuffle sub.* chapter* scroll scan save info",
+        );
+        st.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "help", "mediaplay", "listed commands");
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+    if verb_eq(verb, "schema") {
+        let lo = Layout::compute();
+        let js = schema_json(&lo, st);
+        let msg = format!("Schema v3: {} cmds, {} bytes", COMMANDS.len(), js.len());
+        st.status_msg = msg.clone();
+        st.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "schema", "mediaplay", &msg);
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+    if verb_eq(verb, "status") {
+        let dur = st.current().map(|c| c.duration_ms).unwrap_or(0);
+        let msg = format!(
+            "{} | #{} {} {}/{} | {} | {} | vol:{}%{} | cc:{}",
+            if st.playing { "PLAY" } else { "PAUSE" },
+            st.active_idx + 1,
+            st.current_title(),
+            format_clock_ms(st.position_ms),
+            format_short_clock_ms(dur),
+            st.speed_label(),
+            st.loop_mode.label(),
+            st.volume,
+            if st.muted { "(M)" } else { "" },
+            if st.subtitles_enabled { "on" } else { "off" }
+        );
+        st.status_msg = msg.clone();
+        st.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "status", "mediaplay", &msg);
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    (SemanticOutcome::Unsupported, SemanticEffect::None)
+}
+
 /// Pure host-testable direct semantic action handler returning `(outcome, os_effect)`.
 pub fn handle_semantic_act_with_effect(
     st: &mut PlayerState,
     node_id: u32,
     action: SemanticAction<'_>,
 ) -> (SemanticOutcome, SemanticEffect) {
+    // --- 0. Root Command/Action Controller (NID_APP_CTL = 1) ---
+    if node_id == NID_APP_CTL {
+        return match action {
+            SemanticAction::Command(cmd) | SemanticAction::SetValue(cmd) => {
+                execute_command(st, cmd)
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
+            _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
+        };
+    }
+
     match node_id {
         // --- Tabs ---
         NODE_TAB_PLAYLIST => match action {
@@ -772,8 +1541,37 @@ pub fn handle_semantic_act_with_effect(
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },
 
-        // --- Viewport & Transport Row 1 ---
-        NODE_VIEWPORT | NODE_BTN_PLAY_PAUSE => match action {
+        // --- Viewport Canvas ---
+        NODE_VIEWPORT => match action {
+            SemanticAction::Invoke | SemanticAction::Toggle => {
+                st.edit_focus = EditFocus::None;
+                st.toggle_play();
+                (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock)
+            }
+            SemanticAction::Command(cmd) | SemanticAction::SetValue(cmd) => {
+                execute_command(st, cmd)
+            }
+            SemanticAction::Scroll(arg) => {
+                let s = arg.trim();
+                if verb_eq(s, "up") {
+                    st.adjust_volume(5);
+                    (SemanticOutcome::Ok, SemanticEffect::None)
+                } else if verb_eq(s, "down") {
+                    st.adjust_volume(-5);
+                    (SemanticOutcome::Ok, SemanticEffect::None)
+                } else {
+                    handle_seek_adjust(st, s)
+                }
+            }
+            SemanticAction::Focus => {
+                st.edit_focus = EditFocus::None;
+                (SemanticOutcome::Ok, SemanticEffect::None)
+            }
+            _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
+        },
+
+        // --- Transport Row 1 ---
+        NODE_BTN_PLAY_PAUSE => match action {
             SemanticAction::Invoke | SemanticAction::Toggle => {
                 st.edit_focus = EditFocus::None;
                 st.toggle_play();
@@ -828,6 +1626,21 @@ pub fn handle_semantic_act_with_effect(
                 st.cycle_speed();
                 (SemanticOutcome::Ok, SemanticEffect::None)
             }
+            SemanticAction::Adjust(arg) | SemanticAction::SetValue(arg) => {
+                let s = arg.trim();
+                if verb_eq(s, "inc") || verb_eq(s, "faster") || s == "+1" || s == "+" {
+                    st.step_speed(true);
+                    (SemanticOutcome::Ok, SemanticEffect::None)
+                } else if verb_eq(s, "dec") || verb_eq(s, "slower") || s == "-1" || s == "-" {
+                    st.step_speed(false);
+                    (SemanticOutcome::Ok, SemanticEffect::None)
+                } else if let Some(pct) = parse_speed_pct(s) {
+                    st.set_speed_pct(pct);
+                    (SemanticOutcome::Ok, SemanticEffect::None)
+                } else {
+                    (SemanticOutcome::Unsupported, SemanticEffect::None)
+                }
+            }
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },
         NODE_BTN_LOOP => match action {
@@ -858,6 +1671,9 @@ pub fn handle_semantic_act_with_effect(
                 st.status_msg = format!("Seek -> {}", format_clock_ms(st.position_ms));
                 (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock)
             }
+            SemanticAction::Adjust(arg) | SemanticAction::Scroll(arg) => {
+                handle_seek_adjust(st, arg)
+            }
             SemanticAction::Invoke => {
                 st.seek_rel(10_000);
                 (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock)
@@ -886,6 +1702,9 @@ pub fn handle_semantic_act_with_effect(
                 };
                 st.set_volume(v);
                 (SemanticOutcome::Ok, SemanticEffect::None)
+            }
+            SemanticAction::Adjust(arg) | SemanticAction::Scroll(arg) => {
+                (handle_volume_adjust(st, arg), SemanticEffect::None)
             }
             SemanticAction::Invoke => {
                 let next = if st.volume >= 100 {
@@ -924,11 +1743,25 @@ pub fn handle_semantic_act_with_effect(
             }
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },
+        NODE_SUB_DELAY_READOUT => match action {
+            SemanticAction::Adjust(arg) | SemanticAction::SetValue(arg) => {
+                (handle_sub_delay_adjust(st, arg), SemanticEffect::None)
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
+            _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
+        },
         NODE_BTN_SUB_DELAY_PLUS => match action {
             SemanticAction::Invoke => {
                 st.adjust_sub_delay(100);
                 (SemanticOutcome::Ok, SemanticEffect::None)
             }
+            _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
+        },
+
+        // --- Active Inspector ScrollArea Container ---
+        NODE_ACTIVE_LIST => match action {
+            SemanticAction::Scroll(arg) => (handle_list_scroll(st, arg), SemanticEffect::None),
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },
 
@@ -972,12 +1805,15 @@ pub fn handle_semantic_act_with_effect(
             && id >= NODE_PL_ROW_BASE
             && id < NODE_PL_ROW_BASE + PLAYLIST_VISIBLE_ROWS as u32 =>
         {
+            if let SemanticAction::Scroll(arg) = action {
+                return (handle_list_scroll(st, arg), SemanticEffect::None);
+            }
             let idx = st.pl_scroll + (id - NODE_PL_ROW_BASE) as usize;
             if idx >= st.items.len() {
                 return (SemanticOutcome::NotFound, SemanticEffect::None);
             }
             match action {
-                SemanticAction::Select | SemanticAction::Invoke => {
+                SemanticAction::Select | SemanticAction::Invoke | SemanticAction::Focus => {
                     st.select_track(idx);
                     (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock)
                 }
@@ -1074,13 +1910,16 @@ pub fn handle_semantic_act_with_effect(
             && id >= NODE_SUB_ROW_BASE
             && id < NODE_SUB_ROW_BASE + SUBTITLE_VISIBLE_ROWS as u32 =>
         {
+            if let SemanticAction::Scroll(arg) = action {
+                return (handle_list_scroll(st, arg), SemanticEffect::None);
+            }
             let idx = st.sub_scroll + (id - NODE_SUB_ROW_BASE) as usize;
             let len = st.current().map(|c| c.subtitles.len()).unwrap_or(0);
             if idx >= len {
                 return (SemanticOutcome::NotFound, SemanticEffect::None);
             }
             match action {
-                SemanticAction::Select | SemanticAction::Invoke => {
+                SemanticAction::Select | SemanticAction::Invoke | SemanticAction::Focus => {
                     st.select_cue(idx);
                     (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock)
                 }
@@ -1128,13 +1967,16 @@ pub fn handle_semantic_act_with_effect(
             && id >= NODE_CH_ROW_BASE
             && id < NODE_CH_ROW_BASE + CHAPTER_VISIBLE_ROWS as u32 =>
         {
+            if let SemanticAction::Scroll(arg) = action {
+                return (handle_list_scroll(st, arg), SemanticEffect::None);
+            }
             let idx = st.ch_scroll + (id - NODE_CH_ROW_BASE) as usize;
             let len = st.current().map(|c| c.chapters.len()).unwrap_or(0);
             if idx >= len {
                 return (SemanticOutcome::NotFound, SemanticEffect::None);
             }
             match action {
-                SemanticAction::Select | SemanticAction::Invoke => {
+                SemanticAction::Select | SemanticAction::Invoke | SemanticAction::Focus => {
                     st.jump_to_chapter(idx);
                     (SemanticOutcome::Ok, SemanticEffect::ResetPlayClock)
                 }
@@ -1160,7 +2002,129 @@ pub fn handle_semantic_act(
 mod tests {
     use super::*;
     use crate::layout::{WIN_H, WIN_W};
-    use app_semantic::{ST_CHECKED, ST_FOCUSED, ST_INTERACTIVE, ST_SELECTED};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, SCHEMA_JSON_MAX,
+        ST_CHECKED, ST_FOCUSED, ST_INTERACTIVE, ST_SELECTED,
+    };
+
+    fn assert_valid_json(s: &str) {
+        struct P<'a> {
+            b: &'a [u8],
+            i: usize,
+        }
+        impl<'a> P<'a> {
+            fn ws(&mut self) {
+                while self.i < self.b.len()
+                    && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t')
+                {
+                    self.i += 1;
+                }
+            }
+            fn peek(&self) -> Option<u8> {
+                self.b.get(self.i).copied()
+            }
+            fn val(&mut self) {
+                self.ws();
+                match self.peek() {
+                    Some(b'{') => self.obj(),
+                    Some(b'[') => self.arr(),
+                    Some(b'"') => self.str(),
+                    Some(b'0'..=b'9' | b'-') => self.num(),
+                    Some(b't') if self.b[self.i..].starts_with(b"true") => self.i += 4,
+                    Some(b'f') if self.b[self.i..].starts_with(b"false") => self.i += 5,
+                    Some(b'n') if self.b[self.i..].starts_with(b"null") => self.i += 4,
+                    other => panic!("unexpected JSON byte {:?} at {}", other, self.i),
+                }
+            }
+            fn obj(&mut self) {
+                self.i += 1;
+                self.ws();
+                if self.peek() == Some(b'}') {
+                    self.i += 1;
+                    return;
+                }
+                loop {
+                    self.ws();
+                    self.str();
+                    self.ws();
+                    assert_eq!(self.peek(), Some(b':'));
+                    self.i += 1;
+                    self.val();
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b'}') => {
+                            self.i += 1;
+                            return;
+                        }
+                        other => panic!("expected ',' or '}}' at {}: {:?}", self.i, other),
+                    }
+                }
+            }
+            fn arr(&mut self) {
+                self.i += 1;
+                self.ws();
+                if self.peek() == Some(b']') {
+                    self.i += 1;
+                    return;
+                }
+                loop {
+                    self.val();
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b']') => {
+                            self.i += 1;
+                            return;
+                        }
+                        other => panic!("expected ',' or ']' at {}: {:?}", self.i, other),
+                    }
+                }
+            }
+            fn str(&mut self) {
+                assert_eq!(self.peek(), Some(b'"'));
+                self.i += 1;
+                while self.i < self.b.len() {
+                    match self.b[self.i] {
+                        b'"' => {
+                            self.i += 1;
+                            return;
+                        }
+                        b'\\' => {
+                            self.i += 1;
+                            match self.peek() {
+                                Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
+                                    self.i += 1
+                                }
+                                Some(b'u') => self.i += 5,
+                                other => panic!("bad escape {:?} at {}", other, self.i),
+                            }
+                        }
+                        c if c < 0x20 => panic!("control char {} at {}", c, self.i),
+                        _ => self.i += 1,
+                    }
+                }
+                panic!("unterminated JSON string");
+            }
+            fn num(&mut self) {
+                if self.peek() == Some(b'-') {
+                    self.i += 1;
+                }
+                let start = self.i;
+                while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                    self.i += 1;
+                }
+                assert!(self.i > start, "bad JSON number at {}", self.i);
+            }
+        }
+        let mut p = P {
+            b: s.as_bytes(),
+            i: 0,
+        };
+        p.val();
+        p.ws();
+        assert_eq!(p.i, p.b.len(), "trailing bytes in JSON at {}", p.i);
+    }
 
     #[test]
     fn semantic_tree_valid_across_all_tabs_and_states() {
@@ -1169,8 +2133,14 @@ mod tests {
 
         // 1. Default Playlist tab (paused)
         let t_pl = build_semantic_tree(&lo, &st);
-        t_pl.assert_valid(WIN_W as i32, WIN_H as i32);
+        t_pl.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert!(t_pl.len() <= app_semantic::MAX_NODES);
+        assert_eq!(t_pl.find(NID_APP_CTL).unwrap().role, Role::Command);
+        assert_eq!(t_pl.find(NODE_VIEWPORT).unwrap().role, Role::Canvas);
+        assert_eq!(t_pl.find(NODE_SCRUBBER).unwrap().role, Role::Slider);
+        assert_eq!(t_pl.find(NODE_VOLUME_BAR).unwrap().role, Role::Slider);
+        assert_eq!(t_pl.find(NODE_ACTIVE_LIST).unwrap().role, Role::ScrollArea);
+        assert_eq!(t_pl.find(NODE_PL_ROW_BASE).unwrap().parent_id, NODE_ACTIVE_LIST);
         assert!(t_pl.find(NODE_NOW_PLAYING).unwrap().value.contains("Neon Skyline"));
         assert!(t_pl.find(NODE_PLAYBACK_STATE).unwrap().value.contains("PAUSE"));
         assert!(t_pl.find(NODE_ACTIVE_SUBTITLE).unwrap().value.contains("SRT#3"));
@@ -1200,7 +2170,8 @@ mod tests {
         st.playing = true;
         st.cycle_ab_loop();
         let t_sub = build_semantic_tree(&lo, &st);
-        t_sub.assert_valid(WIN_W as i32, WIN_H as i32);
+        t_sub.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+        assert_eq!(t_sub.find(NODE_SUB_ROW_BASE).unwrap().parent_id, NODE_ACTIVE_LIST);
         check_unique_labels(&t_sub);
         assert_ne!(t_sub.find(NODE_TAB_SUBTITLES).unwrap().states & ST_SELECTED, 0);
         assert_ne!(t_sub.find(NODE_SUB_TEXT_INPUT).unwrap().states & ST_FOCUSED, 0);
@@ -1212,7 +2183,8 @@ mod tests {
         st.focus_edit(EditFocus::ChapterTitle);
         st.toggle_mute();
         let t_ch = build_semantic_tree(&lo, &st);
-        t_ch.assert_valid(WIN_W as i32, WIN_H as i32);
+        t_ch.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+        assert_eq!(t_ch.find(NODE_CH_ROW_BASE).unwrap().parent_id, NODE_ACTIVE_LIST);
         check_unique_labels(&t_ch);
         assert_ne!(t_ch.find(NODE_TAB_CHAPTERS).unwrap().states & ST_SELECTED, 0);
         assert_ne!(t_ch.find(NODE_CH_NAME_INPUT).unwrap().states & ST_FOCUSED, 0);
@@ -1320,7 +2292,224 @@ mod tests {
 
         // Tree remains 100% valid after all mutations
         let after = build_semantic_tree(&lo, &st);
-        after.assert_valid(WIN_W as i32, WIN_H as i32);
+        after.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+    }
+
+    #[test]
+    fn semantic_v3_commands_sliders_scroll_and_setvalue_fallback() {
+        let lo = Layout::compute();
+        let mut st = PlayerState::new();
+
+        // Play, pause, toggle, seek, frame, speed, loop, ab
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("play")),
+            SemanticOutcome::Ok
+        );
+        assert!(st.playing);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::SetValue("pause")),
+            SemanticOutcome::Ok
+        );
+        assert!(!st.playing);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("seek +10s")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.position_ms, 28_500);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("frame next")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("speed 1.5x")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.speed_pct(), 150);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("loop one")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.loop_mode, LoopMode::One);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("ab cycle")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("ab clear")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.ab_loop, AbLoop::Off);
+
+        // Volume & scrubber & subtitle delay Adjust + Scroll
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_VOLUME_BAR, SemanticAction::Adjust("-20")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.volume, 65);
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_VOLUME_BAR, SemanticAction::Scroll("up")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.volume, 70);
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_SCRUBBER, SemanticAction::Adjust("+5s")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_SUB_DELAY_READOUT, SemanticAction::Adjust("+200")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.sub_delay_ms, 200);
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_BTN_SPEED, SemanticAction::Adjust("dec")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.speed_pct(), 125);
+
+        // Viewport Canvas Scroll & Command
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_VIEWPORT, SemanticAction::Scroll("up")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.volume, 75);
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_VIEWPORT, SemanticAction::Command("osd stats")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.osd_level, 2);
+
+        // Playlist, subtitles, chapters, scrollarea commands
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("track add")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("shuffle on")),
+            SemanticOutcome::Ok
+        );
+        assert!(st.shuffle);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("tab subtitles")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.tab, InspectorTab::Subtitles);
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_ACTIVE_LIST, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("sub.delay -100")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.sub_delay_ms, 100);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("sub.text Hello v3")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("chapter add")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("chapter.rename Act II")),
+            SemanticOutcome::Ok
+        );
+
+        // Scan, save, export, info, help, schema, status
+        assert_eq!(
+            handle_semantic_act_with_effect(&mut st, NID_APP_CTL, SemanticAction::Command("scan")),
+            (SemanticOutcome::Ok, SemanticEffect::ScanHome)
+        );
+        assert_eq!(
+            handle_semantic_act_with_effect(&mut st, NID_APP_CTL, SemanticAction::Command("save")),
+            (SemanticOutcome::Ok, SemanticEffect::SaveSession)
+        );
+        assert_eq!(
+            handle_semantic_act_with_effect(&mut st, NID_APP_CTL, SemanticAction::Command("sub.export")),
+            (SemanticOutcome::Ok, SemanticEffect::ExportSrt)
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("info")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("help")),
+            SemanticOutcome::Ok
+        );
+        assert!(st.status_msg.contains("seek"));
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("schema")),
+            SemanticOutcome::Ok
+        );
+        assert!(st.status_msg.contains("Schema v3"));
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("status")),
+            SemanticOutcome::Ok
+        );
+
+        // Invalid commands return Unsupported cleanly
+        for bad in ["", "bogus", "seek nope", "speed 9x", "loop forever", "osd 9", "tab unknown"] {
+            assert_eq!(
+                handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+
+        build_semantic_tree(&lo, &st).assert_valid_v3(WIN_W as i32, WIN_H as i32);
+    }
+
+    #[test]
+    fn semantic_logger_bounded_and_redacted_contract() {
+        let lo = Layout::compute();
+        let mut st = PlayerState::new();
+        assert!(!st.sem_log.is_empty());
+        assert_eq!(st.sem_log.entries()[0].verb, "app.start");
+
+        let tree = build_semantic_tree(&lo, &st);
+        let mut logger = core::mem::replace(&mut st.sem_log, SemanticLogger::new("mediaplay"));
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            77,
+            Some(SemanticAction::SetValue("volume =42")),
+            &mut logger,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut st, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(st.volume, 42);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().verb, "command");
+        assert_eq!(logger.last().unwrap().target, "MediaPlay Control");
+
+        assert_logger_bounded_and_redacted(&mut logger);
+    }
+
+    #[test]
+    fn semantic_schema_json_valid_bounded_and_synced() {
+        let lo = Layout::compute();
+        let st = PlayerState::new();
+        let json = schema_json(&lo, &st);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert_valid_json(&json);
+        assert!(json.contains("\"app_id\":\"mediaplay\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(json.contains(&needle), "schema_json missing verb {}", cmd.verb);
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert_valid_json(disk);
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "semantic.schema.json on disk must match schema_json(&Layout::compute(), &PlayerState::new())"
+        );
     }
 
     #[test]

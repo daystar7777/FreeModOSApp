@@ -611,6 +611,31 @@ pub fn has_secret_leak(output: &str) -> bool {
     false
 }
 
+/// Unified secret/API-key detector combining `app_semantic::contains_secret_pattern`
+/// and `has_secret_leak` so credentials never leak into semantic trees or logs.
+pub fn contains_any_secret(text: &str) -> bool {
+    app_semantic::contains_secret_pattern(text) || has_secret_leak(text)
+}
+
+/// Detect sensitive template variable names (`api_key`, `token`, `secret`, `password`, `auth`, `key`).
+pub fn is_sensitive_var_name(name: &str) -> bool {
+    let low: String = name.chars().map(|c| c.to_ascii_lowercase()).collect();
+    low.contains("key")
+        || low.contains("secret")
+        || low.contains("token")
+        || low.contains("pass")
+        || low.contains("auth")
+}
+
+/// Redact any string containing secret/API-key material into `"[REDACTED]"`.
+pub fn redact_if_secret(text: &str) -> String {
+    if contains_any_secret(text) {
+        String::from("[REDACTED]")
+    } else {
+        String::from(text)
+    }
+}
+
 /// Strict zero-float, zero-dependency RFC 8259 JSON validator (`json_valid` assertion).
 pub fn validate_json(input: &str) -> bool {
     let bytes = input.as_bytes();

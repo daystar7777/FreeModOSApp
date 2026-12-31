@@ -19,6 +19,7 @@ mod app {
     use alloc::boxed::Box;
     use alloc::format;
     use alloc::string::String;
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
     use gui_core::Font8x16;
     use studio_io::NativeFs;
     use uitk::{key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
@@ -30,11 +31,14 @@ mod app {
     };
 
     use crate::engine::{
-        AppMode, FocusField, HitTarget, Layout, MailReaderBtn, MailStudioState, TopIoBtn,
+        now_ms, AppMode, FocusField, HitTarget, Layout, MailReaderBtn, MailStudioState, TopIoBtn,
         VISIBLE_CONTACT_ROWS, VISIBLE_MAIL_ROWS, WIN_H, WIN_W, WIN_X, WIN_Y,
     };
     use crate::model::MailFolder;
-    use crate::semantic::{self, SemanticEffects};
+    use crate::semantic::{
+        self, SemanticEffects, ID_CONTACT_LIST_SCROLL, ID_MAIL_LIST_SCROLL, ID_MAIL_READER_DOC,
+        NID_APP_CTL,
+    };
     use crate::ui::{self, PointerUi};
 
     fn copy_to_clipboard(client: &mut GuiClient, text: &str) {
@@ -617,6 +621,7 @@ mod app {
             &win,
             &mut semantic_hash,
         );
+        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -628,20 +633,59 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
+                        state.sem_log.record(
+                            now_ms(),
+                            NID_APP_CTL,
+                            0,
+                            LogKind::Lifecycle,
+                            LogLevel::Info,
+                            LogActor::Human,
+                            false,
+                            true,
+                            "app.exit",
+                            "mailstudio",
+                            "close_request",
+                        );
+                        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
                     UiEvent::SemanticAct(act) => {
                         let mut effects = SemanticEffects::default();
-                        let mutated = app_semantic::dispatch_semantic_act(
+                        let tree = semantic::build_semantic_tree(&state);
+                        let mut logger = core::mem::replace(
+                            &mut state.sem_log,
+                            SemanticLogger::new("mailstudio"),
+                        );
+                        let mutated = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut logger,
+                            now_ms(),
+                            Some(&tree),
                             |nid, action| {
                                 semantic::handle_semantic_act(&mut state, nid, action, &mut effects)
                             },
                         );
+                        let inner_log = core::mem::replace(&mut state.sem_log, logger);
+                        for e in inner_log.entries() {
+                            state.sem_log.record(
+                                e.ts_ms,
+                                e.node_id,
+                                e.act_id,
+                                e.kind,
+                                e.level,
+                                e.actor,
+                                e.sensitive,
+                                e.no_coalesce,
+                                &e.verb,
+                                &e.target,
+                                &e.detail,
+                            );
+                        }
                         apply_semantic_effects(&mut state, &mut fs, effects);
+                        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
                         if mutated {
                             redraw = true;
                         }
@@ -657,22 +701,60 @@ mod app {
                     UiEvent::Key(k) => {
                         if k.flags & KEY_FLAG_DOWN != 0 {
                             if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                                state.sem_log.record(
+                                    now_ms(),
+                                    NID_APP_CTL,
+                                    0,
+                                    LogKind::Lifecycle,
+                                    LogLevel::Info,
+                                    LogActor::Human,
+                                    false,
+                                    true,
+                                    "app.exit",
+                                    "mailstudio",
+                                    "alt_f4",
+                                );
+                                let _ = state.sem_log.flush_to_os(&mut client, win.wid);
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
-                            redraw |= handle_key(
+                            if handle_key(
                                 &mut client,
                                 &mut state,
                                 &mut fs,
                                 k.vk,
                                 k.modifiers,
                                 k.input,
-                            );
+                            ) {
+                                let detail = state.status_msg.clone();
+                                state.sem_log.log_human(
+                                    now_ms(),
+                                    NID_APP_CTL,
+                                    "key",
+                                    state.mode.label(),
+                                    &detail,
+                                );
+                                redraw = true;
+                            }
                         }
                     }
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                state.sem_log.record(
+                                    now_ms(),
+                                    NID_APP_CTL,
+                                    0,
+                                    LogKind::Lifecycle,
+                                    LogLevel::Info,
+                                    LogActor::Human,
+                                    false,
+                                    true,
+                                    "app.exit",
+                                    "mailstudio",
+                                    "close_button",
+                                );
+                                let _ = state.sem_log.flush_to_os(&mut client, win.wid);
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -706,6 +788,14 @@ mod app {
                                 ptr.hover = hit;
                                 if hit == Some(target) {
                                     handle_click(&mut state, &mut fs, target);
+                                    let detail = state.status_msg.clone();
+                                    state.sem_log.log_human(
+                                        now_ms(),
+                                        NID_APP_CTL,
+                                        "click",
+                                        state.mode.label(),
+                                        &detail,
+                                    );
                                 }
                                 redraw = true;
                             }
@@ -727,6 +817,13 @@ mod app {
                                             state.mail_list_scroll =
                                                 (state.mail_list_scroll + 1).min(max_s);
                                         }
+                                        state.sem_log.log_human(
+                                            now_ms(),
+                                            ID_MAIL_LIST_SCROLL,
+                                            "wheel.scroll",
+                                            "Mail Message List",
+                                            &format!("offset={}", state.mail_list_scroll),
+                                        );
                                         redraw = true;
                                     } else if Layout::detail_pane_rect().contains_point(p.x, p.y) {
                                         if up {
@@ -735,6 +832,13 @@ mod app {
                                         } else {
                                             state.reader_scroll += 2;
                                         }
+                                        state.sem_log.log_human(
+                                            now_ms(),
+                                            ID_MAIL_READER_DOC,
+                                            "wheel.scroll",
+                                            "Email Thread Reader",
+                                            &format!("line={}", state.reader_scroll),
+                                        );
                                         redraw = true;
                                     }
                                 }
@@ -751,6 +855,13 @@ mod app {
                                             state.contact_list_scroll =
                                                 (state.contact_list_scroll + 1).min(max_s);
                                         }
+                                        state.sem_log.log_human(
+                                            now_ms(),
+                                            ID_CONTACT_LIST_SCROLL,
+                                            "wheel.scroll",
+                                            "Contacts List",
+                                            &format!("offset={}", state.contact_list_scroll),
+                                        );
                                         redraw = true;
                                     }
                                 }
@@ -774,6 +885,7 @@ mod app {
                     &mut semantic_hash,
                 );
             }
+            let _ = state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -785,11 +897,20 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let state = engine::MailStudioState::new();
+        println!("{}", semantic::schema_json(&state));
+    }
+}
 
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE, SCHEMA_JSON_MAX,
+        ST_INTERACTIVE, ST_SECRET,
+    };
     use studio_io::{FsBackend, MemoryFs};
 
     use crate::engine::{
@@ -804,14 +925,17 @@ mod tests {
         weekday_ymd, ContactGroup, MailFolder,
     };
     use crate::semantic::{
-        self, SemanticEffects, ID_BTN_ARCHIVE, ID_BTN_CAL_NEW_EVENT, ID_BTN_CAL_NEXT,
-        ID_BTN_CAL_PREV, ID_BTN_COMPOSE, ID_BTN_COMPOSE_SEND, ID_BTN_CONTACT_EMAIL,
-        ID_BTN_CONTACT_NEW, ID_BTN_CONTACT_SAVE, ID_BTN_EV_SAVE, ID_BTN_EXPORT_EML,
-        ID_BTN_EXPORT_ICS, ID_BTN_EXPORT_VCF, ID_BTN_IMPORT_HOME, ID_BTN_STAR, ID_BTN_THEME,
-        ID_CAL_DAY_BASE, ID_CONTACT_GROUP_BASE, ID_FOLDER_BASE, ID_INPUT_COMPOSE_BODY,
-        ID_INPUT_COMPOSE_SUBJECT, ID_INPUT_COMPOSE_TO, ID_INPUT_CONTACT_EMAIL,
-        ID_INPUT_CONTACT_NAME, ID_INPUT_EV_DATE, ID_INPUT_EV_LOCATION, ID_INPUT_EV_TITLE,
-        ID_INPUT_SEARCH, ID_TAB_CALENDAR, ID_TAB_CONTACTS, ID_TAB_MAIL,
+        self, SemanticEffects, COMMANDS, ID_AGENDA_ITEM_BASE, ID_AGENDA_SCROLL, ID_BTN_ARCHIVE,
+        ID_BTN_CAL_NEW_EVENT, ID_BTN_CAL_NEXT, ID_BTN_CAL_PREV, ID_BTN_COMPOSE,
+        ID_BTN_COMPOSE_SEND, ID_BTN_CONTACT_EMAIL, ID_BTN_CONTACT_NEW, ID_BTN_CONTACT_SAVE,
+        ID_BTN_EV_SAVE, ID_BTN_EXPORT_EML, ID_BTN_EXPORT_ICS, ID_BTN_EXPORT_VCF,
+        ID_BTN_IMPORT_HOME, ID_BTN_STAR, ID_BTN_THEME, ID_CAL_DAY_BASE, ID_CONTACT_GROUP_BASE,
+        ID_CONTACT_ITEM_BASE, ID_CONTACT_LIST_SCROLL, ID_FOLDER_BASE, ID_INPUT_ACCOUNT_PASSWORD,
+        ID_INPUT_COMPOSE_BODY, ID_INPUT_COMPOSE_SUBJECT, ID_INPUT_COMPOSE_TO,
+        ID_INPUT_CONTACT_EMAIL, ID_INPUT_CONTACT_NAME, ID_INPUT_EV_DATE, ID_INPUT_EV_LOCATION,
+        ID_INPUT_EV_TITLE, ID_INPUT_SEARCH, ID_MAIL_LIST_SCROLL, ID_MAIL_READER_DOC,
+        ID_MSG_ITEM_BASE, ID_STATUS_LEFT, ID_TAB_CALENDAR, ID_TAB_CONTACTS, ID_TAB_MAIL,
+        NID_APP_CTL,
     };
 
     #[test]
@@ -1155,9 +1279,21 @@ mod tests {
         let mut st = MailStudioState::new();
         let mut fs = MemoryFs::new();
 
-        // 1. Default Mail Reader mode must be valid and expose >= 42 interactive controls
+        // 1. Default Mail Reader mode must be valid v3 and expose >= 42 interactive controls
         let mail_tree = semantic::build_semantic_tree(&st);
-        mail_tree.assert_valid(WIN_W as i32, WIN_H as i32);
+        mail_tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+        let ctl = mail_tree.find(NID_APP_CTL).expect("NID_APP_CTL");
+        assert_eq!(ctl.role, Role::Command);
+        assert_eq!(ctl.label, "MailStudio Control");
+        assert_ne!(ctl.states & CAP_COMMAND, 0);
+        assert_ne!(ctl.states & CAP_SET_VALUE, 0);
+        let pwd = mail_tree.find(ID_INPUT_ACCOUNT_PASSWORD).expect("password node");
+        assert_eq!(pwd.role, Role::Password);
+        assert_ne!(pwd.states & ST_SECRET, 0);
+        assert!(pwd.value.is_empty());
+        assert_eq!(mail_tree.find(ID_MAIL_LIST_SCROLL).unwrap().role, Role::ScrollArea);
+        assert_ne!(mail_tree.find(ID_MAIL_LIST_SCROLL).unwrap().states & CAP_SCROLL, 0);
+        assert_eq!(mail_tree.find(ID_MSG_ITEM_BASE).unwrap().parent_id, ID_MAIL_LIST_SCROLL);
         let mail_interactive = mail_tree
             .nodes()
             .iter()
@@ -1195,7 +1331,7 @@ mod tests {
             SemanticOutcome::Ok
         );
         let compose_tree = semantic::build_semantic_tree(&st);
-        compose_tree.assert_valid(WIN_W as i32, WIN_H as i32);
+        compose_tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
 
         assert_eq!(
             semantic::handle_semantic_act(
@@ -1238,7 +1374,9 @@ mod tests {
             SemanticOutcome::Ok
         );
         let cal_tree = semantic::build_semantic_tree(&st);
-        cal_tree.assert_valid(WIN_W as i32, WIN_H as i32);
+        cal_tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+        assert_eq!(cal_tree.find(ID_AGENDA_SCROLL).unwrap().role, Role::ScrollArea);
+        assert_eq!(cal_tree.find(ID_AGENDA_ITEM_BASE).unwrap().parent_id, ID_AGENDA_SCROLL);
         let cal_interactive = cal_tree
             .nodes()
             .iter()
@@ -1288,7 +1426,9 @@ mod tests {
             SemanticOutcome::Ok
         );
         let ct_tree = semantic::build_semantic_tree(&st);
-        ct_tree.assert_valid(WIN_W as i32, WIN_H as i32);
+        ct_tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+        assert_eq!(ct_tree.find(ID_CONTACT_LIST_SCROLL).unwrap().role, Role::ScrollArea);
+        assert_eq!(ct_tree.find(ID_CONTACT_ITEM_BASE).unwrap().parent_id, ID_CONTACT_LIST_SCROLL);
 
         assert_eq!(
             semantic::handle_semantic_act(&mut st, ID_CONTACT_GROUP_BASE + 1, SemanticAction::Select, &mut eff),
@@ -1385,5 +1525,225 @@ mod tests {
         assert!(parse_mbox("not an mbox", 1).is_err());
         assert!(parse_ics("not an ics", 1).is_err());
         assert!(parse_vcf("not a vcard", 1).is_err());
+    }
+
+    #[test]
+    fn v3_commands_scroll_adjust_credential_redaction_and_schema_json_synced() {
+        let mut st = MailStudioState::new();
+        let mut fs = MemoryFs::new();
+        let mut eff = SemanticEffects::default();
+        assert!(!st.sem_log.is_empty());
+        assert_eq!(st.sem_log.entries()[0].verb, "app.start");
+
+        // SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::SetValue("folder starred"),
+                &mut eff
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.folder, MailFolder::Starred);
+
+        // Mail, Calendar, Contacts, and I/O commands via NID_APP_CTL
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("folder inbox"), &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("theme dark"), &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.theme, StudioTheme::Dark);
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("mail.filter unread"), &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert!(st.unread_only);
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("mail.filter all"), &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("search Release"), &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.search_query, "Release");
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("search clear"), &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("send to=minji.seo@freemodos.org subject=\"V3 Ready\" body=\"All checks passed.\""),
+                &mut eff
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(eff.send_composed);
+        assert!(st.send_composed_mail(&mut fs));
+
+        // Scroll & Adjust on Mail list and Reader doc
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, ID_MAIL_READER_DOC, SemanticAction::Scroll("down"), &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.reader_scroll, 2);
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, ID_MAIL_READER_DOC, SemanticAction::Adjust("+4"), &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.reader_scroll, 6);
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, ID_MAIL_LIST_SCROLL, SemanticAction::Scroll("top"), &mut eff),
+            SemanticOutcome::Ok
+        );
+
+        // Calendar & Contacts commands
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("cal.event new title=\"Ship v3\" date=2026-12-30 start=09:00 end=10:00"),
+                &mut eff
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.ev_title, "Ship v3");
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("cal.event save"), &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert!(eff.save_event);
+        assert!(st.save_event(&mut fs));
+
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("contact.group partners"), &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.contact_group_filter, ContactGroup::Partners);
+
+        // Strict credential/password redaction via BOTH account.config AND Role::Password node!
+        let tree_mail = {
+            st.switch_mode(AppMode::Mail);
+            semantic::build_semantic_tree(&st)
+        };
+        let mut act_logger = SemanticLogger::new("mailstudio");
+
+        let out_cfg = dispatch_action_logged(
+            NID_APP_CTL,
+            31,
+            Some(SemanticAction::Command(
+                "account.config imap=imap.secure.test:993 smtp=smtp.secure.test:587 user=alex@secure.test tls=on password=TopSecretMailPassword99",
+            )),
+            &mut act_logger,
+            1000,
+            Some(&tree_mail),
+            |nid, act| semantic::handle_semantic_act(&mut st, nid, act, &mut eff),
+        );
+        assert_eq!(out_cfg, SemanticOutcome::Ok);
+        assert_eq!(st.account.imap_host, "imap.secure.test");
+        assert_eq!(st.account.smtp_host, "smtp.secure.test");
+        assert!(st.account.has_password());
+        assert!(!st.status_msg.contains("TopSecretMailPassword99"));
+
+        let out_pwd = dispatch_action_logged(
+            ID_INPUT_ACCOUNT_PASSWORD,
+            32,
+            Some(SemanticAction::SetValue("AnotherSecretAppPass77")),
+            &mut act_logger,
+            1200,
+            Some(&tree_mail),
+            |nid, act| semantic::handle_semantic_act(&mut st, nid, act, &mut eff),
+        );
+        assert_eq!(out_pwd, SemanticOutcome::Ok);
+        assert!(st.account.has_password());
+        assert_eq!(act_logger.last().unwrap().detail, "[REDACTED]");
+        assert!(act_logger.last().unwrap().sensitive);
+
+        // Verify ZERO plaintext secrets in SemanticTree, status bar, act_logger, or st.sem_log!
+        let tree_after = semantic::build_semantic_tree(&st);
+        tree_after.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+        for n in tree_after.nodes() {
+            assert!(!n.label.contains("TopSecretMailPassword99"));
+            assert!(!n.value.contains("TopSecretMailPassword99"));
+            assert!(!n.label.contains("AnotherSecretAppPass77"));
+            assert!(!n.value.contains("AnotherSecretAppPass77"));
+        }
+        for e in act_logger.entries().iter().chain(st.sem_log.entries().iter()) {
+            assert!(
+                !e.detail.contains("TopSecretMailPassword99")
+                    && !e.detail.contains("AnotherSecretAppPass77")
+                    && !e.target.contains("TopSecretMailPassword99")
+                    && !e.target.contains("AnotherSecretAppPass77"),
+                "credential leaked in semantic log: {:?}",
+                e
+            );
+        }
+
+        // Help, schema, status, clear_secret, unsupported, not_found
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("account.clear_secret"), &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert!(!st.account.has_password());
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("help"), &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("schema"), &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert!(st.status_msg.contains("Schema v3"));
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("status"), &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("bogus_cmd"), &mut eff),
+            SemanticOutcome::Unsupported
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, ID_STATUS_LEFT, SemanticAction::Invoke, &mut eff),
+            SemanticOutcome::Unsupported
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, 999999, SemanticAction::Invoke, &mut eff),
+            SemanticOutcome::NotFound
+        );
+
+        // Logged SetValue fallback + bounded/redacted logger contract
+        let out_fb = dispatch_action_logged(
+            NID_APP_CTL,
+            33,
+            Some(SemanticAction::SetValue("mode contacts")),
+            &mut act_logger,
+            2000,
+            Some(&tree_after),
+            |nid, act| semantic::handle_semantic_act(&mut st, nid, act, &mut eff),
+        );
+        assert_eq!(out_fb, SemanticOutcome::Ok);
+        assert_eq!(st.mode, AppMode::Contacts);
+        assert_eq!(act_logger.last().unwrap().kind, LogKind::Cmd);
+        assert_logger_bounded_and_redacted(&mut act_logger);
+        assert_logger_bounded_and_redacted(&mut st.sem_log);
+
+        // Schema JSON bounded <= 8 KiB, valid, synced with disk
+        let fresh = MailStudioState::new();
+        let json = semantic::schema_json(&fresh);
+        assert!(json.len() <= SCHEMA_JSON_MAX, "schema_json too large: {}", json.len());
+        assert!(json.contains("\"app_id\":\"mailstudio\""));
+        for cmd in COMMANDS {
+            let needle = alloc::format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(json.contains(&needle), "schema_json missing verb {}", cmd.verb);
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(disk, json, "checked-in semantic.schema.json must match semantic::schema_json(&MailStudioState::new())");
     }
 }

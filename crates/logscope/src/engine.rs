@@ -3,7 +3,20 @@
 //! and real CSV / Postmortem Markdown / JSONL / `.logscope.json` I/O.
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use studio_io::FsBackend;
+
+#[inline]
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
 
 use crate::layout::{HIST_BUCKETS, SERVICE_SLOT_COUNT, VISIBLE_LOG_ROWS};
 use crate::model::{
@@ -125,9 +138,11 @@ pub struct LogDocument {
     pub bookmarks_only: bool,
     pub selected_entry_id: Option<usize>,
     pub list_scroll: usize,
+    pub tail_mode: bool,
     pub inspector_tab: InspectorTab,
     pub focus: FocusField,
     pub status: String,
+    pub sem_log: SemanticLogger,
 
     // Cached derived analytics & filtered view (recomputed via `recompute()`)
     pub filtered_indices: Vec<usize>,
@@ -162,9 +177,11 @@ impl LogDocument {
             bookmarks_only: false,
             selected_entry_id: None,
             list_scroll: 0,
+            tail_mode: false,
             inspector_tab: InspectorTab::Fields,
             focus: FocusField::None,
             status: String::new(),
+            sem_log: SemanticLogger::new("logscope"),
             filtered_indices: Vec::new(),
             buckets: [HistogramBucket::default(); HIST_BUCKETS],
             bucket_span: (0, 0),
@@ -176,6 +193,19 @@ impl LogDocument {
             anomaly: AnomalySummary::default(),
         };
         doc.reload_demo();
+        doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "logscope",
+            &format!("events={} errors={}", doc.entries.len(), doc.anomaly.error_count),
+        );
         doc
     }
 
@@ -223,7 +253,11 @@ impl LogDocument {
             .or_else(|| self.entries.first())
             .map(|e| e.id);
         self.recompute();
-        self.ensure_selected_visible();
+        if self.tail_mode {
+            self.jump_tail();
+        } else {
+            self.ensure_selected_visible();
+        }
         self.status = format!(
             "Loaded {} ({} events, {} errors)",
             self.source_name,
@@ -681,6 +715,116 @@ impl LogDocument {
         }
     }
 
+    pub fn set_scroll(&mut self, pos: usize) -> bool {
+        let max_scroll = self.filtered_indices.len().saturating_sub(VISIBLE_LOG_ROWS);
+        let next = pos.min(max_scroll);
+        if next != self.list_scroll {
+            self.list_scroll = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn max_list_scroll(&self) -> usize {
+        self.filtered_indices.len().saturating_sub(VISIBLE_LOG_ROWS)
+    }
+
+    pub fn set_tail_mode(&mut self, enabled: bool) {
+        self.tail_mode = enabled;
+        if enabled {
+            self.jump_tail();
+        }
+        self.status = format!(
+            "Tail mode: {} (offset {}/{})",
+            if self.tail_mode { "ON" } else { "OFF" },
+            self.list_scroll,
+            self.max_list_scroll()
+        );
+    }
+
+    pub fn toggle_tail_mode(&mut self) {
+        let next = !self.tail_mode;
+        self.set_tail_mode(next);
+    }
+
+    pub fn jump_tail(&mut self) -> bool {
+        if let Some(&last_idx) = self.filtered_indices.last() {
+            self.selected_entry_id = Some(self.entries[last_idx].id);
+            self.list_scroll = self.max_list_scroll();
+            self.status = format!(
+                "Tailed to #{} ({} matching)",
+                self.entries[last_idx].id,
+                self.filtered_indices.len()
+            );
+            true
+        } else {
+            self.list_scroll = 0;
+            false
+        }
+    }
+
+    pub fn select_entry_by_id(&mut self, id: usize) -> bool {
+        if let Some(pos) = self
+            .filtered_indices
+            .iter()
+            .position(|&idx| self.entries[idx].id == id)
+        {
+            let e = &self.entries[self.filtered_indices[pos]];
+            self.selected_entry_id = Some(e.id);
+            let lvl = e.level.label();
+            let svc = e.service.clone();
+            let fmt = e.format.badge();
+            self.ensure_selected_visible();
+            self.status = format!("Selected #{id} [{lvl}] {svc} ({fmt})");
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_severity_enabled(&mut self, sev: Severity, enabled: bool) {
+        if enabled {
+            self.severity_mask |= sev.bit();
+        } else {
+            self.severity_mask &= !sev.bit();
+        }
+        self.recompute();
+        self.ensure_selected_visible();
+        let state = if enabled { "ON" } else { "OFF" };
+        self.status = format!(
+            "Severity {}: {} ({} matching)",
+            sev.label(),
+            state,
+            self.filtered_indices.len()
+        );
+    }
+
+    pub fn isolate_severity(&mut self, sev: Severity) {
+        self.severity_mask = sev.bit();
+        self.list_scroll = 0;
+        self.recompute();
+        self.ensure_selected_visible();
+        self.status = format!(
+            "Severity ONLY {}: {} matching",
+            sev.label(),
+            self.filtered_indices.len()
+        );
+    }
+
+    pub fn set_service_filter_name(&mut self, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+            self.select_service_all();
+            return;
+        }
+        self.service_filter = Some(String::from(trimmed));
+        self.list_scroll = 0;
+        self.recompute();
+        self.ensure_selected_visible();
+        self.status = format!("Service: {trimmed} ({} matching)", self.filtered_indices.len());
+    }
+
     pub fn toggle_bookmark_selected(&mut self) -> bool {
         let Some(sel_id) = self.selected_entry_id else {
             self.status = String::from("No event selected to bookmark");
@@ -836,11 +980,18 @@ impl LogDocument {
 
     pub fn export_csv_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<(), String> {
         let csv = self.export_csv_string();
-        fs.write_file(CSV_EXPORT_PATH, csv.as_bytes())?;
-        self.status = format!(
-            "Exported {} ({} rows)",
+        if let Err(e) = fs.write_file(CSV_EXPORT_PATH, csv.as_bytes()) {
+            self.sem_log.log_error(now_ms(), 0, "export.csv", CSV_EXPORT_PATH, &e);
+            return Err(e);
+        }
+        let rows = self.filtered_indices.len();
+        self.status = format!("Exported {} ({} rows)", CSV_EXPORT_PATH, rows);
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.csv",
             CSV_EXPORT_PATH,
-            self.filtered_indices.len()
+            &format!("{} rows {}B", rows, csv.len()),
         );
         Ok(())
     }
@@ -948,8 +1099,18 @@ impl LogDocument {
 
     pub fn export_markdown_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<(), String> {
         let md = self.export_markdown_report();
-        fs.write_file(MD_EXPORT_PATH, md.as_bytes())?;
+        if let Err(e) = fs.write_file(MD_EXPORT_PATH, md.as_bytes()) {
+            self.sem_log.log_error(now_ms(), 0, "export.md", MD_EXPORT_PATH, &e);
+            return Err(e);
+        }
         self.status = format!("Exported {} ({} bytes)", MD_EXPORT_PATH, md.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.md",
+            MD_EXPORT_PATH,
+            &format!("{}B", md.len()),
+        );
         Ok(())
     }
 
@@ -995,11 +1156,18 @@ impl LogDocument {
 
     pub fn export_jsonl_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<(), String> {
         let jsonl = self.export_jsonl_string();
-        fs.write_file(JSONL_EXPORT_PATH, jsonl.as_bytes())?;
-        self.status = format!(
-            "Exported {} ({} lines)",
+        if let Err(e) = fs.write_file(JSONL_EXPORT_PATH, jsonl.as_bytes()) {
+            self.sem_log.log_error(now_ms(), 0, "export.jsonl", JSONL_EXPORT_PATH, &e);
+            return Err(e);
+        }
+        let rows = self.filtered_indices.len();
+        self.status = format!("Exported {} ({} lines)", JSONL_EXPORT_PATH, rows);
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.jsonl",
             JSONL_EXPORT_PATH,
-            self.filtered_indices.len()
+            &format!("{} lines {}B", rows, jsonl.len()),
         );
         Ok(())
     }
@@ -1122,8 +1290,18 @@ impl LogDocument {
             self.session_path.clone()
         };
         let body = self.serialize_session();
-        fs.write_file(&target, body.as_bytes())?;
+        if let Err(e) = fs.write_file(&target, body.as_bytes()) {
+            self.sem_log.log_error(now_ms(), 0, "session.save", &target, &e);
+            return Err(e);
+        }
         self.status = format!("Saved session {} ({} bytes)", target, body.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "session.save",
+            &target,
+            &format!("{}B", body.len()),
+        );
         Ok(())
     }
 
@@ -1147,35 +1325,67 @@ impl LogDocument {
                         });
                         if let Some(found) = candidate {
                             let alt = format!("/home/{}", found.name);
-                            let b = fs.read_file(&alt, 512 * 1024)?;
+                            let b = match fs.read_file(&alt, 512 * 1024) {
+                                Ok(data) => data,
+                                Err(e) => {
+                                    self.sem_log.log_error(now_ms(), 0, "file.load", &alt, &e);
+                                    return Err(e);
+                                }
+                            };
                             self.file_path = alt.clone();
                             path = alt;
                             b
                         } else {
+                            self.sem_log.log_error(now_ms(), 0, "file.load", &path, &orig_err);
                             return Err(orig_err);
                         }
                     } else {
+                        self.sem_log.log_error(now_ms(), 0, "file.load", &path, &orig_err);
                         return Err(orig_err);
                     }
                 } else {
+                    self.sem_log.log_error(now_ms(), 0, "file.load", &path, &orig_err);
                     return Err(orig_err);
                 }
             }
         };
 
-        let text = core::str::from_utf8(&bytes)
-            .map_err(|_| String::from("File is not valid UTF-8 text"))?;
+        let text = match core::str::from_utf8(&bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                let err = String::from("File is not valid UTF-8 text");
+                self.sem_log.log_error(now_ms(), 0, "file.load", &path, &err);
+                return Err(err);
+            }
+        };
         let trimmed = text.trim_start();
         if path.ends_with(".logscope.json")
             || trimmed.contains("\"format\": \"logscope-session-v1\"")
             || trimmed.contains("\"format\":\"logscope-session-v1\"")
         {
-            self.load_session_str(text)?;
+            if let Err(e) = self.load_session_str(text) {
+                self.sem_log.log_error(now_ms(), 0, "session.load", &path, &e);
+                return Err(e);
+            }
+            self.sem_log.log_file(
+                now_ms(),
+                LogActor::App,
+                "session.load",
+                &path,
+                &format!("{} events", self.entries.len()),
+            );
             return Ok(());
         }
 
         let label = path.rsplit('/').next().unwrap_or(&path);
         self.load_log_text(text, label);
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "file.load",
+            &path,
+            &format!("{} events", self.entries.len()),
+        );
         Ok(())
     }
 }

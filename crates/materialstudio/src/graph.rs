@@ -415,7 +415,11 @@ impl NodeParams {
             .position(|p| p.1 == self.color_a && p.2 == self.color_b && p.3 == self.color_c)
             .map(|i| (i + 1) % COLOR_PALETTES.len())
             .unwrap_or(0);
-        let pal = COLOR_PALETTES[cur];
+        self.set_palette(cur)
+    }
+
+    pub fn set_palette(&mut self, idx: usize) -> &'static str {
+        let pal = COLOR_PALETTES[idx % COLOR_PALETTES.len()];
         self.color_a = pal.1;
         self.color_b = pal.2;
         self.color_c = pal.3;
@@ -725,6 +729,20 @@ impl MaterialGraph {
             .iter()
             .position(|n| n.id == self.selected_node)
             .map(|i| (i + 1) % self.nodes.len())
+            .unwrap_or(0);
+        self.selected_node = self.nodes[idx].id;
+    }
+
+    pub fn select_prev_node(&mut self) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let len = self.nodes.len();
+        let idx = self
+            .nodes
+            .iter()
+            .position(|n| n.id == self.selected_node)
+            .map(|i| (i + len - 1) % len)
             .unwrap_or(0);
         self.selected_node = self.nodes[idx].id;
     }

@@ -325,3 +325,363 @@ pub fn parse_formula(input: &str) -> Result<FormulaResult, String> {
         total_atoms,
     })
 }
+
+/// Pure-integer balanced chemical equation result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BalancedEquation {
+    pub reactants: Vec<(u32, String)>,
+    pub products: Vec<(u32, String)>,
+    pub formatted: String,
+}
+
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    if a == 0 { 1 } else { a }
+}
+
+fn lcm_u128(a: u128, b: u128) -> Option<u128> {
+    if a == 0 || b == 0 {
+        return Some(0);
+    }
+    let g = gcd_u128(a, b);
+    (a / g).checked_mul(b)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Rat {
+    num: i128,
+    den: i128,
+}
+
+impl Rat {
+    const ZERO: Rat = Rat { num: 0, den: 1 };
+    const ONE: Rat = Rat { num: 1, den: 1 };
+
+    fn new(mut num: i128, mut den: i128) -> Option<Self> {
+        if den == 0 {
+            return None;
+        }
+        if num == 0 {
+            return Some(Self::ZERO);
+        }
+        if den < 0 {
+            num = num.checked_neg()?;
+            den = den.checked_neg()?;
+        }
+        let g = gcd_u128(num.unsigned_abs(), den.unsigned_abs()) as i128;
+        Some(Self {
+            num: num / g,
+            den: den / g,
+        })
+    }
+
+    fn sub(self, rhs: Self) -> Option<Self> {
+        let num = self
+            .num
+            .checked_mul(rhs.den)?
+            .checked_sub(rhs.num.checked_mul(self.den)?)?;
+        let den = self.den.checked_mul(rhs.den)?;
+        Self::new(num, den)
+    }
+
+    fn mul(self, rhs: Self) -> Option<Self> {
+        let g1 = gcd_u128(self.num.unsigned_abs(), rhs.den.unsigned_abs()) as i128;
+        let g2 = gcd_u128(rhs.num.unsigned_abs(), self.den.unsigned_abs()) as i128;
+        let num = (self.num / g1).checked_mul(rhs.num / g2)?;
+        let den = (self.den / g2).checked_mul(rhs.den / g1)?;
+        Self::new(num, den)
+    }
+
+    fn div(self, rhs: Self) -> Option<Self> {
+        if rhs.num == 0 {
+            return None;
+        }
+        let inv = Self::new(rhs.den, rhs.num)?;
+        self.mul(inv)
+    }
+
+    fn neg(self) -> Option<Self> {
+        Some(Self {
+            num: self.num.checked_neg()?,
+            den: self.den,
+        })
+    }
+}
+
+fn strip_leading_coeff(species: &str) -> &str {
+    let s = species.trim();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 {
+        let rest = s[i..].trim_start();
+        if !rest.is_empty() {
+            return rest;
+        }
+    }
+    s
+}
+
+/// Balance a chemical reaction equation (`"H2 + O2 -> H2O"`, `"Fe + O2 = Fe2O3"`) using
+/// exact pure-integer rational Gaussian elimination (zero floating-point arithmetic).
+pub fn balance_equation(input: &str) -> Result<BalancedEquation, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(String::from("Enter an equation like H2 + O2 -> H2O"));
+    }
+
+    let (lhs_raw, rhs_raw) = if let Some(idx) = trimmed.find("->") {
+        (&trimmed[..idx], &trimmed[idx + 2..])
+    } else if let Some(idx) = trimmed.find("=>") {
+        (&trimmed[..idx], &trimmed[idx + 2..])
+    } else if let Some(idx) = trimmed.find('=') {
+        (&trimmed[..idx], &trimmed[idx + 1..])
+    } else {
+        return Err(String::from("Equation must contain '->', '=>', or '='"));
+    };
+
+    let parse_side = |raw: &str| -> Result<Vec<(String, FormulaResult)>, String> {
+        let mut out = Vec::new();
+        for tok in raw.split('+') {
+            let cleaned = strip_leading_coeff(tok);
+            if cleaned.is_empty() {
+                return Err(String::from("Empty species in equation"));
+            }
+            let res = parse_formula(cleaned)?;
+            out.push((String::from(cleaned), res));
+        }
+        if out.is_empty() || out.len() > 6 {
+            return Err(String::from("Each side must have 1..=6 species"));
+        }
+        Ok(out)
+    };
+
+    let reactants = parse_side(lhs_raw)?;
+    let products = parse_side(rhs_raw)?;
+    let n_react = reactants.len();
+    let n_species = n_react + products.len();
+
+    let mut elem_zs: Vec<u8> = Vec::new();
+    for (_, r) in reactants.iter().chain(products.iter()) {
+        for c in &r.components {
+            if !elem_zs.contains(&c.z) {
+                elem_zs.push(c.z);
+            }
+        }
+    }
+    let n_elems = elem_zs.len();
+    if n_elems == 0 {
+        return Err(String::from("No elements in equation"));
+    }
+
+    // Build E x N rational stoichiometry matrix (+count for reactants, -count for products).
+    let mut mat: Vec<Vec<Rat>> = alloc::vec![alloc::vec![Rat::ZERO; n_species]; n_elems];
+    for (col, (_, res)) in reactants.iter().enumerate() {
+        for comp in &res.components {
+            if let Some(row) = elem_zs.iter().position(|&z| z == comp.z) {
+                mat[row][col] = Rat::new(comp.count as i128, 1)
+                    .ok_or_else(|| String::from("Matrix overflow"))?;
+            }
+        }
+    }
+    for (p_idx, (_, res)) in products.iter().enumerate() {
+        let col = n_react + p_idx;
+        for comp in &res.components {
+            if let Some(row) = elem_zs.iter().position(|&z| z == comp.z) {
+                mat[row][col] = Rat::new(-(comp.count as i128), 1)
+                    .ok_or_else(|| String::from("Matrix overflow"))?;
+            }
+        }
+    }
+
+    // Exact rational Gauss-Jordan RREF.
+    let mut pivot_row = 0usize;
+    let mut pivot_cols: Vec<usize> = Vec::new();
+    for col in 0..n_species {
+        if pivot_row >= n_elems {
+            break;
+        }
+        let Some(found) = (pivot_row..n_elems).find(|&r| mat[r][col].num != 0) else {
+            continue;
+        };
+        mat.swap(pivot_row, found);
+        let pivot_val = mat[pivot_row][col];
+        for c in col..n_species {
+            mat[pivot_row][c] = mat[pivot_row][c]
+                .div(pivot_val)
+                .ok_or_else(|| String::from("Rational arithmetic overflow"))?;
+        }
+        for r in 0..n_elems {
+            if r == pivot_row || mat[r][col].num == 0 {
+                continue;
+            }
+            let factor = mat[r][col];
+            for c in col..n_species {
+                let prod = factor
+                    .mul(mat[pivot_row][c])
+                    .ok_or_else(|| String::from("Rational arithmetic overflow"))?;
+                mat[r][c] = mat[r][c]
+                    .sub(prod)
+                    .ok_or_else(|| String::from("Rational arithmetic overflow"))?;
+            }
+        }
+        pivot_cols.push(col);
+        pivot_row += 1;
+    }
+
+    if pivot_cols.len() + 1 != n_species {
+        return Err(String::from("Equation cannot be uniquely balanced"));
+    }
+
+    let free_col = (0..n_species)
+        .find(|c| !pivot_cols.contains(c))
+        .ok_or_else(|| String::from("No free variable found"))?;
+
+    let mut sol: Vec<Rat> = alloc::vec![Rat::ZERO; n_species];
+    sol[free_col] = Rat::ONE;
+    for (row, &pcol) in pivot_cols.iter().enumerate() {
+        sol[pcol] = mat[row][free_col]
+            .neg()
+            .ok_or_else(|| String::from("Rational negation overflow"))?;
+    }
+
+    let mut common_den: u128 = 1;
+    for r in &sol {
+        common_den = lcm_u128(common_den, r.den.unsigned_abs())
+            .ok_or_else(|| String::from("Denominator LCM overflow"))?;
+    }
+
+    let mut ints: Vec<i128> = Vec::with_capacity(n_species);
+    for r in &sol {
+        let scale = (common_den / r.den.unsigned_abs()) as i128;
+        let v = r
+            .num
+            .checked_mul(scale)
+            .ok_or_else(|| String::from("Coefficient overflow"))?;
+        ints.push(v);
+    }
+
+    if ints.iter().all(|&v| v < 0) {
+        for v in &mut ints {
+            *v = -*v;
+        }
+    }
+    if ints.iter().any(|&v| v <= 0) {
+        return Err(String::from("No positive integer balance exists"));
+    }
+
+    let mut g: u128 = ints[0].unsigned_abs();
+    for &v in ints.iter().skip(1) {
+        g = gcd_u128(g, v.unsigned_abs());
+    }
+
+    let mut coeffs: Vec<u32> = Vec::with_capacity(n_species);
+    for &v in &ints {
+        let reduced = v.unsigned_abs() / g;
+        if reduced == 0 || reduced > 10_000 {
+            return Err(String::from("Balanced coefficient out of range"));
+        }
+        coeffs.push(reduced as u32);
+    }
+
+    // Strict atom conservation verification across every element.
+    for &z in &elem_zs {
+        let mut lhs_sum: u64 = 0;
+        for (i, (_, res)) in reactants.iter().enumerate() {
+            let cnt = res
+                .components
+                .iter()
+                .find(|c| c.z == z)
+                .map(|c| c.count as u64)
+                .unwrap_or(0);
+            lhs_sum = lhs_sum.saturating_add(cnt.saturating_mul(coeffs[i] as u64));
+        }
+        let mut rhs_sum: u64 = 0;
+        for (i, (_, res)) in products.iter().enumerate() {
+            let cnt = res
+                .components
+                .iter()
+                .find(|c| c.z == z)
+                .map(|c| c.count as u64)
+                .unwrap_or(0);
+            rhs_sum = rhs_sum.saturating_add(cnt.saturating_mul(coeffs[n_react + i] as u64));
+        }
+        if lhs_sum != rhs_sum || lhs_sum == 0 {
+            return Err(String::from("Atom conservation verification failed"));
+        }
+    }
+
+    let mut out_react = Vec::with_capacity(n_react);
+    let mut out_prod = Vec::with_capacity(products.len());
+    let fmt_side = |items: &[(u32, String)]| -> String {
+        let mut s = String::new();
+        for (i, (c, f)) in items.iter().enumerate() {
+            if i > 0 {
+                s.push_str(" + ");
+            }
+            if *c == 1 {
+                s.push_str(f);
+            } else {
+                s.push_str(&format!("{} {}", c, f));
+            }
+        }
+        s
+    };
+
+    for (i, (name, _)) in reactants.into_iter().enumerate() {
+        out_react.push((coeffs[i], name));
+    }
+    for (i, (name, _)) in products.into_iter().enumerate() {
+        out_prod.push((coeffs[n_react + i], name));
+    }
+    let formatted = format!("{} -> {}", fmt_side(&out_react), fmt_side(&out_prod));
+
+    Ok(BalancedEquation {
+        reactants: out_react,
+        products: out_prod,
+        formatted,
+    })
+}
+
+/// Pure-integer decimal parser returning milli-units (`"18.5"` -> `18_500`, `"90"` -> `90_000`).
+pub fn parse_milli_u64(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let mut parts = t.splitn(2, '.');
+    let whole_str = parts.next()?;
+    let frac_str = parts.next().unwrap_or("");
+    if whole_str.is_empty() && frac_str.is_empty() {
+        return None;
+    }
+    let whole: u64 = if whole_str.is_empty() {
+        0
+    } else {
+        whole_str.parse::<u64>().ok()?
+    };
+    let mut frac: u64 = 0;
+    let mut mult: u64 = 100;
+    for b in frac_str.bytes().take(3) {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        frac += ((b - b'0') as u64) * mult;
+        mult /= 10;
+    }
+    if frac_str.bytes().skip(3).any(|b| !b.is_ascii_digit()) {
+        return None;
+    }
+    let total = whole.checked_mul(1000)?.checked_add(frac)?;
+    if total == 0 {
+        None
+    } else {
+        Some(total)
+    }
+}

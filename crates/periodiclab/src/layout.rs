@@ -13,6 +13,9 @@ pub const WIN_W: i32 = 880;
 pub const WIN_H: i32 = 580;
 
 pub const TITLEBAR_H: i32 = 32;
+/// Reserved root `NID_APP_CTL` (`id=1`) rect in the titlebar band (strictly in-bounds,
+/// zero overlap with window buttons and toolbar).
+pub const APP_CTL_RECT: Rect = Rect::from_xywh(8, 4, 780, 24);
 pub const TOOLBAR_RECT: Rect = Rect::from_xywh(0, TITLEBAR_H, WIN_W, 36);
 pub const FILTER_BAR_RECT: Rect = Rect::from_xywh(0, 68, WIN_W, 28);
 pub const TABLE_RECT: Rect = Rect::from_xywh(6, 98, 616, 310);

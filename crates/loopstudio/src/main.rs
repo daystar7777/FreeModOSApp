@@ -19,7 +19,9 @@ mod ui;
 #[cfg(target_os = "none")]
 mod app {
     use alloc::format;
-    use app_semantic::{dispatch_semantic_act, is_alt_f4};
+    use app_semantic::{
+        dispatch_semantic_act_logged, is_alt_f4, LogActor, LogKind, LogLevel, SemanticLogger,
+    };
     use gui_core::Font8x16;
     use studio_io::NativeFs;
     use uitk::{vk_to_ascii, GuiClient, UiEvent};
@@ -34,8 +36,11 @@ mod app {
     use crate::dsp::{render_active, RenderedAudio, WaveTables};
     use crate::io_ops;
     use crate::layout::{build_layout, hit_test, Hit, Layout, FILES_VISIBLE, WIN_H, WIN_W, WIN_X, WIN_Y};
-    use crate::model::{Project, StepLevel, ViewMode, NUM_STEPS};
-    use crate::semantic::{build_semantic_tree, handle_semantic_act};
+    use crate::model::{now_ms, Project, StepLevel, ViewMode, NUM_STEPS};
+    use crate::semantic::{
+        build_semantic_tree, handle_semantic_act, NID_APP_CTL, NID_FILES_SCROLL, NID_GRID_DOC,
+        NID_PLAY_STOP,
+    };
     use crate::ui::draw_app;
 
     struct LoopStudioRuntime {
@@ -159,6 +164,7 @@ mod app {
         }
 
         fn handle_click(&mut self, hit: Hit, right_click: bool) -> bool {
+            let ts = now_ms();
             if hit != Hit::FilenameBox {
                 self.proj.filename_focused = false;
             }
@@ -285,6 +291,16 @@ mod app {
                 }
             }
             self.ensure_audio_rendered();
+            let detail = self.proj.status.clone();
+            let nid = match hit {
+                Hit::PlayStop => NID_PLAY_STOP,
+                Hit::StepPad(_, _) | Hit::PianoCell(_, _) => NID_GRID_DOC,
+                Hit::FileRow(_) | Hit::RefreshFiles => NID_FILES_SCROLL,
+                _ => NID_APP_CTL,
+            };
+            self.proj
+                .sem_log
+                .log_human(ts, nid, "click", "LoopStudio", &detail);
             true
         }
 
@@ -427,6 +443,7 @@ mod app {
 
         draw_app(&mut client, &mut win, &font, &rt.proj, &l, hovered);
         build_semantic_tree(&rt.proj, &l).commit_if_changed(&mut client, &win, &mut semantic_hash);
+        let _ = rt.proj.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = rt.tick_playback();
@@ -442,6 +459,20 @@ mod app {
                         return 0;
                     }
                     UiEvent::CloseRequest(_) => {
+                        rt.proj.sem_log.record(
+                            now_ms(),
+                            NID_APP_CTL,
+                            0,
+                            LogKind::Lifecycle,
+                            LogLevel::Info,
+                            LogActor::Human,
+                            false,
+                            true,
+                            "app.exit",
+                            "loopstudio",
+                            "close_request",
+                        );
+                        let _ = rt.proj.sem_log.flush_to_os(&mut client, win.wid);
                         rt.close_audio();
                         let _ = client.destroy_window(win.wid);
                         return 0;
@@ -456,10 +487,39 @@ mod app {
                     }
                     UiEvent::SemanticAct(act) => {
                         let was_playing = rt.proj.playing;
-                        let mutated =
-                            dispatch_semantic_act(act, &win, &mut client, |nid, action| {
+                        let tree = build_semantic_tree(&rt.proj, &l);
+                        let mut logger = core::mem::replace(
+                            &mut rt.proj.sem_log,
+                            SemanticLogger::new("loopstudio"),
+                        );
+                        let mutated = dispatch_semantic_act_logged(
+                            act,
+                            &win,
+                            &mut client,
+                            &mut logger,
+                            now_ms(),
+                            Some(&tree),
+                            |nid, action| {
                                 handle_semantic_act(&mut rt.proj, &rt.wt, &mut rt.fs, nid, action)
-                            });
+                            },
+                        );
+                        let inner_log = core::mem::replace(&mut rt.proj.sem_log, logger);
+                        for e in inner_log.entries() {
+                            rt.proj.sem_log.record(
+                                e.ts_ms,
+                                e.node_id,
+                                e.act_id,
+                                e.kind,
+                                e.level,
+                                e.actor,
+                                e.sensitive,
+                                e.no_coalesce,
+                                &e.verb,
+                                &e.target,
+                                &e.detail,
+                            );
+                        }
+                        let _ = rt.proj.sem_log.flush_to_os(&mut client, win.wid);
                         if mutated {
                             rt.ensure_audio_rendered();
                             if rt.proj.playing && !was_playing {
@@ -472,16 +532,54 @@ mod app {
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if is_alt_f4(k.vk, k.modifiers) {
+                            rt.proj.sem_log.record(
+                                now_ms(),
+                                NID_APP_CTL,
+                                0,
+                                LogKind::Lifecycle,
+                                LogLevel::Info,
+                                LogActor::Human,
+                                false,
+                                true,
+                                "app.exit",
+                                "loopstudio",
+                                "alt_f4",
+                            );
+                            let _ = rt.proj.sem_log.flush_to_os(&mut client, win.wid);
                             rt.close_audio();
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
-                        redraw |= rt.handle_key(k.vk, k.modifiers);
+                        if rt.handle_key(k.vk, k.modifiers) {
+                            let detail = rt.proj.status.clone();
+                            rt.proj.sem_log.log_human(
+                                now_ms(),
+                                NID_GRID_DOC,
+                                "key",
+                                "LoopStudio",
+                                &detail,
+                            );
+                            redraw = true;
+                        }
                     }
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if (p.buttons & (MK_LBUTTON | MK_RBUTTON)) != 0 => {
                             let right = (p.buttons & MK_RBUTTON) != 0 && (p.buttons & MK_LBUTTON) == 0;
                             if !right && win.close_btn_rect().contains_point(p.x, p.y) {
+                                rt.proj.sem_log.record(
+                                    now_ms(),
+                                    NID_APP_CTL,
+                                    0,
+                                    LogKind::Lifecycle,
+                                    LogLevel::Info,
+                                    LogActor::Human,
+                                    false,
+                                    true,
+                                    "app.exit",
+                                    "loopstudio",
+                                    "close_button",
+                                );
+                                let _ = rt.proj.sem_log.flush_to_os(&mut client, win.wid);
                                 rt.close_audio();
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
@@ -522,6 +620,13 @@ mod app {
                                 } else if p.wheel < 0 {
                                     rt.proj.file_scroll = (rt.proj.file_scroll + 1).min(max_s);
                                 }
+                                rt.proj.sem_log.log_human(
+                                    now_ms(),
+                                    NID_FILES_SCROLL,
+                                    "wheel.scroll",
+                                    "Home Audio Files",
+                                    &format!("offset={}", rt.proj.file_scroll),
+                                );
                                 redraw = true;
                             }
                         }
@@ -548,6 +653,7 @@ mod app {
                 );
             }
 
+            let _ = rt.proj.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() {
                 rt.close_audio();
@@ -569,7 +675,13 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let proj = model::Project::new_default();
+        let l = layout::build_layout();
+        println!("{}", semantic::schema_json(&proj, &l));
+    }
+}
 
 #[cfg(all(test, not(target_os = "none")))]
 mod tests;

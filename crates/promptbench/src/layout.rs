@@ -13,6 +13,10 @@ pub const WIN_W: i32 = 880;
 pub const WIN_H: i32 = 580;
 
 pub const TITLEBAR_H: i32 = 32;
+/// Reserved root `NID_APP_CTL` (`id=1`) semantic controller rect in titlebar (strictly disjoint).
+pub const APP_CTL_RECT: Rect = Rect::from_xywh(8, 4, 790, 24);
+/// Non-overlapping left-sidebar header strip for `NID_CASE_LIST` (`Role::ScrollArea` parent).
+pub const CASE_LIST_HDR_RECT: Rect = Rect::from_xywh(8, 115, 176, 18);
 pub const TOOLBAR_RECT: Rect = Rect::from_xywh(0, TITLEBAR_H, WIN_W, 36);
 pub const BANNER_RECT: Rect = Rect::from_xywh(0, 68, WIN_W, 44);
 pub const CASE_LIST_RECT: Rect = Rect::from_xywh(0, 112, 192, 442);
@@ -146,6 +150,7 @@ pub const fn assert_contains_input_rect() -> Rect { Rect::from_xywh(764, 134, 10
 pub const fn assert_json_chk_rect() -> Rect { Rect::from_xywh(664, 160, 140, 22) }
 pub const fn assert_maxtok_chk_rect() -> Rect { Rect::from_xywh(664, 186, 104, 22) }
 pub const fn assert_maxtok_dec_rect() -> Rect { Rect::from_xywh(772, 186, 24, 22) }
+pub const fn assert_maxtok_val_rect() -> Rect { Rect::from_xywh(798, 186, 46, 22) }
 pub const fn assert_maxtok_inc_rect() -> Rect { Rect::from_xywh(846, 186, 26, 22) }
 pub const fn assert_secret_chk_rect() -> Rect { Rect::from_xywh(664, 212, 140, 22) }
 
@@ -154,6 +159,10 @@ pub const fn rubric_target_b_rect() -> Rect { Rect::from_xywh(816, 244, 56, 22) 
 
 pub const fn rubric_row_top(axis: usize) -> i32 {
     270 + (axis as i32) * 32
+}
+
+pub const fn rubric_slider_rect(axis: usize) -> Rect {
+    Rect::from_xywh(664, rubric_row_top(axis), 148, 28)
 }
 
 pub const fn rubric_dec_rect(axis: usize) -> Rect {

@@ -2,13 +2,14 @@
 //! and Built-in Element Quiz Engine (`#![deny(clippy::float_arithmetic)]`).
 
 use alloc::{format, string::String};
+use app_semantic::SemanticLogger;
 use studio_io::FsBackend;
 
 use crate::elements::{
     by_z, find_by_query, fmt_milli, matches_search, Category, ColorMode, Element, Phase, ELEMENTS,
 };
 use crate::export;
-use crate::formula::{parse_formula, FormulaResult};
+use crate::formula::{balance_equation, parse_formula, FormulaResult};
 
 pub const MIN_TEMP_K: i32 = 0;
 pub const MAX_TEMP_K: i32 = 4000;
@@ -204,15 +205,18 @@ pub struct PeriodicDoc {
     pub selected_z: u8,
     pub color_mode: ColorMode,
     pub category_filter: Option<Category>,
+    pub group_filter: Option<u8>,
     pub temp_k: i32,
     pub search: String,
     pub formula_input: String,
     pub formula_result: Result<FormulaResult, String>,
+    pub last_balanced: Option<String>,
     pub focus: FocusField,
     pub orbit_anim: bool,
     pub orbit_phase_deg: i32,
     pub quiz: QuizState,
     pub status: String,
+    pub sem_log: SemanticLogger,
 }
 
 impl PeriodicDoc {
@@ -223,10 +227,12 @@ impl PeriodicDoc {
             selected_z: 6, // Carbon (6 C) on launch
             color_mode: ColorMode::Family,
             category_filter: None,
+            group_filter: None,
             temp_k: DEFAULT_TEMP_K,
             search: String::new(),
             formula_input: default_formula,
             formula_result,
+            last_balanced: None,
             focus: FocusField::None,
             orbit_anim: false,
             orbit_phase_deg: 0,
@@ -234,6 +240,7 @@ impl PeriodicDoc {
             status: String::from(
                 "Ready · Carbon (6 C) · C6H12O6 = 180.156 g/mol · Click any element or edit formula",
             ),
+            sem_log: SemanticLogger::new("periodiclab"),
         }
     }
 
@@ -261,8 +268,9 @@ impl PeriodicDoc {
 
     pub fn element_highlighted(&self, el: &Element) -> bool {
         let cat_ok = self.category_filter.map_or(true, |c| el.category == c);
+        let group_ok = self.group_filter.map_or(true, |g| el.group == g);
         let search_ok = matches_search(el, &self.search);
-        cat_ok && search_ok
+        cat_ok && group_ok && search_ok
     }
 
     pub fn prev_element(&mut self) {
@@ -296,6 +304,67 @@ impl PeriodicDoc {
     pub fn set_color_mode(&mut self, mode: ColorMode) {
         self.color_mode = mode;
         self.status = format!("Color Map: {} (Temp: {} K)", mode.name(), self.temp_k);
+    }
+
+    pub fn set_group_filter(&mut self, group: Option<u8>) {
+        self.group_filter = group.filter(|&g| (1..=18).contains(&g));
+        match self.group_filter {
+            None => {
+                self.status = String::from("Group filter: All groups (1-18)");
+            }
+            Some(g) => {
+                let count = ELEMENTS.iter().filter(|e| e.group == g).count();
+                if self.selected().group != g {
+                    if let Some(first) = ELEMENTS.iter().find(|e| e.group == g) {
+                        self.selected_z = first.z;
+                    }
+                }
+                self.status = format!("Group {}: {} elements", g, count);
+            }
+        }
+    }
+
+    pub fn balance_reaction(&mut self, eq: &str) -> Result<String, String> {
+        match balance_equation(eq) {
+            Ok(bal) => {
+                self.last_balanced = Some(bal.formatted.clone());
+                self.status = format!("Balanced: {}", bal.formatted);
+                Ok(bal.formatted)
+            }
+            Err(err) => {
+                self.status = format!("Balance error: {}", err);
+                Err(err)
+            }
+        }
+    }
+
+    pub fn compute_stoich_grams(&mut self, formula: &str, grams_milli: u64) -> Result<u64, String> {
+        self.set_formula(formula);
+        let res = self.formula_result.clone()?;
+        let moles_milli = ((grams_milli as u128 * 1000 + (res.total_milli as u128 / 2))
+            / (res.total_milli as u128)) as u64;
+        self.status = format!(
+            "Stoich: {} g {} = {} mol ({})",
+            fmt_milli(grams_milli),
+            res.formula,
+            fmt_milli(moles_milli),
+            res.molar_mass_str()
+        );
+        Ok(moles_milli)
+    }
+
+    pub fn compute_stoich_moles(&mut self, formula: &str, moles_milli: u64) -> Result<u64, String> {
+        self.set_formula(formula);
+        let res = self.formula_result.clone()?;
+        let grams_milli = ((moles_milli as u128 * res.total_milli as u128 + 500) / 1000) as u64;
+        self.status = format!(
+            "Stoich: {} mol {} = {} g ({})",
+            fmt_milli(moles_milli),
+            res.formula,
+            fmt_milli(grams_milli),
+            res.molar_mass_str()
+        );
+        Ok(grams_milli)
     }
 
     pub fn set_category_filter(&mut self, cat: Option<Category>) {
@@ -474,6 +543,7 @@ impl PeriodicDoc {
     /// Execute direct semantic commands on the Periodic Table document node (`NID_TABLE_DOC`).
     /// Examples: `"select Fe"`, `"select 79"`, `"select 탄소"`, `"mode phase"`, `"temp 1000"`,
     /// `"formula H2SO4"`, `"filter halogen"`, `"quiz on"`. Supports `;`-separated batches.
+    #[cfg_attr(target_os = "none", allow(dead_code))]
     pub fn exec_table_command(&mut self, cmd_str: &str) -> bool {
         let mut any_ok = false;
         for raw_part in cmd_str.split(';') {

@@ -5,6 +5,7 @@
 //! live `FieldIme` Korean/English authoring, and full OS-Native Semantic UI.
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -18,7 +19,7 @@ use winproto::{
     VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB, VK_UP, WS_VISIBLE,
 };
 
-use crate::engine::NovelDocument;
+use crate::engine::{now_ms, NovelDocument};
 use crate::layout::{
     self, UiTarget, BIBLE_DETAIL_RECT, BIBLE_LIST_RECT, BINDER_RECT, EDITOR_PANEL_RECT,
     INSPECTOR_RECT, MAX_MENTION_CHIPS, STATUS_RECT, TOOLBAR_RECT, WIN_H, WIN_W, WIN_X, WIN_Y,
@@ -28,7 +29,22 @@ use crate::model::{
     format_commas, scenes_mentioning_card, BibleKind, EditorTheme, FocusField, NovelMetrics,
     TextMetrics, ViewMode,
 };
-use crate::semantic;
+use crate::semantic::{
+    self, NID_APP_CTL, NID_BIBLE_ADD_CHAR, NID_BIBLE_ADD_WORLD, NID_BIBLE_DEL, NID_BIBLE_DN,
+    NID_BIBLE_DUP, NID_BIBLE_LIST, NID_BIBLE_MENTION_BASE, NID_BIBLE_NAME, NID_BIBLE_NOTES,
+    NID_BIBLE_ROLE, NID_BIBLE_ROW_BASE, NID_BIBLE_TOGGLE_KIND, NID_BIBLE_TRAITS, NID_BIBLE_UP,
+    NID_BINDER_ADD, NID_BINDER_DEL, NID_BINDER_DN, NID_BINDER_DUP, NID_BINDER_LIST,
+    NID_BINDER_SCENE_BASE, NID_BINDER_SCROLL_DN, NID_BINDER_SCROLL_UP, NID_BINDER_STATUS,
+    NID_BINDER_UP, NID_CORK_ADD, NID_CORK_CARD_BASE, NID_CORK_DEL, NID_CORK_DN, NID_CORK_DUP,
+    NID_CORK_LIST, NID_CORK_NEXT_PAGE, NID_CORK_OPEN, NID_CORK_PREV_PAGE, NID_CORK_STATUS,
+    NID_CORK_STATUS_BASE, NID_CORK_UP, NID_EDITOR_BODY, NID_EDITOR_BREAK, NID_EDITOR_FONT,
+    NID_EDITOR_NEXT, NID_EDITOR_PREV, NID_EDITOR_SCROLL_DN, NID_EDITOR_SCROLL_UP,
+    NID_EDITOR_STATUS, NID_EDITOR_TITLE, NID_EXPORT_EPUB, NID_EXPORT_MD, NID_EXPORT_PDF,
+    NID_FOCUS_MODE, NID_INSP_CH_NEXT, NID_INSP_CH_PREV, NID_INSP_GOAL_DEC, NID_INSP_GOAL_INC,
+    NID_INSP_GOAL_SLIDER, NID_INSP_NOTES, NID_INSP_SNAP_RESTORE, NID_INSP_SNAP_SAVE,
+    NID_INSP_SYNOPSIS, NID_LOAD, NID_MODE_BASE, NID_REDO, NID_RELOAD_DEMO, NID_SAVE, NID_SNAPSHOT,
+    NID_THEME_TOGGLE, NID_UNDO,
+};
 
 #[inline]
 fn c(rgb: u32) -> Color {
@@ -258,41 +274,81 @@ impl App {
         tree.commit_if_changed(client, win, &mut self.semantic_hash);
     }
 
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "novelcraft",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
+    fn focus_node_id(field: FocusField) -> (u32, &'static str) {
+        match field {
+            FocusField::SceneTitle => (NID_EDITOR_TITLE, "Scene Title"),
+            FocusField::SceneBody => (NID_EDITOR_BODY, "Manuscript Editor"),
+            FocusField::Synopsis => (NID_INSP_SYNOPSIS, "Scene Synopsis"),
+            FocusField::AuthorNotes => (NID_INSP_NOTES, "Author Notes"),
+            FocusField::BibleName => (NID_BIBLE_NAME, "Dossier Name"),
+            FocusField::BibleRole => (NID_BIBLE_ROLE, "Dossier Role"),
+            FocusField::BibleTraits => (NID_BIBLE_TRAITS, "Dossier Traits"),
+            FocusField::BibleNotes => (NID_BIBLE_NOTES, "Bible Notes"),
+            FocusField::None => (NID_APP_CTL, "NovelCraft"),
+        }
+    }
+
     fn handle_ui_click(&mut self, target: UiTarget) {
+        let ts = now_ms();
         match target {
             UiTarget::EditorTitle => {
                 self.set_focus(FocusField::SceneTitle);
                 self.doc.status = String::from("Editing scene title (Enter=done, Tab=body)");
+                self.doc.sem_log.log_human(ts, NID_EDITOR_TITLE, "focus", "Scene Title", "editing");
                 return;
             }
             UiTarget::EditorBody => {
                 self.set_focus(FocusField::SceneBody);
+                self.doc.sem_log.log_human(ts, NID_EDITOR_BODY, "focus", "Manuscript Editor", "editing");
                 return;
             }
             UiTarget::InspSynopsis => {
                 self.set_focus(FocusField::Synopsis);
                 self.doc.status = String::from("Editing scene synopsis (Esc=done)");
+                self.doc.sem_log.log_human(ts, NID_INSP_SYNOPSIS, "focus", "Scene Synopsis", "editing");
                 return;
             }
             UiTarget::InspNotes => {
                 self.set_focus(FocusField::AuthorNotes);
                 self.doc.status = String::from("Editing author notes (Esc=done)");
+                self.doc.sem_log.log_human(ts, NID_INSP_NOTES, "focus", "Author Notes", "editing");
                 return;
             }
             UiTarget::BibleName => {
                 self.set_focus(FocusField::BibleName);
+                self.doc.sem_log.log_human(ts, NID_BIBLE_NAME, "focus", "Dossier Name", "editing");
                 return;
             }
             UiTarget::BibleRole => {
                 self.set_focus(FocusField::BibleRole);
+                self.doc.sem_log.log_human(ts, NID_BIBLE_ROLE, "focus", "Dossier Role", "editing");
                 return;
             }
             UiTarget::BibleTraits => {
                 self.set_focus(FocusField::BibleTraits);
+                self.doc.sem_log.log_human(ts, NID_BIBLE_TRAITS, "focus", "Dossier Traits", "editing");
                 return;
             }
             UiTarget::BibleNotes => {
                 self.set_focus(FocusField::BibleNotes);
+                self.doc.sem_log.log_human(ts, NID_BIBLE_NOTES, "focus", "Bible Notes", "editing");
                 return;
             }
             _ => {
@@ -301,89 +357,215 @@ impl App {
         }
 
         match target {
-            UiTarget::ModeTab(i) => self.doc.set_mode(ViewMode::from_index(i)),
-            UiTarget::ToggleFocus => self.doc.toggle_focus_mode(),
-            UiTarget::ToggleTheme => self.doc.toggle_editor_theme(),
-            UiTarget::Undo => { self.doc.undo(); }
-            UiTarget::Redo => { self.doc.redo(); }
-            UiTarget::Snapshot | UiTarget::InspSnapSave => { self.doc.take_scene_snapshot(); }
+            UiTarget::ModeTab(i) => {
+                let vm = ViewMode::from_index(i);
+                self.doc.set_mode(vm);
+                self.doc.sem_log.log_human(ts, NID_MODE_BASE + i as u32, "mode", vm.label(), "tab");
+            }
+            UiTarget::ToggleFocus => {
+                self.doc.toggle_focus_mode();
+                let state = if self.doc.focus_mode { "on" } else { "off" };
+                self.doc.sem_log.log_human(ts, NID_FOCUS_MODE, "toggle", "Focus Mode", state);
+            }
+            UiTarget::ToggleTheme => {
+                self.doc.toggle_editor_theme();
+                let key = self.doc.editor_theme.key();
+                self.doc.sem_log.log_human(ts, NID_THEME_TOGGLE, "theme", "Editor Theme", key);
+            }
+            UiTarget::Undo => {
+                self.doc.undo();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, NID_UNDO, "undo", "Document", &st);
+            }
+            UiTarget::Redo => {
+                self.doc.redo();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, NID_REDO, "redo", "Document", &st);
+            }
+            UiTarget::Snapshot | UiTarget::InspSnapSave => {
+                let nid = if target == UiTarget::Snapshot { NID_SNAPSHOT } else { NID_INSP_SNAP_SAVE };
+                self.doc.take_scene_snapshot();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, nid, "snapshot.save", "Scene Snapshot", &st);
+            }
             UiTarget::SaveJson => {
                 if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
                     self.doc.status = format!("Save failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_SAVE, "save", "Project JSON", "ok");
                 }
             }
             UiTarget::LoadJson => {
                 if let Err(e) = self.doc.load_project_from_fs(&self.fs) {
                     self.doc.status = format!("Load failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_LOAD, "load", "Project JSON", "ok");
                 }
             }
             UiTarget::ExportEpub => {
                 if let Err(e) = self.doc.export_epub_to_fs(&mut self.fs) {
                     self.doc.status = format!("EPUB export failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_EXPORT_EPUB, "export", "EPUB 3", "ok");
                 }
             }
             UiTarget::ExportMd => {
                 if let Err(e) = self.doc.export_markdown_to_fs(&mut self.fs) {
                     self.doc.status = format!("Markdown export failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_EXPORT_MD, "export", "Markdown", "ok");
                 }
             }
             UiTarget::ExportPdf => {
                 if let Err(e) = self.doc.export_pdf_to_fs(&mut self.fs) {
                     self.doc.status = format!("PDF export failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_EXPORT_PDF, "export", "PDF", "ok");
                 }
             }
-            UiTarget::ReloadDemo => self.doc.reload_showcase(),
+            UiTarget::ReloadDemo => {
+                self.doc.reload_showcase();
+                self.doc.sem_log.log_human(ts, NID_RELOAD_DEMO, "demo", "Showcase", "reloaded");
+            }
 
             UiTarget::BinderScene(slot) => {
                 let (start, _) = self.doc.visible_binder_range();
                 self.doc.select_scene_by_index(start + slot);
                 self.doc.focus = FocusField::SceneBody;
+                let sid = self.doc.active_scene_id;
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_BINDER_SCENE_BASE + slot as u32,
+                    "select",
+                    "Binder Scene",
+                    &format!("id={sid}"),
+                );
             }
             UiTarget::BinderAdd | UiTarget::CorkAdd => {
-                self.doc.add_scene();
+                let nid = if target == UiTarget::BinderAdd { NID_BINDER_ADD } else { NID_CORK_ADD };
+                let sid = self.doc.add_scene();
+                self.doc.sem_log.log_human(ts, nid, "scene.add", "Scene", &format!("id={sid}"));
             }
             UiTarget::BinderDup | UiTarget::CorkDup => {
+                let nid = if target == UiTarget::BinderDup { NID_BINDER_DUP } else { NID_CORK_DUP };
                 self.doc.duplicate_active_scene();
+                self.doc.sem_log.log_human(ts, nid, "scene.dup", "Scene", &format!("id={}", self.doc.active_scene_id));
             }
             UiTarget::BinderUp | UiTarget::CorkUp => {
+                let nid = if target == UiTarget::BinderUp { NID_BINDER_UP } else { NID_CORK_UP };
                 self.doc.move_active_scene_up();
+                self.doc.sem_log.log_human(ts, nid, "scene.move", "Scene", "up");
             }
             UiTarget::BinderDn | UiTarget::CorkDn => {
+                let nid = if target == UiTarget::BinderDn { NID_BINDER_DN } else { NID_CORK_DN };
                 self.doc.move_active_scene_down();
+                self.doc.sem_log.log_human(ts, nid, "scene.move", "Scene", "down");
             }
             UiTarget::BinderDel | UiTarget::CorkDel => {
+                let nid = if target == UiTarget::BinderDel { NID_BINDER_DEL } else { NID_CORK_DEL };
                 self.doc.delete_active_scene();
+                self.doc.sem_log.log_human(ts, nid, "scene.delete", "Scene", &format!("count={}", self.doc.scenes.len()));
             }
             UiTarget::BinderStatus | UiTarget::EditorStatus | UiTarget::CorkStatus => {
-                self.doc.cycle_active_scene_status();
+                let nid = match target {
+                    UiTarget::BinderStatus => NID_BINDER_STATUS,
+                    UiTarget::EditorStatus => NID_EDITOR_STATUS,
+                    _ => NID_CORK_STATUS,
+                };
+                if let Some(st) = self.doc.cycle_active_scene_status() {
+                    self.doc.sem_log.log_human(ts, nid, "scene.status", "Scene", st.label());
+                }
             }
-            UiTarget::BinderScrollUp => self.doc.scroll_binder(-1),
-            UiTarget::BinderScrollDn => self.doc.scroll_binder(1),
+            UiTarget::BinderScrollUp => {
+                self.doc.scroll_binder(-1);
+                let off = self.doc.binder_scroll;
+                self.doc.sem_log.log_human(ts, NID_BINDER_SCROLL_UP, "scroll", "Binder", &format!("offset={off}"));
+            }
+            UiTarget::BinderScrollDn => {
+                self.doc.scroll_binder(1);
+                let off = self.doc.binder_scroll;
+                self.doc.sem_log.log_human(ts, NID_BINDER_SCROLL_DN, "scroll", "Binder", &format!("offset={off}"));
+            }
 
-            UiTarget::EditorPrevScene => { self.doc.select_prev_scene(); }
-            UiTarget::EditorNextScene => { self.doc.select_next_scene(); }
-            UiTarget::EditorBreak => { self.doc.insert_scene_break(); }
-            UiTarget::EditorFont => self.doc.toggle_editor_font_size(),
-            UiTarget::EditorScrollUp => self.doc.scroll_editor(-4),
-            UiTarget::EditorScrollDn => self.doc.scroll_editor(4),
+            UiTarget::EditorPrevScene => {
+                self.doc.select_prev_scene();
+                self.doc.sem_log.log_human(ts, NID_EDITOR_PREV, "scene.select", "Previous Scene", &format!("id={}", self.doc.active_scene_id));
+            }
+            UiTarget::EditorNextScene => {
+                self.doc.select_next_scene();
+                self.doc.sem_log.log_human(ts, NID_EDITOR_NEXT, "scene.select", "Next Scene", &format!("id={}", self.doc.active_scene_id));
+            }
+            UiTarget::EditorBreak => {
+                self.doc.insert_scene_break();
+                self.doc.sem_log.log_human(ts, NID_EDITOR_BREAK, "scene.break", "Manuscript", "***");
+            }
+            UiTarget::EditorFont => {
+                self.doc.toggle_editor_font_size();
+                let px = self.doc.editor_font_px;
+                self.doc.sem_log.log_human(ts, NID_EDITOR_FONT, "font", "Editor Font", &format!("{px}px"));
+            }
+            UiTarget::EditorScrollUp => {
+                self.doc.scroll_editor(-4);
+                let ln = self.doc.editor_scroll_lines;
+                self.doc.sem_log.log_human(ts, NID_EDITOR_SCROLL_UP, "scroll", "Manuscript", &format!("line={ln}"));
+            }
+            UiTarget::EditorScrollDn => {
+                self.doc.scroll_editor(4);
+                let ln = self.doc.editor_scroll_lines;
+                self.doc.sem_log.log_human(ts, NID_EDITOR_SCROLL_DN, "scroll", "Manuscript", &format!("line={ln}"));
+            }
 
-            UiTarget::InspChPrev => { self.doc.change_active_scene_chapter(-1); }
-            UiTarget::InspChNext => { self.doc.change_active_scene_chapter(1); }
-            UiTarget::InspSnapRestore => { self.doc.restore_latest_snapshot(); }
-            UiTarget::InspGoalDec => self.doc.dec_daily_goal(),
-            UiTarget::InspGoalInc => self.doc.inc_daily_goal(),
+            UiTarget::InspChPrev => {
+                self.doc.change_active_scene_chapter(-1);
+                self.doc.sem_log.log_human(ts, NID_INSP_CH_PREV, "chapter.set", "Chapter", "prev");
+            }
+            UiTarget::InspChNext => {
+                self.doc.change_active_scene_chapter(1);
+                self.doc.sem_log.log_human(ts, NID_INSP_CH_NEXT, "chapter.set", "Chapter", "next");
+            }
+            UiTarget::InspSnapRestore => {
+                self.doc.restore_latest_snapshot();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, NID_INSP_SNAP_RESTORE, "snapshot.restore", "Scene Snapshot", &st);
+            }
+            UiTarget::InspGoalSlider => {
+                self.doc.inc_daily_goal();
+                let g = self.doc.daily_goal;
+                self.doc.sem_log.log_human(ts, NID_INSP_GOAL_SLIDER, "goal", "Daily Goal", &format!("{g}"));
+            }
+            UiTarget::InspGoalDec => {
+                self.doc.dec_daily_goal();
+                let g = self.doc.daily_goal;
+                self.doc.sem_log.log_human(ts, NID_INSP_GOAL_DEC, "goal", "Daily Goal", &format!("{g}"));
+            }
+            UiTarget::InspGoalInc => {
+                self.doc.inc_daily_goal();
+                let g = self.doc.daily_goal;
+                self.doc.sem_log.log_human(ts, NID_INSP_GOAL_INC, "goal", "Daily Goal", &format!("{g}"));
+            }
 
             UiTarget::CorkOpen => {
                 let sid = self.doc.active_scene_id;
                 self.doc.open_scene_in_editor(sid);
+                self.doc.sem_log.log_human(ts, NID_CORK_OPEN, "scene.open", "Corkboard", &format!("id={sid}"));
             }
-            UiTarget::CorkPrevPage => self.doc.change_corkboard_page(-1),
-            UiTarget::CorkNextPage => self.doc.change_corkboard_page(1),
+            UiTarget::CorkPrevPage => {
+                self.doc.change_corkboard_page(-1);
+                let pg = self.doc.corkboard_page + 1;
+                self.doc.sem_log.log_human(ts, NID_CORK_PREV_PAGE, "scroll", "Corkboard", &format!("page={pg}"));
+            }
+            UiTarget::CorkNextPage => {
+                self.doc.change_corkboard_page(1);
+                let pg = self.doc.corkboard_page + 1;
+                self.doc.sem_log.log_human(ts, NID_CORK_NEXT_PAGE, "scroll", "Corkboard", &format!("page={pg}"));
+            }
             UiTarget::CorkCardStatus(slot) => {
                 let (start, end) = self.doc.visible_corkboard_range();
                 if start + slot < end {
                     let sid = self.doc.scenes[start + slot].id;
-                    self.doc.cycle_scene_status(sid);
+                    if let Some(st) = self.doc.cycle_scene_status(sid) {
+                        self.doc.sem_log.log_human(ts, NID_CORK_STATUS_BASE + slot as u32, "scene.status", "Card", st.label());
+                    }
                 }
             }
             UiTarget::CorkCard(slot) => {
@@ -392,8 +574,10 @@ impl App {
                     let sid = self.doc.scenes[start + slot].id;
                     if self.doc.active_scene_id == sid {
                         self.doc.open_scene_in_editor(sid);
+                        self.doc.sem_log.log_human(ts, NID_CORK_CARD_BASE + slot as u32, "scene.open", "Card", &format!("id={sid}"));
                     } else {
                         self.doc.select_scene(sid);
+                        self.doc.sem_log.log_human(ts, NID_CORK_CARD_BASE + slot as u32, "select", "Card", &format!("id={sid}"));
                     }
                 }
             }
@@ -403,27 +587,47 @@ impl App {
                 if start + slot < end {
                     let cid = self.doc.cards[start + slot].id;
                     self.doc.select_card(cid);
+                    self.doc.sem_log.log_human(ts, NID_BIBLE_ROW_BASE + slot as u32, "select", "Bible Card", &format!("id={cid}"));
                 }
             }
             UiTarget::BibleAddChar => {
-                self.doc.add_bible_card(BibleKind::Character);
+                let cid = self.doc.add_bible_card(BibleKind::Character);
                 self.doc.focus = FocusField::BibleName;
+                self.doc.sem_log.log_human(ts, NID_BIBLE_ADD_CHAR, "bible.add", "Character", &format!("id={cid}"));
             }
             UiTarget::BibleAddWorld => {
-                self.doc.add_bible_card(BibleKind::World);
+                let cid = self.doc.add_bible_card(BibleKind::World);
                 self.doc.focus = FocusField::BibleName;
+                self.doc.sem_log.log_human(ts, NID_BIBLE_ADD_WORLD, "bible.add", "World", &format!("id={cid}"));
             }
-            UiTarget::BibleDup => { self.doc.duplicate_active_card(); }
-            UiTarget::BibleUp => { self.doc.move_active_card_up(); }
-            UiTarget::BibleDn => { self.doc.move_active_card_down(); }
-            UiTarget::BibleDel => { self.doc.delete_active_card(); }
-            UiTarget::BibleToggleKind => { self.doc.toggle_active_card_kind(); }
+            UiTarget::BibleDup => {
+                self.doc.duplicate_active_card();
+                self.doc.sem_log.log_human(ts, NID_BIBLE_DUP, "bible.dup", "Bible Card", &format!("id={}", self.doc.active_card_id));
+            }
+            UiTarget::BibleUp => {
+                self.doc.move_active_card_up();
+                self.doc.sem_log.log_human(ts, NID_BIBLE_UP, "bible.move", "Bible Card", "up");
+            }
+            UiTarget::BibleDn => {
+                self.doc.move_active_card_down();
+                self.doc.sem_log.log_human(ts, NID_BIBLE_DN, "bible.move", "Bible Card", "down");
+            }
+            UiTarget::BibleDel => {
+                self.doc.delete_active_card();
+                self.doc.sem_log.log_human(ts, NID_BIBLE_DEL, "bible.delete", "Bible Card", &format!("count={}", self.doc.cards.len()));
+            }
+            UiTarget::BibleToggleKind => {
+                if let Some(k) = self.doc.toggle_active_card_kind() {
+                    self.doc.sem_log.log_human(ts, NID_BIBLE_TOGGLE_KIND, "bible.kind", "Bible Card", k.label());
+                }
+            }
             UiTarget::BibleMentionChip(slot) => {
                 if let Some(card) = self.doc.active_card() {
                     let hits = scenes_mentioning_card(&self.doc.scenes, card);
                     if let Some(&sc_idx) = hits.get(slot) {
                         if let Some(sid) = self.doc.scenes.get(sc_idx).map(|s| s.id) {
                             self.doc.open_scene_in_editor(sid);
+                            self.doc.sem_log.log_human(ts, NID_BIBLE_MENTION_BASE + slot as u32, "jump.mention", "Scene", &format!("id={sid}"));
                         }
                     }
                 }
@@ -494,28 +698,43 @@ impl App {
                 self.edit_undo_armed = false;
             }
             self.doc.dirty = true;
+            let (nid, lbl) = Self::focus_node_id(field);
+            self.doc.sem_log.log_human(
+                now_ms(),
+                nid,
+                if is_backspace { "text.backspace" } else { "text.edit" },
+                lbl,
+                "typed",
+            );
         }
         changed
     }
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
         let ctrl = (mods & MOD_CTRL) != 0;
+        let ts = now_ms();
 
         if ctrl {
             if let Some(b) = vk_to_ascii(vk, 0) {
                 match b.to_ascii_lowercase() {
                     b'z' => {
                         self.flush_ime();
-                        return self.doc.undo();
+                        let ok = self.doc.undo();
+                        self.doc.sem_log.log_human(ts, NID_UNDO, "shortcut.undo", "Ctrl+Z", if ok { "ok" } else { "empty" });
+                        return ok;
                     }
                     b'y' => {
                         self.flush_ime();
-                        return self.doc.redo();
+                        let ok = self.doc.redo();
+                        self.doc.sem_log.log_human(ts, NID_REDO, "shortcut.redo", "Ctrl+Y", if ok { "ok" } else { "empty" });
+                        return ok;
                     }
                     b's' => {
                         self.flush_ime();
                         if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
                             self.doc.status = format!("Save failed: {e}");
+                        } else {
+                            self.doc.sem_log.log_human(ts, NID_SAVE, "shortcut.save", "Ctrl+S", "ok");
                         }
                         return true;
                     }
@@ -523,37 +742,46 @@ impl App {
                         self.flush_ime();
                         if let Err(e) = self.doc.export_epub_to_fs(&mut self.fs) {
                             self.doc.status = format!("EPUB export failed: {e}");
+                        } else {
+                            self.doc.sem_log.log_human(ts, NID_EXPORT_EPUB, "shortcut.export", "Ctrl+E", "epub");
                         }
                         return true;
                     }
                     b'n' => {
                         self.flush_ime();
-                        self.doc.add_scene();
+                        let sid = self.doc.add_scene();
+                        self.doc.sem_log.log_human(ts, NID_BINDER_ADD, "shortcut.new", "Ctrl+N", &format!("id={sid}"));
                         return true;
                     }
                     b'd' => {
                         self.flush_ime();
                         self.doc.duplicate_active_scene();
+                        self.doc.sem_log.log_human(ts, NID_BINDER_DUP, "shortcut.dup", "Ctrl+D", &format!("id={}", self.doc.active_scene_id));
                         return true;
                     }
                     b'f' => {
                         self.flush_ime();
                         self.doc.toggle_focus_mode();
+                        let st = if self.doc.focus_mode { "on" } else { "off" };
+                        self.doc.sem_log.log_human(ts, NID_FOCUS_MODE, "shortcut.focus", "Ctrl+F", st);
                         return true;
                     }
                     b'1' => {
                         self.flush_ime();
                         self.doc.set_mode(ViewMode::Editor);
+                        self.doc.sem_log.log_human(ts, NID_MODE_BASE, "shortcut.mode", "Ctrl+1", "Editor");
                         return true;
                     }
                     b'2' => {
                         self.flush_ime();
                         self.doc.set_mode(ViewMode::Corkboard);
+                        self.doc.sem_log.log_human(ts, NID_MODE_BASE + 1, "shortcut.mode", "Ctrl+2", "Corkboard");
                         return true;
                     }
                     b'3' => {
                         self.flush_ime();
                         self.doc.set_mode(ViewMode::StoryBible);
+                        self.doc.sem_log.log_human(ts, NID_MODE_BASE + 2, "shortcut.mode", "Ctrl+3", "Story Bible");
                         return true;
                     }
                     _ => {}
@@ -1645,6 +1873,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed state guarantees 64 KiB bare-metal user stack safety
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1659,6 +1888,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1671,6 +1901,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1681,10 +1912,18 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::SemanticAct(act) => {
                     app.flush_ime();
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let mut log_for_dispatch = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("novelcraft"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log_for_dispatch,
+                        now_ms(),
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -1695,6 +1934,9 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let domain_log = core::mem::replace(&mut app.doc.sem_log, log_for_dispatch);
+                    semantic::merge_semantic_log(&mut app.doc.sem_log, &domain_log);
+                    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
                     if mutated {
                         redraw = true;
                         user_interaction = true;
@@ -1704,6 +1946,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1743,23 +1986,36 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         let _ = client.set_cursor(app.cursor_for_pos(p.x, p.y));
                     }
                     POINTER_KIND_WHEEL => {
+                        let ts = now_ms();
                         let delta = if p.wheel > 0 { -2 } else { 2 };
                         match app.doc.mode {
                             ViewMode::Editor => {
                                 if !app.doc.focus_mode && BINDER_RECT.contains_point(p.x, p.y) {
                                     app.doc.scroll_binder(if p.wheel > 0 { -1 } else { 1 });
+                                    let off = app.doc.binder_scroll;
+                                    app.doc.sem_log.log_human(ts, NID_BINDER_LIST, "wheel.scroll", "Binder", &format!("offset={off}"));
                                 } else {
                                     app.doc.scroll_editor(delta);
+                                    let ln = app.doc.editor_scroll_lines;
+                                    app.doc.sem_log.log_human(ts, NID_EDITOR_BODY, "wheel.scroll", "Manuscript", &format!("line={ln}"));
                                 }
                                 redraw = true;
                                 user_interaction = true;
                             }
                             ViewMode::Corkboard => {
                                 app.doc.change_corkboard_page(if p.wheel > 0 { -1 } else { 1 });
+                                let pg = app.doc.corkboard_page + 1;
+                                app.doc.sem_log.log_human(ts, NID_CORK_LIST, "wheel.scroll", "Corkboard", &format!("page={pg}"));
                                 redraw = true;
                                 user_interaction = true;
                             }
-                            ViewMode::StoryBible => {}
+                            ViewMode::StoryBible => {
+                                app.doc.scroll_bible(if p.wheel > 0 { -1 } else { 1 });
+                                let off = app.doc.bible_scroll;
+                                app.doc.sem_log.log_human(ts, NID_BIBLE_LIST, "wheel.scroll", "Story Bible", &format!("offset={off}"));
+                                redraw = true;
+                                user_interaction = true;
+                            }
                         }
                     }
                     _ => {}
@@ -1776,6 +2032,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             last_win_pos = (win.x, win.y);
         }
 
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {
             return 0;

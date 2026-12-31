@@ -206,6 +206,7 @@ pub struct PdfPageSpec {
 pub struct PdfDocumentMeta {
     pub title: String,
     pub author: String,
+    pub watermark: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -273,7 +274,12 @@ fn sanitize_meta_token(s: &str) -> String {
     out
 }
 
-fn build_page_content_stream(page: &PdfPageSpec, page_num: usize, total_pages: usize) -> Vec<u8> {
+fn build_page_content_stream(
+    page: &PdfPageSpec,
+    page_num: usize,
+    total_pages: usize,
+    watermark: &str,
+) -> Vec<u8> {
     let (w, h) = page.size.points();
     let wi = w as i32;
     let hi = h as i32;
@@ -290,6 +296,9 @@ fn build_page_content_stream(page: &PdfPageSpec, page_num: usize, total_pages: u
         sanitize_meta_token(&page.source_doc),
         page.source_page.max(1)
     );
+    if !watermark.trim().is_empty() {
+        let _ = writeln!(s, "% PDFCRAFT-WM {}", watermark.trim());
+    }
 
     // Clean white page background.
     let _ = writeln!(s, "1 1 1 rg 0 0 {} {} re f", wi, hi);
@@ -538,6 +547,21 @@ fn build_page_content_stream(page: &PdfPageSpec, page_num: usize, total_pages: u
         );
     }
 
+    // Optional centered watermark stamp rendered in light slate so text remains crisp.
+    let wm = watermark.trim();
+    if !wm.is_empty() {
+        let wm_label = format!("WM: {}", wm);
+        let wm_x = (wi / 4).max(margin);
+        let wm_y = (hi / 2).max(96);
+        let _ = writeln!(
+            s,
+            "0.84 0.87 0.92 rg BT /F2 22 Tf {} {} Td ({}) Tj ET",
+            wm_x,
+            wm_y,
+            escape_pdf_literal(&wm_label)
+        );
+    }
+
     s.into_bytes()
 }
 
@@ -618,7 +642,7 @@ pub fn write_pdf(meta: &PdfDocumentMeta, pages: &[PdfPageSpec]) -> Result<(Vec<u
         );
         out.extend_from_slice(page_str.as_bytes());
 
-        let stream = build_page_content_stream(page, idx + 1, page_count);
+        let stream = build_page_content_stream(page, idx + 1, page_count, &meta.watermark);
         offsets[stream_obj] = out.len();
         let head = format!("{} 0 obj\n<< /Length {} >>\nstream\n", stream_obj, stream.len());
         out.extend_from_slice(head.as_bytes());
@@ -628,11 +652,20 @@ pub fn write_pdf(meta: &PdfDocumentMeta, pages: &[PdfPageSpec]) -> Result<(Vec<u
 
     // Info dictionary
     offsets[info_obj] = out.len();
+    let wm_clause = if meta.watermark.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            " /Keywords (Watermark: {})",
+            escape_pdf_literal(meta.watermark.trim())
+        )
+    };
     let info_str = format!(
-        "{} 0 obj\n<< /Title ({}) /Author ({}) /Creator (PDFCraft 0.2.0 for FreeModOS) /Producer (PDFCraft Native PDF 1.4 Engine) >>\nendobj\n",
+        "{} 0 obj\n<< /Title ({}) /Author ({}){} /Creator (PDFCraft 0.2.0 for FreeModOS) /Producer (PDFCraft Native PDF 1.4 Engine) >>\nendobj\n",
         info_obj,
         escape_pdf_literal(&meta.title),
         escape_pdf_literal(&meta.author),
+        wm_clause,
     );
     out.extend_from_slice(info_str.as_bytes());
 
@@ -932,6 +965,7 @@ fn extract_stream_text_lines(stream: &[u8]) -> Vec<String> {
                 if is_text_op
                     && !trimmed.is_empty()
                     && !trimmed.starts_with("PDFCraft | Page ")
+                    && !trimmed.starts_with("WM: ")
                 {
                     lines.push(trimmed.to_string());
                 }
@@ -985,6 +1019,7 @@ pub fn parse_pdf(data: &[u8], fallback_name: &str) -> Result<ParsedPdf, PdfError
     let objects = scan_objects(data);
     let mut doc_title = fallback_name.to_string();
     let mut doc_author = String::from("PDF Import");
+    let mut doc_watermark = String::new();
     let mut inherited_media = [0, 0, 595, 842];
     let mut kids_order: Vec<u32> = Vec::new();
 
@@ -1005,6 +1040,14 @@ pub fn parse_pdf(data: &[u8], fallback_name: &str) -> Result<ParsedPdf, PdfError
         if let Some(a) = parse_literal_after_key(obj.body, b"/Author") {
             if !a.is_empty() {
                 doc_author = a;
+            }
+        }
+        if let Some(kw) = parse_literal_after_key(obj.body, b"/Keywords") {
+            if let Some(wm) = kw.strip_prefix("Watermark:") {
+                let w = wm.trim();
+                if !w.is_empty() {
+                    doc_watermark = w.to_string();
+                }
             }
         }
     }
@@ -1119,6 +1162,7 @@ pub fn parse_pdf(data: &[u8], fallback_name: &str) -> Result<ParsedPdf, PdfError
         meta: PdfDocumentMeta {
             title: doc_title,
             author: doc_author,
+            watermark: doc_watermark,
         },
         pages,
         version_minor,

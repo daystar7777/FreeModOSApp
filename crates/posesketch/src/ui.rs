@@ -4,6 +4,9 @@
 //! `uitk::fonts::text_width` and fitted cleanly), cached 3D framebuffer blit (<1ms).
 
 use alloc::{boxed::Box, format, string::String};
+use app_semantic::{
+    dispatch_semantic_act_logged, LogActor, LogKind, LogLevel, SemanticLogger,
+};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut};
 use studio_io::{NativeFs, RgbaImage};
 use uitk::{
@@ -11,6 +14,7 @@ use uitk::{
     fonts::{self, Weight},
     vk_to_ascii, widgets, GuiClient, ShmWindow, UiEvent,
 };
+use userlib::syscall;
 use winproto::{
     CLIENT_FLAG_NONE, CURSOR_ARROW, CURSOR_CROSS, CURSOR_HAND, CURSOR_IBEAM, KEY_FLAG_DOWN,
     MK_LBUTTON, MK_RBUTTON, MOD_CTRL, POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP,
@@ -25,12 +29,26 @@ use crate::layout::{
 };
 use crate::math3d::Q12;
 use crate::render3d::DisplayMode;
-use crate::semantic;
+use crate::semantic::{
+    self, NID_APP_CTL, NID_CAM_PITCH_DEC, NID_CAM_PITCH_INC, NID_CAM_PRESET_BASE,
+    NID_CAM_YAW_DEC, NID_CAM_YAW_INC, NID_CAM_ZOOM_DEC, NID_CAM_ZOOM_INC, NID_EXPORT_PNG,
+    NID_EXPORT_SVG, NID_GRID_TOGGLE, NID_HANDLES_TOGGLE, NID_JOINT_BASE, NID_LIGHT_AZ_DEC,
+    NID_LIGHT_AZ_INC, NID_LIGHT_EL_DEC, NID_LIGHT_EL_INC, NID_LIGHT_PRESET_BASE, NID_LOAD,
+    NID_MIRROR, NID_MODE_BASE, NID_PATH_INPUT, NID_PITCH_DEC, NID_PITCH_INC, NID_PITCH_SLIDER,
+    NID_POSE_PRESET_BASE, NID_REDO, NID_RESET_JOINT, NID_RESET_POSE, NID_ROLL_DEC, NID_ROLL_INC,
+    NID_ROLL_SLIDER, NID_SAVE, NID_STAGE, NID_STEP_TOGGLE, NID_UNDO, NID_YAW_DEC, NID_YAW_INC,
+    NID_YAW_SLIDER,
+};
 use crate::skeleton::{JOINT_COUNT, JOINT_SPECS, JOINT_UI_ORDER, PosePreset};
 
 #[inline]
 fn c(rgb: u32) -> Color {
     Color::from_xrgb_u32(rgb)
+}
+
+#[inline]
+fn now_ms() -> u64 {
+    syscall::clock_ns() / 1_000_000
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,8 +70,23 @@ pub struct App {
 
 impl App {
     pub fn new() -> Self {
+        let mut doc = PoseDocument::new();
+        let ts = now_ms();
+        doc.sem_log.record(
+            ts,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "posesketch",
+            &format!("pose={} mode={}", doc.pose_name, doc.display_mode.short_label()),
+        );
         Self {
-            doc: PoseDocument::new(),
+            doc,
             fs: NativeFs::new(),
             font: Font8x16::embedded(),
             hover: None,
@@ -61,6 +94,23 @@ impl App {
             stage_drag: None,
             semantic_hash: 0,
         }
+    }
+
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "posesketch",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
     }
 
     fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
@@ -835,100 +885,212 @@ impl App {
     }
 
     fn handle_ui_click(&mut self, target: UiTarget, x: i32) {
+        let ts = now_ms();
         if target != UiTarget::PathInput {
             self.doc.focus = FocusField::None;
         }
         match target {
             UiTarget::SavePose => {
-                if let Err(e) = self.doc.save_pose_to_fs(&mut self.fs) {
-                    self.doc.status = format!("Save failed: {e}");
+                let path = self.doc.file_path.clone();
+                match self.doc.save_pose_to_fs(&mut self.fs) {
+                    Ok(n) => self.doc.sem_log.log_file(ts, LogActor::Human, "pose.save", &path, &format!("{}B", n)),
+                    Err(e) => {
+                        self.doc.status = format!("Save failed: {e}");
+                        self.doc.sem_log.log_error(ts, NID_SAVE, "pose.save", &path, &e);
+                    }
                 }
             }
             UiTarget::LoadPose => {
-                if let Err(e) = self.doc.load_pose_from_fs(&self.fs) {
-                    self.doc.status = format!("Load failed: {e}");
+                let path = self.doc.file_path.clone();
+                match self.doc.load_pose_from_fs(&self.fs) {
+                    Ok(()) => {
+                        let pname = self.doc.pose_name.clone();
+                        self.doc.sem_log.log_file(ts, LogActor::Human, "pose.load", &path, &pname);
+                    }
+                    Err(e) => {
+                        self.doc.status = format!("Load failed: {e}");
+                        self.doc.sem_log.log_error(ts, NID_LOAD, "pose.load", &path, &e);
+                    }
                 }
             }
             UiTarget::ExportPng => {
-                if let Err(e) = self.doc.export_png_to_fs(&mut self.fs) {
-                    self.doc.status = format!("PNG export failed: {e}");
+                match self.doc.export_png_to_fs(&mut self.fs) {
+                    Ok(n) => self.doc.sem_log.log_file(ts, LogActor::Human, "export.png", crate::engine::DEFAULT_PNG_PATH, &format!("{}B", n)),
+                    Err(e) => {
+                        self.doc.status = format!("PNG export failed: {e}");
+                        self.doc.sem_log.log_error(ts, NID_EXPORT_PNG, "export.png", crate::engine::DEFAULT_PNG_PATH, &e);
+                    }
                 }
             }
             UiTarget::ExportSvg => {
-                if let Err(e) = self.doc.export_svg_to_fs(&mut self.fs) {
-                    self.doc.status = format!("SVG export failed: {e}");
+                match self.doc.export_svg_to_fs(&mut self.fs) {
+                    Ok(n) => self.doc.sem_log.log_file(ts, LogActor::Human, "export.svg", crate::engine::DEFAULT_SVG_PATH, &format!("{}B", n)),
+                    Err(e) => {
+                        self.doc.status = format!("SVG export failed: {e}");
+                        self.doc.sem_log.log_error(ts, NID_EXPORT_SVG, "export.svg", crate::engine::DEFAULT_SVG_PATH, &e);
+                    }
                 }
             }
             UiTarget::Undo => {
                 self.doc.undo();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, NID_UNDO, "undo", "Pose", &st);
             }
             UiTarget::Redo => {
                 self.doc.redo();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, NID_REDO, "redo", "Pose", &st);
             }
-            UiTarget::MirrorPose => self.doc.mirror_pose(),
-            UiTarget::ResetPose => self.doc.reset_pose(),
+            UiTarget::MirrorPose => {
+                self.doc.mirror_pose();
+                self.doc.sem_log.log_human(ts, NID_MIRROR, "mirror", "Pose", "L<->R");
+            }
+            UiTarget::ResetPose => {
+                self.doc.reset_pose();
+                self.doc.sem_log.log_human(ts, NID_RESET_POSE, "pose.reset", "Pose", "Standing");
+            }
             UiTarget::DisplayMode(i) => {
                 if let Some(&m) = DisplayMode::ALL.get(i) {
                     self.doc.set_display_mode(m);
+                    self.doc.sem_log.log_human(ts, NID_MODE_BASE + i as u32, "mode", m.name(), m.short_label());
                 }
             }
             UiTarget::CameraPreset(i) => {
                 if let Some(&cp) = CameraPreset::ALL.get(i) {
                     self.doc.apply_camera_preset(cp);
+                    self.doc.sem_log.log_human(ts, NID_CAM_PRESET_BASE + i as u32, "camera.preset", cp.name(), cp.short_label());
                 }
             }
-            UiTarget::GridToggle => self.doc.toggle_grid(),
-            UiTarget::HandlesToggle => self.doc.toggle_handles(),
+            UiTarget::GridToggle => {
+                self.doc.toggle_grid();
+                let on = self.doc.grid_visible;
+                self.doc.sem_log.log_human(ts, NID_GRID_TOGGLE, "grid", "Floor Grid", if on { "on" } else { "off" });
+            }
+            UiTarget::HandlesToggle => {
+                self.doc.toggle_handles();
+                let on = self.doc.show_handles;
+                self.doc.sem_log.log_human(ts, NID_HANDLES_TOGGLE, "handles", "Joint Handles", if on { "on" } else { "off" });
+            }
             UiTarget::PosePresetBtn(i) => {
                 if let Some(&pr) = PosePreset::ALL.get(i) {
                     self.doc.apply_pose_preset(pr);
+                    self.doc.sem_log.log_human(ts, NID_POSE_PRESET_BASE + i as u32, "pose.preset", pr.name(), pr.short_label());
                 }
             }
-            UiTarget::CamYawDec => self.doc.orbit_camera(-15, 0, true),
-            UiTarget::CamYawInc => self.doc.orbit_camera(15, 0, true),
-            UiTarget::CamPitchDec => self.doc.orbit_camera(0, -10, true),
-            UiTarget::CamPitchInc => self.doc.orbit_camera(0, 10, true),
-            UiTarget::CamZoomDec => self.doc.adjust_zoom(-10),
-            UiTarget::CamZoomInc => self.doc.adjust_zoom(10),
-            UiTarget::LightAzDec => self.doc.adjust_light(-20, 0, true),
-            UiTarget::LightAzInc => self.doc.adjust_light(20, 0, true),
-            UiTarget::LightElDec => self.doc.adjust_light(0, -15, true),
-            UiTarget::LightElInc => self.doc.adjust_light(0, 15, true),
+            UiTarget::CamYawDec => {
+                self.doc.orbit_camera(-15, 0, true);
+                let y = self.doc.camera.yaw_deg;
+                self.doc.sem_log.log_human(ts, NID_CAM_YAW_DEC, "camera.yaw", "Camera Yaw", &format!("{}deg", y));
+            }
+            UiTarget::CamYawInc => {
+                self.doc.orbit_camera(15, 0, true);
+                let y = self.doc.camera.yaw_deg;
+                self.doc.sem_log.log_human(ts, NID_CAM_YAW_INC, "camera.yaw", "Camera Yaw", &format!("{}deg", y));
+            }
+            UiTarget::CamPitchDec => {
+                self.doc.orbit_camera(0, -10, true);
+                let pt = self.doc.camera.pitch_deg;
+                self.doc.sem_log.log_human(ts, NID_CAM_PITCH_DEC, "camera.pitch", "Camera Pitch", &format!("{}deg", pt));
+            }
+            UiTarget::CamPitchInc => {
+                self.doc.orbit_camera(0, 10, true);
+                let pt = self.doc.camera.pitch_deg;
+                self.doc.sem_log.log_human(ts, NID_CAM_PITCH_INC, "camera.pitch", "Camera Pitch", &format!("{}deg", pt));
+            }
+            UiTarget::CamZoomDec => {
+                self.doc.adjust_zoom(-10);
+                let z = self.doc.camera.zoom_pct;
+                self.doc.sem_log.log_human(ts, NID_CAM_ZOOM_DEC, "camera.zoom", "Camera Zoom", &format!("{}%", z));
+            }
+            UiTarget::CamZoomInc => {
+                self.doc.adjust_zoom(10);
+                let z = self.doc.camera.zoom_pct;
+                self.doc.sem_log.log_human(ts, NID_CAM_ZOOM_INC, "camera.zoom", "Camera Zoom", &format!("{}%", z));
+            }
+            UiTarget::LightAzDec => {
+                self.doc.adjust_light(-20, 0, true);
+                let az = self.doc.light.azimuth_deg;
+                self.doc.sem_log.log_human(ts, NID_LIGHT_AZ_DEC, "light.az", "Key Light Azimuth", &format!("{}deg", az));
+            }
+            UiTarget::LightAzInc => {
+                self.doc.adjust_light(20, 0, true);
+                let az = self.doc.light.azimuth_deg;
+                self.doc.sem_log.log_human(ts, NID_LIGHT_AZ_INC, "light.az", "Key Light Azimuth", &format!("{}deg", az));
+            }
+            UiTarget::LightElDec => {
+                self.doc.adjust_light(0, -15, true);
+                let el = self.doc.light.elevation_deg;
+                self.doc.sem_log.log_human(ts, NID_LIGHT_EL_DEC, "light.el", "Key Light Elevation", &format!("{}deg", el));
+            }
+            UiTarget::LightElInc => {
+                self.doc.adjust_light(0, 15, true);
+                let el = self.doc.light.elevation_deg;
+                self.doc.sem_log.log_human(ts, NID_LIGHT_EL_INC, "light.el", "Key Light Elevation", &format!("{}deg", el));
+            }
             UiTarget::LightPreset(i) => {
                 if let Some(&lp) = LightPreset::ALL.get(i) {
                     self.doc.apply_light_preset(lp);
+                    self.doc.sem_log.log_human(ts, NID_LIGHT_PRESET_BASE + i as u32, "light.preset", lp.name(), lp.short_label());
                 }
             }
             UiTarget::PathInput => {
                 self.doc.focus = FocusField::FilePath;
+                self.doc.sem_log.log_human(ts, NID_PATH_INPUT, "focus", "Pose Path", "editing");
             }
-            UiTarget::JointBtn(jidx) => self.doc.select_joint(jidx),
+            UiTarget::JointBtn(jidx) => {
+                self.doc.select_joint(jidx);
+                self.doc.sem_log.log_human(ts, NID_JOINT_BASE + jidx as u32, "joint.select", JOINT_SPECS[jidx].name, &format!("idx={}", jidx));
+            }
             UiTarget::AxisDec(axis) => {
                 let s = self.doc.angle_step;
                 self.doc.adjust_selected_axis(axis, -s);
+                let nid = match axis {
+                    Axis::PitchX => NID_PITCH_DEC,
+                    Axis::YawY => NID_YAW_DEC,
+                    Axis::RollZ => NID_ROLL_DEC,
+                };
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, nid, "joint.adjust", JOINT_SPECS[self.doc.selected_joint].name, &st);
             }
             UiTarget::AxisInc(axis) => {
                 let s = self.doc.angle_step;
                 self.doc.adjust_selected_axis(axis, s);
+                let nid = match axis {
+                    Axis::PitchX => NID_PITCH_INC,
+                    Axis::YawY => NID_YAW_INC,
+                    Axis::RollZ => NID_ROLL_INC,
+                };
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, nid, "joint.adjust", JOINT_SPECS[self.doc.selected_joint].name, &st);
             }
             UiTarget::AxisBar(axis) => {
                 self.doc.push_undo();
                 self.scrub_axis_from_x(axis, x);
                 self.stage_drag = Some(DragMode::AxisScrub { axis });
             }
-            UiTarget::ResetJoint => self.doc.reset_selected_joint(),
-            UiTarget::StepToggle => self.doc.toggle_angle_step(),
+            UiTarget::ResetJoint => {
+                self.doc.reset_selected_joint();
+                self.doc.sem_log.log_human(ts, NID_RESET_JOINT, "joint.reset", JOINT_SPECS[self.doc.selected_joint].name, "0/0/0");
+            }
+            UiTarget::StepToggle => {
+                self.doc.toggle_angle_step();
+                let s = self.doc.angle_step;
+                self.doc.sem_log.log_human(ts, NID_STEP_TOGGLE, "step", "FK Step", &format!("{}deg", s));
+            }
             UiTarget::Stage => {}
         }
     }
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
+        let ts = now_ms();
         let ctrl = (mods & MOD_CTRL) != 0;
 
         if self.doc.focus == FocusField::FilePath {
             match vk {
                 VK_ESCAPE | VK_RETURN => {
                     self.doc.focus = FocusField::None;
+                    let path = self.doc.file_path.clone();
+                    self.doc.sem_log.log_human(ts, NID_PATH_INPUT, "path.commit", "Pose Path", &path);
                     return true;
                 }
                 VK_BACK => {
@@ -959,11 +1121,30 @@ impl App {
         if ctrl {
             if let Some(b) = vk_to_ascii(vk, 0) {
                 match b.to_ascii_lowercase() {
-                    b'z' => return self.doc.undo(),
-                    b'y' => return self.doc.redo(),
+                    b'z' => {
+                        let ok = self.doc.undo();
+                        if ok {
+                            let st = self.doc.status.clone();
+                            self.doc.sem_log.log_human(ts, NID_UNDO, "key.undo", "Pose", &st);
+                        }
+                        return ok;
+                    }
+                    b'y' => {
+                        let ok = self.doc.redo();
+                        if ok {
+                            let st = self.doc.status.clone();
+                            self.doc.sem_log.log_human(ts, NID_REDO, "key.redo", "Pose", &st);
+                        }
+                        return ok;
+                    }
                     b's' => {
-                        if let Err(e) = self.doc.save_pose_to_fs(&mut self.fs) {
-                            self.doc.status = format!("Save failed: {e}");
+                        let path = self.doc.file_path.clone();
+                        match self.doc.save_pose_to_fs(&mut self.fs) {
+                            Ok(n) => self.doc.sem_log.log_file(ts, LogActor::Human, "pose.save", &path, &format!("{}B", n)),
+                            Err(e) => {
+                                self.doc.status = format!("Save failed: {e}");
+                                self.doc.sem_log.log_error(ts, NID_SAVE, "pose.save", &path, &e);
+                            }
                         }
                         return true;
                     }
@@ -976,18 +1157,26 @@ impl App {
         match vk {
             VK_LEFT => {
                 self.doc.orbit_camera(-15, 0, true);
+                let y = self.doc.camera.yaw_deg;
+                self.doc.sem_log.log_human(ts, NID_STAGE, "key.orbit", "Camera", &format!("yaw={}", y));
                 return true;
             }
             VK_RIGHT => {
                 self.doc.orbit_camera(15, 0, true);
+                let y = self.doc.camera.yaw_deg;
+                self.doc.sem_log.log_human(ts, NID_STAGE, "key.orbit", "Camera", &format!("yaw={}", y));
                 return true;
             }
             VK_UP => {
                 self.doc.orbit_camera(0, 10, true);
+                let pt = self.doc.camera.pitch_deg;
+                self.doc.sem_log.log_human(ts, NID_STAGE, "key.orbit", "Camera", &format!("pitch={}", pt));
                 return true;
             }
             VK_DOWN => {
                 self.doc.orbit_camera(0, -10, true);
+                let pt = self.doc.camera.pitch_deg;
+                self.doc.sem_log.log_human(ts, NID_STAGE, "key.orbit", "Camera", &format!("pitch={}", pt));
                 return true;
             }
             VK_ESCAPE => {
@@ -1003,66 +1192,92 @@ impl App {
             match b.to_ascii_lowercase() {
                 b'm' => {
                     self.doc.mirror_pose();
+                    self.doc.sem_log.log_human(ts, NID_MIRROR, "key.mirror", "Pose", "L<->R");
                     return true;
                 }
                 b'r' => {
                     self.doc.reset_pose();
+                    self.doc.sem_log.log_human(ts, NID_RESET_POSE, "key.reset", "Pose", "Standing");
                     return true;
                 }
                 b'g' => {
                     self.doc.toggle_grid();
+                    let on = self.doc.grid_visible;
+                    self.doc.sem_log.log_human(ts, NID_GRID_TOGGLE, "key.grid", "Floor Grid", if on { "on" } else { "off" });
                     return true;
                 }
                 b'h' => {
                     self.doc.toggle_handles();
+                    let on = self.doc.show_handles;
+                    self.doc.sem_log.log_human(ts, NID_HANDLES_TOGGLE, "key.handles", "Joint Handles", if on { "on" } else { "off" });
                     return true;
                 }
                 b'1' => {
                     self.doc.set_display_mode(DisplayMode::ShadedClay);
+                    self.doc.sem_log.log_human(ts, NID_MODE_BASE, "key.mode", "Display", "Clay");
                     return true;
                 }
                 b'2' => {
                     self.doc.set_display_mode(DisplayMode::WireSkeleton);
+                    self.doc.sem_log.log_human(ts, NID_MODE_BASE + 1, "key.mode", "Display", "Wire");
                     return true;
                 }
                 b'3' => {
                     self.doc.set_display_mode(DisplayMode::SilhouetteValue);
+                    self.doc.sem_log.log_human(ts, NID_MODE_BASE + 2, "key.mode", "Display", "Silh");
                     return true;
                 }
                 b'4' => {
                     self.doc.set_display_mode(DisplayMode::AnatomyProportions);
+                    self.doc.sem_log.log_human(ts, NID_MODE_BASE + 3, "key.mode", "Display", "7.5H");
                     return true;
                 }
                 b'w' => {
                     self.doc.adjust_selected_axis(Axis::PitchX, step);
+                    let st = self.doc.status.clone();
+                    self.doc.sem_log.log_human(ts, NID_PITCH_SLIDER, "key.fk", JOINT_SPECS[self.doc.selected_joint].name, &st);
                     return true;
                 }
                 b's' => {
                     self.doc.adjust_selected_axis(Axis::PitchX, -step);
+                    let st = self.doc.status.clone();
+                    self.doc.sem_log.log_human(ts, NID_PITCH_SLIDER, "key.fk", JOINT_SPECS[self.doc.selected_joint].name, &st);
                     return true;
                 }
                 b'a' => {
                     self.doc.adjust_selected_axis(Axis::YawY, -step);
+                    let st = self.doc.status.clone();
+                    self.doc.sem_log.log_human(ts, NID_YAW_SLIDER, "key.fk", JOINT_SPECS[self.doc.selected_joint].name, &st);
                     return true;
                 }
                 b'd' => {
                     self.doc.adjust_selected_axis(Axis::YawY, step);
+                    let st = self.doc.status.clone();
+                    self.doc.sem_log.log_human(ts, NID_YAW_SLIDER, "key.fk", JOINT_SPECS[self.doc.selected_joint].name, &st);
                     return true;
                 }
                 b'q' => {
                     self.doc.adjust_selected_axis(Axis::RollZ, -step);
+                    let st = self.doc.status.clone();
+                    self.doc.sem_log.log_human(ts, NID_ROLL_SLIDER, "key.fk", JOINT_SPECS[self.doc.selected_joint].name, &st);
                     return true;
                 }
                 b'e' => {
                     self.doc.adjust_selected_axis(Axis::RollZ, step);
+                    let st = self.doc.status.clone();
+                    self.doc.sem_log.log_human(ts, NID_ROLL_SLIDER, "key.fk", JOINT_SPECS[self.doc.selected_joint].name, &st);
                     return true;
                 }
                 b'+' | b'=' => {
                     self.doc.adjust_zoom(10);
+                    let z = self.doc.camera.zoom_pct;
+                    self.doc.sem_log.log_human(ts, NID_CAM_ZOOM_INC, "key.zoom", "Camera Zoom", &format!("{}%", z));
                     return true;
                 }
                 b'-' => {
                     self.doc.adjust_zoom(-10);
+                    let z = self.doc.camera.zoom_pct;
+                    self.doc.sem_log.log_human(ts, NID_CAM_ZOOM_DEC, "key.zoom", "Camera Zoom", &format!("{}%", z));
                     return true;
                 }
                 _ => {}
@@ -1093,6 +1308,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed App for FreeModOS 64 KiB bare-metal user stack safety
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1107,6 +1323,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1120,6 +1337,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1129,10 +1347,20 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                 }
                 UiEvent::SemanticAct(act) => {
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let ts = now_ms();
+                    let act_id = act.act_id;
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let mut log_for_dispatch = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("posesketch"),
+                    );
+                    let mutated = dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log_for_dispatch,
+                        ts,
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -1143,6 +1371,23 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let inner_logs =
+                        core::mem::replace(&mut app.doc.sem_log, log_for_dispatch);
+                    for e in inner_logs.entries() {
+                        app.doc.sem_log.record(
+                            if e.ts_ms != 0 { e.ts_ms } else { ts },
+                            e.node_id,
+                            if e.act_id != 0 { e.act_id } else { act_id },
+                            e.kind,
+                            e.level,
+                            e.actor,
+                            e.sensitive,
+                            e.no_coalesce,
+                            &e.verb,
+                            &e.target,
+                            &e.detail,
+                        );
+                    }
                     if mutated {
                         redraw = true;
                         user_interaction = true;
@@ -1154,6 +1399,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         let rbtn = (p.buttons & MK_RBUTTON) != 0;
                         if lbtn || rbtn {
                             if lbtn && win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1173,7 +1419,15 @@ pub fn run_main(_args: &[u8]) -> i32 {
                                     } else {
                                         let vx = p.x - VIEWPORT_RECT.left;
                                         let vy = p.y - VIEWPORT_RECT.top;
-                                        if app.doc.pick_joint_at(vx, vy).is_none() {
+                                        if let Some(jidx) = app.doc.pick_joint_at(vx, vy) {
+                                            app.doc.sem_log.log_human(
+                                                now_ms(),
+                                                NID_JOINT_BASE + jidx as u32,
+                                                "joint.pick",
+                                                JOINT_SPECS[jidx].name,
+                                                &format!("idx={}", jidx),
+                                            );
+                                        } else {
                                             app.doc.push_undo();
                                             app.stage_drag = Some(DragMode::Orbit {
                                                 last_x: p.x,
@@ -1246,8 +1500,45 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                     POINTER_KIND_UP => {
                         app.win_drag = None;
-                        if app.stage_drag.is_some() {
-                            app.stage_drag = None;
+                        if let Some(drag) = app.stage_drag.take() {
+                            let ts = now_ms();
+                            match drag {
+                                DragMode::Orbit { .. } => {
+                                    let (y, pt) = (app.doc.camera.yaw_deg, app.doc.camera.pitch_deg);
+                                    app.doc.sem_log.log_human(
+                                        ts,
+                                        NID_STAGE,
+                                        "orbit.commit",
+                                        "Camera",
+                                        &format!("yaw={} pitch={}", y, pt),
+                                    );
+                                }
+                                DragMode::Light { .. } => {
+                                    let (az, el) = (app.doc.light.azimuth_deg, app.doc.light.elevation_deg);
+                                    app.doc.sem_log.log_human(
+                                        ts,
+                                        NID_STAGE,
+                                        "light.commit",
+                                        "Key Light",
+                                        &format!("az={} el={}", az, el),
+                                    );
+                                }
+                                DragMode::AxisScrub { axis } => {
+                                    let nid = match axis {
+                                        Axis::PitchX => NID_PITCH_SLIDER,
+                                        Axis::YawY => NID_YAW_SLIDER,
+                                        Axis::RollZ => NID_ROLL_SLIDER,
+                                    };
+                                    let st = app.doc.status.clone();
+                                    app.doc.sem_log.log_human(
+                                        ts,
+                                        nid,
+                                        "fk.scrub",
+                                        JOINT_SPECS[app.doc.selected_joint].name,
+                                        &st,
+                                    );
+                                }
+                            }
                             user_interaction = true;
                             redraw = true;
                         }
@@ -1255,12 +1546,17 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                     POINTER_KIND_WHEEL => {
                         if VIEWPORT_RECT.contains_point(p.x, p.y) {
+                            let ts = now_ms();
                             if p.wheel > 0 {
                                 app.doc.adjust_zoom(10);
+                                let z = app.doc.camera.zoom_pct;
+                                app.doc.sem_log.log_human(ts, NID_STAGE, "wheel.zoom", "Camera Zoom", &format!("{}%", z));
                                 redraw = true;
                                 user_interaction = true;
                             } else if p.wheel < 0 {
                                 app.doc.adjust_zoom(-10);
+                                let z = app.doc.camera.zoom_pct;
+                                app.doc.sem_log.log_human(ts, NID_STAGE, "wheel.zoom", "Camera Zoom", &format!("{}%", z));
                                 redraw = true;
                                 user_interaction = true;
                             }
@@ -1279,6 +1575,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             app.publish_semantic(&mut client, &win);
             last_win_pos = (win.x, win.y);
         }
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
 
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {

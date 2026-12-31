@@ -6,6 +6,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
+use app_semantic::SemanticLogger;
 use gui_core::Rect;
 
 use crate::pdf::{
@@ -646,6 +647,8 @@ pub fn pack_pages(pack: PackId) -> Vec<PdfPageSpec> {
 pub struct Workbench {
     pub doc_name: String,
     pub author: String,
+    pub watermark: String,
+    pub sem_log: SemanticLogger,
     pub pages: Vec<Page>,
     next_page_id: u32,
     pub focused_page: usize,
@@ -670,6 +673,8 @@ impl Workbench {
         let mut wb = Self {
             doc_name: String::from("q4_packet"),
             author: String::from("FreeModOS User"),
+            watermark: String::new(),
+            sem_log: SemanticLogger::new("pdfcraft"),
             pages: Vec::new(),
             next_page_id: 1,
             focused_page: 0,
@@ -944,6 +949,125 @@ impl Workbench {
                 ),
             );
         }
+    }
+
+    pub fn set_author(&mut self, value: &str) {
+        let mut clean = String::new();
+        for ch in value.trim().chars() {
+            if ch.is_ascii() && (0x20..=0x7E).contains(&(ch as u8)) {
+                clean.push(ch);
+            }
+            if clean.len() >= 40 {
+                break;
+            }
+        }
+        self.author = if clean.is_empty() {
+            String::from("FreeModOS User")
+        } else {
+            clean
+        };
+        self.dirty = true;
+        self.set_status(
+            StatusKind::Success,
+            format!("PDF author set to '{}'", self.author),
+        );
+    }
+
+    pub fn set_watermark(&mut self, value: &str) {
+        let trimmed = value.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("clear")
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("off")
+        {
+            self.watermark.clear();
+            self.dirty = true;
+            self.set_status(StatusKind::Info, String::from("Watermark cleared"));
+            return;
+        }
+        let mut clean = String::new();
+        for ch in trimmed.chars() {
+            if ch.is_ascii() && (0x20..=0x7E).contains(&(ch as u8)) {
+                clean.push(ch);
+            }
+            if clean.len() >= 40 {
+                break;
+            }
+        }
+        self.watermark = clean;
+        self.dirty = true;
+        self.set_status(
+            StatusKind::Success,
+            format!("Watermark set to '{}'", self.watermark),
+        );
+    }
+
+    pub fn set_selected_rotation(&mut self, rot: Rotation) {
+        let targets = self.selected_indices();
+        if targets.is_empty() {
+            return;
+        }
+        self.push_undo("set rotation");
+        for &i in &targets {
+            self.pages[i].spec.rotation = rot;
+        }
+        self.set_status(
+            StatusKind::Success,
+            format!("Set {} page(s) rotation to {} deg", targets.len(), rot.degrees()),
+        );
+    }
+
+    pub fn set_selected_crop_pct(&mut self, pct: u8) {
+        let targets = self.selected_indices();
+        if targets.is_empty() {
+            return;
+        }
+        let clamped = pct.min(25);
+        self.push_undo("set crop margins");
+        for &i in &targets {
+            self.pages[i].spec.crop_pct = clamped;
+        }
+        self.set_status(
+            StatusKind::Success,
+            format!("Set crop margin to {}% on {} page(s)", clamped, targets.len()),
+        );
+    }
+
+    pub fn set_selected_layout(&mut self, kind: PageKind) {
+        let targets = self.selected_indices();
+        if targets.is_empty() {
+            return;
+        }
+        self.push_undo("set layout style");
+        for &i in &targets {
+            self.pages[i].spec.kind = kind;
+        }
+        self.set_status(
+            StatusKind::Success,
+            format!("Set layout to {} on {} page(s)", kind.label(), targets.len()),
+        );
+    }
+
+    pub fn set_focused_subtitle(&mut self, value: &str) -> bool {
+        if self.focused_page >= self.pages.len() {
+            return false;
+        }
+        let mut clean = String::new();
+        for ch in value.trim().chars() {
+            if ch.is_ascii() && (0x20..=0x7E).contains(&(ch as u8)) {
+                clean.push(ch);
+            }
+            if clean.len() >= 48 {
+                break;
+            }
+        }
+        self.push_undo("edit subtitle");
+        self.pages[self.focused_page].spec.subtitle = clean;
+        self.set_status(
+            StatusKind::Success,
+            format!("Updated subtitle on page #{}", self.focused_page + 1),
+        );
+        true
     }
 
     pub fn set_doc_name(&mut self, value: &str) {
@@ -1644,6 +1768,10 @@ impl Workbench {
                         .or_else(|| filename.strip_suffix(".PDF"))
                         .unwrap_or(filename)
                         .to_string();
+                    if !parsed.meta.author.is_empty() {
+                        self.author = parsed.meta.author;
+                    }
+                    self.watermark = parsed.meta.watermark;
                     self.set_status(
                         StatusKind::Success,
                         format!(
@@ -1669,6 +1797,7 @@ impl Workbench {
         let meta = PdfDocumentMeta {
             title: self.doc_name.clone(),
             author: self.author.clone(),
+            watermark: self.watermark.clone(),
         };
         match write_pdf(&meta, &specs) {
             Ok((bytes, stats)) => {
@@ -1705,6 +1834,7 @@ impl Workbench {
         let meta = PdfDocumentMeta {
             title: format!("{} (Extracted)", self.doc_name),
             author: self.author.clone(),
+            watermark: self.watermark.clone(),
         };
         match write_pdf(&meta, &specs) {
             Ok((bytes, stats)) => Some(PendingFsOp::ExportSingle {
@@ -1749,6 +1879,7 @@ impl Workbench {
             let meta = PdfDocumentMeta {
                 title: format!("{} Part {}", self.doc_name, idx + 1),
                 author: self.author.clone(),
+                watermark: self.watermark.clone(),
             };
             if let Ok((bytes, stats)) = write_pdf(&meta, &specs) {
                 parts.push((format!("{}_part{}.pdf", stem, idx + 1), bytes, stats.page_count));

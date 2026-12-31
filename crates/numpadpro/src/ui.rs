@@ -5,6 +5,7 @@
 //! clipboard copy, and zero-CPU idle event loop.
 
 use alloc::{boxed::Box, format, string::String};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut};
 use studio_io::NativeFs;
 use uitk::{
@@ -18,13 +19,19 @@ use winproto::{
     VK_DELETE, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB, VK_UP, WS_VISIBLE,
 };
 
-use crate::doc::{FocusField, NumPadDoc, PRESETS, SNIPPETS};
+use crate::doc::{now_ms, FocusField, NumPadDoc, PRESETS, SNIPPETS};
 use crate::eval::AnswerKind;
 use crate::layout::{
     self, UiTarget, BOTTOM_BAR_RECT, HEADER_RECT, SHEET_RECT, SNIPPET_BAR_RECT, SPLIT_X,
     STATUS_RECT, TOOLBAR_RECT, VISIBLE_ROWS, WIN_H, WIN_W, WIN_X, WIN_Y,
 };
-use crate::semantic;
+use crate::semantic::{
+    self, NID_ADD_LINE, NID_APP_CTL, NID_CLEAR, NID_COPY_ALL, NID_COPY_SEL, NID_CSS_BASE,
+    NID_DEL_LINE, NID_DUP_LINE, NID_EXPORT_MD, NID_EXPORT_TXT, NID_INSERT_SUM, NID_LINE_ANS_BASE,
+    NID_LINE_EXPR_BASE, NID_LOAD_JSON, NID_MOVE_DOWN, NID_MOVE_UP, NID_PATH_INPUT, NID_PRESET_BASE,
+    NID_REDO, NID_SAVE_JSON, NID_SCROLL_DOWN, NID_SCROLL_UP, NID_SHEET_SCROLL, NID_SNIPPET_BASE,
+    NID_UNDO,
+};
 
 #[inline]
 fn c(rgb: u32) -> Color {
@@ -145,6 +152,23 @@ impl App {
         tree.commit_if_changed(client, win, &mut self.semantic_hash);
     }
 
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "numpadpro",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
     fn mirror_clipboard(text: Option<String>) {
         if let Some(s) = text {
             if !s.is_empty() {
@@ -163,96 +187,170 @@ impl App {
     }
 
     fn handle_click(&mut self, target: UiTarget) {
+        let ts = now_ms();
         match target {
-            UiTarget::Preset(i) => self.doc.load_preset(i),
+            UiTarget::Preset(i) => {
+                self.doc.load_preset(i);
+                let name = PRESETS[self.doc.preset_idx].short_name;
+                self.doc.sem_log.log_human(ts, NID_PRESET_BASE + i as u32, "preset", name, "load");
+            }
             UiTarget::Undo => {
                 self.doc.undo();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, NID_UNDO, "undo", "Sheet", &st);
             }
             UiTarget::Redo => {
                 self.doc.redo();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, NID_REDO, "redo", "Sheet", &st);
             }
-            UiTarget::AddLine => self.doc.add_line_after_selected(""),
-            UiTarget::ClearSheet => self.doc.clear_sheet(),
+            UiTarget::AddLine => {
+                self.doc.add_line_after_selected("");
+                self.doc.sem_log.log_human(ts, NID_ADD_LINE, "line.add", "Sheet", &format!("line={}", self.doc.selected_line + 1));
+            }
+            UiTarget::ClearSheet => {
+                self.doc.clear_sheet();
+                self.doc.sem_log.log_human(ts, NID_CLEAR, "clear", "Sheet", "cleared");
+            }
             UiTarget::CopySelected => {
                 let copied = self.doc.copy_selected_answer();
                 Self::mirror_clipboard(copied);
+                self.doc.sem_log.log_human(ts, NID_COPY_SEL, "copy", "Selected Answer", &format!("line={}", self.doc.selected_line + 1));
             }
             UiTarget::SaveJson => {
                 if let Err(e) = self.doc.save_json_to_fs(&mut self.fs) {
                     self.doc.status = format!("Save failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_SAVE_JSON, "save", "Sheet JSON", "ok");
                 }
             }
             UiTarget::LoadJson => {
                 if let Err(e) = self.doc.load_json_from_fs(&self.fs) {
                     self.doc.status = format!("Load failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_LOAD_JSON, "load", "Sheet JSON", "ok");
                 }
             }
             UiTarget::ExportMd => {
                 if let Err(e) = self.doc.export_markdown_to_fs(&mut self.fs) {
                     self.doc.status = format!("MD export failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_EXPORT_MD, "export", "Markdown", "ok");
                 }
             }
             UiTarget::ExportTxt => {
                 if let Err(e) = self.doc.export_plain_text_to_fs(&mut self.fs) {
                     self.doc.status = format!("TXT export failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_EXPORT_TXT, "export", "Plain Text", "ok");
                 }
             }
-            UiTarget::CssBase => self.doc.cycle_css_base(),
-            UiTarget::DupLine => self.doc.duplicate_selected_line(),
-            UiTarget::DelLine => self.doc.delete_selected_line(),
-            UiTarget::MoveUp => self.doc.move_line_up(),
-            UiTarget::MoveDown => self.doc.move_line_down(),
-            UiTarget::Snippet(i) => self.doc.insert_snippet(i),
-            UiTarget::ScrollUp => self.doc.scroll_by(-3, VISIBLE_ROWS),
-            UiTarget::ScrollDown => self.doc.scroll_by(3, VISIBLE_ROWS),
+            UiTarget::CssBase => {
+                self.doc.cycle_css_base();
+                let px = self.doc.css_base_px;
+                self.doc.sem_log.log_human(ts, NID_CSS_BASE, "css_base", "CSS Root Base", &format!("{px}px"));
+            }
+            UiTarget::DupLine => {
+                self.doc.duplicate_selected_line();
+                self.doc.sem_log.log_human(ts, NID_DUP_LINE, "line.dup", "Sheet", &format!("line={}", self.doc.selected_line + 1));
+            }
+            UiTarget::DelLine => {
+                self.doc.delete_selected_line();
+                self.doc.sem_log.log_human(ts, NID_DEL_LINE, "line.delete", "Sheet", &format!("lines={}", self.doc.lines.len()));
+            }
+            UiTarget::MoveUp => {
+                self.doc.move_line_up();
+                self.doc.sem_log.log_human(ts, NID_MOVE_UP, "line.move", "Sheet", "up");
+            }
+            UiTarget::MoveDown => {
+                self.doc.move_line_down();
+                self.doc.sem_log.log_human(ts, NID_MOVE_DOWN, "line.move", "Sheet", "down");
+            }
+            UiTarget::Snippet(i) => {
+                self.doc.insert_snippet(i);
+                let lbl = SNIPPETS.get(i).map(|s| s.label).unwrap_or("snippet");
+                self.doc.sem_log.log_human(ts, NID_SNIPPET_BASE + i as u32, "snippet", lbl, "insert");
+            }
+            UiTarget::ScrollUp => {
+                self.doc.scroll_by(-3, VISIBLE_ROWS);
+                let top = self.doc.scroll_top;
+                self.doc.sem_log.log_human(ts, NID_SCROLL_UP, "scroll", "Sheet", &format!("top={top}"));
+            }
+            UiTarget::ScrollDown => {
+                self.doc.scroll_by(3, VISIBLE_ROWS);
+                let top = self.doc.scroll_top;
+                self.doc.sem_log.log_human(ts, NID_SCROLL_DOWN, "scroll", "Sheet", &format!("top={top}"));
+            }
             UiTarget::LineExpr(row) => {
                 let idx = self.doc.scroll_top + row;
                 self.doc.select_line(idx);
+                self.doc.sem_log.log_human(ts, NID_LINE_EXPR_BASE + row as u32, "select", "Line Expression", &format!("line={}", idx + 1));
             }
             UiTarget::LineAns(row) => {
                 let idx = self.doc.scroll_top + row;
                 let copied = self.doc.copy_line_answer(idx);
                 Self::mirror_clipboard(copied);
+                self.doc.sem_log.log_human(ts, NID_LINE_ANS_BASE + row as u32, "copy", "Line Answer", &format!("line={}", idx + 1));
             }
             UiTarget::PathInput => {
                 self.doc.focus = FocusField::FilePath;
                 self.doc.status = String::from("Editing file path — press Enter to save JSON");
+                self.doc.sem_log.log_human(ts, NID_PATH_INPUT, "focus", "File Path", "editing");
             }
             UiTarget::CopyAll => {
                 let all = self.doc.copy_all_answers();
                 Self::mirror_clipboard(Some(all));
+                self.doc.sem_log.log_human(ts, NID_COPY_ALL, "copy", "All Answers", "clipboard");
             }
-            UiTarget::InsertSum => self.doc.add_line_after_selected("sum"),
+            UiTarget::InsertSum => {
+                self.doc.add_line_after_selected("sum");
+                self.doc.sem_log.log_human(ts, NID_INSERT_SUM, "sum", "Sheet", &format!("line={}", self.doc.selected_line + 1));
+            }
         }
     }
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
         let ctrl = (mods & MOD_CTRL) != 0;
+        let ts = now_ms();
 
         if ctrl {
             if let Some(b) = vk_to_ascii(vk, 0) {
                 match b.to_ascii_lowercase() {
-                    b'z' => return self.doc.undo(),
-                    b'y' => return self.doc.redo(),
+                    b'z' => {
+                        let ok = self.doc.undo();
+                        self.doc.sem_log.log_human(ts, NID_UNDO, "shortcut.undo", "Ctrl+Z", if ok { "ok" } else { "empty" });
+                        return ok;
+                    }
+                    b'y' => {
+                        let ok = self.doc.redo();
+                        self.doc.sem_log.log_human(ts, NID_REDO, "shortcut.redo", "Ctrl+Y", if ok { "ok" } else { "empty" });
+                        return ok;
+                    }
                     b'c' => {
                         let copied = self.doc.copy_selected_answer();
                         Self::mirror_clipboard(copied);
+                        self.doc.sem_log.log_human(ts, NID_COPY_SEL, "shortcut.copy", "Ctrl+C", "ok");
                         return true;
                     }
                     b's' => {
                         if let Err(e) = self.doc.save_json_to_fs(&mut self.fs) {
                             self.doc.status = format!("Save failed: {e}");
+                        } else {
+                            self.doc.sem_log.log_human(ts, NID_SAVE_JSON, "shortcut.save", "Ctrl+S", "ok");
                         }
                         return true;
                     }
                     b'e' => {
                         if let Err(e) = self.doc.export_markdown_to_fs(&mut self.fs) {
                             self.doc.status = format!("MD export failed: {e}");
+                        } else {
+                            self.doc.sem_log.log_human(ts, NID_EXPORT_MD, "shortcut.export", "Ctrl+E", "md");
                         }
                         return true;
                     }
                     b'd' => {
                         self.doc.duplicate_selected_line();
+                        self.doc.sem_log.log_human(ts, NID_DUP_LINE, "shortcut.dup", "Ctrl+D", "ok");
                         return true;
                     }
                     _ => {}
@@ -282,10 +380,12 @@ impl App {
                         self.doc.status = format!("Save failed: {e}");
                     }
                     self.doc.focus = FocusField::Sheet;
+                    self.doc.sem_log.log_human(ts, NID_PATH_INPUT, "path.commit", "File Path", "saved");
                     return true;
                 }
                 VK_BACK => {
                     self.doc.file_path.pop();
+                    self.doc.sem_log.log_human(ts, NID_PATH_INPUT, "text.edit", "File Path", "backspace");
                     return true;
                 }
                 _ => {
@@ -293,6 +393,7 @@ impl App {
                         if self.doc.file_path.len() < 84 {
                             self.doc.file_path.push(ch);
                         }
+                        self.doc.sem_log.log_human(ts, NID_PATH_INPUT, "text.edit", "File Path", "typed");
                         return true;
                     }
                     return false;
@@ -301,27 +402,40 @@ impl App {
         }
 
         // Sheet expression editing
+        let row_nid = NID_LINE_EXPR_BASE
+            + self.doc.selected_line.saturating_sub(self.doc.scroll_top) as u32;
         match vk {
             VK_UP => {
                 self.doc.move_selection(-1);
+                self.doc.sem_log.log_human(ts, NID_SHEET_SCROLL, "nav.line", "Sheet", &format!("line={}", self.doc.selected_line + 1));
                 true
             }
             VK_DOWN => {
                 self.doc.move_selection(1);
+                self.doc.sem_log.log_human(ts, NID_SHEET_SCROLL, "nav.line", "Sheet", &format!("line={}", self.doc.selected_line + 1));
                 true
             }
             VK_RETURN => {
                 self.doc.add_line_after_selected("");
+                self.doc.sem_log.log_human(ts, NID_ADD_LINE, "line.add", "Enter", &format!("line={}", self.doc.selected_line + 1));
                 true
             }
-            VK_BACK => self.doc.backspace_selected(),
+            VK_BACK => {
+                let changed = self.doc.backspace_selected();
+                if changed {
+                    self.doc.sem_log.log_human(ts, row_nid, "text.edit", "Expression", "backspace");
+                }
+                changed
+            }
             VK_DELETE => {
                 self.doc.delete_selected_line();
+                self.doc.sem_log.log_human(ts, NID_DEL_LINE, "line.delete", "Delete", "ok");
                 true
             }
             _ => {
                 if let Some(ch) = decode_char(vk, mods, input) {
                     self.doc.push_char_selected(ch);
+                    self.doc.sem_log.log_human(ts, row_nid, "text.edit", "Expression", "typed");
                     true
                 } else {
                     false
@@ -1055,6 +1169,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed state guarantees minimal bare-metal 64 KiB user stack usage
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1069,6 +1184,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1081,6 +1197,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1090,11 +1207,19 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                 }
                 UiEvent::SemanticAct(act) => {
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
                     let mut clip_copy: Option<String> = None;
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let mut log_for_dispatch = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("numpadpro"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log_for_dispatch,
+                        now_ms(),
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             let (outcome, copied) = semantic::handle_semantic_act(
@@ -1109,6 +1234,9 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             outcome
                         },
                     );
+                    let domain_log = core::mem::replace(&mut app.doc.sem_log, log_for_dispatch);
+                    semantic::merge_semantic_log(&mut app.doc.sem_log, &domain_log);
+                    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
                     App::mirror_clipboard(clip_copy);
                     if mutated {
                         redraw = true;
@@ -1119,6 +1247,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1164,6 +1293,14 @@ pub fn run_main(_args: &[u8]) -> i32 {
                                 app.doc.scroll_by(2, VISIBLE_ROWS);
                             }
                             if app.doc.scroll_top != old {
+                                let top = app.doc.scroll_top;
+                                app.doc.sem_log.log_human(
+                                    now_ms(),
+                                    NID_SHEET_SCROLL,
+                                    "wheel.scroll",
+                                    "Calculation Sheet",
+                                    &format!("top={top}"),
+                                );
                                 redraw = true;
                                 user_interaction = true;
                             }
@@ -1183,6 +1320,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             last_win_pos = (win.x, win.y);
         }
 
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {
             return 0;

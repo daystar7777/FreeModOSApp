@@ -4,6 +4,7 @@
 //! stage framebuffer blit, interactive parameter gauges, and 24-frame VFX scrubber.
 
 use alloc::{boxed::Box, format, string::String};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{pack_pixel, Color, Font8x16, Rect, SurfaceMut};
 use studio_io::{NativeFs, RgbaImage};
 use uitk::{
@@ -18,7 +19,7 @@ use winproto::{
     POINTER_KIND_WHEEL, VK_BACK, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, WS_VISIBLE,
 };
 
-use crate::engine::ParticleDocument;
+use crate::engine::{now_ms, ParticleDocument};
 use crate::layout::{
     self, UiTarget, LEFT_PANEL_RECT, RIGHT_PANEL_RECT, STAGE_RECT, STATUS_RECT, TIMELINE_RECT,
     TOOLBAR_RECT, VIEWPORT_RECT, WIN_H, WIN_W, WIN_X, WIN_Y,
@@ -28,7 +29,14 @@ use crate::model::{
     format_hex_rgb, BlendMode, ColorThemeId, EmitterShape, FocusField, ParamId, ParticleShape,
     PresetId, FRAME_COUNT,
 };
-use crate::semantic;
+use crate::semantic::{
+    self, NID_APP_CTL, NID_BLEND_MODE_BASE, NID_COLOR_THEME_BASE, NID_EMITTER_SHAPE_BASE,
+    NID_EXPORT_GIF, NID_EXPORT_PNG, NID_EXPORT_SHEET, NID_FPS_12, NID_FPS_24, NID_FRAME_BASE,
+    NID_LOAD, NID_LOOP, NID_NEXT_FRAME, NID_PARAM_DEC_BASE, NID_PARAM_INC_BASE,
+    NID_PARAM_SLIDER_BASE, NID_PARTICLE_SHAPE_BASE, NID_PATH_INPUT, NID_PLAY_PAUSE,
+    NID_PRESET_BASE, NID_PREV_FRAME, NID_REDO, NID_RESEED, NID_SAVE, NID_STAGE,
+    NID_TIMELINE_SCROLL, NID_UNDO,
+};
 
 #[inline]
 fn c(rgb: u32) -> Color {
@@ -87,6 +95,23 @@ impl App {
     fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
         let tree = semantic::build_semantic_tree(&self.doc);
         tree.commit_if_changed(client, win, &mut self.semantic_hash);
+    }
+
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "particlestudio",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
     }
 
     // ========================================================================
@@ -207,72 +232,96 @@ impl App {
     // ========================================================================
 
     fn handle_click(&mut self, target: UiTarget, px: i32, py: i32) {
+        let ts = now_ms();
         self.doc.focus = FocusField::None;
         match target {
             UiTarget::SaveConfig => {
                 if let Err(e) = self.doc.save_config_to_fs(&mut self.fs) {
                     self.doc.status = format!("Save failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_SAVE, "save", "Emitter JSON", "ok");
                 }
             }
             UiTarget::LoadConfig => {
                 if let Err(e) = self.doc.load_config_from_fs(&self.fs) {
                     self.doc.status = format!("Load failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_LOAD, "load", "Emitter JSON", "ok");
                 }
             }
             UiTarget::ExportGif => {
                 if let Err(e) = self.doc.export_gif_to_fs(&mut self.fs) {
                     self.doc.status = format!("GIF export failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_EXPORT_GIF, "export", "GIF89a", "ok");
                 }
             }
             UiTarget::ExportSheet => {
                 if let Err(e) = self.doc.export_spritesheet_to_fs(&mut self.fs) {
                     self.doc.status = format!("Sheet export failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_EXPORT_SHEET, "export", "6x4 Spritesheet", "ok");
                 }
             }
             UiTarget::ExportPng => {
                 if let Err(e) = self.doc.export_frame_png_to_fs(&mut self.fs) {
                     self.doc.status = format!("PNG export failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_EXPORT_PNG, "export", "Frame PNG", "ok");
                 }
             }
             UiTarget::Undo => {
                 self.doc.undo();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, NID_UNDO, "undo", "Emitter", &st);
             }
             UiTarget::Redo => {
                 self.doc.redo();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, NID_REDO, "redo", "Emitter", &st);
             }
             UiTarget::Preset(i) => {
                 if let Some(pid) = PresetId::from_index(i) {
                     self.doc.select_preset(pid);
+                    self.doc.sem_log.log_human(ts, NID_PRESET_BASE + i as u32, "preset", pid.name(), pid.as_json());
                 }
             }
             UiTarget::EmitterShape(i) => {
                 if let Some(&sh) = EmitterShape::ALL.get(i) {
                     self.doc.set_emitter_shape(sh);
+                    self.doc.sem_log.log_human(ts, NID_EMITTER_SHAPE_BASE + i as u32, "emitter", sh.name(), sh.as_json());
                 }
             }
             UiTarget::ParticleShape(i) => {
                 if let Some(&sh) = ParticleShape::ALL.get(i) {
                     self.doc.set_particle_shape(sh);
+                    self.doc.sem_log.log_human(ts, NID_PARTICLE_SHAPE_BASE + i as u32, "shape", sh.name(), sh.as_json());
                 }
             }
             UiTarget::BlendMode(i) => {
                 if let Some(&bm) = BlendMode::ALL.get(i) {
                     self.doc.set_blend_mode(bm);
+                    self.doc.sem_log.log_human(ts, NID_BLEND_MODE_BASE + i as u32, "blend", bm.name(), bm.as_json());
                 }
             }
             UiTarget::ColorTheme(i) => {
                 if let Some(th) = ColorThemeId::from_index(i) {
                     self.doc.set_color_theme(th);
+                    self.doc.sem_log.log_human(ts, NID_COLOR_THEME_BASE + i as u32, "theme", th.full_name(), th.name());
                 }
             }
             UiTarget::ParamDec(i) => {
                 if let Some(param) = ParamId::from_index(i) {
                     self.doc.nudge_param(param, -1);
+                    let v = param.format_value(self.doc.config.get_param(param));
+                    self.doc.sem_log.log_human(ts, NID_PARAM_DEC_BASE + i as u32, "param.dec", param.name(), &v);
                 }
             }
             UiTarget::ParamInc(i) => {
                 if let Some(param) = ParamId::from_index(i) {
                     self.doc.nudge_param(param, 1);
+                    let v = param.format_value(self.doc.config.get_param(param));
+                    self.doc.sem_log.log_human(ts, NID_PARAM_INC_BASE + i as u32, "param.inc", param.name(), &v);
                 }
             }
             UiTarget::ParamBar(i) => {
@@ -280,38 +329,63 @@ impl App {
                     let v = layout::bar_x_to_param_value(param, px);
                     self.doc.set_param_with_undo(param, v, true);
                     self.drag = DragMode::ParamSlider(param);
+                    let vs = param.format_value(self.doc.config.get_param(param));
+                    self.doc.sem_log.log_human(ts, NID_PARAM_SLIDER_BASE + i as u32, "slider", param.name(), &vs);
                 }
             }
             UiTarget::PathInput => {
                 self.doc.focus = FocusField::ConfigPath;
                 self.doc.status = String::from("Editing emitter path — press Enter to save");
+                self.doc.sem_log.log_human(ts, NID_PATH_INPUT, "focus", "Config Path", "editing");
             }
-            UiTarget::PrevFrame => self.doc.prev_frame(),
+            UiTarget::PrevFrame => {
+                self.doc.prev_frame();
+                let f = self.doc.current_frame + 1;
+                self.doc.sem_log.log_human(ts, NID_PREV_FRAME, "frame", "Timeline", &format!("F{f}"));
+            }
             UiTarget::PlayPause => {
                 self.doc.toggle_play();
                 if self.doc.playing {
                     self.reset_playback_timer();
                 }
+                let st = if self.doc.playing { "play" } else { "pause" };
+                self.doc.sem_log.log_human(ts, NID_PLAY_PAUSE, st, "Playback", st);
             }
-            UiTarget::NextFrame => self.doc.next_frame(),
+            UiTarget::NextFrame => {
+                self.doc.next_frame();
+                let f = self.doc.current_frame + 1;
+                self.doc.sem_log.log_human(ts, NID_NEXT_FRAME, "frame", "Timeline", &format!("F{f}"));
+            }
             UiTarget::Fps12 => {
                 self.doc.set_fps(12);
                 self.reset_playback_timer();
+                self.doc.sem_log.log_human(ts, NID_FPS_12, "fps", "Playback", "12");
             }
             UiTarget::Fps24 => {
                 self.doc.set_fps(24);
                 self.reset_playback_timer();
+                self.doc.sem_log.log_human(ts, NID_FPS_24, "fps", "Playback", "24");
             }
-            UiTarget::LoopToggle => self.doc.toggle_loop(),
-            UiTarget::Reseed => self.doc.reseed(),
+            UiTarget::LoopToggle => {
+                self.doc.toggle_loop();
+                let st = if self.doc.loop_playback { "on" } else { "off" };
+                self.doc.sem_log.log_human(ts, NID_LOOP, "loop", "Loop Playback", st);
+            }
+            UiTarget::Reseed => {
+                self.doc.reseed();
+                let seed = self.doc.config.seed;
+                self.doc.sem_log.log_human(ts, NID_RESEED, "reseed", "PRNG", &format!("#{seed:08X}"));
+            }
             UiTarget::FrameDot(f) => {
                 self.doc.select_frame(f);
                 self.drag = DragMode::Scrubber;
+                self.doc.sem_log.log_human(ts, NID_FRAME_BASE + f as u32, "frame", "Scrubber", &format!("F{}", f + 1));
             }
             UiTarget::Stage => {
                 if let Some((ox, oy)) = layout::stage_to_sim(px, py) {
                     self.doc.set_origin(ox, oy, true);
                     self.drag = DragMode::StageOrigin;
+                    self.doc.sem_log.log_human(ts, NID_STAGE, "origin", "Particle Stage", &format!("({ox},{oy})"));
                 }
             }
         }
@@ -319,6 +393,7 @@ impl App {
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
         let ctrl = (mods & MOD_CTRL) != 0;
+        let ts = now_ms();
 
         if self.doc.focus == FocusField::ConfigPath && !ctrl {
             match vk {
@@ -331,10 +406,12 @@ impl App {
                         self.doc.status = format!("Save failed: {e}");
                     }
                     self.doc.focus = FocusField::None;
+                    self.doc.sem_log.log_human(ts, NID_PATH_INPUT, "path.commit", "Config Path", "saved");
                     return true;
                 }
                 VK_BACK => {
                     self.doc.config_path.pop();
+                    self.doc.sem_log.log_human(ts, NID_PATH_INPUT, "text.edit", "Config Path", "backspace");
                     return true;
                 }
                 _ => {
@@ -351,6 +428,7 @@ impl App {
                         if self.doc.config_path.len() < 80 {
                             self.doc.config_path.push(ch);
                         }
+                        self.doc.sem_log.log_human(ts, NID_PATH_INPUT, "text.edit", "Config Path", "typed");
                         return true;
                     }
                     return false;
@@ -361,17 +439,29 @@ impl App {
         if ctrl {
             if let Some(b) = vk_to_ascii(vk, 0) {
                 match b.to_ascii_lowercase() {
-                    b'z' => return self.doc.undo(),
-                    b'y' => return self.doc.redo(),
+                    b'z' => {
+                        let ok = self.doc.undo();
+                        self.doc.sem_log.log_human(ts, NID_UNDO, "shortcut.undo", "Ctrl+Z", if ok { "ok" } else { "empty" });
+                        return ok;
+                    }
+                    b'y' => {
+                        let ok = self.doc.redo();
+                        self.doc.sem_log.log_human(ts, NID_REDO, "shortcut.redo", "Ctrl+Y", if ok { "ok" } else { "empty" });
+                        return ok;
+                    }
                     b's' => {
                         if let Err(e) = self.doc.save_config_to_fs(&mut self.fs) {
                             self.doc.status = format!("Save failed: {e}");
+                        } else {
+                            self.doc.sem_log.log_human(ts, NID_SAVE, "shortcut.save", "Ctrl+S", "ok");
                         }
                         return true;
                     }
                     b'e' => {
                         if let Err(e) = self.doc.export_gif_to_fs(&mut self.fs) {
                             self.doc.status = format!("GIF export failed: {e}");
+                        } else {
+                            self.doc.sem_log.log_human(ts, NID_EXPORT_GIF, "shortcut.export", "Ctrl+E", "gif");
                         }
                         return true;
                     }
@@ -387,14 +477,20 @@ impl App {
                 if self.doc.playing {
                     self.reset_playback_timer();
                 }
+                let st = if self.doc.playing { "play" } else { "pause" };
+                self.doc.sem_log.log_human(ts, NID_PLAY_PAUSE, "shortcut.play", "Space", st);
                 return true;
             }
             VK_LEFT => {
                 self.doc.prev_frame();
+                let f = self.doc.current_frame + 1;
+                self.doc.sem_log.log_human(ts, NID_PREV_FRAME, "shortcut.frame", "Left", &format!("F{f}"));
                 return true;
             }
             VK_RIGHT => {
                 self.doc.next_frame();
+                let f = self.doc.current_frame + 1;
+                self.doc.sem_log.log_human(ts, NID_NEXT_FRAME, "shortcut.frame", "Right", &format!("F{f}"));
                 return true;
             }
             VK_ESCAPE => {
@@ -411,23 +507,31 @@ impl App {
                     let idx = (b - b'1') as usize;
                     if let Some(pid) = PresetId::from_index(idx) {
                         self.doc.select_preset(pid);
+                        self.doc.sem_log.log_human(ts, NID_PRESET_BASE + idx as u32, "shortcut.preset", pid.name(), pid.as_json());
                         return true;
                     }
                 }
                 b'r' => {
                     self.doc.reseed();
+                    self.doc.sem_log.log_human(ts, NID_RESEED, "shortcut.reseed", "R", "reseed");
                     return true;
                 }
                 b'b' => {
                     self.doc.toggle_checker_bg();
+                    let bg = if self.doc.checker_bg { "checker" } else { "dark" };
+                    self.doc.sem_log.log_human(ts, NID_STAGE, "shortcut.bg", "B", bg);
                     return true;
                 }
                 b',' => {
                     self.doc.prev_frame();
+                    let f = self.doc.current_frame + 1;
+                    self.doc.sem_log.log_human(ts, NID_PREV_FRAME, "shortcut.frame", ",", &format!("F{f}"));
                     return true;
                 }
                 b'.' => {
                     self.doc.next_frame();
+                    let f = self.doc.current_frame + 1;
+                    self.doc.sem_log.log_human(ts, NID_NEXT_FRAME, "shortcut.frame", ".", &format!("F{f}"));
                     return true;
                 }
                 _ => {}
@@ -1374,6 +1478,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed App keeps bare-metal 64 KiB user stack safe
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1388,6 +1493,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1400,6 +1506,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1410,10 +1517,18 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::SemanticAct(act) => {
                     let was_playing = app.doc.playing;
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let mut log_for_dispatch = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("particlestudio"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log_for_dispatch,
+                        now_ms(),
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -1424,6 +1539,9 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let domain_log = core::mem::replace(&mut app.doc.sem_log, log_for_dispatch);
+                    semantic::merge_semantic_log(&mut app.doc.sem_log, &domain_log);
+                    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
                     if mutated {
                         if app.doc.playing && !was_playing {
                             app.reset_playback_timer();
@@ -1436,6 +1554,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1456,6 +1575,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         let _ = client.set_cursor(app.cursor_for_pos(p.x, p.y));
                     }
                     POINTER_KIND_MOVE => {
+                        let ts = now_ms();
                         match app.drag {
                             DragMode::Window(dx, dy) => {
                                 let (nx, ny) = (p.screen_x - dx, (p.screen_y - dy).max(0));
@@ -1468,12 +1588,21 @@ pub fn run_main(_args: &[u8]) -> i32 {
                                 let clamped_y = p.y.clamp(STAGE_RECT.top, STAGE_RECT.bottom - 1);
                                 if let Some((ox, oy)) = layout::stage_to_sim(clamped_x, clamped_y) {
                                     app.doc.set_origin(ox, oy, false);
+                                    app.doc.sem_log.log_human(ts, NID_STAGE, "origin.drag", "Particle Stage", &format!("({ox},{oy})"));
                                     redraw = true;
                                 }
                             }
                             DragMode::ParamSlider(param) => {
                                 let v = layout::bar_x_to_param_value(param, p.x);
                                 app.doc.set_param_with_undo(param, v, false);
+                                let vs = param.format_value(app.doc.config.get_param(param));
+                                app.doc.sem_log.log_human(
+                                    ts,
+                                    NID_PARAM_SLIDER_BASE + param as u32,
+                                    "slider.drag",
+                                    param.name(),
+                                    &vs,
+                                );
                                 redraw = true;
                             }
                             DragMode::Scrubber => {
@@ -1482,6 +1611,13 @@ pub fn run_main(_args: &[u8]) -> i32 {
                                     if p.x >= r.left && p.x <= r.right {
                                         if app.doc.current_frame != f {
                                             app.doc.select_frame(f);
+                                            app.doc.sem_log.log_human(
+                                                ts,
+                                                NID_TIMELINE_SCROLL,
+                                                "scrub.drag",
+                                                "Timeline",
+                                                &format!("F{}", f + 1),
+                                            );
                                             redraw = true;
                                         }
                                         break;
@@ -1510,12 +1646,17 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         if STAGE_RECT.contains_point(p.x, p.y)
                             || TIMELINE_RECT.contains_point(p.x, p.y)
                         {
+                            let ts = now_ms();
                             if p.wheel > 0 {
                                 app.doc.next_frame();
+                                let f = app.doc.current_frame + 1;
+                                app.doc.sem_log.log_human(ts, NID_TIMELINE_SCROLL, "wheel.frame", "Timeline", &format!("F{f}"));
                                 redraw = true;
                                 user_interaction = true;
                             } else if p.wheel < 0 {
                                 app.doc.prev_frame();
+                                let f = app.doc.current_frame + 1;
+                                app.doc.sem_log.log_human(ts, NID_TIMELINE_SCROLL, "wheel.frame", "Timeline", &format!("F{f}"));
                                 redraw = true;
                                 user_interaction = true;
                             }
@@ -1546,6 +1687,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             last_win_pos = (win.x, win.y);
         }
 
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() {
             return 0;

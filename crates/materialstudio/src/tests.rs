@@ -3,7 +3,11 @@
 use std::fs;
 use std::path::Path;
 
-use app_semantic::{Role, SemanticAction, SemanticOutcome, ST_CHECKED, ST_INTERACTIVE, ST_SELECTED};
+use app_semantic::{
+    assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+    SemanticOutcome, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, SCHEMA_JSON_MAX, ST_CHECKED,
+    ST_INTERACTIVE, ST_SELECTED,
+};
 use studio_io::{decode_image, encode_png, FsBackend, MemoryFs, RgbaImage};
 
 use crate::engine::{layout, AppState, WIN_H, WIN_W};
@@ -16,9 +20,11 @@ use crate::proc_eval::{
     gen_perlin_fbm, gen_voronoi, gen_wood_grain, sobel_height_to_normal, PbrChannel,
 };
 use crate::semantic::{
-    build_semantic_tree, handle_semantic_act, NID_ADD_FLT_BASE, NID_ADD_GEN_BASE, NID_CHANNEL_BASE,
-    NID_DEL_NODE, NID_EXPORT_PBR, NID_FILENAME, NID_GRAPH, NID_LOAD_MGRAPH, NID_PARAM_INC_BASE,
-    NID_PRESET_BASE, NID_REDO, NID_SAVE_MGRAPH, NID_TILE_2X2, NID_TOGGLE_RES, NID_UNDO,
+    build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_ADD_FLT_BASE,
+    NID_ADD_GEN_BASE, NID_APP_CTL, NID_CHANNEL_BASE, NID_DEL_NODE, NID_EXPORT_PBR, NID_FILENAME,
+    NID_GRAPH, NID_GRAPH_NODE_BASE, NID_LIGHT_SLIDER, NID_LOAD_MGRAPH, NID_MAP2D_PREVIEW,
+    NID_PARAM_INC_BASE, NID_PARAM_SLIDER_BASE, NID_PRESET_BASE, NID_REDO, NID_SAVE_MGRAPH,
+    NID_SPHERE_PREVIEW, NID_TILE_2X2, NID_TOGGLE_RES, NID_UNDO,
 };
 
 #[test]
@@ -327,7 +333,7 @@ fn semantic_tree_exposes_38_plus_interactive_controls_and_actions() {
     let mut state = AppState::new();
 
     let tree = build_semantic_tree(&state, &l);
-    tree.assert_valid(WIN_W, WIN_H);
+    tree.assert_valid_v3(WIN_W, WIN_H);
     let interactive_count = tree
         .nodes()
         .iter()
@@ -337,9 +343,11 @@ fn semantic_tree_exposes_38_plus_interactive_controls_and_actions() {
         interactive_count >= 38,
         "expected >= 38 interactive semantic controls, got {interactive_count}"
     );
-    assert!(tree.len() <= 96);
-    assert_eq!(tree.find(NID_GRAPH).unwrap().role, Role::Document);
+    assert!(tree.len() <= 120);
+    assert_eq!(tree.find(NID_APP_CTL).unwrap().role, Role::Command);
+    assert_eq!(tree.find(NID_GRAPH).unwrap().role, Role::Canvas);
     assert_eq!(tree.find(NID_FILENAME).unwrap().role, Role::Textbox);
+    assert_eq!(tree.find(NID_GRAPH_NODE_BASE).unwrap().parent_id, NID_GRAPH);
 
     // Switch preset via semantic ID
     assert_eq!(
@@ -398,7 +406,7 @@ fn semantic_tree_exposes_38_plus_interactive_controls_and_actions() {
     assert!(state.tile_2x2);
 
     let tree2 = build_semantic_tree(&state, &l);
-    tree2.assert_valid(WIN_W, WIN_H);
+    tree2.assert_valid_v3(WIN_W, WIN_H);
     assert_ne!(tree2.find(NID_TILE_2X2).unwrap().states & ST_CHECKED, 0);
     assert_ne!(tree2.find(NID_CHANNEL_BASE + 3).unwrap().states & ST_SELECTED, 0);
 
@@ -597,4 +605,370 @@ fn auto_layout_columns_pbr_output_pins_and_zero_hint_overlap() {
         let moved = g.find_node(first_id).unwrap();
         assert!(moved.y + first_h <= GRAPH_H - HINT_RESERVE_H);
     }
+}
+
+fn assert_valid_json(s: &str) {
+    struct P<'a> {
+        b: &'a [u8],
+        i: usize,
+    }
+    impl<'a> P<'a> {
+        fn ws(&mut self) {
+            while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t') {
+                self.i += 1;
+            }
+        }
+        fn peek(&self) -> Option<u8> {
+            self.b.get(self.i).copied()
+        }
+        fn val(&mut self) {
+            self.ws();
+            match self.peek() {
+                Some(b'{') => self.obj(),
+                Some(b'[') => self.arr(),
+                Some(b'"') => self.str(),
+                Some(b'0'..=b'9' | b'-') => self.num(),
+                Some(b't') if self.b[self.i..].starts_with(b"true") => self.i += 4,
+                Some(b'f') if self.b[self.i..].starts_with(b"false") => self.i += 5,
+                Some(b'n') if self.b[self.i..].starts_with(b"null") => self.i += 4,
+                other => panic!("unexpected JSON byte {:?} at {}", other, self.i),
+            }
+        }
+        fn obj(&mut self) {
+            self.i += 1;
+            self.ws();
+            if self.peek() == Some(b'}') {
+                self.i += 1;
+                return;
+            }
+            loop {
+                self.ws();
+                self.str();
+                self.ws();
+                assert_eq!(self.peek(), Some(b':'));
+                self.i += 1;
+                self.val();
+                self.ws();
+                match self.peek() {
+                    Some(b',') => self.i += 1,
+                    Some(b'}') => {
+                        self.i += 1;
+                        return;
+                    }
+                    other => panic!("expected ',' or '}}' at {}: {:?}", self.i, other),
+                }
+            }
+        }
+        fn arr(&mut self) {
+            self.i += 1;
+            self.ws();
+            if self.peek() == Some(b']') {
+                self.i += 1;
+                return;
+            }
+            loop {
+                self.val();
+                self.ws();
+                match self.peek() {
+                    Some(b',') => self.i += 1,
+                    Some(b']') => {
+                        self.i += 1;
+                        return;
+                    }
+                    other => panic!("expected ',' or ']' at {}: {:?}", self.i, other),
+                }
+            }
+        }
+        fn str(&mut self) {
+            assert_eq!(self.peek(), Some(b'"'));
+            self.i += 1;
+            while self.i < self.b.len() {
+                match self.b[self.i] {
+                    b'"' => {
+                        self.i += 1;
+                        return;
+                    }
+                    b'\\' => {
+                        self.i += 1;
+                        match self.peek() {
+                            Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
+                                self.i += 1
+                            }
+                            Some(b'u') => self.i += 5,
+                            other => panic!("bad escape {:?} at {}", other, self.i),
+                        }
+                    }
+                    c if c < 0x20 => panic!("control char {} at {}", c, self.i),
+                    _ => self.i += 1,
+                }
+            }
+            panic!("unterminated JSON string");
+        }
+        fn num(&mut self) {
+            if self.peek() == Some(b'-') {
+                self.i += 1;
+            }
+            let start = self.i;
+            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                self.i += 1;
+            }
+            assert!(self.i > start, "bad JSON number at {}", self.i);
+        }
+    }
+    let mut p = P {
+        b: s.as_bytes(),
+        i: 0,
+    };
+    p.val();
+    p.ws();
+    assert_eq!(p.i, p.b.len(), "trailing bytes in JSON at {}", p.i);
+}
+
+#[test]
+fn semantic_v3_commands_sliders_scroll_and_setvalue_fallback() {
+    let l = layout();
+    let mut fs = MemoryFs::new();
+    let mut state = AppState::new();
+
+    let tree = build_semantic_tree(&state, &l);
+    tree.assert_valid_v3(WIN_W, WIN_H);
+    assert_ne!(tree.find(NID_APP_CTL).unwrap().states & CAP_COMMAND, 0);
+    assert_eq!(tree.find(NID_PARAM_SLIDER_BASE).unwrap().role, Role::Slider);
+    assert_ne!(tree.find(NID_PARAM_SLIDER_BASE).unwrap().states & CAP_ADJUST, 0);
+    assert_eq!(tree.find(NID_LIGHT_SLIDER).unwrap().role, Role::Slider);
+    assert_ne!(tree.find(NID_GRAPH).unwrap().states & CAP_SCROLL, 0);
+    assert_ne!(tree.find(NID_SPHERE_PREVIEW).unwrap().states & CAP_ADJUST, 0);
+
+    // Commands via NID_APP_CTL Command & SetValue fallback
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("preset steel")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.active_preset, Some(PresetKind::BrushedSteel));
+
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::SetValue("node.add voronoi")),
+        SemanticOutcome::Ok
+    );
+    let added_id = state.graph.selected_node;
+    assert_eq!(state.graph.selected().unwrap().kind, NodeKind::Voronoi);
+
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command(&format!("node.move id={} x=40 y=60", added_id))
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!((state.graph.selected().unwrap().x, state.graph.selected().unwrap().y), (40, 60));
+
+    // Param slider Adjust & SetValue + param command
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_PARAM_SLIDER_BASE, SemanticAction::Adjust("=12")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.graph.selected().unwrap().params.scale, 12);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_PARAM_SLIDER_BASE, SemanticAction::Adjust("+3")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.graph.selected().unwrap().params.scale, 15);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("param octaves 5")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.graph.selected().unwrap().params.octaves, 5);
+
+    // Mode, palette, light slider & sphere scroll/adjust
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("mode 2")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.graph.selected().unwrap().params.mode, 2);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("palette 7")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_LIGHT_SLIDER, SemanticAction::Adjust("=120")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.light_yaw_deg, 120);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_SPHERE_PREVIEW, SemanticAction::Scroll("right")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.light_yaw_deg, 145);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("light reset")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.light_yaw_deg, 32);
+
+    // Graph canvas Scroll (nudge + cycle + auto-layout) & 2D map preview Scroll/Toggle
+    let x_before = state.graph.selected().unwrap().x;
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_GRAPH, SemanticAction::Scroll("right")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.graph.selected().unwrap().x, x_before + 20);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_GRAPH, SemanticAction::Scroll("next")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_GRAPH, SemanticAction::Scroll("prev")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.graph.selected_node, added_id);
+
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_MAP2D_PREVIEW, SemanticAction::Scroll("next")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.preview_channel, PbrChannel::Roughness);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_MAP2D_PREVIEW, SemanticAction::Toggle),
+        SemanticOutcome::Ok
+    );
+    assert!(state.tile_2x2);
+
+    // Wire, channel, tile, res, layout, name, save, load, export, undo, redo, delete
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("wire.output")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("wire.clear")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("channel metallic")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.preview_channel, PbrChannel::Metallic);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("tile off")),
+        SemanticOutcome::Ok
+    );
+    assert!(!state.tile_2x2);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("res 256")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.graph.map_size, 256);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("res 128")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("layout")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("name v3_test")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("save")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("export")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("load")),
+        SemanticOutcome::Ok
+    );
+    assert!(fs.read_file("/home/v3_test.mgraph.json", 512 * 1024).is_ok());
+    assert!(fs.read_file("/home/v3_test_normal.png", 2 * 1024 * 1024).is_ok());
+
+    // help, schema, status
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("help")),
+        SemanticOutcome::Ok
+    );
+    assert!(state.status.contains("preset"));
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("schema")),
+        SemanticOutcome::Ok
+    );
+    assert!(state.status.contains("Schema v3"));
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("status")),
+        SemanticOutcome::Ok
+    );
+    assert!(state.status.contains("v3_test"));
+
+    // Invalid commands cleanly return Unsupported
+    for bad in ["", "nope", "preset moon", "node.add plasma", "param bogus 1", "channel uv", "res 512"] {
+        assert_eq!(
+            handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+            SemanticOutcome::Unsupported,
+            "expected Unsupported for {:?}",
+            bad
+        );
+    }
+
+    build_semantic_tree(&state, &l).assert_valid_v3(WIN_W, WIN_H);
+}
+
+#[test]
+fn semantic_logger_bounded_and_redacted_contract() {
+    let l = layout();
+    let mut fs = MemoryFs::new();
+    let mut state = AppState::new();
+    assert!(!state.sem_log.is_empty());
+    assert_eq!(state.sem_log.entries()[0].verb, "app.start");
+
+    let tree = build_semantic_tree(&state, &l);
+    let mut logger = std::mem::replace(
+        &mut state.sem_log,
+        app_semantic::SemanticLogger::new("materialstudio"),
+    );
+    let out = dispatch_action_logged(
+        NID_APP_CTL,
+        19,
+        Some(SemanticAction::SetValue("channel normal")),
+        &mut logger,
+        1000,
+        Some(&tree),
+        |nid, act| handle_semantic_act(&mut state, &l, &mut fs, nid, act),
+    );
+    assert_eq!(out, SemanticOutcome::Ok);
+    assert_eq!(state.preview_channel, PbrChannel::Normal);
+    assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+    assert_eq!(logger.last().unwrap().verb, "command");
+    assert_eq!(logger.last().unwrap().target, "MaterialStudio Control");
+
+    assert_logger_bounded_and_redacted(&mut logger);
+}
+
+#[test]
+fn semantic_schema_json_valid_bounded_and_synced() {
+    let state = AppState::new();
+    let l = layout();
+    let json = schema_json(&state, &l);
+    assert!(
+        json.len() <= SCHEMA_JSON_MAX,
+        "schema_json exceeded 8 KiB: {} bytes",
+        json.len()
+    );
+    assert_valid_json(&json);
+    assert!(json.contains("\"app_id\":\"materialstudio\""));
+    for cmd in COMMANDS {
+        let needle = format!("\"verb\":\"{}\"", cmd.verb);
+        assert!(json.contains(&needle), "schema_json missing verb {}", cmd.verb);
+    }
+    let disk = include_str!("../semantic.schema.json").trim();
+    assert_valid_json(disk);
+    assert!(disk.len() <= SCHEMA_JSON_MAX);
+    assert_eq!(
+        disk, json,
+        "semantic.schema.json on disk must match schema_json(&AppState::new(), &layout())"
+    );
 }

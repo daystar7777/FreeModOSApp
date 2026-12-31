@@ -19,11 +19,20 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::LogDocument::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE,
+        SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use gui_core::Rect;
     use studio_io::{FsBackend, MemoryFs};
 
@@ -37,11 +46,12 @@ mod tests {
         InspectorTab, LogFormat, Severity,
     };
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_BOOKMARKS_ONLY, NID_BUCKET_BASE,
-        NID_CLEAR_BUCKET, NID_CLEAR_SEARCH, NID_EXPORT_CSV, NID_EXPORT_JSONL, NID_EXPORT_MD,
-        NID_LOAD_LOG, NID_LOG_ROW_BASE, NID_NEXT_BOOKMARK, NID_NEXT_ERROR, NID_PATH_INPUT,
-        NID_PREV_ERROR, NID_RELOAD_DEMO, NID_RESET_FILTERS, NID_SAVE_SESSION, NID_SCROLL_DOWN,
-        NID_SCROLL_UP, NID_SEARCH_INPUT, NID_SEV_ALL, NID_SEV_BASE, NID_SVC_ALL, NID_SVC_BASE,
+        build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_APP_CTL,
+        NID_BOOKMARKS_ONLY, NID_BUCKET_BASE, NID_CLEAR_BUCKET, NID_CLEAR_SEARCH, NID_EXPORT_CSV,
+        NID_EXPORT_JSONL, NID_EXPORT_MD, NID_LOAD_LOG, NID_LOG_ROW_BASE, NID_LOG_SCROLL,
+        NID_LOG_SLIDER, NID_NEXT_BOOKMARK, NID_NEXT_ERROR, NID_PATH_INPUT, NID_PREV_ERROR,
+        NID_RELOAD_DEMO, NID_RESET_FILTERS, NID_SAVE_SESSION, NID_SCROLL_DOWN, NID_SCROLL_UP,
+        NID_SEARCH_INPUT, NID_SEV_ALL, NID_SEV_BASE, NID_STATUS, NID_SVC_ALL, NID_SVC_BASE,
         NID_TAB_FIELDS, NID_TAB_RAW, NID_TOGGLE_BOOKMARK,
     };
     use crate::showcase::SHOWCASE_DEFAULT_SELECTED_ID;
@@ -381,20 +391,35 @@ mod tests {
         let mut fs = MemoryFs::new();
 
         let tree = build_semantic_tree(&doc);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
         assert_strictly_non_overlapping(&tree);
-        assert_eq!(tree.len(), 67);
+        assert_eq!(tree.len(), 70);
         assert!(tree.len() <= app_semantic::MAX_NODES);
         let interactive_count = tree
             .nodes()
             .iter()
             .filter(|n| (n.states & ST_INTERACTIVE) != 0)
             .count();
-        assert_eq!(interactive_count, 60);
+        assert_eq!(interactive_count, 63);
         assert!(
             (35..=80).contains(&interactive_count),
             "expected 35..=80 interactive controls, got {interactive_count}"
         );
+
+        let ctl = tree.find(NID_APP_CTL).expect("NID_APP_CTL");
+        assert_eq!(ctl.role, Role::Command);
+        assert_eq!(ctl.label, "LogScope Control");
+        assert_ne!(ctl.states & CAP_COMMAND, 0);
+        assert_ne!(ctl.states & CAP_SET_VALUE, 0);
+
+        let scroll_area = tree.find(NID_LOG_SCROLL).expect("NID_LOG_SCROLL");
+        assert_eq!(scroll_area.role, Role::ScrollArea);
+        assert_ne!(scroll_area.states & CAP_SCROLL, 0);
+        assert_eq!(tree.find(NID_LOG_ROW_BASE).unwrap().parent_id, NID_LOG_SCROLL);
+
+        let slider = tree.find(NID_LOG_SLIDER).expect("NID_LOG_SLIDER");
+        assert_eq!(slider.role, Role::Slider);
+        assert_ne!(slider.states & CAP_ADJUST, 0);
 
         let fp0 = tree.fingerprint();
 
@@ -405,7 +430,7 @@ mod tests {
         );
         assert!(!doc.filtered_indices.is_empty());
         let t1 = build_semantic_tree(&doc);
-        t1.assert_valid(WIN_W, WIN_H);
+        t1.assert_valid_v3(WIN_W, WIN_H);
         assert_strictly_non_overlapping(&t1);
         assert_ne!(t1.fingerprint(), fp0);
 
@@ -540,7 +565,7 @@ mod tests {
         );
 
         let final_tree = build_semantic_tree(&doc);
-        final_tree.assert_valid(WIN_W, WIN_H);
+        final_tree.assert_valid_v3(WIN_W, WIN_H);
         assert_strictly_non_overlapping(&final_tree);
     }
 
@@ -550,9 +575,12 @@ mod tests {
         let tree = build_semantic_tree(&doc);
         let vis = doc.visible_rows_count();
 
-        // Center of every interactive semantic node must hit a valid UiTarget
+        // Center of every clickable visual interactive semantic node must hit a valid UiTarget
         for node in tree.nodes() {
-            if (node.states & ST_INTERACTIVE) != 0 {
+            if (node.states & ST_INTERACTIVE) != 0
+                && node.id != NID_APP_CTL
+                && !matches!(node.role, Role::ScrollArea | Role::Slider)
+            {
                 let cx = (node.rect.left + node.rect.right) / 2;
                 let cy = (node.rect.top + node.rect.bottom) / 2;
                 assert!(
@@ -575,7 +603,7 @@ mod tests {
         assert!(!doc.jump_prev_error());
         assert!(!doc.jump_next_bookmark());
         let empty_tree = build_semantic_tree(&doc);
-        empty_tree.assert_valid(WIN_W, WIN_H);
+        empty_tree.assert_valid_v3(WIN_W, WIN_H);
         assert_strictly_non_overlapping(&empty_tree);
         let empty_interactive = empty_tree
             .nodes()
@@ -586,6 +614,200 @@ mod tests {
             (35..=80).contains(&empty_interactive),
             "even when filtered to 0 rows, expected 35..=80 interactive controls, got {empty_interactive}"
         );
+    }
+
+    #[test]
+    fn v3_app_ctl_commands_set_value_fallback_scroll_adjust_and_errors() {
+        let mut doc = LogDocument::new();
+        let mut fs = MemoryFs::new();
+
+        // SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("level error only")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.filtered_indices.iter().all(|&i| doc.entries[i].level == Severity::Error));
+
+        // Level all + regex/search + service + bucket + tail + select + jump + bookmark + inspector
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("level all")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.filtered_indices.len(), 48);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("regex tls*")),
+            SemanticOutcome::Ok
+        );
+        assert!(!doc.filtered_indices.is_empty());
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("search clear")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("service store-api")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.service_filter.as_deref(), Some("store-api"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("service all")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("bucket peak")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.selected_bucket.is_some());
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("bucket all")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_bucket, None);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("tail on")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.tail_mode);
+        assert_eq!(doc.list_scroll, doc.max_list_scroll());
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("tail off")),
+            SemanticOutcome::Ok
+        );
+        assert!(!doc.tail_mode);
+
+        // Scroll & Adjust on NID_LOG_SCROLL and NID_LOG_SLIDER
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_LOG_SCROLL, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.list_scroll, 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_LOG_SLIDER, SemanticAction::Adjust("+8")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.list_scroll, 8);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_LOG_SLIDER, SemanticAction::Adjust("dec")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.list_scroll, 4);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_LOG_SLIDER, SemanticAction::SetValue("=10")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.list_scroll, 10);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_LOG_SCROLL, SemanticAction::Scroll("bottom")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.list_scroll, doc.max_list_scroll());
+
+        // Select, jump, bookmark, inspector, export, session, source, help, schema, status
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("select first")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("jump next_error")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("bookmark toggle")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("inspector raw")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.inspector_tab, InspectorTab::Raw);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export csv")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export md")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export jsonl")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("session.save")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("source demo")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("help")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("source"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("schema")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("Schema v3"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("status")),
+            SemanticOutcome::Ok
+        );
+
+        // Unsupported & NotFound semantics
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("unknown_verb")),
+            SemanticOutcome::Unsupported
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_STATUS, SemanticAction::Invoke),
+            SemanticOutcome::Unsupported
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, 999999, SemanticAction::Invoke),
+            SemanticOutcome::NotFound
+        );
+    }
+
+    #[test]
+    fn semantic_logger_bounded_redacted_and_schema_json_synced() {
+        let mut doc = LogDocument::new();
+        let mut fs = MemoryFs::new();
+        assert!(!doc.sem_log.is_empty(), "app.start must be recorded at startup");
+        assert_eq!(doc.sem_log.entries()[0].verb, "app.start");
+
+        let tree = build_semantic_tree(&doc);
+        let mut logger = SemanticLogger::new("logscope");
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            7,
+            Some(SemanticAction::SetValue("search tls*")),
+            &mut logger,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().verb, "command");
+        assert_eq!(logger.last().unwrap().target, "LogScope Control");
+
+        assert_logger_bounded_and_redacted(&mut logger);
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+
+        // Schema JSON verification & disk sync
+        let fresh_doc = LogDocument::new();
+        let json = schema_json(&fresh_doc);
+        assert!(json.len() <= SCHEMA_JSON_MAX, "schema_json too large: {}", json.len());
+        assert!(parse_json_object(&json).is_some(), "schema_json must be valid JSON");
+        assert!(json.contains("\"app_id\":\"logscope\""));
+        for cmd in COMMANDS {
+            let needle = alloc::format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(json.contains(&needle), "schema_json missing verb {}", cmd.verb);
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(disk, json, "checked-in semantic.schema.json must match schema_json(&LogDocument::new())");
     }
 
     #[test]

@@ -10,10 +10,23 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 
 use crate::layout::{
     InspectorTab, CHAPTER_VISIBLE_ROWS, PLAYLIST_VISIBLE_ROWS, SUBTITLE_VISIBLE_ROWS,
 };
+
+#[inline]
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
 
 pub const SPEED_STEPS_PCT: [u32; 6] = [50, 75, 100, 125, 150, 200];
 
@@ -232,6 +245,7 @@ pub struct PlayerState {
 
     pub status_msg: String,
     pub dirty: bool,
+    pub sem_log: SemanticLogger,
     next_id: u32,
     shuffle_seed: u32,
     sample_counter: u32,
@@ -241,6 +255,21 @@ impl PlayerState {
     pub fn new() -> Self {
         let items = starter_playlist();
         let next_id = items.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+        let mut sem_log = SemanticLogger::new("mediaplay");
+        let start_detail = format!("tracks={} vol=85% speed=1.00x", items.len());
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "mediaplay",
+            &start_detail,
+        );
         // Start paused on Track 1 at 00:18.500 (Chapter 2 + active SRT cue visible immediately!)
         let mut st = Self {
             items,
@@ -266,6 +295,7 @@ impl PlayerState {
             edit_buf: String::new(),
             status_msg: String::from("Ready • 5 studio tracks loaded • Click Play or press Space"),
             dirty: false,
+            sem_log,
             next_id,
             shuffle_seed: 0x5A17_9C31,
             sample_counter: 1,
@@ -302,15 +332,20 @@ impl PlayerState {
     }
 
     pub fn toggle_play(&mut self) {
+        self.set_playing(!self.playing);
+    }
+
+    pub fn set_playing(&mut self, play: bool) {
         if self.items.is_empty() {
+            self.playing = false;
             return;
         }
         if let Some(cur) = self.current() {
-            if !self.playing && self.position_ms >= cur.duration_ms {
+            if play && self.position_ms >= cur.duration_ms {
                 self.position_ms = 0;
             }
         }
-        self.playing = !self.playing;
+        self.playing = play;
         self.status_msg = if self.playing {
             format!("Playing at {} • {}", self.speed_label(), self.current_title())
         } else {
@@ -631,6 +666,15 @@ impl PlayerState {
         self.status_msg = format!("Playback speed: {}", self.speed_label());
     }
 
+    pub fn set_speed_pct(&mut self, pct: u32) -> bool {
+        let Some(idx) = SPEED_STEPS_PCT.iter().position(|&p| p == pct) else {
+            return false;
+        };
+        self.speed_idx = idx;
+        self.status_msg = format!("Playback speed: {}", self.speed_label());
+        true
+    }
+
     pub fn step_speed(&mut self, faster: bool) {
         if faster {
             if self.speed_idx + 1 < SPEED_STEPS_PCT.len() {
@@ -643,8 +687,17 @@ impl PlayerState {
     }
 
     pub fn cycle_loop_mode(&mut self) {
-        self.loop_mode = self.loop_mode.next();
+        self.set_loop_mode(self.loop_mode.next());
+    }
+
+    pub fn set_loop_mode(&mut self, mode: LoopMode) {
+        self.loop_mode = mode;
         self.status_msg = format!("Loop mode: {}", self.loop_mode.label());
+    }
+
+    pub fn clear_ab_loop(&mut self) {
+        self.ab_loop = AbLoop::Off;
+        self.status_msg = String::from("A-B loop cleared");
     }
 
     pub fn cycle_ab_loop(&mut self) {
@@ -678,7 +731,11 @@ impl PlayerState {
     }
 
     pub fn toggle_mute(&mut self) {
-        self.muted = !self.muted;
+        self.set_muted(!self.muted);
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
         self.status_msg = if self.muted {
             String::from("Audio muted")
         } else {
@@ -700,7 +757,11 @@ impl PlayerState {
     }
 
     pub fn toggle_subtitles(&mut self) {
-        self.subtitles_enabled = !self.subtitles_enabled;
+        self.set_subtitles_enabled(!self.subtitles_enabled);
+    }
+
+    pub fn set_subtitles_enabled(&mut self, enabled: bool) {
+        self.subtitles_enabled = enabled;
         self.status_msg = if self.subtitles_enabled {
             String::from("Subtitles (SRT) enabled")
         } else {
@@ -709,12 +770,20 @@ impl PlayerState {
     }
 
     pub fn adjust_sub_delay(&mut self, delta_ms: i64) {
-        self.sub_delay_ms = (self.sub_delay_ms + delta_ms).clamp(-30_000, 30_000);
+        self.set_sub_delay_ms(self.sub_delay_ms + delta_ms);
+    }
+
+    pub fn set_sub_delay_ms(&mut self, delay_ms: i64) {
+        self.sub_delay_ms = delay_ms.clamp(-30_000, 30_000);
         self.status_msg = format!("Subtitle sync delay: {:+}ms", self.sub_delay_ms);
     }
 
     pub fn cycle_osd(&mut self) {
-        self.osd_level = (self.osd_level + 1) % 3;
+        self.set_osd_level((self.osd_level + 1) % 3);
+    }
+
+    pub fn set_osd_level(&mut self, level: u8) {
+        self.osd_level = level.min(2);
         self.status_msg = match self.osd_level {
             0 => String::from("OSD overlay: Off"),
             1 => String::from("OSD overlay: Compact"),
@@ -723,7 +792,11 @@ impl PlayerState {
     }
 
     pub fn toggle_shuffle(&mut self) {
-        self.shuffle = !self.shuffle;
+        self.set_shuffle(!self.shuffle);
+    }
+
+    pub fn set_shuffle(&mut self, shuffle: bool) {
+        self.shuffle = shuffle;
         self.status_msg = if self.shuffle {
             String::from("Playlist shuffle: ON")
         } else {
@@ -1277,21 +1350,44 @@ impl PlayerState {
     }
 
     pub fn scroll_active_list(&mut self, delta: i32) {
+        let (cur, max_s, _) = self.scroll_active_list_bounds();
+        let next = (cur as i32 + delta).clamp(0, max_s as i32) as usize;
+        self.set_active_list_scroll(next);
+    }
+
+    pub fn scroll_active_list_bounds(&self) -> (usize, usize, usize) {
         match self.tab {
-            InspectorTab::Playlist => {
-                let max_s = self.items.len().saturating_sub(PLAYLIST_VISIBLE_ROWS);
-                self.pl_scroll = (self.pl_scroll as i32 + delta).clamp(0, max_s as i32) as usize;
-            }
+            InspectorTab::Playlist => (
+                self.pl_scroll,
+                self.items.len().saturating_sub(PLAYLIST_VISIBLE_ROWS),
+                PLAYLIST_VISIBLE_ROWS,
+            ),
             InspectorTab::Subtitles => {
                 let len = self.current().map(|c| c.subtitles.len()).unwrap_or(0);
-                let max_s = len.saturating_sub(SUBTITLE_VISIBLE_ROWS);
-                self.sub_scroll = (self.sub_scroll as i32 + delta).clamp(0, max_s as i32) as usize;
+                (
+                    self.sub_scroll,
+                    len.saturating_sub(SUBTITLE_VISIBLE_ROWS),
+                    SUBTITLE_VISIBLE_ROWS,
+                )
             }
             InspectorTab::Chapters => {
                 let len = self.current().map(|c| c.chapters.len()).unwrap_or(0);
-                let max_s = len.saturating_sub(CHAPTER_VISIBLE_ROWS);
-                self.ch_scroll = (self.ch_scroll as i32 + delta).clamp(0, max_s as i32) as usize;
+                (
+                    self.ch_scroll,
+                    len.saturating_sub(CHAPTER_VISIBLE_ROWS),
+                    CHAPTER_VISIBLE_ROWS,
+                )
             }
+        }
+    }
+
+    pub fn set_active_list_scroll(&mut self, offset: usize) {
+        let (_, max_s, _) = self.scroll_active_list_bounds();
+        let clamped = offset.min(max_s);
+        match self.tab {
+            InspectorTab::Playlist => self.pl_scroll = clamped,
+            InspectorTab::Subtitles => self.sub_scroll = clamped,
+            InspectorTab::Chapters => self.ch_scroll = clamped,
         }
     }
 

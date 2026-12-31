@@ -20,12 +20,20 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::NovelDocument::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use alloc::{string::String, vec::Vec};
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use alloc::{format, string::String, vec::Vec};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use gui_core::Rect;
     use studio_io::{parse_xml, parse_zip, zip_find, FsBackend, MemoryFs};
 
@@ -39,11 +47,13 @@ mod tests {
         MAX_UNDO,
     };
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_BIBLE_ADD_CHAR, NID_BIBLE_ADD_WORLD,
-        NID_BIBLE_DEL, NID_BIBLE_NAME, NID_BIBLE_TOGGLE_KIND, NID_BINDER_ADD, NID_BINDER_DEL,
-        NID_BINDER_DUP, NID_BINDER_UP, NID_CORK_CARD_BASE, NID_CORK_DN, NID_CORK_STATUS_BASE,
-        NID_EDITOR_BODY, NID_EDITOR_STATUS, NID_EDITOR_TITLE, NID_EXPORT_EPUB, NID_EXPORT_MD,
-        NID_EXPORT_PDF, NID_FOCUS_MODE, NID_INSP_GOAL_DEC, NID_INSP_GOAL_INC, NID_INSP_SNAP_RESTORE,
+        build_semantic_tree, handle_semantic_act, merge_semantic_log, schema_json, COMMANDS,
+        NID_APP_CTL, NID_BIBLE_ADD_CHAR, NID_BIBLE_ADD_WORLD, NID_BIBLE_DEL, NID_BIBLE_LIST,
+        NID_BIBLE_NAME, NID_BIBLE_TOGGLE_KIND, NID_BINDER_ADD, NID_BINDER_DEL, NID_BINDER_DUP,
+        NID_BINDER_LIST, NID_BINDER_UP, NID_CORK_CARD_BASE, NID_CORK_DN, NID_CORK_LIST,
+        NID_CORK_STATUS_BASE, NID_EDITOR_BODY, NID_EDITOR_FONT, NID_EDITOR_STATUS,
+        NID_EDITOR_TITLE, NID_EXPORT_EPUB, NID_EXPORT_MD, NID_EXPORT_PDF, NID_FOCUS_MODE,
+        NID_INSP_GOAL_DEC, NID_INSP_GOAL_INC, NID_INSP_GOAL_SLIDER, NID_INSP_SNAP_RESTORE,
         NID_INSP_SNAP_SAVE, NID_LOAD, NID_MODE_BASE, NID_REDO, NID_SAVE, NID_THEME_TOGGLE,
         NID_UNDO,
     };
@@ -54,7 +64,7 @@ mod tests {
 
     fn assert_tree_strict_zero_overlap(doc: &NovelDocument) -> usize {
         let tree = build_semantic_tree(doc);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
         let nodes = tree.nodes();
         for i in 0..nodes.len() {
             for j in (i + 1)..nodes.len() {
@@ -564,8 +574,12 @@ mod tests {
             doc.mode = mode;
             doc.focus_mode = focus;
             let tree = build_semantic_tree(&doc);
+            tree.assert_valid_v3(WIN_W, WIN_H);
             for node in tree.nodes() {
-                if (node.states & ST_INTERACTIVE) != 0 {
+                if (node.states & ST_INTERACTIVE) != 0
+                    && node.id != NID_APP_CTL
+                    && node.role != Role::ScrollArea
+                {
                     let cx = (node.rect.left + node.rect.right) / 2;
                     let cy = (node.rect.top + node.rect.bottom) / 2;
                     assert!(
@@ -625,12 +639,202 @@ mod tests {
     fn default_semantic_node_counts_verified() {
         let doc = NovelDocument::new();
         let tree = build_semantic_tree(&doc);
+        tree.assert_valid_v3(WIN_W, WIN_H);
         let interactive = tree
             .nodes()
             .iter()
             .filter(|n| (n.states & ST_INTERACTIVE) != 0)
             .count();
-        assert_eq!(tree.len(), 47);
-        assert_eq!(interactive, 45);
+        assert_eq!(tree.len(), 50);
+        assert_eq!(interactive, 48);
+    }
+
+    #[test]
+    fn semantic_v3_commands_setvalue_fallback_scroll_adjust_and_logger() {
+        let mut doc = NovelDocument::new();
+        let mut fs = MemoryFs::new();
+        assert_eq!(doc.sem_log.last().unwrap().verb, "app.start");
+
+        // All 8 SemanticAction variants + NID_APP_CTL Command & SetValue fallback
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("mode corkboard")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.mode, ViewMode::Corkboard);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("mode editor")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.mode, ViewMode::Editor);
+
+        // Focus, theme, font, goal commands
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("focus on")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.focus_mode);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("focus off")),
+            SemanticOutcome::Ok
+        );
+        assert!(!doc.focus_mode);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("theme paper")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.editor_theme, EditorTheme::WarmPaper);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("font 16")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.editor_font_px, 16);
+
+        // Adjust & SetValue on sliders (Daily Goal + Editor Font)
+        let goal_before = doc.daily_goal;
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_INSP_GOAL_SLIDER, SemanticAction::Adjust("+1000")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.daily_goal, goal_before + 1000);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_INSP_GOAL_SLIDER, SemanticAction::SetValue("=2000")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.daily_goal, 2000);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_EDITOR_FONT, SemanticAction::Adjust("min")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.editor_font_px, 14);
+
+        // Scroll actions on Document and ScrollAreas
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_EDITOR_BODY, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.editor_scroll_lines > 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_EDITOR_BODY, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.editor_scroll_lines, 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_BINDER_LIST, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CORK_LIST, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_BIBLE_LIST, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+
+        // Scene, chapter, snapshot, bible, export, wordcount, help, schema, status commands
+        for cmd in [
+            "scene.add title=\"1.3 새벽의 궤도\" chapter=2",
+            "scene.status revised",
+            "scene.title 1.3 새벽의 정거장",
+            "scene.body 첫 번째 문단입니다.",
+            "scene.append 두 번째 문단 추가.",
+            "scene.synopsis 새벽 궤도 시놉시스",
+            "scene.notes 작가 메모 테스트",
+            "scene.break",
+            "chapter.set 3",
+            "chapter.rename num=3 title=\"제3장 궤도\"",
+            "snapshot.save",
+            "snapshot.restore",
+            "scene.move up",
+            "scene.move down",
+            "scene.dup",
+            "scene.delete",
+            "scene.select prev",
+            "scene.select next",
+            "scene.open 1",
+            "goal +500",
+            "scroll editor down",
+            "scroll binder top",
+            "bible.add character name=\"세라\"",
+            "bible.edit role=\"항법사\" traits=\"침착함\" notes=\"궤도 전문가\"",
+            "bible.kind world",
+            "bible.select 1",
+            "bible.delete",
+            "undo",
+            "redo",
+            "save",
+            "load",
+            "export epub",
+            "export md",
+            "export pdf",
+            "wordcount",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "command failed: {cmd}"
+            );
+        }
+        assert!(doc.status.contains("Editor"));
+        assert!(fs.read_file(DEFAULT_EPUB_PATH, 4 * 1024 * 1024).is_ok());
+        assert!(fs.read_file(DEFAULT_MD_PATH, 1024 * 1024).is_ok());
+        assert!(fs.read_file(DEFAULT_PDF_PATH, 4 * 1024 * 1024).is_ok());
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "bogus", "mode vr", "export docx", "goal nope", "chapter.set 99"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {bad:?}"
+            );
+        }
+
+        // dispatch_action_logged bridges SetValue fallback -> Command & logs bounded/redacted
+        let tree = build_semantic_tree(&doc);
+        let mut dispatch_log = core::mem::replace(&mut doc.sem_log, SemanticLogger::new("novelcraft"));
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            7,
+            Some(SemanticAction::SetValue("wordcount")),
+            &mut dispatch_log,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        let dom_log = core::mem::replace(&mut doc.sem_log, dispatch_log);
+        merge_semantic_log(&mut doc.sem_log, &dom_log);
+        assert!(doc.sem_log.entries().iter().any(|e| e.kind == LogKind::Cmd));
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_matches_checked_in_artifact() {
+        let doc = NovelDocument::new();
+        let js = schema_json(&doc);
+        assert!(
+            js.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            js.len()
+        );
+        assert!(js.contains("\"app_id\":\"novelcraft\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                js.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, js,
+            "checked-in semantic.schema.json must match schema_json(&NovelDocument::new())"
+        );
     }
 }

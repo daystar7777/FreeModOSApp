@@ -6,6 +6,9 @@
 //! and live token/latency/10k-call cost comparison.
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
+use app_semantic::{
+    dispatch_semantic_act_logged, LogActor, LogKind, LogLevel, SemanticLogger,
+};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -13,6 +16,7 @@ use uitk::{
     fonts::{self, Weight},
     vk_to_ascii, widgets, GuiClient, ShmWindow, UiEvent,
 };
+use userlib::syscall;
 use winproto::{
     CLIENT_FLAG_NONE, CURSOR_ARROW, CURSOR_HAND, CURSOR_IBEAM, KEY_FLAG_DOWN, MK_LBUTTON,
     MOD_CTRL, POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK,
@@ -20,16 +24,29 @@ use winproto::{
 };
 
 use crate::diff::{DiffKind, DiffToken};
-use crate::engine::BenchDocument;
+use crate::engine::{
+    BenchDocument, EXPORT_CSV_PATH, EXPORT_MD_PATH, EXPORT_PDF_PATH,
+};
 use crate::layout::{
     self, UiTarget, BANNER_RECT, CASE_LIST_RECT, CENTER_RECT, INSPECTOR_RECT, STATUS_RECT,
     TOOLBAR_RECT, WIN_H, WIN_W, WIN_X, WIN_Y,
 };
 use crate::model::{
-    estimate_tokens, format_signed_tenths, format_tenths, format_usd_from_micro, FocusField,
-    ModelProfile, RubricScores, RubricSide, Winner, WinnerOverride,
+    contains_any_secret, estimate_tokens, format_signed_tenths, format_tenths,
+    format_usd_from_micro, FocusField, ModelProfile, RubricScores, RubricSide, Winner,
+    WinnerOverride,
 };
-use crate::semantic;
+use crate::semantic::{
+    self, NID_ADD_CASE, NID_APP_CTL, NID_ASSERT_CONTAINS_CHK, NID_ASSERT_CONTAINS_INPUT,
+    NID_ASSERT_JSON_CHK, NID_ASSERT_MAXTOK_CHK, NID_ASSERT_MAXTOK_DEC, NID_ASSERT_MAXTOK_INC,
+    NID_ASSERT_SECRET_CHK, NID_CASE_BASE, NID_CASE_INPUT, NID_CASE_LIST, NID_CASE_NEXT,
+    NID_CASE_PREV, NID_DEL_CASE, NID_DIFF_SCROLL_DOWN, NID_DIFF_SCROLL_UP, NID_DUP_CASE,
+    NID_EXPORT_CSV, NID_EXPORT_MD, NID_EXPORT_PDF, NID_LOAD, NID_MODEL_BASE, NID_OUTPUT_A,
+    NID_OUTPUT_B, NID_PATH_INPUT, NID_PROMPT_A, NID_PROMPT_B, NID_REDO, NID_RESET_DEMO,
+    NID_RUBRIC_DEC_BASE, NID_RUBRIC_INC_BASE, NID_RUBRIC_TARGET_A, NID_RUBRIC_TARGET_B,
+    NID_RUN_EVAL, NID_SAVE, NID_TOGGLE_DIFF, NID_UNDO, NID_WINNER_A, NID_WINNER_AUTO,
+    NID_WINNER_B, NID_WINNER_TIE,
+};
 
 // Semantic accent colors layered cleanly over desktop_theme().palette()
 const COL_INDIGO: Color = Color::rgb(79, 70, 229);
@@ -51,6 +68,11 @@ const COL_WHITE: Color = Color::rgb(255, 255, 255);
 #[inline]
 fn c(rgb: u32) -> Color {
     Color::from_xrgb_u32(rgb)
+}
+
+#[inline]
+fn now_ms() -> u64 {
+    syscall::clock_ns() / 1_000_000
 }
 
 /// Measure and cleanly truncate UTF-8 text (ASCII + Korean) so it NEVER overflows `max_w`.
@@ -241,8 +263,23 @@ pub struct App {
 
 impl App {
     pub fn new() -> Self {
+        let mut doc = BenchDocument::new();
+        let sum = doc.summary();
+        doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "promptbench",
+            &format!("{} cases={}", sum.headline, sum.total_cases),
+        );
         Self {
-            doc: BenchDocument::new(),
+            doc,
             fs: NativeFs::new(),
             font: Font8x16::embedded(),
             hover: None,
@@ -252,134 +289,299 @@ impl App {
         }
     }
 
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "promptbench",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
     fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
         let tree = semantic::build_semantic_tree(&self.doc);
         tree.commit_if_changed(client, win, &mut self.semantic_hash);
     }
 
+    fn log_focused_edit_commit(&mut self, ts: u64) {
+        if !self.edit_snapshot_taken {
+            return;
+        }
+        let (nid, target, text): (u32, &str, String) = match self.doc.focus {
+            FocusField::PromptA => (NID_PROMPT_A, "System Prompt A", self.doc.sys_prompt_a.clone()),
+            FocusField::PromptB => (NID_PROMPT_B, "System Prompt B", self.doc.sys_prompt_b.clone()),
+            FocusField::CaseInput => (NID_CASE_INPUT, "Active Case Input", self.doc.active_case().input.clone()),
+            FocusField::OutputA => (NID_OUTPUT_A, "Variant A Output", self.doc.active_case().output_a.clone()),
+            FocusField::OutputB => (NID_OUTPUT_B, "Variant B Output", self.doc.active_case().output_b.clone()),
+            FocusField::ContainsNeedle => (
+                NID_ASSERT_CONTAINS_INPUT,
+                "Contains Needle",
+                self.doc.active_case().assertions.contains_needle.clone(),
+            ),
+            FocusField::ProjectPath => (NID_PATH_INPUT, "Project Path", self.doc.project_path.clone()),
+            FocusField::None => return,
+        };
+        if contains_any_secret(&text) {
+            self.doc
+                .sem_log
+                .log_secret(ts, LogActor::Human, nid, "edit.commit", target);
+        } else {
+            self.doc.sem_log.log_human(
+                ts,
+                nid,
+                "edit.commit",
+                target,
+                &format!("len={}", text.len()),
+            );
+        }
+    }
+
     fn set_focus(&mut self, field: FocusField) {
         if self.doc.focus != field {
+            self.log_focused_edit_commit(now_ms());
             self.doc.focus = field;
             self.edit_snapshot_taken = false;
         }
     }
 
     fn handle_ui_click(&mut self, target: UiTarget) {
+        let ts = now_ms();
         match target {
             UiTarget::RunEval => {
                 self.set_focus(FocusField::None);
                 self.doc.run_eval();
+                let sum = self.doc.summary();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_RUN_EVAL, "eval.run", "Suite", &sum.headline);
             }
             UiTarget::SaveProj => {
                 self.set_focus(FocusField::None);
-                if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
-                    self.doc.status = format!("Save failed: {e}");
+                let path = self.doc.project_path.clone();
+                match self.doc.save_project_to_fs(&mut self.fs) {
+                    Ok(n) => self.doc.sem_log.log_file(ts, LogActor::Human, "bench.save", &path, &format!("{}B", n)),
+                    Err(e) => {
+                        self.doc.status = format!("Save failed: {e}");
+                        self.doc.sem_log.log_error(ts, NID_SAVE, "bench.save", &path, &e);
+                    }
                 }
             }
             UiTarget::LoadProj => {
                 self.set_focus(FocusField::None);
-                if let Err(e) = self.doc.load_project_from_fs(&self.fs) {
-                    self.doc.status = format!("Load failed: {e}");
+                let path = self.doc.project_path.clone();
+                match self.doc.load_project_from_fs(&self.fs) {
+                    Ok(n) => self.doc.sem_log.log_file(ts, LogActor::Human, "bench.load", &path, &format!("{n} cases")),
+                    Err(e) => {
+                        self.doc.status = format!("Load failed: {e}");
+                        self.doc.sem_log.log_error(ts, NID_LOAD, "bench.load", &path, &e);
+                    }
                 }
             }
-            UiTarget::ExportCsv => {
-                if let Err(e) = self.doc.export_csv_to_fs(&mut self.fs) {
+            UiTarget::ExportCsv => match self.doc.export_csv_to_fs(&mut self.fs) {
+                Ok(n) => self.doc.sem_log.log_file(ts, LogActor::Human, "export.csv", EXPORT_CSV_PATH, &format!("{}B", n)),
+                Err(e) => {
                     self.doc.status = format!("CSV export failed: {e}");
+                    self.doc.sem_log.log_error(ts, NID_EXPORT_CSV, "export.csv", EXPORT_CSV_PATH, &e);
                 }
-            }
-            UiTarget::ExportMd => {
-                if let Err(e) = self.doc.export_markdown_to_fs(&mut self.fs) {
+            },
+            UiTarget::ExportMd => match self.doc.export_markdown_to_fs(&mut self.fs) {
+                Ok(n) => self.doc.sem_log.log_file(ts, LogActor::Human, "export.md", EXPORT_MD_PATH, &format!("{}B", n)),
+                Err(e) => {
                     self.doc.status = format!("MD export failed: {e}");
+                    self.doc.sem_log.log_error(ts, NID_EXPORT_MD, "export.md", EXPORT_MD_PATH, &e);
                 }
-            }
-            UiTarget::ExportPdf => {
-                if let Err(e) = self.doc.export_pdf_to_fs(&mut self.fs) {
+            },
+            UiTarget::ExportPdf => match self.doc.export_pdf_to_fs(&mut self.fs) {
+                Ok(n) => self.doc.sem_log.log_file(ts, LogActor::Human, "export.pdf", EXPORT_PDF_PATH, &format!("{}B", n)),
+                Err(e) => {
                     self.doc.status = format!("PDF export failed: {e}");
+                    self.doc.sem_log.log_error(ts, NID_EXPORT_PDF, "export.pdf", EXPORT_PDF_PATH, &e);
                 }
-            }
+            },
             UiTarget::Undo => {
                 self.set_focus(FocusField::None);
                 self.doc.undo();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, NID_UNDO, "undo", "Suite", &st);
             }
             UiTarget::Redo => {
                 self.set_focus(FocusField::None);
                 self.doc.redo();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, NID_REDO, "redo", "Suite", &st);
             }
-            UiTarget::ToggleDiff => self.doc.toggle_diff(),
+            UiTarget::ToggleDiff => {
+                self.doc.toggle_diff();
+                let on = self.doc.diff_enabled;
+                self.doc.sem_log.log_human(ts, NID_TOGGLE_DIFF, "diff.toggle", "Diff", if on { "on" } else { "off" });
+            }
             UiTarget::ResetDemo => {
                 self.set_focus(FocusField::None);
                 self.doc.reload_showcase();
+                self.doc.sem_log.log_human(ts, NID_RESET_DEMO, "reset", "Suite", "showcase");
             }
             UiTarget::Model(i) => {
-                self.doc.set_model(ModelProfile::from_index(i));
+                let m = ModelProfile::from_index(i);
+                self.doc.set_model(m);
+                self.doc.sem_log.log_human(ts, NID_MODEL_BASE + i as u32, "model", m.name(), m.id());
             }
             UiTarget::AddCase => {
                 self.set_focus(FocusField::None);
                 self.doc.add_case();
+                let n = self.doc.cases.len();
+                self.doc.sem_log.log_human(ts, NID_ADD_CASE, "case.add", "Suite", &format!("total={n}"));
             }
             UiTarget::DupCase => {
                 self.set_focus(FocusField::None);
                 self.doc.duplicate_case();
+                let n = self.doc.cases.len();
+                self.doc.sem_log.log_human(ts, NID_DUP_CASE, "case.dup", "Suite", &format!("total={n}"));
             }
             UiTarget::DelCase => {
                 self.set_focus(FocusField::None);
                 self.doc.delete_case();
+                let n = self.doc.cases.len();
+                self.doc.sem_log.log_human(ts, NID_DEL_CASE, "case.delete", "Suite", &format!("total={n}"));
             }
             UiTarget::CaseRow(slot) => {
                 self.set_focus(FocusField::None);
                 let idx = self.doc.case_scroll + slot;
                 self.doc.select_case(idx);
+                let cname = self.doc.active_case().name.clone();
+                self.doc.sem_log.log_human(ts, NID_CASE_BASE + slot as u32, "case.select", &cname, &format!("idx={idx}"));
             }
-            UiTarget::CasePrevPage => self.doc.scroll_cases_up(),
-            UiTarget::CaseNextPage => self.doc.scroll_cases_down(),
+            UiTarget::CasePrevPage => {
+                self.doc.scroll_cases_up();
+                let off = self.doc.case_scroll;
+                self.doc.sem_log.log_human(ts, NID_CASE_PREV, "case.scroll", "Benchmark Cases", &format!("up off={off}"));
+            }
+            UiTarget::CaseNextPage => {
+                self.doc.scroll_cases_down();
+                let off = self.doc.case_scroll;
+                self.doc.sem_log.log_human(ts, NID_CASE_NEXT, "case.scroll", "Benchmark Cases", &format!("down off={off}"));
+            }
             UiTarget::PathInput => {
                 self.set_focus(FocusField::ProjectPath);
                 self.doc.status = String::from("Editing project path (Enter to Save, Esc to exit)");
+                self.doc.sem_log.log_human(ts, NID_PATH_INPUT, "focus", "Project Path", "editing");
             }
             UiTarget::PromptA => {
                 self.set_focus(FocusField::PromptA);
                 self.doc.status = String::from("Editing System Prompt A (type to edit, Esc to finish)");
+                self.doc.sem_log.log_human(ts, NID_PROMPT_A, "focus", "System Prompt A", "editing");
             }
             UiTarget::PromptB => {
                 self.set_focus(FocusField::PromptB);
                 self.doc.status = String::from("Editing System Prompt B (type to edit, Esc to finish)");
+                self.doc.sem_log.log_human(ts, NID_PROMPT_B, "focus", "System Prompt B", "editing");
             }
             UiTarget::CaseInput => {
                 self.set_focus(FocusField::CaseInput);
                 self.doc.status = String::from("Editing Case Input (type to edit, Esc to finish)");
+                self.doc.sem_log.log_human(ts, NID_CASE_INPUT, "focus", "Active Case Input", "editing");
             }
             UiTarget::OutputA => {
                 self.set_focus(FocusField::OutputA);
                 self.doc.status = String::from("Editing Variant A Output (live assertions & diff)");
+                self.doc.sem_log.log_human(ts, NID_OUTPUT_A, "focus", "Variant A Output", "editing");
             }
             UiTarget::OutputB => {
                 self.set_focus(FocusField::OutputB);
                 self.doc.status = String::from("Editing Variant B Output (live assertions & diff)");
+                self.doc.sem_log.log_human(ts, NID_OUTPUT_B, "focus", "Variant B Output", "editing");
             }
-            UiTarget::DiffScrollUp => self.doc.scroll_diff_up(),
-            UiTarget::DiffScrollDown => self.doc.scroll_diff_down(),
-            UiTarget::AssertContainsChk => self.doc.toggle_assert_contains(),
+            UiTarget::DiffScrollUp => {
+                self.doc.scroll_diff_up();
+                let off = self.doc.diff_scroll;
+                self.doc.sem_log.log_human(ts, NID_DIFF_SCROLL_UP, "diff.scroll", "Diff", &format!("up off={off}"));
+            }
+            UiTarget::DiffScrollDown => {
+                self.doc.scroll_diff_down();
+                let off = self.doc.diff_scroll;
+                self.doc.sem_log.log_human(ts, NID_DIFF_SCROLL_DOWN, "diff.scroll", "Diff", &format!("down off={off}"));
+            }
+            UiTarget::AssertContainsChk => {
+                self.doc.toggle_assert_contains();
+                let on = self.doc.active_case().assertions.check_contains;
+                self.doc.sem_log.log_human(ts, NID_ASSERT_CONTAINS_CHK, "assert.contains", "contains", if on { "on" } else { "off" });
+            }
             UiTarget::AssertContainsInput => {
                 self.set_focus(FocusField::ContainsNeedle);
                 self.doc.status = String::from("Editing 'contains' assertion needle");
+                self.doc.sem_log.log_human(ts, NID_ASSERT_CONTAINS_INPUT, "focus", "Contains Needle", "editing");
             }
-            UiTarget::AssertJsonChk => self.doc.toggle_assert_json(),
-            UiTarget::AssertMaxTokChk => self.doc.toggle_assert_max_tokens(),
-            UiTarget::AssertMaxTokDec => self.doc.adjust_max_tokens(-20),
-            UiTarget::AssertMaxTokInc => self.doc.adjust_max_tokens(20),
-            UiTarget::AssertSecretChk => self.doc.toggle_assert_secret(),
-            UiTarget::RubricTargetA => self.doc.set_rubric_side(RubricSide::A),
-            UiTarget::RubricTargetB => self.doc.set_rubric_side(RubricSide::B),
-            UiTarget::RubricDec(axis) => self.doc.adjust_rubric(axis, -1),
-            UiTarget::RubricInc(axis) => self.doc.adjust_rubric(axis, 1),
-            UiTarget::WinnerAuto => self.doc.set_winner_override(WinnerOverride::Auto),
-            UiTarget::WinnerA => self.doc.set_winner_override(WinnerOverride::ForceA),
-            UiTarget::WinnerTie => self.doc.set_winner_override(WinnerOverride::ForceTie),
-            UiTarget::WinnerB => self.doc.set_winner_override(WinnerOverride::ForceB),
+            UiTarget::AssertJsonChk => {
+                self.doc.toggle_assert_json();
+                let on = self.doc.active_case().assertions.check_json_valid;
+                self.doc.sem_log.log_human(ts, NID_ASSERT_JSON_CHK, "assert.json", "json_valid", if on { "on" } else { "off" });
+            }
+            UiTarget::AssertMaxTokChk => {
+                self.doc.toggle_assert_max_tokens();
+                let on = self.doc.active_case().assertions.check_max_tokens;
+                self.doc.sem_log.log_human(ts, NID_ASSERT_MAXTOK_CHK, "assert.max_tokens", "max_tokens", if on { "on" } else { "off" });
+            }
+            UiTarget::AssertMaxTokDec => {
+                self.doc.adjust_max_tokens(-20);
+                let lim = self.doc.active_case().assertions.max_tokens;
+                self.doc.sem_log.log_human(ts, NID_ASSERT_MAXTOK_DEC, "assert.max_tokens", "max_tokens", &format!("{lim}"));
+            }
+            UiTarget::AssertMaxTokInc => {
+                self.doc.adjust_max_tokens(20);
+                let lim = self.doc.active_case().assertions.max_tokens;
+                self.doc.sem_log.log_human(ts, NID_ASSERT_MAXTOK_INC, "assert.max_tokens", "max_tokens", &format!("{lim}"));
+            }
+            UiTarget::AssertSecretChk => {
+                self.doc.toggle_assert_secret();
+                let on = self.doc.active_case().assertions.check_no_secret_leak;
+                self.doc.sem_log.log_human(ts, NID_ASSERT_SECRET_CHK, "assert.secret", "no_secret_leak", if on { "on" } else { "off" });
+            }
+            UiTarget::RubricTargetA => {
+                self.doc.set_rubric_side(RubricSide::A);
+                self.doc.sem_log.log_human(ts, NID_RUBRIC_TARGET_A, "rubric.side", "Rubric", "A");
+            }
+            UiTarget::RubricTargetB => {
+                self.doc.set_rubric_side(RubricSide::B);
+                self.doc.sem_log.log_human(ts, NID_RUBRIC_TARGET_B, "rubric.side", "Rubric", "B");
+            }
+            UiTarget::RubricDec(axis) => {
+                self.doc.adjust_rubric(axis, -1);
+                let name = RubricScores::AXES.get(axis).copied().unwrap_or("axis");
+                self.doc.sem_log.log_human(ts, NID_RUBRIC_DEC_BASE + axis as u32, "rubric.dec", name, "-1");
+            }
+            UiTarget::RubricInc(axis) => {
+                self.doc.adjust_rubric(axis, 1);
+                let name = RubricScores::AXES.get(axis).copied().unwrap_or("axis");
+                self.doc.sem_log.log_human(ts, NID_RUBRIC_INC_BASE + axis as u32, "rubric.inc", name, "+1");
+            }
+            UiTarget::WinnerAuto => {
+                self.doc.set_winner_override(WinnerOverride::Auto);
+                self.doc.sem_log.log_human(ts, NID_WINNER_AUTO, "winner", "Winner", "auto");
+            }
+            UiTarget::WinnerA => {
+                self.doc.set_winner_override(WinnerOverride::ForceA);
+                self.doc.sem_log.log_human(ts, NID_WINNER_A, "winner", "Winner", "A");
+            }
+            UiTarget::WinnerTie => {
+                self.doc.set_winner_override(WinnerOverride::ForceTie);
+                self.doc.sem_log.log_human(ts, NID_WINNER_TIE, "winner", "Winner", "tie");
+            }
+            UiTarget::WinnerB => {
+                self.doc.set_winner_override(WinnerOverride::ForceB);
+                self.doc.sem_log.log_human(ts, NID_WINNER_B, "winner", "Winner", "B");
+            }
         }
     }
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
+        let ts = now_ms();
         let ctrl = (mods & MOD_CTRL) != 0;
 
         // Global Ctrl shortcuts
@@ -388,19 +590,36 @@ impl App {
                 match b.to_ascii_lowercase() {
                     b'z' => {
                         self.set_focus(FocusField::None);
-                        return self.doc.undo();
+                        let ok = self.doc.undo();
+                        if ok {
+                            let st = self.doc.status.clone();
+                            self.doc.sem_log.log_human(ts, NID_UNDO, "key.undo", "Suite", &st);
+                        }
+                        return ok;
                     }
                     b'y' => {
                         self.set_focus(FocusField::None);
-                        return self.doc.redo();
+                        let ok = self.doc.redo();
+                        if ok {
+                            let st = self.doc.status.clone();
+                            self.doc.sem_log.log_human(ts, NID_REDO, "key.redo", "Suite", &st);
+                        }
+                        return ok;
                     }
                     b'r' => {
                         self.doc.run_eval();
+                        let sum = self.doc.summary();
+                        self.doc.sem_log.log_human(ts, NID_RUN_EVAL, "key.eval", "Suite", &sum.headline);
                         return true;
                     }
                     b's' => {
-                        if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
-                            self.doc.status = format!("Save failed: {e}");
+                        let path = self.doc.project_path.clone();
+                        match self.doc.save_project_to_fs(&mut self.fs) {
+                            Ok(n) => self.doc.sem_log.log_file(ts, LogActor::Human, "bench.save", &path, &format!("{}B", n)),
+                            Err(e) => {
+                                self.doc.status = format!("Save failed: {e}");
+                                self.doc.sem_log.log_error(ts, NID_SAVE, "bench.save", &path, &e);
+                            }
                         }
                         return true;
                     }
@@ -411,6 +630,7 @@ impl App {
                         self.doc.status = String::from(
                             "Exported CSV, Markdown & A4 PDF to /home/prompt_eval.*",
                         );
+                        self.doc.sem_log.log_file(ts, LogActor::Human, "export.all", "/home/prompt_eval.*", "csv+md+pdf");
                         return true;
                     }
                     _ => {}
@@ -429,8 +649,13 @@ impl App {
                 }
                 VK_RETURN => {
                     if self.doc.focus == FocusField::ProjectPath {
-                        if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
-                            self.doc.status = format!("Save failed: {e}");
+                        let path = self.doc.project_path.clone();
+                        match self.doc.save_project_to_fs(&mut self.fs) {
+                            Ok(n) => self.doc.sem_log.log_file(ts, LogActor::Human, "bench.save", &path, &format!("{}B", n)),
+                            Err(e) => {
+                                self.doc.status = format!("Save failed: {e}");
+                                self.doc.sem_log.log_error(ts, NID_SAVE, "bench.save", &path, &e);
+                            }
                         }
                         self.set_focus(FocusField::None);
                         return true;
@@ -479,14 +704,20 @@ impl App {
         match vk {
             VK_UP => {
                 self.doc.prev_case();
+                let cname = self.doc.active_case().name.clone();
+                self.doc.sem_log.log_human(ts, NID_CASE_LIST, "key.case", &cname, "prev");
                 return true;
             }
             VK_DOWN => {
                 self.doc.next_case();
+                let cname = self.doc.active_case().name.clone();
+                self.doc.sem_log.log_human(ts, NID_CASE_LIST, "key.case", &cname, "next");
                 return true;
             }
             VK_RETURN => {
                 self.doc.run_eval();
+                let sum = self.doc.summary();
+                self.doc.sem_log.log_human(ts, NID_RUN_EVAL, "key.eval", "Suite", &sum.headline);
                 return true;
             }
             VK_ESCAPE => {
@@ -500,19 +731,27 @@ impl App {
             match b.to_ascii_lowercase() {
                 b'1'..=b'5' => {
                     let idx = (b - b'1') as usize;
-                    self.doc.set_model(ModelProfile::from_index(idx));
+                    let m = ModelProfile::from_index(idx);
+                    self.doc.set_model(m);
+                    self.doc.sem_log.log_human(ts, NID_MODEL_BASE + idx as u32, "key.model", m.name(), m.id());
                     return true;
                 }
                 b'd' => {
                     self.doc.toggle_diff();
+                    let on = self.doc.diff_enabled;
+                    self.doc.sem_log.log_human(ts, NID_TOGGLE_DIFF, "key.diff", "Diff", if on { "on" } else { "off" });
                     return true;
                 }
                 b'n' => {
                     self.doc.add_case();
+                    let n = self.doc.cases.len();
+                    self.doc.sem_log.log_human(ts, NID_ADD_CASE, "key.case_add", "Suite", &format!("total={n}"));
                     return true;
                 }
                 b'r' => {
                     self.doc.run_eval();
+                    let sum = self.doc.summary();
+                    self.doc.sem_log.log_human(ts, NID_RUN_EVAL, "key.eval", "Suite", &sum.headline);
                     return true;
                 }
                 _ => {}
@@ -1692,6 +1931,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed state guarantees minimal bare-metal 64 KiB user stack usage
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1706,6 +1946,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1718,6 +1959,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1727,10 +1969,23 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                 }
                 UiEvent::SemanticAct(act) => {
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let ts = now_ms();
+                    let act_id = act.act_id;
+                    let arg_len = (act.arg_len as usize).min(act.arg.len());
+                    let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
+                    let pre_tree =
+                        semantic::build_semantic_tree_for_dispatch(&app.doc, act.node_id, arg_str);
+                    let mut log_for_dispatch = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("promptbench"),
+                    );
+                    let mutated = dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log_for_dispatch,
+                        ts,
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -1741,6 +1996,23 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let inner_logs =
+                        core::mem::replace(&mut app.doc.sem_log, log_for_dispatch);
+                    for e in inner_logs.entries() {
+                        app.doc.sem_log.record(
+                            if e.ts_ms != 0 { e.ts_ms } else { ts },
+                            e.node_id,
+                            if e.act_id != 0 { e.act_id } else { act_id },
+                            e.kind,
+                            e.level,
+                            e.actor,
+                            e.sensitive,
+                            e.no_coalesce,
+                            &e.verb,
+                            &e.target,
+                            &e.detail,
+                        );
+                    }
                     if mutated {
                         redraw = true;
                         user_interaction = true;
@@ -1750,6 +2022,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1801,12 +2074,21 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         let _ = client.set_cursor(app.cursor_for_pos(p.x, p.y));
                     }
                     POINTER_KIND_WHEEL => {
+                        let ts = now_ms();
                         if CASE_LIST_RECT.contains_point(p.x, p.y) {
                             if p.wheel > 0 {
                                 app.doc.scroll_cases_up();
                             } else if p.wheel < 0 {
                                 app.doc.scroll_cases_down();
                             }
+                            let off = app.doc.case_scroll;
+                            app.doc.sem_log.log_human(
+                                ts,
+                                NID_CASE_LIST,
+                                "wheel.scroll",
+                                "Benchmark Cases",
+                                &format!("offset={off}"),
+                            );
                             redraw = true;
                             user_interaction = true;
                         } else if layout::output_a_rect().contains_point(p.x, p.y)
@@ -1817,6 +2099,14 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             } else if p.wheel < 0 {
                                 app.doc.scroll_diff_down();
                             }
+                            let off = app.doc.diff_scroll;
+                            app.doc.sem_log.log_human(
+                                ts,
+                                NID_OUTPUT_A,
+                                "wheel.scroll",
+                                "Diff",
+                                &format!("offset={off}"),
+                            );
                             redraw = true;
                             user_interaction = true;
                         }
@@ -1834,6 +2124,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             app.publish_semantic(&mut client, &win);
             last_win_pos = (win.x, win.y);
         }
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
 
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {

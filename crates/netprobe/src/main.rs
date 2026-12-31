@@ -24,8 +24,10 @@ mod app {
     use alloc::format;
     use alloc::string::String;
 
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
     use gui_core::Font8x16;
     use uitk::{clipboard, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
+    use userlib::syscall;
     use winproto::{
         CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, MOD_SHIFT,
         POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK,
@@ -43,6 +45,10 @@ mod app {
 
     const VK_F5: u16 = 0x74;
 
+    fn now_ms() -> u64 {
+        syscall::clock_ns() / 1_000_000
+    }
+
     struct Runtime {
         state: AppState,
         hover: Option<HitTarget>,
@@ -56,7 +62,17 @@ mod app {
     impl Runtime {
         fn new(win: &ShmWindow) -> Self {
             let loaded = storage::load_config();
-            let state = AppState::new(loaded.as_deref());
+            let loaded_ok = loaded.is_some();
+            let mut state = AppState::new(loaded.as_deref());
+            if loaded_ok {
+                state.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "load",
+                    "/home/.appdata/netprobe/state.cfg",
+                    &format!("{} targets", state.targets.len()),
+                );
+            }
             Self {
                 state,
                 hover: None,
@@ -66,6 +82,23 @@ mod app {
                 semantic_hash: 0,
                 last_win_pos: (win.x, win.y),
             }
+        }
+
+        fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+            self.state.sem_log.record(
+                now_ms(),
+                0,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::Human,
+                false,
+                true,
+                "app.exit",
+                "netprobe",
+                reason,
+            );
+            let _ = self.state.sem_log.flush_to_os(client, wid);
         }
 
         fn sync_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
@@ -82,13 +115,32 @@ mod app {
             self.sync_semantic(client, win);
         }
 
-        fn persist_if_dirty_silent(&mut self) {
+        fn persist_if_dirty_silent(&mut self, actor: LogActor) {
             if !self.state.dirty {
                 return;
             }
             let cfg = self.state.serialize_state();
-            if storage::save_config(&cfg).is_ok() {
-                self.state.dirty = false;
+            let ts = now_ms();
+            match storage::save_config(&cfg) {
+                Ok(bytes) => {
+                    self.state.dirty = false;
+                    self.state.sem_log.log_file(
+                        ts,
+                        actor,
+                        "save",
+                        "/home/.appdata/netprobe/state.cfg",
+                        &format!("{bytes} B"),
+                    );
+                }
+                Err(e) => {
+                    self.state.sem_log.log_error(
+                        ts,
+                        semantic::NODE_BTN_SAVE,
+                        "save",
+                        "/home/.appdata/netprobe/state.cfg",
+                        e,
+                    );
+                }
             }
         }
 
@@ -126,8 +178,9 @@ mod app {
             )
         }
 
-        fn save_now(&mut self) {
+        fn save_now(&mut self, actor: LogActor) {
             let cfg = self.state.serialize_state();
+            let ts = now_ms();
             match storage::save_config(&cfg) {
                 Ok(bytes) => {
                     self.state.dirty = false;
@@ -135,9 +188,23 @@ mod app {
                         "Saved {} targets ({bytes} B) to /home/.appdata/netprobe/state.cfg",
                         self.state.targets.len()
                     );
+                    self.state.sem_log.log_file(
+                        ts,
+                        actor,
+                        "save",
+                        "/home/.appdata/netprobe/state.cfg",
+                        &format!("{} targets ({bytes} B)", self.state.targets.len()),
+                    );
                 }
                 Err(e) => {
                     self.state.status_msg = format!("Save failed: {e}");
+                    self.state.sem_log.log_error(
+                        ts,
+                        semantic::NODE_BTN_SAVE,
+                        "save",
+                        "/home/.appdata/netprobe/state.cfg",
+                        e,
+                    );
                 }
             }
         }
@@ -151,6 +218,13 @@ mod app {
                 }
                 Err(_) => {
                     self.state.status_msg = String::from("Clipboard unavailable");
+                    self.state.sem_log.log_error(
+                        now_ms(),
+                        semantic::NODE_BTN_COPY,
+                        "copy",
+                        "clipboard",
+                        "unavailable",
+                    );
                 }
             }
         }
@@ -163,14 +237,26 @@ mod app {
                 return false;
             };
             let text = String::from_utf8_lossy(&bytes);
-            self.state.insert_str(&text)
+            let changed = self.state.insert_str(&text);
+            if changed {
+                self.state.sem_log.log_human(
+                    now_ms(),
+                    semantic::NID_APP_CTL,
+                    "paste",
+                    "input",
+                    &format!("{} B", text.len()),
+                );
+            }
+            changed
         }
 
         fn run_live_nic_info(&mut self, client: &mut GuiClient, win: &mut ShmWindow) {
             self.state.busy_label = Some(String::from("Querying FreeModOS NIC / DHCP status..."));
             self.draw(client, win);
 
-            match net_probe::probe_nic_status() {
+            let res = net_probe::probe_nic_status();
+            let ts = now_ms();
+            match res {
                 Ok(nic) => {
                     let cidr = nic.cidr_string();
                     let gw = format_ipv4(nic.gw);
@@ -178,9 +264,15 @@ mod app {
                     self.state.nic = Some(nic);
                     self.state.load_cidr_string(&cidr);
                     self.state.status_msg = format!("NIC live: {cidr}  GW {gw}  MAC {mac}");
+                    self.state
+                        .sem_log
+                        .log_net(ts, "nic.info", &cidr, &format!("gw={gw}"));
                 }
                 Err(e) => {
                     self.state.status_msg = format!("NIC query failed (offline?): {e}");
+                    self.state
+                        .sem_log
+                        .log_error(ts, semantic::NODE_BTN_NIC_INFO, "nic.info", "nic", e);
                 }
             }
             self.state.busy_label = None;
@@ -197,6 +289,28 @@ mod app {
             self.draw(client, win);
 
             let sample = net_probe::run_live_probe(&target, proto);
+            let ts = now_ms();
+            if sample.ok {
+                self.state.sem_log.log_net(
+                    ts,
+                    "probe.run",
+                    &target,
+                    &format!(
+                        "{} {} ({}ms)",
+                        proto.as_str(),
+                        sample.status_label,
+                        sample.total_ms
+                    ),
+                );
+            } else {
+                self.state.sem_log.log_error(
+                    ts,
+                    semantic::NODE_PROBE_RUN,
+                    "probe.run",
+                    &target,
+                    &sample.status_label,
+                );
+            }
             self.state.busy_label = None;
             self.state.record_probe_sample(sample);
         }
@@ -206,6 +320,13 @@ mod app {
                 Ok(p) => p,
                 Err(e) => {
                     self.state.status_msg = format!("Invalid port spec: {e}");
+                    self.state.sem_log.log_error(
+                        now_ms(),
+                        semantic::NODE_SCAN_RUN,
+                        "scan.run",
+                        &self.state.scan_ports,
+                        e,
+                    );
                     return;
                 }
             };
@@ -218,10 +339,24 @@ mod app {
             self.draw(client, win);
 
             let (ip, rows, summary) = net_probe::run_live_port_scan(&host, &ports);
+            let ts = now_ms();
             self.state.busy_label = None;
             if rows.is_empty() {
                 self.state.status_msg = format!("Port scan failed: {summary}");
+                self.state
+                    .sem_log
+                    .log_error(ts, semantic::NODE_SCAN_RUN, "scan.run", &host, summary);
             } else {
+                let open_n = rows
+                    .iter()
+                    .filter(|r| r.state == crate::engine::PortState::Open)
+                    .count();
+                self.state.sem_log.log_net(
+                    ts,
+                    "scan.run",
+                    &host,
+                    &format!("{open_n}/{} open ({summary})", rows.len()),
+                );
                 self.state.record_scan_results(ip, rows, summary);
             }
         }
@@ -232,31 +367,115 @@ mod app {
             client: &mut GuiClient,
             win: &mut ShmWindow,
         ) {
+            let ts = now_ms();
             match target {
                 HitTarget::Tab(i) => {
-                    self.state.switch_tab(AppTab::from_idx(i));
+                    let tab = AppTab::from_idx(i);
+                    self.state.switch_tab(tab);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_TAB_BASE + i as u32,
+                        "select",
+                        tab.label(),
+                        "click",
+                    );
                 }
-                HitTarget::NicInfo => self.run_live_nic_info(client, win),
-                HitTarget::CopyReport => self.copy_report(),
-                HitTarget::SaveState => self.save_now(),
+                HitTarget::NicInfo => {
+                    self.state
+                        .sem_log
+                        .log_human(ts, semantic::NODE_BTN_NIC_INFO, "invoke", "NIC Info", "click");
+                    self.run_live_nic_info(client, win);
+                }
+                HitTarget::CopyReport => {
+                    self.state
+                        .sem_log
+                        .log_human(ts, semantic::NODE_BTN_COPY, "invoke", "Copy Report", "click");
+                    self.copy_report();
+                }
+                HitTarget::SaveState => {
+                    self.state
+                        .sem_log
+                        .log_human(ts, semantic::NODE_BTN_SAVE, "invoke", "Save Config", "click");
+                    self.save_now(LogActor::Human);
+                }
                 HitTarget::SidebarTarget(vis_i) => {
                     let idx = self.state.sidebar_scroll + vis_i;
                     self.state.select_target(idx);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_SIDEBAR_TARGET_BASE + vis_i as u32,
+                        "select",
+                        "Target",
+                        &format!("idx={idx}"),
+                    );
                 }
-                HitTarget::AddTarget => self.state.add_custom_target(),
-                HitTarget::DeleteTarget => self.state.delete_selected_target(),
+                HitTarget::AddTarget => {
+                    self.state.add_custom_target();
+                    self.state
+                        .sem_log
+                        .log_human(ts, semantic::NODE_BTN_ADD_TARGET, "invoke", "Add Target", "click");
+                }
+                HitTarget::DeleteTarget => {
+                    self.state.delete_selected_target();
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_BTN_DEL_TARGET,
+                        "invoke",
+                        "Remove Target",
+                        "click",
+                    );
+                }
 
                 // Tab 0
-                HitTarget::ProbeCycleProto => self.state.cycle_probe_proto(),
-                HitTarget::ProbeTargetInput => self.state.focus_field(FocusField::ProbeTarget),
-                HitTarget::ProbeRunLive => self.run_live_latency_probe(client, win),
-                HitTarget::ProbeClear => self.state.clear_probe_samples(),
+                HitTarget::ProbeCycleProto => {
+                    self.state.cycle_probe_proto();
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_PROBE_PROTO,
+                        "toggle",
+                        "Protocol",
+                        self.state.probe_proto.as_str(),
+                    );
+                }
+                HitTarget::ProbeTargetInput => {
+                    self.state.focus_field(FocusField::ProbeTarget);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_INPUT_PROBE_TARGET,
+                        "focus",
+                        "Probe Target",
+                        "click",
+                    );
+                }
+                HitTarget::ProbeRunLive => {
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_PROBE_RUN,
+                        "invoke",
+                        "Probe Live",
+                        &self.state.probe_input,
+                    );
+                    self.run_live_latency_probe(client, win);
+                }
+                HitTarget::ProbeClear => {
+                    self.state.clear_probe_samples();
+                    self.state
+                        .sem_log
+                        .log_human(ts, semantic::NODE_PROBE_CLEAR, "invoke", "Clear Trace", "click");
+                }
                 HitTarget::ChartSample(bar_i) => {
                     let len = self.state.current_target().samples.len();
                     let wstart = len.saturating_sub(layout::CHART_MAX_BARS);
                     let idx = wstart + bar_i;
                     if idx < len {
                         self.state.selected_sample = Some(idx);
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_CHART_SUMMARY,
+                            "select",
+                            "Sparkline",
+                            &format!("sample={idx}"),
+                        );
                     }
                 }
                 HitTarget::ProbeRow(vis_i) => {
@@ -264,42 +483,176 @@ mod app {
                     let rev_off = self.state.probe_scroll + vis_i;
                     if rev_off < len {
                         self.state.selected_sample = Some(len - 1 - rev_off);
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_PROBE_ROW_BASE + vis_i as u32,
+                            "select",
+                            "Probe Row",
+                            &format!("row={rev_off}"),
+                        );
                     }
                 }
 
                 // Tab 1
-                HitTarget::ScanHostInput => self.state.focus_field(FocusField::ScanHost),
-                HitTarget::ScanPortsInput => self.state.focus_field(FocusField::ScanPorts),
-                HitTarget::ScanRunLive => self.run_live_port_scan(client, win),
-                HitTarget::ScanProfile(i) => self.state.apply_scan_profile(i),
+                HitTarget::ScanHostInput => {
+                    self.state.focus_field(FocusField::ScanHost);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_INPUT_SCAN_HOST,
+                        "focus",
+                        "Scan Host",
+                        "click",
+                    );
+                }
+                HitTarget::ScanPortsInput => {
+                    self.state.focus_field(FocusField::ScanPorts);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_INPUT_SCAN_PORTS,
+                        "focus",
+                        "Scan Ports",
+                        "click",
+                    );
+                }
+                HitTarget::ScanRunLive => {
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_SCAN_RUN,
+                        "invoke",
+                        "Scan Live",
+                        &self.state.scan_host,
+                    );
+                    self.run_live_port_scan(client, win);
+                }
+                HitTarget::ScanProfile(i) => {
+                    self.state.apply_scan_profile(i);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_SCAN_PROFILE_BASE + i as u32,
+                        "select",
+                        "Scan Profile",
+                        &format!("idx={i}"),
+                    );
+                }
                 HitTarget::ScanFilter(i) => {
                     self.state.scan_filter = ScanFilter::from_idx(i);
                     self.state.scan_selected = 0;
                     self.state.scan_scroll = 0;
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_SCAN_FILTER_BASE + i as u32,
+                        "select",
+                        "Scan Filter",
+                        &format!("idx={i}"),
+                    );
                 }
                 HitTarget::ScanRow(vis_i) => {
                     let idx = self.state.scan_scroll + vis_i;
                     if idx < self.state.filtered_scan_indices().len() {
                         self.state.scan_selected = idx;
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_SCAN_ROW_BASE + vis_i as u32,
+                            "select",
+                            "Scan Row",
+                            &format!("idx={idx}"),
+                        );
                     }
                 }
-                HitTarget::ScanProbeSelected => self.state.jump_probe_selected_scan_port(),
+                HitTarget::ScanProbeSelected => {
+                    self.state.jump_probe_selected_scan_port();
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_SCAN_PROBE_PORT,
+                        "invoke",
+                        "Probe Selected Port",
+                        "click",
+                    );
+                }
 
                 // Tab 2
-                HitTarget::CidrInput => self.state.focus_field(FocusField::CidrInput),
-                HitTarget::CidrPrefixDec => self.state.adjust_cidr_prefix(-1),
-                HitTarget::CidrPrefixInc => self.state.adjust_cidr_prefix(1),
-                HitTarget::CidrPrevNet => self.state.step_cidr_subnet(-1),
-                HitTarget::CidrNextNet => self.state.step_cidr_subnet(1),
-                HitTarget::CidrUseTarget => self.state.load_target_cidr(),
+                HitTarget::CidrInput => {
+                    self.state.focus_field(FocusField::CidrInput);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_INPUT_CIDR,
+                        "focus",
+                        "CIDR Input",
+                        "click",
+                    );
+                }
+                HitTarget::CidrPrefixDec => {
+                    self.state.adjust_cidr_prefix(-1);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_CIDR_DEC,
+                        "adjust",
+                        "CIDR Prefix",
+                        "-1",
+                    );
+                }
+                HitTarget::CidrPrefixInc => {
+                    self.state.adjust_cidr_prefix(1);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_CIDR_INC,
+                        "adjust",
+                        "CIDR Prefix",
+                        "+1",
+                    );
+                }
+                HitTarget::CidrPrevNet => {
+                    self.state.step_cidr_subnet(-1);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_CIDR_PREV,
+                        "invoke",
+                        "Previous Subnet",
+                        "click",
+                    );
+                }
+                HitTarget::CidrNextNet => {
+                    self.state.step_cidr_subnet(1);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_CIDR_NEXT,
+                        "invoke",
+                        "Next Subnet",
+                        "click",
+                    );
+                }
+                HitTarget::CidrUseTarget => {
+                    self.state.load_target_cidr();
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_CIDR_USE_TARGET,
+                        "invoke",
+                        "Use Target IP",
+                        "click",
+                    );
+                }
                 HitTarget::CidrQuickPrefix(i) => {
                     if let Some(&p) = QUICK_PREFIXES.get(i) {
                         self.state.set_cidr_prefix(p);
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_CIDR_PREFIX_BASE + i as u32,
+                            "select",
+                            "CIDR Prefix",
+                            &format!("/{p}"),
+                        );
                     }
                 }
                 HitTarget::CidrPreset(i) => {
-                    if let Some(&(_, cidr)) = CIDR_PRESETS.get(i) {
+                    if let Some(&(name, cidr)) = CIDR_PRESETS.get(i) {
                         self.state.load_cidr_string(cidr);
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_CIDR_PRESET_BASE + i as u32,
+                            "select",
+                            name,
+                            cidr,
+                        );
                     }
                 }
                 HitTarget::CidrSplitWays(i) => {
@@ -310,6 +663,13 @@ mod app {
                     };
                     self.state.cidr_split_scroll = 0;
                     self.state.dirty = true;
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_CIDR_SPLIT_BASE + i as u32,
+                        "select",
+                        "VLSM Split",
+                        &format!("/{}", self.state.cidr_split_ways),
+                    );
                 }
                 HitTarget::CidrSplitRow(vis_i) => {
                     let idx = self.state.cidr_split_scroll + vis_i;
@@ -317,23 +677,63 @@ mod app {
                     if let Some(child) = children.get(idx) {
                         let s = format!("{}/{}", format_ipv4(child.network), child.prefix);
                         self.state.load_cidr_string(&s);
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_CIDR_SPLIT_ROW_BASE + vis_i as u32,
+                            "invoke",
+                            "VLSM Drill",
+                            &s,
+                        );
                     }
                 }
 
                 // Tab 3
-                HitTarget::RefSearchInput => self.state.focus_field(FocusField::RefSearch),
+                HitTarget::RefSearchInput => {
+                    self.state.focus_field(FocusField::RefSearch);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_INPUT_REF_SEARCH,
+                        "focus",
+                        "Reference Search",
+                        "click",
+                    );
+                }
                 HitTarget::RefCategory(i) => {
-                    self.state.ref_category = PortCategory::from_idx(i);
+                    let cat = PortCategory::from_idx(i);
+                    self.state.ref_category = cat;
                     self.state.ref_selected = 0;
                     self.state.ref_scroll = 0;
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_REF_CAT_BASE + i as u32,
+                        "select",
+                        "Ref Category",
+                        cat.label(),
+                    );
                 }
                 HitTarget::RefRow(vis_i) => {
                     let idx = self.state.ref_scroll + vis_i;
                     if idx < self.state.filtered_ref_indices().len() {
                         self.state.ref_selected = idx;
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_REF_ROW_BASE + vis_i as u32,
+                            "select",
+                            "Ref Service",
+                            &format!("idx={idx}"),
+                        );
                     }
                 }
-                HitTarget::RefAddToScanner => self.state.add_selected_ref_to_scanner(),
+                HitTarget::RefAddToScanner => {
+                    self.state.add_selected_ref_to_scanner();
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_REF_ADD_SCANNER,
+                        "invoke",
+                        "Add to Scanner",
+                        "click",
+                    );
+                }
             }
         }
 
@@ -342,6 +742,7 @@ mod app {
             if step == 0 {
                 return false;
             }
+            let ts = now_ms();
             if layout::SIDEBAR_RECT.contains_point(x, y) {
                 let max_s = self
                     .state
@@ -351,6 +752,15 @@ mod app {
                 let next = (self.state.sidebar_scroll as isize + step).clamp(0, max_s as isize) as usize;
                 let changed = next != self.state.sidebar_scroll;
                 self.state.sidebar_scroll = next;
+                if changed {
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_SIDEBAR_SCROLL,
+                        "scroll",
+                        "Watchlist Targets",
+                        &format!("offset={next}"),
+                    );
+                }
                 return changed;
             }
             match self.state.tab {
@@ -364,6 +774,15 @@ mod app {
                     let next = (self.state.probe_scroll as isize + step).clamp(0, max_s as isize) as usize;
                     let changed = next != self.state.probe_scroll;
                     self.state.probe_scroll = next;
+                    if changed {
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_PROBE_SCROLL,
+                            "scroll",
+                            "Probe Samples Table",
+                            &format!("offset={next}"),
+                        );
+                    }
                     changed
                 }
                 AppTab::Scanner => {
@@ -375,6 +794,15 @@ mod app {
                     let next = (self.state.scan_scroll as isize + step).clamp(0, max_s as isize) as usize;
                     let changed = next != self.state.scan_scroll;
                     self.state.scan_scroll = next;
+                    if changed {
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_SCAN_SCROLL,
+                            "scroll",
+                            "Port Scan Table",
+                            &format!("offset={next}"),
+                        );
+                    }
                     changed
                 }
                 AppTab::Cidr => {
@@ -386,6 +814,15 @@ mod app {
                     let next = (self.state.cidr_split_scroll as isize + step).clamp(0, max_s as isize) as usize;
                     let changed = next != self.state.cidr_split_scroll;
                     self.state.cidr_split_scroll = next;
+                    if changed {
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_CIDR_SPLIT_SCROLL,
+                            "scroll",
+                            "VLSM Subnets List",
+                            &format!("offset={next}"),
+                        );
+                    }
                     changed
                 }
                 AppTab::Reference => {
@@ -397,6 +834,15 @@ mod app {
                     let next = (self.state.ref_scroll as isize + step).clamp(0, max_s as isize) as usize;
                     let changed = next != self.state.ref_scroll;
                     self.state.ref_scroll = next;
+                    if changed {
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_REF_SCROLL,
+                            "scroll",
+                            "Service Directory Table",
+                            &format!("offset={next}"),
+                        );
+                    }
                     changed
                 }
             }
@@ -416,7 +862,16 @@ mod app {
             if alt {
                 match vk {
                     0x31..=0x34 => {
-                        self.state.switch_tab(AppTab::from_idx((vk - 0x31) as usize));
+                        let idx = (vk - 0x31) as usize;
+                        let tab = AppTab::from_idx(idx);
+                        self.state.switch_tab(tab);
+                        self.state.sem_log.log_human(
+                            now_ms(),
+                            semantic::NODE_TAB_BASE + idx as u32,
+                            "shortcut",
+                            tab.label(),
+                            "alt+num",
+                        );
                         return true;
                     }
                     _ => return false,
@@ -424,17 +879,21 @@ mod app {
             }
 
             if ctrl {
+                let ts = now_ms();
                 match vk {
                     0x53 => {
-                        self.save_now();
+                        self.state.sem_log.log_human(ts, semantic::NODE_BTN_SAVE, "shortcut", "ctrl+s", "save");
+                        self.save_now(LogActor::Human);
                         return true;
                     }
                     0x43 => {
+                        self.state.sem_log.log_human(ts, semantic::NODE_BTN_COPY, "shortcut", "ctrl+c", "copy");
                         self.copy_report();
                         return true;
                     }
                     0x46 | 0x4C => {
                         self.state.focus_primary_input();
+                        self.state.sem_log.log_human(ts, semantic::NID_APP_CTL, "shortcut", "focus", "primary input");
                         return true;
                     }
                     0x55 => return self.state.clear_focused_input(),
@@ -443,6 +902,7 @@ mod app {
                         let cur = self.state.tab.to_idx();
                         let next = if shift { (cur + 3) % 4 } else { (cur + 1) % 4 };
                         self.state.switch_tab(AppTab::from_idx(next));
+                        self.state.sem_log.log_human(ts, semantic::NODE_TAB_BASE + next as u32, "shortcut", "ctrl+tab", "switch tab");
                         return true;
                     }
                     _ => return false,
@@ -470,10 +930,20 @@ mod app {
             }
 
             if vk == VK_F5 {
+                let ts = now_ms();
                 match self.state.tab {
-                    AppTab::Latency => self.run_live_latency_probe(client, win),
-                    AppTab::Scanner => self.run_live_port_scan(client, win),
-                    AppTab::Cidr => self.state.recalc_cidr(),
+                    AppTab::Latency => {
+                        self.state.sem_log.log_human(ts, semantic::NODE_PROBE_RUN, "shortcut", "f5", "probe");
+                        self.run_live_latency_probe(client, win);
+                    }
+                    AppTab::Scanner => {
+                        self.state.sem_log.log_human(ts, semantic::NODE_SCAN_RUN, "shortcut", "f5", "scan");
+                        self.run_live_port_scan(client, win);
+                    }
+                    AppTab::Cidr => {
+                        self.state.recalc_cidr();
+                        self.state.sem_log.log_human(ts, semantic::NODE_INPUT_CIDR, "shortcut", "f5", "recalc");
+                    }
                     AppTab::Reference => {}
                 }
                 return true;
@@ -481,7 +951,13 @@ mod app {
 
             if self.state.focus != FocusField::None {
                 match vk {
-                    VK_BACK => return self.state.backspace(),
+                    VK_BACK => {
+                        let changed = self.state.backspace();
+                        if changed {
+                            self.state.sem_log.log_human(now_ms(), semantic::NID_APP_CTL, "edit", "input", "backspace");
+                        }
+                        return changed;
+                    }
                     VK_DELETE => return self.state.delete_char(),
                     VK_LEFT => return self.state.move_cursor(-1),
                     VK_RIGHT => return self.state.move_cursor(1),
@@ -514,7 +990,11 @@ mod app {
                     }
                     _ => {
                         if let Some(ch) = vk_to_ascii(vk, mods) {
-                            return self.state.insert_ascii(ch);
+                            let changed = self.state.insert_ascii(ch);
+                            if changed {
+                                self.state.sem_log.log_human(now_ms(), semantic::NID_APP_CTL, "type", "input", "char");
+                            }
+                            return changed;
                         }
                         return false;
                     }
@@ -655,6 +1135,7 @@ mod app {
 
         let mut rt = Runtime::new(&win);
         rt.draw(&mut client, &mut win);
+        let _ = rt.state.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -666,6 +1147,8 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
+                        rt.persist_if_dirty_silent(LogActor::Human);
+                        rt.log_exit(&mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -680,47 +1163,63 @@ mod app {
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            rt.persist_if_dirty_silent(LogActor::Human);
+                            rt.log_exit(&mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
                         redraw |= rt.handle_key(k.vk, k.modifiers, &mut client, &mut win);
                     }
                     UiEvent::SemanticAct(act) => {
+                        let ts = now_ms();
+                        let act_id = act.act_id;
+                        let pre_tree = semantic::build_semantic_tree(&rt.state);
                         let mut deferred_io = PendingIo::None;
-                        let mutated = app_semantic::dispatch_semantic_act(
+                        let mut log_for_dispatch = core::mem::replace(
+                            &mut rt.state.sem_log,
+                            SemanticLogger::new("netprobe"),
+                        );
+                        let mutated = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut log_for_dispatch,
+                            ts,
+                            Some(&pre_tree),
                             |nid, action| {
-                                let (outcome, io) =
-                                    semantic::handle_semantic_act_with_io(&mut rt.state, nid, action);
-                                match io {
-                                    PendingIo::CopyReport => rt.copy_report(),
-                                    PendingIo::SaveState => rt.save_now(),
-                                    PendingIo::NicInfo
-                                    | PendingIo::ProbeLive
-                                    | PendingIo::ScanLive => deferred_io = io,
-                                    PendingIo::None => {}
-                                }
+                                let (outcome, io) = semantic::handle_semantic_act_with_io(
+                                    &mut rt.state,
+                                    nid,
+                                    action,
+                                );
+                                deferred_io = io;
                                 outcome
                             },
                         );
+                        let inner_logs =
+                            core::mem::replace(&mut rt.state.sem_log, log_for_dispatch);
+                        semantic::merge_semantic_log(&mut rt.state.sem_log, &inner_logs, act_id);
                         if mutated {
                             match deferred_io {
+                                PendingIo::CopyReport => rt.copy_report(),
+                                PendingIo::SaveState => rt.save_now(LogActor::Agent),
                                 PendingIo::NicInfo => rt.run_live_nic_info(&mut client, &mut win),
                                 PendingIo::ProbeLive => {
                                     rt.run_live_latency_probe(&mut client, &mut win)
                                 }
                                 PendingIo::ScanLive => rt.run_live_port_scan(&mut client, &mut win),
-                                PendingIo::None | PendingIo::CopyReport | PendingIo::SaveState => {}
+                                PendingIo::None => {}
                             }
-                            rt.persist_if_dirty_silent();
+                            rt.persist_if_dirty_silent(LogActor::Agent);
                             redraw = true;
                         }
+                        let _ = rt.state.sem_log.flush_to_os(&mut client, win.wid);
                     }
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                rt.persist_if_dirty_silent(LogActor::Human);
+                                rt.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -774,6 +1273,7 @@ mod app {
             } else if (win.x, win.y) != rt.last_win_pos {
                 rt.sync_semantic(&mut client, &win);
             }
+            let _ = rt.state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -785,4 +1285,9 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let st = engine::AppState::new(None);
+        println!("{}", semantic::schema_json(&st));
+    }
+}

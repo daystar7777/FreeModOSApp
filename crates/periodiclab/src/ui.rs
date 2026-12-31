@@ -4,6 +4,7 @@
 //! periodic table, glowing 2D Bohr shell diagram, and stoichiometry calculator.
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -28,11 +29,22 @@ use crate::layout::{
     self, UiTarget, BOHR_RECT, CALC_RECT, FILTER_BAR_RECT, INSPECTOR_RECT, STATUS_RECT,
     TABLE_HERO_RECT, TABLE_RECT, TOOLBAR_RECT, WIN_H, WIN_W, WIN_X, WIN_Y,
 };
-use crate::semantic;
+use crate::semantic::{
+    self, NID_ADD_TO_FORMULA, NID_CAT_ALL, NID_CAT_BASE, NID_EXPORT_CSV, NID_EXPORT_MD,
+    NID_EXPORT_PDF, NID_FORMULA_CLEAR, NID_FORMULA_INPUT, NID_FORMULA_PRESET_BASE, NID_MODE_BASE,
+    NID_NEXT_ELEM, NID_ORBIT_TOGGLE, NID_PREV_ELEM, NID_QUICK_ELEM_BASE, NID_QUIZ_EXIT,
+    NID_QUIZ_NEXT, NID_QUIZ_OPT_BASE, NID_QUIZ_TOGGLE, NID_SEARCH, NID_START_QUIZ, NID_TABLE_DOC,
+    NID_TEMP_DOWN, NID_TEMP_PRESET_BASE, NID_TEMP_SLIDER, NID_TEMP_UP,
+};
 
 #[inline]
 fn c(rgb: u32) -> Color {
     Color::from_xrgb_u32(rgb)
+}
+
+#[inline]
+fn now_ms() -> u64 {
+    syscall::clock_ns() / 1_000_000
 }
 
 /// Crisp 3x5 bitmap micro-digits (`0..=9`) for compact Periodic Table atomic numbers.
@@ -195,8 +207,22 @@ pub struct App {
 impl App {
     pub fn new() -> Self {
         let now = syscall::clock_ns();
+        let mut doc = PeriodicDoc::new();
+        doc.sem_log.record(
+            now / 1_000_000,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "periodiclab",
+            &format!("z={} temp={}K formula={}", doc.selected_z, doc.temp_k, doc.formula_input),
+        );
         Self {
-            doc: PeriodicDoc::new(),
+            doc,
             fs: NativeFs::new(),
             font: Font8x16::embedded(),
             hover: None,
@@ -205,6 +231,23 @@ impl App {
             next_orbit_ns: now.saturating_add(50_000_000),
             semantic_hash: 0,
         }
+    }
+
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "periodiclab",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
     }
 
     fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
@@ -1470,40 +1513,85 @@ impl App {
     }
 
     fn handle_click(&mut self, target: UiTarget, px: i32) {
+        let ts = now_ms();
         match target {
             UiTarget::SearchInput => {
                 self.doc.focus = FocusField::Search;
+                self.doc.sem_log.log_human(ts, NID_SEARCH, "focus", "Search Element", "search");
             }
             UiTarget::PrevElem => {
                 self.doc.focus = FocusField::None;
                 self.doc.prev_element();
+                let el = self.doc.selected();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_PREV_ELEM, "select", el.symbol, &format!("Z={}", el.z));
             }
             UiTarget::NextElem => {
                 self.doc.focus = FocusField::None;
                 self.doc.next_element();
+                let el = self.doc.selected();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_NEXT_ELEM, "select", el.symbol, &format!("Z={}", el.z));
             }
             UiTarget::ColorModeBtn(i) => {
                 self.doc.focus = FocusField::None;
                 if let Some(&m) = ColorMode::ALL.get(i) {
                     self.doc.set_color_mode(m);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_MODE_BASE + i as u32,
+                        "mode",
+                        m.name(),
+                        m.short_label(),
+                    );
                 }
             }
             UiTarget::TempDown => {
                 self.doc.focus = FocusField::None;
                 self.doc.step_temp(-100);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_TEMP_DOWN,
+                    "temp",
+                    "Temperature",
+                    &format!("{}K", self.doc.temp_k),
+                );
             }
             UiTarget::TempSlider => {
                 self.doc.focus = FocusField::None;
                 self.temp_dragging = true;
                 self.doc.set_temp_k(layout::temp_from_slider_x(px));
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_TEMP_SLIDER,
+                    "temp",
+                    "Temperature Slider",
+                    &format!("{}K", self.doc.temp_k),
+                );
             }
             UiTarget::TempUp => {
                 self.doc.focus = FocusField::None;
                 self.doc.step_temp(100);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_TEMP_UP,
+                    "temp",
+                    "Temperature",
+                    &format!("{}K", self.doc.temp_k),
+                );
             }
             UiTarget::QuizToggle => {
                 self.doc.focus = FocusField::None;
                 self.doc.toggle_quiz();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_QUIZ_TOGGLE,
+                    "quiz",
+                    "Element Quiz",
+                    if self.doc.quiz.active { "on" } else { "off" },
+                );
             }
             UiTarget::OrbitToggle => {
                 self.doc.focus = FocusField::None;
@@ -1511,28 +1599,49 @@ impl App {
                 if self.doc.orbit_anim {
                     self.next_orbit_ns = syscall::clock_ns().saturating_add(50_000_000);
                 }
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_ORBIT_TOGGLE,
+                    "orbit",
+                    "Bohr Orbits",
+                    if self.doc.orbit_anim { "on" } else { "off" },
+                );
             }
             UiTarget::ExportCsv => {
                 self.doc.focus = FocusField::None;
-                if let Err(e) = self.doc.export_csv_to_fs(&mut self.fs) {
-                    self.doc.status = format!("CSV export failed: {e}");
+                match self.doc.export_csv_to_fs(&mut self.fs) {
+                    Ok(path) => self.doc.sem_log.log_file(ts, LogActor::Human, "export.csv", &path, "118 elements"),
+                    Err(e) => {
+                        self.doc.status = format!("CSV export failed: {e}");
+                        self.doc.sem_log.log_error(ts, NID_EXPORT_CSV, "export.csv", crate::export::CSV_PATH, &e);
+                    }
                 }
             }
             UiTarget::ExportMd => {
                 self.doc.focus = FocusField::None;
-                if let Err(e) = self.doc.export_md_to_fs(&mut self.fs) {
-                    self.doc.status = format!("MD export failed: {e}");
+                match self.doc.export_md_to_fs(&mut self.fs) {
+                    Ok(path) => self.doc.sem_log.log_file(ts, LogActor::Human, "export.md", &path, &self.doc.formula_input.clone()),
+                    Err(e) => {
+                        self.doc.status = format!("MD export failed: {e}");
+                        self.doc.sem_log.log_error(ts, NID_EXPORT_MD, "export.md", crate::export::MD_PATH, &e);
+                    }
                 }
             }
             UiTarget::ExportPdf => {
                 self.doc.focus = FocusField::None;
-                if let Err(e) = self.doc.export_pdf_to_fs(&mut self.fs) {
-                    self.doc.status = format!("PDF export failed: {e}");
+                match self.doc.export_pdf_to_fs(&mut self.fs) {
+                    Ok(path) => self.doc.sem_log.log_file(ts, LogActor::Human, "export.pdf", &path, "A4 study sheet"),
+                    Err(e) => {
+                        self.doc.status = format!("PDF export failed: {e}");
+                        self.doc.sem_log.log_error(ts, NID_EXPORT_PDF, "export.pdf", crate::export::PDF_PATH, &e);
+                    }
                 }
             }
             UiTarget::CatAll => {
                 self.doc.focus = FocusField::None;
                 self.doc.set_category_filter(None);
+                self.doc.group_filter = None;
+                self.doc.sem_log.log_human(ts, NID_CAT_ALL, "filter", "All Families", "all");
             }
             UiTarget::CatFilter(i) => {
                 self.doc.focus = FocusField::None;
@@ -1542,60 +1651,110 @@ impl App {
                     } else {
                         self.doc.set_category_filter(Some(cat));
                     }
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_CAT_BASE + i as u32,
+                        "filter",
+                        cat.name(),
+                        if self.doc.category_filter.is_some() { "on" } else { "off" },
+                    );
                 }
             }
             UiTarget::TempPreset(i) => {
                 self.doc.focus = FocusField::None;
                 if let Some(&tk) = TEMP_PRESETS.get(i) {
                     self.doc.set_temp_k(tk);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_TEMP_PRESET_BASE + i as u32,
+                        "temp",
+                        "Temp Preset",
+                        &format!("{}K", tk),
+                    );
                 }
             }
             UiTarget::ElementTile(z) => {
                 self.doc.focus = FocusField::None;
                 self.doc.select_z(z);
+                let el = self.doc.selected();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_TABLE_DOC, "select", el.symbol, &format!("Z={}", el.z));
             }
             UiTarget::FormulaInput => {
                 self.doc.focus = FocusField::Formula;
+                self.doc.sem_log.log_human(ts, NID_FORMULA_INPUT, "focus", "Formula Input", "editing");
             }
             UiTarget::FormulaPreset(i) => {
                 self.doc.focus = FocusField::None;
                 if let Some(&(formula, _)) = SAMPLE_FORMULAS.get(i) {
                     self.doc.set_formula(formula);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_FORMULA_PRESET_BASE + i as u32,
+                        "formula",
+                        formula,
+                        &self.doc.formula_summary_line(),
+                    );
                 }
             }
             UiTarget::FormulaClear => {
                 self.doc.focus = FocusField::Formula;
                 self.doc.set_formula("");
+                self.doc.sem_log.log_human(ts, NID_FORMULA_CLEAR, "formula.clear", "Formula", "cleared");
             }
             UiTarget::QuickElement(i) => {
                 self.doc.focus = FocusField::None;
                 if let Some(&qz) = QUICK_ELEMENT_ZS.get(i) {
                     self.doc.select_z(qz);
+                    let el = self.doc.selected();
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_QUICK_ELEM_BASE + i as u32,
+                        "select",
+                        el.symbol,
+                        &format!("Z={}", el.z),
+                    );
                 }
             }
             UiTarget::AddToFormula => {
                 self.doc.focus = FocusField::None;
                 self.doc.append_selected_to_formula();
+                let f = self.doc.formula_input.clone();
+                self.doc.sem_log.log_human(ts, NID_ADD_TO_FORMULA, "formula.append", "Formula", &f);
             }
             UiTarget::StartQuiz => {
                 self.doc.focus = FocusField::None;
                 if !self.doc.quiz.active {
                     self.doc.toggle_quiz();
                 }
+                self.doc.sem_log.log_human(ts, NID_START_QUIZ, "quiz", "Quiz Mode", "start");
             }
             UiTarget::QuizOption(i) => {
                 self.doc.focus = FocusField::None;
                 self.doc.answer_quiz(i);
+                let detail = format!("score={}/{}", self.doc.quiz.score, self.doc.quiz.attempts);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_QUIZ_OPT_BASE + i as u32, "quiz.answer", "Quiz", &detail);
             }
             UiTarget::QuizNext => {
                 self.doc.focus = FocusField::None;
                 self.doc.next_quiz_question();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_QUIZ_NEXT,
+                    "quiz.next",
+                    "Quiz",
+                    &format!("Q{}", self.doc.quiz.question_num),
+                );
             }
             UiTarget::QuizExit => {
                 self.doc.focus = FocusField::None;
                 if self.doc.quiz.active {
                     self.doc.toggle_quiz();
                 }
+                self.doc.sem_log.log_human(ts, NID_QUIZ_EXIT, "quiz", "Quiz Mode", "exit");
             }
         }
     }
@@ -1682,18 +1841,26 @@ impl App {
 
         // Ctrl shortcuts: Ctrl+F search, Ctrl+S export CSV, Ctrl+E export PDF
         if ctrl {
+            let ts = now_ms();
             if let Some(b) = vk_to_ascii(vk, 0) {
                 match b.to_ascii_lowercase() {
                     b'f' => {
                         self.doc.focus = FocusField::Search;
+                        self.doc.sem_log.log_human(ts, NID_SEARCH, "key.focus", "Search", "ctrl+f");
                         return true;
                     }
                     b's' => {
-                        let _ = self.doc.export_csv_to_fs(&mut self.fs);
+                        match self.doc.export_csv_to_fs(&mut self.fs) {
+                            Ok(path) => self.doc.sem_log.log_file(ts, LogActor::Human, "export.csv", &path, "ctrl+s"),
+                            Err(e) => self.doc.sem_log.log_error(ts, NID_EXPORT_CSV, "export.csv", crate::export::CSV_PATH, &e),
+                        }
                         return true;
                     }
                     b'e' => {
-                        let _ = self.doc.export_pdf_to_fs(&mut self.fs);
+                        match self.doc.export_pdf_to_fs(&mut self.fs) {
+                            Ok(path) => self.doc.sem_log.log_file(ts, LogActor::Human, "export.pdf", &path, "ctrl+e"),
+                            Err(e) => self.doc.sem_log.log_error(ts, NID_EXPORT_PDF, "export.pdf", crate::export::PDF_PATH, &e),
+                        }
                         return true;
                     }
                     _ => {}
@@ -1716,25 +1883,33 @@ impl App {
             }
         }
 
+        let ts = now_ms();
         match vk {
             VK_LEFT => {
                 self.doc.prev_element();
+                let el = self.doc.selected();
+                self.doc.sem_log.log_human(ts, NID_TABLE_DOC, "key.nav", el.symbol, &format!("Z={}", el.z));
                 return true;
             }
             VK_RIGHT => {
                 self.doc.next_element();
+                let el = self.doc.selected();
+                self.doc.sem_log.log_human(ts, NID_TABLE_DOC, "key.nav", el.symbol, &format!("Z={}", el.z));
                 return true;
             }
             VK_UP => {
                 self.doc.step_temp(100);
+                self.doc.sem_log.log_human(ts, NID_TEMP_SLIDER, "key.temp", "Temperature", &format!("{}K", self.doc.temp_k));
                 return true;
             }
             VK_DOWN => {
                 self.doc.step_temp(-100);
+                self.doc.sem_log.log_human(ts, NID_TEMP_SLIDER, "key.temp", "Temperature", &format!("{}K", self.doc.temp_k));
                 return true;
             }
             VK_TAB => {
                 self.doc.focus = FocusField::Formula;
+                self.doc.sem_log.log_human(ts, NID_FORMULA_INPUT, "key.focus", "Formula", "tab");
                 return true;
             }
             VK_ESCAPE => {
@@ -1743,7 +1918,9 @@ impl App {
                 } else {
                     self.doc.set_search("");
                     self.doc.set_category_filter(None);
+                    self.doc.group_filter = None;
                 }
+                self.doc.sem_log.log_human(ts, NID_APP_CTL, "key.escape", "PeriodicLab", "reset");
                 return true;
             }
             _ => {}
@@ -1794,6 +1971,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed App for bare-metal 64 KiB user stack safety
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1808,6 +1986,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1821,6 +2000,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1831,10 +2011,18 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::SemanticAct(act) => {
                     let was_orbit = app.doc.orbit_anim;
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let mut sem_log = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("periodiclab"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut sem_log,
+                        now_ms(),
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -1845,6 +2033,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    app.doc.sem_log = sem_log;
                     if mutated {
                         if app.doc.orbit_anim && !was_orbit {
                             app.next_orbit_ns = syscall::clock_ns().saturating_add(50_000_000);
@@ -1857,6 +2046,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1901,14 +2091,29 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         app.win_drag = None;
                         if app.temp_dragging {
                             app.temp_dragging = false;
+                            app.doc.sem_log.log_human(
+                                now_ms(),
+                                NID_TEMP_SLIDER,
+                                "slider.commit",
+                                "Temperature Slider",
+                                &format!("{}K", app.doc.temp_k),
+                            );
                             redraw = true;
                             user_interaction = true;
                         }
                         let _ = client.set_cursor(app.cursor_for_pos(p.x, p.y));
                     }
                     POINTER_KIND_WHEEL => {
+                        let ts = now_ms();
                         if layout::temp_slider_rect().contains_point(p.x, p.y) {
                             app.doc.step_temp(if p.wheel > 0 { 50 } else { -50 });
+                            app.doc.sem_log.log_human(
+                                ts,
+                                NID_TEMP_SLIDER,
+                                "wheel.temp",
+                                "Temperature Slider",
+                                &format!("{}K", app.doc.temp_k),
+                            );
                             redraw = true;
                             user_interaction = true;
                         } else if TABLE_RECT.contains_point(p.x, p.y) {
@@ -1917,6 +2122,14 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             } else if p.wheel < 0 {
                                 app.doc.next_element();
                             }
+                            let el = app.doc.selected();
+                            app.doc.sem_log.log_human(
+                                ts,
+                                NID_TABLE_DOC,
+                                "wheel.select",
+                                el.symbol,
+                                &format!("Z={}", el.z),
+                            );
                             redraw = true;
                             user_interaction = true;
                         }
@@ -1943,6 +2156,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             app.publish_semantic(&mut client, &win);
             last_win_pos = (win.x, win.y);
         }
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
 
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() {

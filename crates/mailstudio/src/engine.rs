@@ -5,8 +5,78 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::Rect;
 use studio_io::FsBackend;
+
+#[inline]
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
+
+/// Optional IMAP/SMTP bridge & account profile.
+/// Credentials are kept strictly in-memory and NEVER emitted in SemanticTree, status bar,
+/// plaintext store files, or SemanticLogger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountSettings {
+    pub display_name: String,
+    pub email: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub username: String,
+    pub use_tls: bool,
+    password: String,
+}
+
+impl AccountSettings {
+    pub fn default_local() -> Self {
+        Self {
+            display_name: String::from("Alex Kim"),
+            email: String::from("alex@freemodos.org"),
+            imap_host: String::from("imap.freemodos.org"),
+            imap_port: 993,
+            smtp_host: String::from("smtp.freemodos.org"),
+            smtp_port: 587,
+            username: String::from("alex@freemodos.org"),
+            use_tls: true,
+            password: String::new(),
+        }
+    }
+
+    pub fn has_password(&self) -> bool {
+        !self.password.is_empty()
+    }
+
+    pub fn set_password(&mut self, secret: &str) {
+        self.password = String::from(secret);
+    }
+
+    pub fn clear_password(&mut self) {
+        self.password.clear();
+    }
+
+    pub fn redacted_summary(&self) -> String {
+        format!(
+            "{} | imap={}:{} smtp={}:{} tls={} auth={}",
+            self.username,
+            self.imap_host,
+            self.imap_port,
+            self.smtp_host,
+            self.smtp_port,
+            if self.use_tls { "on" } else { "off" },
+            if self.has_password() { "configured" } else { "unset" }
+        )
+    }
+}
 
 use crate::formats::{
     parse_eml, parse_ics, parse_mbox, parse_vcf, write_eml, write_ics, write_mbox, write_vcf,
@@ -267,6 +337,18 @@ pub enum HitTarget {
 pub struct Layout;
 
 impl Layout {
+    pub fn app_control_rect() -> Rect {
+        Rect::from_xywh(8, 4, WIN_W as i32 - 88, 24)
+    }
+
+    pub fn account_password_rect() -> Rect {
+        Rect::from_xywh(10, BODY_TOP + 434, SIDEBAR_W - 18, 24)
+    }
+
+    pub fn agenda_scroll_header_rect() -> Rect {
+        Rect::from_xywh(AGENDA_LEFT + 8, BODY_TOP + 6, AGENDA_W - 16, 24)
+    }
+
     pub fn top1_bar() -> Rect {
         Rect::from_xywh(1, TOP1_TOP, WIN_W as i32 - 2, TOP1_H)
     }
@@ -692,10 +774,14 @@ pub struct MailStudioState {
     pub ct_group: ContactGroup,
     pub ct_notes: String,
 
-    // Status
+    // Account / Bridge Settings (credentials strictly redacted)
+    pub account: AccountSettings,
+
+    // Status & Bounded Semantic Log v1
     pub dirty: bool,
     pub status_msg: String,
     pub status_is_err: bool,
+    pub sem_log: SemanticLogger,
 }
 
 impl MailStudioState {
@@ -758,13 +844,58 @@ impl MailStudioState {
             ct_group: ContactGroup::Team,
             ct_notes: String::new(),
 
+            account: AccountSettings::default_local(),
+
             dirty: false,
             status_msg: String::from("Ready · RFC 5322 / 5545 / 6350 local PIM workspace"),
             status_is_err: false,
+            sem_log: SemanticLogger::new("mailstudio"),
         };
         st.sync_event_form_from_selection();
         st.sync_contact_form_from_selection();
+        st.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "mailstudio",
+            &format!(
+                "mail={} events={} contacts={}",
+                st.messages.len(),
+                st.events.len(),
+                st.contacts.len()
+            ),
+        );
         st
+    }
+
+    pub fn set_account_password(&mut self, actor: LogActor, node_id: u32, secret: &str) {
+        if secret.is_empty() {
+            self.account.clear_password();
+            self.set_status("IMAP/SMTP credential cleared ([REDACTED])", false);
+            self.sem_log.log_secret(
+                now_ms(),
+                actor,
+                node_id,
+                "account.clear_secret",
+                "Account App Password",
+            );
+        } else {
+            self.account.set_password(secret);
+            self.set_status("IMAP/SMTP credential updated ([REDACTED])", false);
+            self.sem_log.log_secret(
+                now_ms(),
+                actor,
+                node_id,
+                "account.set_secret",
+                "Account App Password",
+            );
+        }
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>, is_err: bool) {
@@ -1450,13 +1581,14 @@ impl MailStudioState {
         } else {
             self.compose_thread_id.clone()
         };
+        let to_owned = String::from(to);
         let msg = MailMessage {
             id,
             message_id: mid,
             in_reply_to: self.compose_in_reply_to.clone(),
             thread_id: tid,
             from: String::from(DEFAULT_ACCOUNT),
-            to: String::from(to),
+            to: to_owned.clone(),
             subject,
             date: date.clone(),
             short_date: make_short_date(&date),
@@ -1483,6 +1615,12 @@ impl MailStudioState {
         self.focus = FocusField::None;
         self.dirty = true;
         self.save_store(fs);
+        self.sem_log.log_net(
+            now_ms(),
+            "mail.send",
+            &to_owned,
+            &format!("id={id} eml={eml_path}"),
+        );
         self.set_status(format!("Sent to Sent folder + exported {eml_path}"), false);
         true
     }
@@ -1986,6 +2124,18 @@ impl MailStudioState {
         if loaded_any {
             self.dirty = false;
             self.set_status("Loaded local PIM store from /home/.appdata/mailstudio", false);
+            self.sem_log.log_file(
+                now_ms(),
+                LogActor::App,
+                "store.load",
+                STORE_DIR,
+                &format!(
+                    "mail={} ev={} ct={}",
+                    self.messages.len(),
+                    self.events.len(),
+                    self.contacts.len()
+                ),
+            );
         }
     }
 
@@ -2008,9 +2158,23 @@ impl MailStudioState {
                 ),
                 false,
             );
+            self.sem_log.log_file(
+                now_ms(),
+                LogActor::App,
+                "store.save",
+                STORE_DIR,
+                &format!(
+                    "mail={} ev={} ct={}",
+                    self.messages.len(),
+                    self.events.len(),
+                    self.contacts.len()
+                ),
+            );
             true
         } else {
             self.set_status("Failed writing /home/.appdata/mailstudio", true);
+            self.sem_log
+                .log_error(now_ms(), 0, "store.save", STORE_DIR, "write failed");
             false
         }
     }
@@ -2018,6 +2182,8 @@ impl MailStudioState {
     pub fn export_selected_eml(&mut self, fs: &mut dyn FsBackend) -> bool {
         let Some(msg) = self.selected_mail().or_else(|| self.messages.first()).cloned() else {
             self.set_status("No message available to export", true);
+            self.sem_log
+                .log_error(now_ms(), 0, "export.eml", EXPORT_EML_PATH, "no message selected");
             return false;
         };
         let eml = write_eml(&msg);
@@ -2027,10 +2193,19 @@ impl MailStudioState {
                     format!("Exported {EXPORT_EML_PATH} ({} B)", eml.len()),
                     false,
                 );
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "export.eml",
+                    EXPORT_EML_PATH,
+                    &format!("{}B", eml.len()),
+                );
                 true
             }
             Err(e) => {
                 self.set_status(format!("Export EML failed: {e}"), true);
+                self.sem_log
+                    .log_error(now_ms(), 0, "export.eml", EXPORT_EML_PATH, &e);
                 false
             }
         }
@@ -2048,10 +2223,19 @@ impl MailStudioState {
                     ),
                     false,
                 );
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "export.mbox",
+                    EXPORT_MBOX_PATH,
+                    &format!("{} msg {}B", self.messages.len(), mbox.len()),
+                );
                 true
             }
             Err(e) => {
                 self.set_status(format!("Export MBOX failed: {e}"), true);
+                self.sem_log
+                    .log_error(now_ms(), 0, "export.mbox", EXPORT_MBOX_PATH, &e);
                 false
             }
         }
@@ -2069,10 +2253,19 @@ impl MailStudioState {
                     ),
                     false,
                 );
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "export.ics",
+                    EXPORT_ICS_PATH,
+                    &format!("{} ev {}B", self.events.len(), ics.len()),
+                );
                 true
             }
             Err(e) => {
                 self.set_status(format!("Export ICS failed: {e}"), true);
+                self.sem_log
+                    .log_error(now_ms(), 0, "export.ics", EXPORT_ICS_PATH, &e);
                 false
             }
         }
@@ -2090,10 +2283,19 @@ impl MailStudioState {
                     ),
                     false,
                 );
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "export.vcf",
+                    EXPORT_VCF_PATH,
+                    &format!("{} ct {}B", self.contacts.len(), vcf.len()),
+                );
                 true
             }
             Err(e) => {
                 self.set_status(format!("Export VCF failed: {e}"), true);
+                self.sem_log
+                    .log_error(now_ms(), 0, "export.vcf", EXPORT_VCF_PATH, &e);
                 false
             }
         }
@@ -2102,6 +2304,8 @@ impl MailStudioState {
     pub fn import_from_home(&mut self, fs: &dyn FsBackend) -> usize {
         let Ok(entries) = fs.list_dir("/home") else {
             self.set_status("Could not list /home for import", true);
+            self.sem_log
+                .log_error(now_ms(), 0, "import.home", "/home", "list_dir failed");
             return 0;
         };
         let mut imported_msgs = 0usize;
@@ -2183,6 +2387,13 @@ impl MailStudioState {
                     "Imported {total} item(s) from /home ({imported_msgs} mail, {imported_evts} ev, {imported_cts} ct)"
                 ),
                 false,
+            );
+            self.sem_log.log_file(
+                now_ms(),
+                LogActor::App,
+                "import.home",
+                "/home",
+                &format!("+{total} ({imported_msgs}m {imported_evts}e {imported_cts}c)"),
             );
         } else {
             self.set_status("No new .eml/.mbox/.ics/.vcf items found in /home", false);

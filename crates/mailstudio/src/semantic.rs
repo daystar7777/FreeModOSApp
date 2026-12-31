@@ -1,23 +1,27 @@
-//! OS-Native Semantic UI tree builder and `OP_SEMANTIC_ACT` dispatcher for MailStudio Pro.
+//! OS-Native Semantic Control v3 tree builder, declarative command catalog,
+//! and full 8-action `OP_SEMANTIC_ACT` dispatcher for MailStudio Pro.
 //!
-//! Exposes 42+ labeled interactive controls across Mail, Calendar, and Contacts views
-//! (and 44+ right in the default Mail workspace) while staying strictly within
-//! `app_semantic::MAX_NODES` (96) and window bounds `900x600`.
+//! Exposes reserved `NID_APP_CTL` (`id=1`), `CAP_*` bits on every interactive node,
+//! `ScrollArea` parent containers (`parent_id` links), secret `Role::Password`
+//! credential control (`ST_SECRET`, empty published value), and complete `COMMANDS`
+//! across Mail, Calendar, Contacts, RFC I/O, and redacted IMAP/SMTP account config.
 
 use alloc::format;
 use alloc::string::String;
-use app_semantic::{sanitize_utf8, SemanticAction, SemanticOutcome, SemanticTree, VALUE_MAX};
+use app_semantic::{
+    format_schema_json, parse_adjust_delta, parse_command_line, parse_kv_arg, sanitize_utf8,
+    verb_eq, CommandSpec, LogActor, SemanticAction, SemanticOutcome, SemanticTree, VALUE_MAX,
+};
+pub use app_semantic::NID_APP_CTL;
 
 use crate::engine::{
-    AppMode, FocusField, Layout, MailReaderBtn, MailStudioState, StudioTheme, TopIoBtn,
+    now_ms, AppMode, FocusField, Layout, MailReaderBtn, MailStudioState, StudioTheme, TopIoBtn,
     VISIBLE_AGENDA_ROWS, VISIBLE_CONTACT_ROWS, VISIBLE_MAIL_ROWS,
 };
-use crate::model::{
-    display_sender_name, month_name, ContactGroup, MailFolder,
-};
+use crate::model::{display_sender_name, month_name, parse_ymd, ContactGroup, MailFolder};
 
 // ===========================================================================
-// Stable Semantic Node IDs
+// Stable Semantic Node IDs (NID_APP_CTL = 1 reserved by app_semantic)
 // ===========================================================================
 
 // Top Bar 1 (10..=16)
@@ -48,7 +52,9 @@ pub const ID_BTN_FILTER_ALL: u32 = 37;
 pub const ID_BTN_FILTER_UNREAD: u32 = 38;
 pub const ID_BTN_MAIL_LIST_UP: u32 = 39;
 pub const ID_BTN_MAIL_LIST_DOWN: u32 = 40;
-pub const ID_MSG_ITEM_BASE: u32 = 41; // 41..=47 (up to 7 visible messages)
+pub const ID_MSG_ITEM_BASE: u32 = 41; // 41..=47 (up to 7 visible messages, parent = ID_MAIL_LIST_SCROLL)
+pub const ID_MAIL_LIST_SCROLL: u32 = 48;
+pub const ID_INPUT_ACCOUNT_PASSWORD: u32 = 49;
 
 pub const ID_BTN_REPLY: u32 = 50;
 pub const ID_BTN_FORWARD: u32 = 51;
@@ -81,8 +87,9 @@ pub const ID_BTN_CAL_NEXT: u32 = 102;
 pub const ID_LBL_CAL_MONTH: u32 = 103;
 pub const ID_BTN_CAL_NEW_EVENT: u32 = 104;
 pub const ID_BTN_CAL_EXPORT_ICS: u32 = 105;
+pub const ID_AGENDA_SCROLL: u32 = 106;
 pub const ID_CAL_DAY_BASE: u32 = 110; // 110..=151 (42 day cells)
-pub const ID_AGENDA_ITEM_BASE: u32 = 152; // 152..=155 (4 agenda slots)
+pub const ID_AGENDA_ITEM_BASE: u32 = 152; // 152..=155 (4 agenda slots, parent = ID_AGENDA_SCROLL)
 pub const ID_BTN_EV_SAVE: u32 = 156;
 pub const ID_BTN_EV_DELETE: u32 = 157;
 pub const ID_INPUT_EV_TITLE: u32 = 158;
@@ -97,7 +104,8 @@ pub const ID_BTN_CONTACT_NEW: u32 = 200;
 pub const ID_CONTACT_GROUP_BASE: u32 = 201; // 201..=204 (All, Team, Partners, Personal)
 pub const ID_BTN_CONTACT_LIST_UP: u32 = 205;
 pub const ID_BTN_CONTACT_LIST_DOWN: u32 = 206;
-pub const ID_CONTACT_ITEM_BASE: u32 = 210; // 210..=216 (up to 7 contacts)
+pub const ID_CONTACT_LIST_SCROLL: u32 = 207;
+pub const ID_CONTACT_ITEM_BASE: u32 = 210; // 210..=216 (up to 7 contacts, parent = ID_CONTACT_LIST_SCROLL)
 pub const ID_BTN_CONTACT_EMAIL: u32 = 220;
 pub const ID_BTN_CONTACT_SAVE: u32 = 221;
 pub const ID_BTN_CONTACT_DELETE: u32 = 222;
@@ -114,6 +122,160 @@ pub const ID_INPUT_CONTACT_NOTES: u32 = 231;
 // Status Bar (250..=251)
 pub const ID_STATUS_LEFT: u32 = 250;
 pub const ID_STATUS_RIGHT: u32 = 251;
+
+/// Complete declarative Semantic Control v3 command surface for MailStudio Pro.
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        verb: "mode",
+        args: "<mail|calendar|contacts>",
+        summary: "Switch active PIM workspace mode",
+    },
+    CommandSpec {
+        verb: "theme",
+        args: "<light|dark|toggle>",
+        summary: "Switch Light or Dark Coast UI theme",
+    },
+    CommandSpec {
+        verb: "search",
+        args: "<QUERY|clear>",
+        summary: "Search messages, calendar events, and contacts",
+    },
+    CommandSpec {
+        verb: "folder",
+        args: "<inbox|starred|sent|drafts|archive|trash>",
+        summary: "Switch active mail folder",
+    },
+    CommandSpec {
+        verb: "mail.filter",
+        args: "<all|unread|toggle>",
+        summary: "Filter mail list to all or unread messages",
+    },
+    CommandSpec {
+        verb: "mail.select",
+        args: "<slot|next|prev>",
+        summary: "Select visible message slot or step selection",
+    },
+    CommandSpec {
+        verb: "mail.scroll",
+        args: "<up|down|top|bottom|+N|-N>",
+        summary: "Scroll mail message list",
+    },
+    CommandSpec {
+        verb: "reader.scroll",
+        args: "<up|down|top|+N|-N>",
+        summary: "Scroll email thread reader body",
+    },
+    CommandSpec {
+        verb: "compose",
+        args: "[to=<addr>] [subject=<txt>] [body=<txt>]",
+        summary: "Open mail composer and optionally prefill fields",
+    },
+    CommandSpec {
+        verb: "send",
+        args: "[to=<addr>] [subject=<txt>] [body=<txt>]",
+        summary: "Send email and export RFC 5322 .eml",
+    },
+    CommandSpec {
+        verb: "draft.save",
+        args: "",
+        summary: "Save current composer message to Drafts",
+    },
+    CommandSpec {
+        verb: "reply",
+        args: "[body=<txt>]",
+        summary: "Open reply composer or send quick reply",
+    },
+    CommandSpec {
+        verb: "forward",
+        args: "",
+        summary: "Open forward composer for selected message",
+    },
+    CommandSpec {
+        verb: "mail.star",
+        args: "",
+        summary: "Toggle star on selected message",
+    },
+    CommandSpec {
+        verb: "mail.read",
+        args: "<toggle|all>",
+        summary: "Toggle message read status or mark folder read",
+    },
+    CommandSpec {
+        verb: "mail.archive",
+        args: "",
+        summary: "Archive selected message",
+    },
+    CommandSpec {
+        verb: "mail.delete",
+        args: "",
+        summary: "Move message to Trash or delete from Trash",
+    },
+    CommandSpec {
+        verb: "cal.nav",
+        args: "<prev|next|today|YYYY-MM-DD>",
+        summary: "Navigate calendar month or select date",
+    },
+    CommandSpec {
+        verb: "cal.event",
+        args: "<new|save|delete> [title=<t>] [date=<ymd>] [start=<hm>] [end=<hm>]",
+        summary: "Create, save, or delete calendar event",
+    },
+    CommandSpec {
+        verb: "contact.group",
+        args: "<all|team|partners|personal>",
+        summary: "Filter contacts by group",
+    },
+    CommandSpec {
+        verb: "contact.save",
+        args: "[name=<n>] [email=<e>] [phone=<p>] [org=<o>] [role=<r>]",
+        summary: "Create or update selected contact card",
+    },
+    CommandSpec {
+        verb: "contact.action",
+        args: "<new|delete|email|meeting>",
+        summary: "New, delete, email, or schedule meeting with contact",
+    },
+    CommandSpec {
+        verb: "account.config",
+        args: "[imap=<host:port>] [smtp=<host:port>] [user=<addr>] [tls=<on|off>] [password=<secret>]",
+        summary: "Configure IMAP/SMTP bridge settings (secrets strictly redacted)",
+    },
+    CommandSpec {
+        verb: "account.clear_secret",
+        args: "",
+        summary: "Clear stored in-memory IMAP/SMTP credential",
+    },
+    CommandSpec {
+        verb: "export",
+        args: "<eml|mbox|ics|vcf>",
+        summary: "Export RFC 5322/4155/5545/6350 file to /home",
+    },
+    CommandSpec {
+        verb: "import",
+        args: "",
+        summary: "Import .eml/.mbox/.ics/.vcf files from /home",
+    },
+    CommandSpec {
+        verb: "store.save",
+        args: "",
+        summary: "Persist local MBOX/ICS/VCF PIM store",
+    },
+    CommandSpec {
+        verb: "help",
+        args: "",
+        summary: "List available MailStudio commands in status",
+    },
+    CommandSpec {
+        verb: "schema",
+        args: "",
+        summary: "Report Semantic Control v3 schema metrics",
+    },
+    CommandSpec {
+        verb: "status",
+        args: "",
+        summary: "Refresh full Mail, Calendar, Contacts, and account status",
+    },
+];
 
 /// Side effects requested by `handle_semantic_act` so the OS event loop (or test harness)
 /// runs `FsBackend` I/O cleanly outside pure state mutations.
@@ -135,8 +297,27 @@ pub struct SemanticEffects {
     pub delete_contact: bool,
 }
 
+/// Format compact Semantic Control v3 JSON schema (`<= 8 KiB`) for MailStudio Pro.
+pub fn schema_json(state: &MailStudioState) -> String {
+    let tree = build_semantic_tree(state);
+    format_schema_json("mailstudio", env!("CARGO_PKG_VERSION"), COMMANDS, &tree)
+}
+
 pub fn build_semantic_tree(state: &MailStudioState) -> SemanticTree {
     let mut tree = SemanticTree::new();
+
+    // 0. Reserved Root Command/Action Controller (`NID_APP_CTL = 1`)
+    let ctl_summary = format!(
+        "mode:{} | {} | {}u/{}m | {}ev | {}ct | {}",
+        state.mode.label(),
+        state.folder.label(),
+        state.total_unread_count(),
+        state.messages.len(),
+        state.events.len(),
+        state.contacts.len(),
+        state.theme.label()
+    );
+    tree.app_control(Layout::app_control_rect(), "MailStudio Control", &ctl_summary);
 
     // 1. Top Bar 1: Mode Switcher Tabs, Global Search, Summary, Theme
     tree.tab(
@@ -330,7 +511,30 @@ fn build_mail_semantic(tree: &mut SemanticTree, state: &MailStudioState) {
         state.unread_only,
     );
 
+    // Strictly redacted Password node (Role::Password + ST_SECRET -> empty value ALWAYS)
+    tree.password(
+        ID_INPUT_ACCOUNT_PASSWORD,
+        Layout::account_password_rect(),
+        "Account App Password",
+        false,
+    );
+
     let idxs = state.filtered_mail_indices();
+    let max_scroll = idxs.len().saturating_sub(VISIBLE_MAIL_ROWS);
+    let list_val = format!(
+        "{} ({} msg, scroll {}/{})",
+        state.folder.label(),
+        idxs.len(),
+        state.mail_list_scroll,
+        max_scroll
+    );
+    tree.scrollarea(
+        ID_MAIL_LIST_SCROLL,
+        Layout::list_pane_rect(),
+        "Mail Message List",
+        &list_val,
+    );
+
     tree.button(
         ID_BTN_MAIL_LIST_UP,
         Layout::list_up_btn(),
@@ -356,8 +560,9 @@ fn build_mail_semantic(tree: &mut SemanticTree, state: &MailStudioState) {
         let star = if m.starred { "* " } else { "" };
         let lbl = format!("{prefix}{star}{}: {}", display_sender_name(&m.from), m.subject);
         let val = format!("{} | {}", m.short_date, m.snippet());
-        tree.list_item(
+        tree.list_item_in(
             ID_MSG_ITEM_BASE + slot as u32,
+            ID_MAIL_LIST_SCROLL,
             Layout::list_row_rect(slot),
             &lbl,
             &val,
@@ -608,6 +813,13 @@ fn build_calendar_semantic(tree: &mut SemanticTree, state: &MailStudioState) {
     }
 
     let day_ids = state.selected_day_event_ids();
+    let agenda_val = format!("{} ({} event)", state.selected_date, day_ids.len());
+    tree.scrollarea(
+        ID_AGENDA_SCROLL,
+        Layout::agenda_scroll_header_rect(),
+        "Day Agenda",
+        &agenda_val,
+    );
     let vis = day_ids
         .len()
         .saturating_sub(state.agenda_scroll)
@@ -616,8 +828,9 @@ fn build_calendar_semantic(tree: &mut SemanticTree, state: &MailStudioState) {
         let eid = day_ids[state.agenda_scroll + slot];
         if let Some(ev) = state.events.iter().find(|e| e.id == eid) {
             let lbl = format!("{}-{} {}", ev.start_time, ev.end_time, ev.title);
-            tree.list_item(
+            tree.list_item_in(
                 ID_AGENDA_ITEM_BASE + slot as u32,
+                ID_AGENDA_SCROLL,
                 Layout::agenda_row_rect(slot),
                 &lbl,
                 &ev.location,
@@ -705,6 +918,20 @@ fn build_contacts_semantic(tree: &mut SemanticTree, state: &MailStudioState) {
     }
 
     let idxs = state.filtered_contact_indices();
+    let max_s = idxs.len().saturating_sub(VISIBLE_CONTACT_ROWS);
+    let clist_val = format!(
+        "{} ({} contacts, scroll {}/{})",
+        state.contact_group_filter.label(),
+        idxs.len(),
+        state.contact_list_scroll,
+        max_s
+    );
+    tree.scrollarea(
+        ID_CONTACT_LIST_SCROLL,
+        Layout::list_pane_rect(),
+        "Contacts List",
+        &clist_val,
+    );
     tree.button(
         ID_BTN_CONTACT_LIST_UP,
         Layout::list_up_btn(),
@@ -727,8 +954,9 @@ fn build_contacts_semantic(tree: &mut SemanticTree, state: &MailStudioState) {
     for slot in 0..vis {
         let c = &state.contacts[idxs[state.contact_list_scroll + slot]];
         let val = format!("{} | {}", c.email, c.organization);
-        tree.list_item(
+        tree.list_item_in(
             ID_CONTACT_ITEM_BASE + slot as u32,
+            ID_CONTACT_LIST_SCROLL,
             Layout::list_row_rect(slot),
             &c.full_name,
             &val,
@@ -823,6 +1051,131 @@ fn build_contacts_semantic(tree: &mut SemanticTree, state: &MailStudioState) {
     );
 }
 
+fn unquote_arg(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2 {
+        let b = t.as_bytes();
+        if (b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'') {
+            return &t[1..t.len() - 1];
+        }
+    }
+    t
+}
+
+fn parse_host_port(spec: &str, default_port: u16) -> (String, u16) {
+    let t = spec.trim();
+    if let Some(colon) = t.rfind(':') {
+        if let Ok(port) = t[colon + 1..].parse::<u16>() {
+            return (String::from(&t[..colon]), port);
+        }
+    }
+    (String::from(t), default_port)
+}
+
+fn handle_mail_list_scroll(state: &mut MailStudioState, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let max_s = state
+        .filtered_mail_indices()
+        .len()
+        .saturating_sub(VISIBLE_MAIL_ROWS);
+    if verb_eq(s, "up") {
+        state.mail_list_scroll = state.mail_list_scroll.saturating_sub(1);
+    } else if verb_eq(s, "down") {
+        state.mail_list_scroll = (state.mail_list_scroll + 1).min(max_s);
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        state.mail_list_scroll = state.mail_list_scroll.saturating_sub(VISIBLE_MAIL_ROWS);
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        state.mail_list_scroll = (state.mail_list_scroll + VISIBLE_MAIL_ROWS).min(max_s);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        state.mail_list_scroll = 0;
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        state.mail_list_scroll = max_s;
+    } else if let Some(v) = parse_adjust_delta(s, state.mail_list_scroll as i32, 1, 0, max_s as i32) {
+        state.mail_list_scroll = v.max(0) as usize;
+    } else {
+        return SemanticOutcome::Unsupported;
+    }
+    state.set_status(format!("Mail list scroll {}/{}", state.mail_list_scroll, max_s), false);
+    SemanticOutcome::Ok
+}
+
+fn handle_reader_scroll(state: &mut MailStudioState, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    if verb_eq(s, "up") {
+        state.reader_scroll = state.reader_scroll.saturating_sub(2);
+    } else if verb_eq(s, "down") {
+        state.reader_scroll = (state.reader_scroll + 2).min(200);
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        state.reader_scroll = state.reader_scroll.saturating_sub(8);
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        state.reader_scroll = (state.reader_scroll + 8).min(200);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        state.reader_scroll = 0;
+    } else if let Some(v) = parse_adjust_delta(s, state.reader_scroll as i32, 2, 0, 200) {
+        state.reader_scroll = v.max(0) as usize;
+    } else {
+        return SemanticOutcome::Unsupported;
+    }
+    state.set_status(format!("Reader scroll line {}", state.reader_scroll), false);
+    SemanticOutcome::Ok
+}
+
+fn handle_contact_list_scroll(state: &mut MailStudioState, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let max_s = state
+        .filtered_contact_indices()
+        .len()
+        .saturating_sub(VISIBLE_CONTACT_ROWS);
+    if verb_eq(s, "up") {
+        state.contact_list_scroll = state.contact_list_scroll.saturating_sub(1);
+    } else if verb_eq(s, "down") {
+        state.contact_list_scroll = (state.contact_list_scroll + 1).min(max_s);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        state.contact_list_scroll = 0;
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        state.contact_list_scroll = max_s;
+    } else if let Some(v) = parse_adjust_delta(s, state.contact_list_scroll as i32, 1, 0, max_s as i32) {
+        state.contact_list_scroll = v.max(0) as usize;
+    } else {
+        return SemanticOutcome::Unsupported;
+    }
+    SemanticOutcome::Ok
+}
+
+fn handle_agenda_scroll(state: &mut MailStudioState, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let max_s = state
+        .selected_day_event_ids()
+        .len()
+        .saturating_sub(VISIBLE_AGENDA_ROWS);
+    if verb_eq(s, "up") {
+        state.agenda_scroll = state.agenda_scroll.saturating_sub(1);
+    } else if verb_eq(s, "down") {
+        state.agenda_scroll = (state.agenda_scroll + 1).min(max_s);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        state.agenda_scroll = 0;
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        state.agenda_scroll = max_s;
+    } else if let Some(v) = parse_adjust_delta(s, state.agenda_scroll as i32, 1, 0, max_s as i32) {
+        state.agenda_scroll = v.max(0) as usize;
+    } else {
+        return SemanticOutcome::Unsupported;
+    }
+    SemanticOutcome::Ok
+}
+
 fn handle_textbox_act(
     state: &mut MailStudioState,
     field: FocusField,
@@ -841,12 +1194,480 @@ fn handle_textbox_act(
     }
 }
 
+/// Execute a Semantic Control v3 command on `NID_APP_CTL` (`id=1`).
+pub fn execute_command(
+    state: &mut MailStudioState,
+    raw: &str,
+    effects: &mut SemanticEffects,
+) -> SemanticOutcome {
+    let (verb, args) = parse_command_line(raw);
+    if verb.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+
+    if verb_eq(verb, "mode") {
+        let a = args.trim();
+        if verb_eq(a, "mail") {
+            state.switch_mode(AppMode::Mail);
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(a, "calendar") || verb_eq(a, "cal") {
+            state.switch_mode(AppMode::Calendar);
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(a, "contacts") || verb_eq(a, "contact") {
+            state.switch_mode(AppMode::Contacts);
+            return SemanticOutcome::Ok;
+        }
+        return SemanticOutcome::Unsupported;
+    }
+
+    if verb_eq(verb, "theme") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "toggle") {
+            state.toggle_theme();
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(a, "light") {
+            state.theme = StudioTheme::Light;
+            state.set_status("Switched to Light theme", false);
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(a, "dark") {
+            state.theme = StudioTheme::Dark;
+            state.set_status("Switched to Dark theme", false);
+            return SemanticOutcome::Ok;
+        }
+        return SemanticOutcome::Unsupported;
+    }
+
+    if verb_eq(verb, "search") {
+        let q = parse_kv_arg(args, "query").unwrap_or_else(|| unquote_arg(args));
+        if q.is_empty() || verb_eq(q, "clear") {
+            state.clear_search();
+        } else {
+            state.set_field_value(FocusField::Search, q);
+            state.set_status(format!("Search: {q}"), false);
+        }
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "folder") {
+        let a = args.trim();
+        let f = if verb_eq(a, "inbox") {
+            MailFolder::Inbox
+        } else if verb_eq(a, "starred") || verb_eq(a, "star") {
+            MailFolder::Starred
+        } else if verb_eq(a, "sent") {
+            MailFolder::Sent
+        } else if verb_eq(a, "drafts") || verb_eq(a, "draft") {
+            MailFolder::Drafts
+        } else if verb_eq(a, "archive") {
+            MailFolder::Archive
+        } else if verb_eq(a, "trash") || verb_eq(a, "deleted") {
+            MailFolder::Trash
+        } else {
+            return SemanticOutcome::Unsupported;
+        };
+        state.select_folder(f);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "mail.filter") {
+        let a = args.trim();
+        if verb_eq(a, "all") {
+            state.unread_only = false;
+        } else if verb_eq(a, "unread") {
+            state.unread_only = true;
+        } else if a.is_empty() || verb_eq(a, "toggle") {
+            state.unread_only = !state.unread_only;
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        state.mail_list_scroll = 0;
+        state.ensure_valid_mail_selection();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "mail.select") {
+        let a = args.trim();
+        if verb_eq(a, "next") {
+            state.move_mail_selection(1);
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(a, "prev") {
+            state.move_mail_selection(-1);
+            return SemanticOutcome::Ok;
+        }
+        if let Ok(slot) = a.parse::<usize>() {
+            return if state.select_mail_slot(slot) {
+                SemanticOutcome::Ok
+            } else {
+                SemanticOutcome::NotFound
+            };
+        }
+        return SemanticOutcome::Unsupported;
+    }
+
+    if verb_eq(verb, "mail.scroll") {
+        return handle_mail_list_scroll(state, args);
+    }
+
+    if verb_eq(verb, "reader.scroll") {
+        return handle_reader_scroll(state, args);
+    }
+
+    if verb_eq(verb, "compose") {
+        let to = parse_kv_arg(args, "to").unwrap_or("");
+        let subject = parse_kv_arg(args, "subject").unwrap_or("");
+        let body = parse_kv_arg(args, "body").unwrap_or("");
+        if to.is_empty() && subject.is_empty() && body.is_empty() {
+            state.start_compose_new();
+        } else {
+            state.start_compose_to(to, subject, body);
+        }
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "send") {
+        let to = parse_kv_arg(args, "to");
+        let subject = parse_kv_arg(args, "subject");
+        let body = parse_kv_arg(args, "body");
+        if to.is_some() || subject.is_some() || body.is_some() {
+            if !state.mail_composing {
+                state.start_compose_new();
+            }
+            if let Some(t) = to {
+                state.set_field_value(FocusField::ComposeTo, t);
+            }
+            if let Some(s) = subject {
+                state.set_field_value(FocusField::ComposeSubject, s);
+            }
+            if let Some(b) = body {
+                state.set_field_value(FocusField::ComposeBody, b);
+            }
+        }
+        effects.send_composed = true;
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "draft.save") {
+        effects.save_draft = true;
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "reply") {
+        let body = parse_kv_arg(args, "body").unwrap_or_else(|| unquote_arg(args));
+        if body.is_empty() {
+            state.start_reply();
+        } else {
+            state.set_field_value(FocusField::QuickReply, body);
+            effects.send_quick_reply = true;
+        }
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "forward") {
+        state.start_forward();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "mail.star") {
+        state.toggle_star_selected();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "mail.read") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "toggle") {
+            state.toggle_read_selected();
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(a, "all") {
+            state.mark_all_folder_read();
+            return SemanticOutcome::Ok;
+        }
+        return SemanticOutcome::Unsupported;
+    }
+
+    if verb_eq(verb, "mail.archive") {
+        state.archive_selected();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "mail.delete") {
+        state.delete_selected_mail();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "cal.nav") {
+        let a = args.trim();
+        state.switch_mode(AppMode::Calendar);
+        if verb_eq(a, "prev") {
+            state.calendar_prev_month();
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(a, "next") {
+            state.calendar_next_month();
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(a, "today") {
+            state.calendar_jump_today();
+            return SemanticOutcome::Ok;
+        }
+        if parse_ymd(a).is_some() {
+            state.select_calendar_date(a);
+            return SemanticOutcome::Ok;
+        }
+        return SemanticOutcome::Unsupported;
+    }
+
+    if verb_eq(verb, "cal.event") {
+        let (sub, rest) = parse_command_line(args);
+        if sub.is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        if state.mode != AppMode::Calendar {
+            state.switch_mode(AppMode::Calendar);
+        }
+        if verb_eq(sub, "new") {
+            state.start_new_event();
+        } else if verb_eq(sub, "delete") {
+            effects.delete_event = true;
+            return SemanticOutcome::Ok;
+        } else if !verb_eq(sub, "save") {
+            return SemanticOutcome::Unsupported;
+        }
+        if let Some(t) = parse_kv_arg(rest, "title") {
+            state.set_field_value(FocusField::EventTitle, t);
+        }
+        if let Some(d) = parse_kv_arg(rest, "date") {
+            state.set_field_value(FocusField::EventDate, d);
+        }
+        if let Some(st) = parse_kv_arg(rest, "start") {
+            state.set_field_value(FocusField::EventStart, st);
+        }
+        if let Some(en) = parse_kv_arg(rest, "end") {
+            state.set_field_value(FocusField::EventEnd, en);
+        }
+        if let Some(loc) = parse_kv_arg(rest, "location") {
+            state.set_field_value(FocusField::EventLocation, loc);
+        }
+        if let Some(notes) = parse_kv_arg(rest, "notes") {
+            state.set_field_value(FocusField::EventNotes, notes);
+        }
+        if verb_eq(sub, "save") {
+            effects.save_event = true;
+        }
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "contact.group") {
+        let a = args.trim();
+        let g = if verb_eq(a, "all") {
+            ContactGroup::All
+        } else if verb_eq(a, "team") {
+            ContactGroup::Team
+        } else if verb_eq(a, "partners") || verb_eq(a, "partner") {
+            ContactGroup::Partners
+        } else if verb_eq(a, "personal") {
+            ContactGroup::Personal
+        } else {
+            return SemanticOutcome::Unsupported;
+        };
+        state.select_contact_group(g);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "contact.save") {
+        if state.mode != AppMode::Contacts {
+            state.switch_mode(AppMode::Contacts);
+        }
+        if let Some(n) = parse_kv_arg(args, "name") {
+            state.set_field_value(FocusField::ContactName, n);
+        }
+        if let Some(e) = parse_kv_arg(args, "email") {
+            state.set_field_value(FocusField::ContactEmail, e);
+        }
+        if let Some(p) = parse_kv_arg(args, "phone") {
+            state.set_field_value(FocusField::ContactPhone, p);
+        }
+        if let Some(o) = parse_kv_arg(args, "org") {
+            state.set_field_value(FocusField::ContactOrg, o);
+        }
+        if let Some(r) = parse_kv_arg(args, "role") {
+            state.set_field_value(FocusField::ContactRole, r);
+        }
+        if let Some(notes) = parse_kv_arg(args, "notes") {
+            state.set_field_value(FocusField::ContactNotes, notes);
+        }
+        effects.save_contact = true;
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "contact.action") {
+        let a = args.trim();
+        if verb_eq(a, "new") {
+            state.start_new_contact();
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(a, "delete") {
+            effects.delete_contact = true;
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(a, "email") {
+            state.email_selected_contact();
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(a, "meeting") {
+            state.schedule_meeting_with_contact();
+            return SemanticOutcome::Ok;
+        }
+        return SemanticOutcome::Unsupported;
+    }
+
+    if verb_eq(verb, "account.config") {
+        let mut changed = false;
+        if let Some(imap) = parse_kv_arg(args, "imap") {
+            let (host, port) = parse_host_port(imap, 993);
+            if !host.is_empty() {
+                state.account.imap_host = host;
+                state.account.imap_port = port;
+                changed = true;
+            }
+        }
+        if let Some(smtp) = parse_kv_arg(args, "smtp") {
+            let (host, port) = parse_host_port(smtp, 587);
+            if !host.is_empty() {
+                state.account.smtp_host = host;
+                state.account.smtp_port = port;
+                changed = true;
+            }
+        }
+        if let Some(user) = parse_kv_arg(args, "user").or_else(|| parse_kv_arg(args, "email")) {
+            if !user.is_empty() {
+                state.account.username = String::from(user);
+                state.account.email = String::from(user);
+                changed = true;
+            }
+        }
+        if let Some(tls) = parse_kv_arg(args, "tls") {
+            if verb_eq(tls, "on") || verb_eq(tls, "true") || tls == "1" {
+                state.account.use_tls = true;
+                changed = true;
+            } else if verb_eq(tls, "off") || verb_eq(tls, "false") || tls == "0" {
+                state.account.use_tls = false;
+                changed = true;
+            } else {
+                return SemanticOutcome::Unsupported;
+            }
+        }
+        let secret_opt = parse_kv_arg(args, "password")
+            .or_else(|| parse_kv_arg(args, "passwd"))
+            .or_else(|| parse_kv_arg(args, "secret"))
+            .or_else(|| parse_kv_arg(args, "token"));
+        if let Some(sec) = secret_opt {
+            state.set_account_password(LogActor::Agent, ID_INPUT_ACCOUNT_PASSWORD, sec);
+            changed = true;
+        }
+        if !changed {
+            return SemanticOutcome::Unsupported;
+        }
+        let summary = state.account.redacted_summary();
+        state.sem_log.log_net(now_ms(), "account.config", &state.account.username, &summary);
+        state.set_status(format!("Account: {summary}"), false);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "account.clear_secret") {
+        state.set_account_password(LogActor::Agent, ID_INPUT_ACCOUNT_PASSWORD, "");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "export") {
+        let a = args.trim();
+        if verb_eq(a, "eml") {
+            effects.export_eml = true;
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(a, "mbox") {
+            effects.export_mbox = true;
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(a, "ics") {
+            effects.export_ics = true;
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(a, "vcf") {
+            effects.export_vcf = true;
+            return SemanticOutcome::Ok;
+        }
+        return SemanticOutcome::Unsupported;
+    }
+
+    if verb_eq(verb, "import") {
+        effects.import_home = true;
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "store.save") {
+        effects.save_store = true;
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "help") {
+        state.set_status(
+            "Cmds: mode theme search folder compose send reply cal.* contact.* account.config export import store.save status",
+            false,
+        );
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "schema") {
+        let js = schema_json(state);
+        state.set_status(
+            format!("Schema v3: {} cmds, {} bytes", COMMANDS.len(), js.len()),
+            false,
+        );
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "status") {
+        state.set_status(
+            format!(
+                "{} | Mail:{} ({}u) | Events:{} | Contacts:{} | {}",
+                state.mode.label(),
+                state.messages.len(),
+                state.total_unread_count(),
+                state.events.len(),
+                state.contacts.len(),
+                state.account.redacted_summary()
+            ),
+            false,
+        );
+        return SemanticOutcome::Ok;
+    }
+
+    SemanticOutcome::Unsupported
+}
+
 pub fn handle_semantic_act(
     state: &mut MailStudioState,
     node_id: u32,
     action: SemanticAction<'_>,
     effects: &mut SemanticEffects,
 ) -> SemanticOutcome {
+    // Root Command/Action Controller (`NID_APP_CTL = 1`)
+    if node_id == NID_APP_CTL {
+        return match action {
+            SemanticAction::Command(cmd) | SemanticAction::SetValue(cmd) => {
+                execute_command(state, cmd, effects)
+            }
+            SemanticAction::Focus => SemanticOutcome::Ok,
+            _ => SemanticOutcome::Unsupported,
+        };
+    }
+
     match node_id {
         // Top Bar 1
         ID_TAB_MAIL => match action {
@@ -978,10 +1799,28 @@ pub fn handle_semantic_act(
             }
             _ => SemanticOutcome::Unsupported,
         },
+        ID_INPUT_ACCOUNT_PASSWORD => match action {
+            SemanticAction::SetValue(secret) => {
+                state.set_account_password(LogActor::Agent, ID_INPUT_ACCOUNT_PASSWORD, secret);
+                SemanticOutcome::Ok
+            }
+            SemanticAction::Focus | SemanticAction::Invoke => SemanticOutcome::Ok,
+            _ => SemanticOutcome::Unsupported,
+        },
+        ID_MAIL_LIST_SCROLL => match action {
+            SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                handle_mail_list_scroll(state, arg)
+            }
+            SemanticAction::Focus => SemanticOutcome::Ok,
+            _ => SemanticOutcome::Unsupported,
+        },
         ID_BTN_MAIL_LIST_UP => match action {
             SemanticAction::Invoke => {
                 state.mail_list_scroll = state.mail_list_scroll.saturating_sub(1);
                 SemanticOutcome::Ok
+            }
+            SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                handle_mail_list_scroll(state, arg)
             }
             _ => SemanticOutcome::Unsupported,
         },
@@ -994,9 +1833,15 @@ pub fn handle_semantic_act(
                 state.mail_list_scroll = (state.mail_list_scroll + 1).min(max_s);
                 SemanticOutcome::Ok
             }
+            SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                handle_mail_list_scroll(state, arg)
+            }
             _ => SemanticOutcome::Unsupported,
         },
         id if (ID_MSG_ITEM_BASE..ID_MSG_ITEM_BASE + VISIBLE_MAIL_ROWS as u32).contains(&id) => {
+            if let SemanticAction::Scroll(arg) = action {
+                return handle_mail_list_scroll(state, arg);
+            }
             let slot = (id - ID_MSG_ITEM_BASE) as usize;
             match action {
                 SemanticAction::Select | SemanticAction::Invoke | SemanticAction::Focus => {
@@ -1071,6 +1916,9 @@ pub fn handle_semantic_act(
                 state.reader_scroll = state.reader_scroll.saturating_sub(2);
                 SemanticOutcome::Ok
             }
+            SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                handle_reader_scroll(state, arg)
+            }
             _ => SemanticOutcome::Unsupported,
         },
         ID_BTN_READER_DOWN => match action {
@@ -1078,12 +1926,18 @@ pub fn handle_semantic_act(
                 state.reader_scroll += 2;
                 SemanticOutcome::Ok
             }
+            SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                handle_reader_scroll(state, arg)
+            }
             _ => SemanticOutcome::Unsupported,
         },
         ID_MAIL_READER_DOC => match action {
             SemanticAction::Focus | SemanticAction::Select => {
                 state.focus = FocusField::None;
                 SemanticOutcome::Ok
+            }
+            SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                handle_reader_scroll(state, arg)
             }
             _ => SemanticOutcome::Unsupported,
         },
@@ -1178,6 +2032,13 @@ pub fn handle_semantic_act(
             }
             _ => SemanticOutcome::Unsupported,
         },
+        ID_AGENDA_SCROLL => match action {
+            SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                handle_agenda_scroll(state, arg)
+            }
+            SemanticAction::Focus => SemanticOutcome::Ok,
+            _ => SemanticOutcome::Unsupported,
+        },
         id if (ID_CAL_DAY_BASE..ID_CAL_DAY_BASE + 42).contains(&id) => match action {
             SemanticAction::Invoke | SemanticAction::Select => {
                 let idx = (id - ID_CAL_DAY_BASE) as usize;
@@ -1192,6 +2053,9 @@ pub fn handle_semantic_act(
         id if (ID_AGENDA_ITEM_BASE..ID_AGENDA_ITEM_BASE + VISIBLE_AGENDA_ROWS as u32)
             .contains(&id) =>
         {
+            if let SemanticAction::Scroll(arg) = action {
+                return handle_agenda_scroll(state, arg);
+            }
             let slot = (id - ID_AGENDA_ITEM_BASE) as usize;
             match action {
                 SemanticAction::Invoke | SemanticAction::Select | SemanticAction::Focus => {
@@ -1234,10 +2098,20 @@ pub fn handle_semantic_act(
             }
             _ => SemanticOutcome::Unsupported,
         },
+        ID_CONTACT_LIST_SCROLL => match action {
+            SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                handle_contact_list_scroll(state, arg)
+            }
+            SemanticAction::Focus => SemanticOutcome::Ok,
+            _ => SemanticOutcome::Unsupported,
+        },
         ID_BTN_CONTACT_LIST_UP => match action {
             SemanticAction::Invoke => {
                 state.contact_list_scroll = state.contact_list_scroll.saturating_sub(1);
                 SemanticOutcome::Ok
+            }
+            SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                handle_contact_list_scroll(state, arg)
             }
             _ => SemanticOutcome::Unsupported,
         },
@@ -1250,11 +2124,17 @@ pub fn handle_semantic_act(
                 state.contact_list_scroll = (state.contact_list_scroll + 1).min(max_s);
                 SemanticOutcome::Ok
             }
+            SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                handle_contact_list_scroll(state, arg)
+            }
             _ => SemanticOutcome::Unsupported,
         },
         id if (ID_CONTACT_ITEM_BASE..ID_CONTACT_ITEM_BASE + VISIBLE_CONTACT_ROWS as u32)
             .contains(&id) =>
         {
+            if let SemanticAction::Scroll(arg) = action {
+                return handle_contact_list_scroll(state, arg);
+            }
             let slot = (id - ID_CONTACT_ITEM_BASE) as usize;
             match action {
                 SemanticAction::Invoke | SemanticAction::Select | SemanticAction::Focus => {
@@ -1308,6 +2188,12 @@ pub fn handle_semantic_act(
         ID_INPUT_CONTACT_ORG => handle_textbox_act(state, FocusField::ContactOrg, action),
         ID_INPUT_CONTACT_ROLE => handle_textbox_act(state, FocusField::ContactRole, action),
         ID_INPUT_CONTACT_NOTES => handle_textbox_act(state, FocusField::ContactNotes, action),
+
+        ID_LBL_SUMMARY_PILL
+        | ID_LBL_RFC_BADGE
+        | ID_LBL_CAL_MONTH
+        | ID_STATUS_LEFT
+        | ID_STATUS_RIGHT => SemanticOutcome::Unsupported,
 
         _ => SemanticOutcome::NotFound,
     }

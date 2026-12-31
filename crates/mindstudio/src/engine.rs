@@ -4,8 +4,21 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::Rect;
 use studio_io::FsBackend;
+
+#[inline]
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
 
 use crate::io_formats::{
     export_mermaid, export_opml, export_pdf, export_png, export_svg, import_opml, parse_mind_json,
@@ -328,6 +341,7 @@ pub struct MindStudioState {
     pub status_msg: String,
     pub status_is_err: bool,
     pub pan_drag: Option<PanDrag>,
+    pub sem_log: SemanticLogger,
     undo_stack: Vec<UndoSnap>,
     redo_stack: Vec<UndoSnap>,
     pub cached_layout: MapLayout,
@@ -338,6 +352,27 @@ impl MindStudioState {
         let map = MindMap::preset_freemodos_roadmap();
         let cached_layout = compute_layout(&map);
         let (pan_x, pan_y, zoom_pct) = fit_viewport(cached_layout.bounds, UiLayout::canvas_rect());
+        let mut sem_log = SemanticLogger::new("mindstudio");
+        let start_detail = format!(
+            "nodes={} layout={} theme={} zoom={}%",
+            map.node_count(),
+            map.layout.short_label(),
+            map.theme.short_name(),
+            zoom_pct
+        );
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "mindstudio",
+            &start_detail,
+        );
         Self {
             selected_id: map.root_id,
             map,
@@ -354,6 +389,7 @@ impl MindStudioState {
             ),
             status_is_err: false,
             pan_drag: None,
+            sem_log,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             cached_layout,
@@ -458,8 +494,66 @@ impl MindStudioState {
     }
 
     pub fn zoom_step(&mut self, delta: i32) {
-        self.zoom_pct = (self.zoom_pct + delta).clamp(25, 200);
+        self.set_zoom_pct(self.zoom_pct + delta);
+    }
+
+    pub fn set_zoom_pct(&mut self, pct: i32) {
+        self.zoom_pct = pct.clamp(25, 200);
         self.set_status(format!("Zoom: {}%", self.zoom_pct), false);
+    }
+
+    pub fn pan_by(&mut self, dx: i32, dy: i32) {
+        self.pan_x = self.pan_x.saturating_add(dx).clamp(-4000, 4000);
+        self.pan_y = self.pan_y.saturating_add(dy).clamp(-4000, 4000);
+        self.set_status(format!("Pan: ({}, {})", self.pan_x, self.pan_y), false);
+    }
+
+    pub fn set_selected_progress(&mut self, pct: u8) {
+        let clamped = pct.min(100);
+        self.push_undo();
+        if let Some(n) = self.map.node_mut(self.selected_id) {
+            n.progress = clamped;
+        }
+        self.recompute_layout();
+        if clamped == 100 {
+            self.set_status("Progress -> Done (100%)", false);
+        } else {
+            self.set_status(format!("Progress -> {clamped}%"), false);
+        }
+    }
+
+    pub fn set_fold(&mut self, id: u32, collapsed: bool) -> bool {
+        let Some(node) = self.map.node(id) else {
+            return false;
+        };
+        if node.children.is_empty() {
+            self.set_status("Selected node has no children to fold", false);
+            return false;
+        }
+        if node.collapsed != collapsed {
+            return self.toggle_fold(id);
+        }
+        true
+    }
+
+    pub fn select_outline_step(&mut self, delta: i32) -> bool {
+        let rows = self.visible_outline();
+        if rows.is_empty() {
+            return false;
+        }
+        let cur = rows
+            .iter()
+            .position(|r| r.id == self.selected_id)
+            .unwrap_or(0);
+        let len = rows.len() as i32;
+        let next = ((cur as i32 + delta).rem_euclid(len)) as usize;
+        let target = rows[next].id;
+        if next < self.outline_scroll {
+            self.outline_scroll = next;
+        } else if next >= self.outline_scroll + MAX_VIS_OUTLINE {
+            self.outline_scroll = next + 1 - MAX_VIS_OUTLINE;
+        }
+        self.select_node(target, true)
     }
 
     pub fn center_on_node(&mut self, id: u32) {
@@ -509,6 +603,13 @@ impl MindStudioState {
     pub fn delete_selected_subtree(&mut self) -> bool {
         if self.selected_id == self.map.root_id {
             self.set_status("Cannot delete central root topic", true);
+            self.sem_log.log_error(
+                now_ms(),
+                208,
+                "node.delete",
+                "root",
+                "cannot delete central root topic",
+            );
             return false;
         }
         self.push_undo();
@@ -803,7 +904,13 @@ impl MindStudioState {
         }
     }
 
+    #[cfg(not(target_os = "none"))]
     pub fn save_project<F: FsBackend>(&mut self, fs: &mut F) -> bool {
+        self.save_project_as(fs, LogActor::App)
+    }
+
+    pub fn save_project_as<F: FsBackend>(&mut self, fs: &mut F, actor: LogActor) -> bool {
+        let ts = now_ms();
         let path = if self.path_input.trim().is_empty() {
             String::from(DEFAULT_PROJECT_PATH)
         } else {
@@ -819,16 +926,30 @@ impl MindStudioState {
         match fs.write_file(&path, json.as_bytes()) {
             Ok(()) => {
                 self.set_status(format!("Saved .mind.json ({} B) -> {path}", json.len()), false);
+                self.sem_log.log_file(
+                    ts,
+                    actor,
+                    "mind.save",
+                    &path,
+                    &format!("{}B {} nodes", json.len(), self.map.node_count()),
+                );
                 true
             }
             Err(e) => {
                 self.set_status(format!("Save failed: {e}"), true);
+                self.sem_log.log_error(ts, 101, "mind.save", &path, &e);
                 false
             }
         }
     }
 
+    #[cfg(not(target_os = "none"))]
     pub fn load_project<F: FsBackend>(&mut self, fs: &F) -> bool {
+        self.load_project_as(fs, LogActor::App)
+    }
+
+    pub fn load_project_as<F: FsBackend>(&mut self, fs: &F, actor: LogActor) -> bool {
+        let ts = now_ms();
         let path = if self.path_input.trim().is_empty() {
             String::from(DEFAULT_PROJECT_PATH)
         } else {
@@ -838,11 +959,14 @@ impl MindStudioState {
             Ok(b) => b,
             Err(e) => {
                 self.set_status(format!("Load failed: {e}"), true);
+                self.sem_log.log_error(ts, 102, "mind.load", &path, &e);
                 return false;
             }
         };
         let Ok(text) = core::str::from_utf8(&raw) else {
             self.set_status("Load failed: invalid UTF-8", true);
+            self.sem_log
+                .log_error(ts, 102, "mind.load", &path, "invalid UTF-8");
             return false;
         };
         match parse_mind_json(text) {
@@ -858,31 +982,64 @@ impl MindStudioState {
                     format!("Loaded {} nodes from {path}", self.map.node_count()),
                     false,
                 );
+                self.sem_log.log_file(
+                    ts,
+                    actor,
+                    "mind.load",
+                    &path,
+                    &format!("{} nodes", self.map.node_count()),
+                );
                 true
             }
             Err(e) => {
                 self.set_status(format!("Parse .mind.json failed: {e}"), true);
+                self.sem_log.log_error(ts, 102, "mind.load", &path, &e);
                 false
             }
         }
     }
 
+    #[cfg(not(target_os = "none"))]
     pub fn export_opml_file<F: FsBackend>(&mut self, fs: &mut F) -> bool {
+        self.export_opml_file_as(fs, LogActor::App)
+    }
+
+    pub fn export_opml_file_as<F: FsBackend>(&mut self, fs: &mut F, actor: LogActor) -> bool {
+        let ts = now_ms();
         let path = self.export_path("map.opml");
         let xml = export_opml(&self.map);
         match fs.write_file(&path, xml.as_bytes()) {
             Ok(()) => {
                 self.set_status(format!("Exported OPML 2.0 ({} B) -> {path}", xml.len()), false);
+                self.sem_log.log_file(
+                    ts,
+                    actor,
+                    "opml.export",
+                    &path,
+                    &format!("{}B {} nodes", xml.len(), self.map.node_count()),
+                );
                 true
             }
             Err(e) => {
                 self.set_status(format!("Export OPML failed: {e}"), true);
+                self.sem_log.log_error(ts, 104, "opml.export", &path, &e);
                 false
             }
         }
     }
 
+    #[cfg(not(target_os = "none"))]
     pub fn import_opml_file<F: FsBackend>(&mut self, fs: &F, override_path: Option<&str>) -> bool {
+        self.import_opml_file_as(fs, override_path, LogActor::App)
+    }
+
+    pub fn import_opml_file_as<F: FsBackend>(
+        &mut self,
+        fs: &F,
+        override_path: Option<&str>,
+        actor: LogActor,
+    ) -> bool {
+        let ts = now_ms();
         let path = override_path
             .map(String::from)
             .unwrap_or_else(|| {
@@ -896,11 +1053,14 @@ impl MindStudioState {
             Ok(b) => b,
             Err(e) => {
                 self.set_status(format!("Import OPML failed: {e}"), true);
+                self.sem_log.log_error(ts, 103, "opml.import", &path, &e);
                 return false;
             }
         };
         let Ok(text) = core::str::from_utf8(&raw) else {
             self.set_status("Import OPML failed: invalid UTF-8", true);
+            self.sem_log
+                .log_error(ts, 103, "opml.import", &path, "invalid UTF-8");
             return false;
         };
         match import_opml(text) {
@@ -916,70 +1076,134 @@ impl MindStudioState {
                     format!("Imported OPML ({} nodes) from {path}", self.map.node_count()),
                     false,
                 );
+                self.sem_log.log_file(
+                    ts,
+                    actor,
+                    "opml.import",
+                    &path,
+                    &format!("{} nodes", self.map.node_count()),
+                );
                 true
             }
             Err(e) => {
                 self.set_status(format!("OPML parse error: {e}"), true);
+                self.sem_log.log_error(ts, 103, "opml.import", &path, &e);
                 false
             }
         }
     }
 
+    #[cfg(not(target_os = "none"))]
     pub fn export_mermaid_file<F: FsBackend>(&mut self, fs: &mut F) -> bool {
+        self.export_mermaid_file_as(fs, LogActor::App)
+    }
+
+    pub fn export_mermaid_file_as<F: FsBackend>(&mut self, fs: &mut F, actor: LogActor) -> bool {
+        let ts = now_ms();
         let path = self.export_path("map.mmd");
         let mmd = export_mermaid(&self.map);
         match fs.write_file(&path, mmd.as_bytes()) {
             Ok(()) => {
                 self.set_status(format!("Exported Mermaid ({} B) -> {path}", mmd.len()), false);
+                self.sem_log.log_file(
+                    ts,
+                    actor,
+                    "mmd.export",
+                    &path,
+                    &format!("{}B", mmd.len()),
+                );
                 true
             }
             Err(e) => {
                 self.set_status(format!("Export Mermaid failed: {e}"), true);
+                self.sem_log.log_error(ts, 105, "mmd.export", &path, &e);
                 false
             }
         }
     }
 
+    #[cfg(not(target_os = "none"))]
     pub fn export_svg_file<F: FsBackend>(&mut self, fs: &mut F) -> bool {
+        self.export_svg_file_as(fs, LogActor::App)
+    }
+
+    pub fn export_svg_file_as<F: FsBackend>(&mut self, fs: &mut F, actor: LogActor) -> bool {
+        let ts = now_ms();
         let path = self.export_path("map.svg");
         let svg = export_svg(&self.map);
         match fs.write_file(&path, svg.as_bytes()) {
             Ok(()) => {
                 self.set_status(format!("Exported SVG 1.1 ({} B) -> {path}", svg.len()), false);
+                self.sem_log.log_file(
+                    ts,
+                    actor,
+                    "svg.export",
+                    &path,
+                    &format!("{}B", svg.len()),
+                );
                 true
             }
             Err(e) => {
                 self.set_status(format!("Export SVG failed: {e}"), true);
+                self.sem_log.log_error(ts, 106, "svg.export", &path, &e);
                 false
             }
         }
     }
 
+    #[cfg(not(target_os = "none"))]
     pub fn export_png_file<F: FsBackend>(&mut self, fs: &mut F) -> bool {
+        self.export_png_file_as(fs, LogActor::App)
+    }
+
+    pub fn export_png_file_as<F: FsBackend>(&mut self, fs: &mut F, actor: LogActor) -> bool {
+        let ts = now_ms();
         let path = self.export_path("map.png");
         let png = export_png(&self.map);
         match fs.write_file(&path, &png) {
             Ok(()) => {
                 self.set_status(format!("Exported PNG ({} B) -> {path}", png.len()), false);
+                self.sem_log.log_file(
+                    ts,
+                    actor,
+                    "png.export",
+                    &path,
+                    &format!("{}B", png.len()),
+                );
                 true
             }
             Err(e) => {
                 self.set_status(format!("Export PNG failed: {e}"), true);
+                self.sem_log.log_error(ts, 107, "png.export", &path, &e);
                 false
             }
         }
     }
 
+    #[cfg(not(target_os = "none"))]
     pub fn export_pdf_file<F: FsBackend>(&mut self, fs: &mut F) -> bool {
+        self.export_pdf_file_as(fs, LogActor::App)
+    }
+
+    pub fn export_pdf_file_as<F: FsBackend>(&mut self, fs: &mut F, actor: LogActor) -> bool {
+        let ts = now_ms();
         let path = self.export_path("map.pdf");
         let pdf = export_pdf(&self.map);
         match fs.write_file(&path, &pdf) {
             Ok(()) => {
                 self.set_status(format!("Exported PDF 1.4 ({} B) -> {path}", pdf.len()), false);
+                self.sem_log.log_file(
+                    ts,
+                    actor,
+                    "pdf.export",
+                    &path,
+                    &format!("{}B", pdf.len()),
+                );
                 true
             }
             Err(e) => {
                 self.set_status(format!("Export PDF failed: {e}"), true);
+                self.sem_log.log_error(ts, 108, "pdf.export", &path, &e);
                 false
             }
         }

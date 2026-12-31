@@ -1,23 +1,31 @@
-//! Cross-target OS-Native Semantic UI tree builder and `OP_SEMANTIC_ACT` dispatcher for PDFCraft.
+//! Cross-target OS-Native Semantic Control v3 tree builder, command schema, and
+//! `OP_SEMANTIC_ACT` dispatcher for PDFCraft.
 //!
 //! Compiles on BOTH host (`cargo test`) and bare-metal FreeModOS (`x86_64-unknown-none`).
 
 use alloc::{format, string::String};
 use app_semantic::{
-    Role, SemanticAction, SemanticOutcome, SemanticTree, ST_ENABLED, ST_FOCUSED, ST_INTERACTIVE,
-    ST_SELECTED, ST_VISIBLE,
+    format_schema_json, parse_adjust_delta, parse_command_line, parse_kv_arg, verb_eq,
+    CommandSpec, Role, SemanticAction, SemanticOutcome, SemanticTree, CAP_ADJUST, CAP_INVOKE,
+    CAP_SELECT, CAP_SET_VALUE, CAP_TOGGLE, ST_ENABLED, ST_FOCUSED, ST_INTERACTIVE, ST_SELECTED,
+    ST_VISIBLE,
 };
+pub use app_semantic::NID_APP_CTL;
 use gui_core::Rect;
 
 use crate::{
     engine::{
-        FocusField, LibrarySource, PendingFsOp, Workbench, GRID_COLS, GRID_VISIBLE_SLOTS, LAYOUT,
-        LIB_VISIBLE_ROWS,
+        FocusField, LibrarySource, PendingFsOp, StatusKind, Workbench, GRID_COLS,
+        GRID_VISIBLE_SLOTS, LAYOUT, LIB_VISIBLE_ROWS, TITLEBAR_H, WIN_W,
     },
-    pdf::PageSize,
+    pdf::{PageKind, PageSize, Rotation},
 };
 
-/// Stable, non-zero semantic node IDs for PDFCraft.
+/// Reserved root `NID_APP_CTL` (`id=1`) rect inside the titlebar band (strictly in-bounds,
+/// disjoint from window controls and toolbar).
+pub const APP_CTL_RECT: Rect = Rect::from_xywh(8, 4, (WIN_W as i32) - 80, TITLEBAR_H - 8);
+
+/// Stable, non-zero semantic node IDs for PDFCraft (`NID_APP_CTL = 1` is reserved).
 pub mod ids {
     // Top toolbar actions (10..29)
     pub const BTN_NEW_PAGE: u32 = 10;
@@ -67,7 +75,7 @@ pub mod ids {
     pub const BTN_INSP_SPLIT: u32 = 88;
     pub const BTN_INSP_LAYOUT: u32 = 89;
 
-    // Readable document summaries, inspector outputs, and status bar (120..129)
+    // Readable document summaries, scroll containers, inspector outputs, and status bar (120..129)
     pub const INFO_CANVAS_HEADER: u32 = 120;
     pub const INFO_INSPECTOR_HDR: u32 = 121;
     pub const INFO_PAGE_META: u32 = 122;
@@ -77,11 +85,180 @@ pub mod ids {
     pub const INFO_STATUS: u32 = 126;
 }
 
-/// Build the complete, bounded window-local semantic tree matching exact painted layout rects.
+/// Complete declarative Semantic Control v3 command catalog for `NID_APP_CTL` (`id=1`).
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        verb: "page.add",
+        args: "",
+        summary: "Insert a new page after focused page",
+    },
+    CommandSpec {
+        verb: "page.select",
+        args: "<1..N|all|odd|even|invert>",
+        summary: "Select page index or page set",
+    },
+    CommandSpec {
+        verb: "page.rotate",
+        args: "<cw|ccw|180|0|90|270>",
+        summary: "Rotate selected page(s)",
+    },
+    CommandSpec {
+        verb: "page.move",
+        args: "<left|right>",
+        summary: "Move selected page(s) earlier or later",
+    },
+    CommandSpec {
+        verb: "page.reorder",
+        args: "from=<1..N> to=<1..N>",
+        summary: "Drag-reorder page to target position",
+    },
+    CommandSpec {
+        verb: "page.reverse",
+        args: "",
+        summary: "Reverse document page order",
+    },
+    CommandSpec {
+        verb: "page.dup",
+        args: "",
+        summary: "Duplicate selected page(s)",
+    },
+    CommandSpec {
+        verb: "page.delete",
+        args: "",
+        summary: "Delete selected page(s)",
+    },
+    CommandSpec {
+        verb: "page.title",
+        args: "<TEXT>",
+        summary: "Rename focused page title",
+    },
+    CommandSpec {
+        verb: "page.size",
+        args: "<a4|letter|slide|legal|square>",
+        summary: "Set selected page(s) MediaBox size",
+    },
+    CommandSpec {
+        verb: "page.crop",
+        args: "<+N|-N|=N|0..25|cycle>",
+        summary: "Adjust or set page CropBox margin (%)",
+    },
+    CommandSpec {
+        verb: "page.layout",
+        args: "<cover|report|chart|table|invoice|notes|blank|next>",
+        summary: "Set page template layout style",
+    },
+    CommandSpec {
+        verb: "split.toggle",
+        args: "[1..N]",
+        summary: "Toggle split cut after page",
+    },
+    CommandSpec {
+        verb: "split.export",
+        args: "",
+        summary: "Export split PDF parts to appdata",
+    },
+    CommandSpec {
+        verb: "extract",
+        args: "",
+        summary: "Extract selected pages to PDF",
+    },
+    CommandSpec {
+        verb: "export",
+        args: "[name=<FILE>]",
+        summary: "Export full PDF 1.4 document",
+    },
+    CommandSpec {
+        verb: "doc.name",
+        args: "<NAME>",
+        summary: "Set output PDF filename stem",
+    },
+    CommandSpec {
+        verb: "meta",
+        args: "[title=<TEXT>] [author=<TEXT>]",
+        summary: "Update PDF document Info metadata",
+    },
+    CommandSpec {
+        verb: "watermark",
+        args: "<TEXT|clear>",
+        summary: "Set or clear PDF page watermark",
+    },
+    CommandSpec {
+        verb: "lib.select",
+        args: "<idx|name>",
+        summary: "Select document in library",
+    },
+    CommandSpec {
+        verb: "lib.open",
+        args: "[idx|name]",
+        summary: "Open selected library document",
+    },
+    CommandSpec {
+        verb: "lib.merge",
+        args: "[idx|name]",
+        summary: "Merge library document into pages",
+    },
+    CommandSpec {
+        verb: "lib.refresh",
+        args: "",
+        summary: "Refresh saved PDFs from disk",
+    },
+    CommandSpec {
+        verb: "scroll",
+        args: "<up|down|top|bottom>",
+        summary: "Scroll center page grid",
+    },
+    CommandSpec {
+        verb: "undo",
+        args: "",
+        summary: "Undo last workbench action",
+    },
+    CommandSpec {
+        verb: "help",
+        args: "",
+        summary: "List available commands in status",
+    },
+    CommandSpec {
+        verb: "schema",
+        args: "",
+        summary: "Report Semantic v3 schema summary",
+    },
+    CommandSpec {
+        verb: "status",
+        args: "",
+        summary: "Refresh full document status summary",
+    },
+];
+
+/// Format compact Semantic Control v3 JSON schema (`<= 8 KiB`) for PDFCraft.
+pub fn schema_json(wb: &Workbench) -> String {
+    let tree = build_semantic_tree(wb);
+    format_schema_json("pdfcraft", env!("CARGO_PKG_VERSION"), COMMANDS, &tree)
+}
+
+/// Build the complete, bounded window-local Semantic Control v3 tree matching painted layout rects.
 pub fn build_semantic_tree(wb: &Workbench) -> SemanticTree {
     let mut tree = SemanticTree::new();
+    let parts = wb.split_part_count();
 
-    // --- Top Toolbar ---
+    // --- 0. Root Command/Action Controller (`NID_APP_CTL = 1`) ---
+    let wm_tag = if wb.watermark.is_empty() {
+        String::new()
+    } else {
+        format!(" | WM:{}", wb.watermark)
+    };
+    let ctl_summary = format!(
+        "{} | {}p ({} sel, {} part{}) | by {}{}",
+        wb.output_filename(),
+        wb.pages.len(),
+        wb.selected_count(),
+        parts,
+        if parts == 1 { "" } else { "s" },
+        wb.author,
+        wm_tag,
+    );
+    tree.app_control(APP_CTL_RECT, "PDFCraft Control", &ctl_summary);
+
+    // --- 1. Top Toolbar ---
     tree.button(ids::BTN_NEW_PAGE, LAYOUT.btn_new_page, "Add New Page", true, false);
     tree.button(
         ids::BTN_MERGE,
@@ -133,7 +310,7 @@ pub fn build_semantic_tree(wb: &Workbench) -> SemanticTree {
         false,
     );
 
-    // --- Left Sidebar: Output File, Selection & Split, Document Library ---
+    // --- 2. Left Sidebar: Output File, Selection & Split, Document Library ---
     tree.textbox(
         ids::INPUT_DOC_NAME,
         LAYOUT.input_doc_name,
@@ -172,7 +349,7 @@ pub fn build_semantic_tree(wb: &Workbench) -> SemanticTree {
         .map(|e| e.label.as_str())
         .unwrap_or("None");
     let lib_summary = format!("{} docs | Selected: {}", wb.library.len(), sel_lib_lbl);
-    tree.list(
+    tree.scrollarea(
         ids::INFO_LIBRARY_LIST,
         Rect::new(10, 244, 90, 264),
         "Documents Library",
@@ -211,8 +388,9 @@ pub fn build_semantic_tree(wb: &Workbench) -> SemanticTree {
         };
         let lbl = format!("Doc {}: {}", idx + 1, entry.label);
         let val = format!("{} | {}", kind_tag, entry.detail);
-        tree.list_item(
+        tree.list_item_in(
             ids::LIB_ROW_BASE + slot as u32,
+            ids::INFO_LIBRARY_LIST,
             *row_r,
             &lbl,
             &val,
@@ -235,8 +413,7 @@ pub fn build_semantic_tree(wb: &Workbench) -> SemanticTree {
         false,
     );
 
-    // --- Center Canvas: Summary Header, Scroll Controls & Visible 3x2 Page Grid ---
-    let parts = wb.split_part_count();
+    // --- 3. Center Canvas: ScrollArea Header, Scroll Controls & Visible 3x2 Page Grid ---
     let canvas_summary = format!(
         "{} | {} pages, {} selected, {} part{}, Row {}/{}",
         wb.output_filename(),
@@ -247,7 +424,7 @@ pub fn build_semantic_tree(wb: &Workbench) -> SemanticTree {
         wb.scroll_row + 1,
         wb.max_scroll_row() + 1,
     );
-    tree.label_val(
+    tree.scrollarea(
         ids::INFO_CANVAS_HEADER,
         Rect::new(196, 74, 544, 96),
         "Document Pages Summary",
@@ -284,15 +461,17 @@ pub fn build_semantic_tree(wb: &Workbench) -> SemanticTree {
             page.spec.crop_pct,
             if page.split_after { " | Split" } else { "" },
         );
-        let mut card_st = ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE;
+        let mut card_st =
+            ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_SELECT | CAP_INVOKE | CAP_TOGGLE;
         if page.selected {
             card_st |= ST_SELECTED;
         }
         if wb.focused_page == page_idx && wb.focus_field == FocusField::None {
             card_st |= ST_FOCUSED;
         }
-        tree.push(
+        tree.push_child(
             ids::PAGE_CARD_BASE + slot as u32,
+            ids::INFO_CANVAS_HEADER,
             Role::ListItem,
             card_st,
             LAYOUT.card_slots[slot],
@@ -321,7 +500,7 @@ pub fn build_semantic_tree(wb: &Workbench) -> SemanticTree {
         }
     }
 
-    // --- Right Page Inspector ---
+    // --- 4. Right Page Inspector ---
     if let Some(page) = wb.pages.get(wb.focused_page) {
         let insp_hdr = format!(
             "Page #{} of {}: {}",
@@ -403,16 +582,22 @@ pub fn build_semantic_tree(wb: &Workbench) -> SemanticTree {
         );
 
         let crop_val = format!("Crop {}%", page.spec.crop_pct);
-        let mut crop_st = ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE;
+        let mut crop_st = ST_VISIBLE
+            | ST_ENABLED
+            | ST_INTERACTIVE
+            | CAP_ADJUST
+            | CAP_SET_VALUE
+            | CAP_INVOKE
+            | CAP_TOGGLE;
         if page.spec.crop_pct > 0 {
             crop_st |= ST_SELECTED;
         }
         tree.push(
             ids::BTN_INSP_CROP,
-            Role::Button,
+            Role::Slider,
             crop_st,
             LAYOUT.btn_insp_crop,
-            "Cycle Page Crop Margin",
+            "Page Crop Margin",
             &crop_val,
         );
 
@@ -427,7 +612,7 @@ pub fn build_semantic_tree(wb: &Workbench) -> SemanticTree {
         tree.push(
             ids::BTN_INSP_LAYOUT,
             Role::Button,
-            ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE,
+            ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_INVOKE | CAP_SELECT,
             LAYOUT.btn_insp_layout,
             "Cycle Page Template Style",
             page.spec.kind.label(),
@@ -473,10 +658,497 @@ pub fn build_semantic_tree(wb: &Workbench) -> SemanticTree {
         );
     }
 
-    // --- Bottom Status Bar ---
+    // --- 5. Bottom Status Bar ---
     tree.label_val(ids::INFO_STATUS, LAYOUT.status_bar, "Status", &wb.status_text);
 
     tree
+}
+
+fn unquote_if_wrapped(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2 {
+        let b = t.as_bytes();
+        if (b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'') {
+            return &t[1..t.len() - 1];
+        }
+    }
+    t
+}
+
+fn handle_grid_scroll(wb: &mut Workbench, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let max_row = wb.max_scroll_row();
+    if verb_eq(s, "up") {
+        wb.scroll_by(-1);
+        return SemanticOutcome::Ok;
+    }
+    if verb_eq(s, "down") {
+        wb.scroll_by(1);
+        return SemanticOutcome::Ok;
+    }
+    if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        wb.scroll_by(-2);
+        return SemanticOutcome::Ok;
+    }
+    if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        wb.scroll_by(2);
+        return SemanticOutcome::Ok;
+    }
+    if verb_eq(s, "top") || verb_eq(s, "home") {
+        wb.scroll_row = 0;
+        wb.set_status(StatusKind::Info, String::from("Scrolled to top of pages"));
+        return SemanticOutcome::Ok;
+    }
+    if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        wb.scroll_row = max_row;
+        wb.set_status(StatusKind::Info, String::from("Scrolled to bottom of pages"));
+        return SemanticOutcome::Ok;
+    }
+    if let Some(next) = parse_adjust_delta(s, wb.scroll_row as i32, 1, 0, max_row as i32) {
+        wb.scroll_row = next.max(0) as usize;
+        wb.set_status(
+            StatusKind::Info,
+            format!("Viewing page row {}/{}", wb.scroll_row + 1, max_row + 1),
+        );
+        return SemanticOutcome::Ok;
+    }
+    SemanticOutcome::Unsupported
+}
+
+fn handle_lib_scroll(wb: &mut Workbench, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let max_s = wb.max_lib_scroll();
+    if verb_eq(s, "up") {
+        wb.scroll_lib_by(-1);
+        return SemanticOutcome::Ok;
+    }
+    if verb_eq(s, "down") {
+        wb.scroll_lib_by(1);
+        return SemanticOutcome::Ok;
+    }
+    if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        wb.scroll_lib_by(-(LIB_VISIBLE_ROWS as i32));
+        return SemanticOutcome::Ok;
+    }
+    if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        wb.scroll_lib_by(LIB_VISIBLE_ROWS as i32);
+        return SemanticOutcome::Ok;
+    }
+    if verb_eq(s, "top") || verb_eq(s, "home") {
+        wb.lib_scroll = 0;
+        wb.set_status(StatusKind::Info, String::from("Library scrolled to top"));
+        return SemanticOutcome::Ok;
+    }
+    if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        wb.lib_scroll = max_s;
+        wb.set_status(StatusKind::Info, String::from("Library scrolled to bottom"));
+        return SemanticOutcome::Ok;
+    }
+    if let Some(next) = parse_adjust_delta(s, wb.lib_scroll as i32, 1, 0, max_s as i32) {
+        wb.lib_scroll = next.max(0) as usize;
+        return SemanticOutcome::Ok;
+    }
+    SemanticOutcome::Unsupported
+}
+
+fn handle_crop_arg(wb: &mut Workbench, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    if verb_eq(s, "cycle") {
+        wb.cycle_selected_crop();
+        return SemanticOutcome::Ok;
+    }
+    let clean = s.strip_suffix('%').unwrap_or(s).trim();
+    let cur = wb
+        .pages
+        .get(wb.focused_page)
+        .map(|p| p.spec.crop_pct as i32)
+        .unwrap_or(0);
+    let Some(next) = parse_adjust_delta(clean, cur, 3, 0, 25) else {
+        return SemanticOutcome::Unsupported;
+    };
+    wb.set_selected_crop_pct(next.clamp(0, 25) as u8);
+    SemanticOutcome::Ok
+}
+
+fn resolve_library_index(wb: &Workbench, arg: &str) -> Option<usize> {
+    let a = unquote_if_wrapped(arg);
+    if a.is_empty() {
+        return None;
+    }
+    if let Ok(idx) = a.parse::<usize>() {
+        if idx < wb.library.len() {
+            return Some(idx);
+        }
+        return None;
+    }
+    let lower = a.to_ascii_lowercase();
+    wb.library.iter().position(|e| {
+        e.filename.to_ascii_lowercase() == lower
+            || e.label.to_ascii_lowercase() == lower
+            || e.filename.to_ascii_lowercase().contains(&lower)
+            || e.label.to_ascii_lowercase().contains(&lower)
+    })
+}
+
+/// Execute a Semantic Control v3 command string against `Workbench`.
+pub fn execute_command(wb: &mut Workbench, raw: &str) -> (SemanticOutcome, Option<PendingFsOp>) {
+    let (verb, args) = parse_command_line(raw);
+    if verb.is_empty() {
+        return (SemanticOutcome::Unsupported, None);
+    }
+
+    if verb_eq(verb, "page.add") || verb_eq(verb, "add") {
+        wb.add_new_page();
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "page.select") {
+        let a = args.trim();
+        if verb_eq(a, "all") {
+            wb.select_all();
+            return (SemanticOutcome::Ok, None);
+        }
+        if verb_eq(a, "odd") {
+            wb.select_odd();
+            return (SemanticOutcome::Ok, None);
+        }
+        if verb_eq(a, "even") {
+            wb.select_even();
+            return (SemanticOutcome::Ok, None);
+        }
+        if verb_eq(a, "invert") || verb_eq(a, "inv") {
+            wb.select_invert();
+            return (SemanticOutcome::Ok, None);
+        }
+        let Ok(page_num) = a.parse::<usize>() else {
+            return (SemanticOutcome::Unsupported, None);
+        };
+        if page_num == 0 || page_num > wb.pages.len() {
+            return (SemanticOutcome::Unsupported, None);
+        }
+        wb.select_single(page_num - 1);
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "page.rotate") || verb_eq(verb, "rotate") {
+        let a = args.trim();
+        if verb_eq(a, "cw") || verb_eq(a, "right") || a == "+90" {
+            wb.rotate_selected_cw();
+            return (SemanticOutcome::Ok, None);
+        }
+        if verb_eq(a, "ccw") || verb_eq(a, "left") || a == "-90" {
+            wb.rotate_selected_ccw();
+            return (SemanticOutcome::Ok, None);
+        }
+        if a == "180" || verb_eq(a, "flip") {
+            wb.rotate_selected_180();
+            return (SemanticOutcome::Ok, None);
+        }
+        if a == "0" {
+            wb.set_selected_rotation(Rotation::Deg0);
+            return (SemanticOutcome::Ok, None);
+        }
+        if a == "90" {
+            wb.set_selected_rotation(Rotation::Deg90);
+            return (SemanticOutcome::Ok, None);
+        }
+        if a == "270" {
+            wb.set_selected_rotation(Rotation::Deg270);
+            return (SemanticOutcome::Ok, None);
+        }
+        return (SemanticOutcome::Unsupported, None);
+    }
+
+    if verb_eq(verb, "page.move") {
+        let a = args.trim();
+        if verb_eq(a, "left") || verb_eq(a, "earlier") || verb_eq(a, "prev") {
+            wb.move_selected_left();
+            return (SemanticOutcome::Ok, None);
+        }
+        if verb_eq(a, "right") || verb_eq(a, "later") || verb_eq(a, "next") {
+            wb.move_selected_right();
+            return (SemanticOutcome::Ok, None);
+        }
+        return (SemanticOutcome::Unsupported, None);
+    }
+
+    if verb_eq(verb, "page.reorder") || verb_eq(verb, "reorder") {
+        let from_opt = parse_kv_arg(args, "from").and_then(|v| v.parse::<usize>().ok());
+        let to_opt = parse_kv_arg(args, "to").and_then(|v| v.parse::<usize>().ok());
+        let (from_1, to_1) = match (from_opt, to_opt) {
+            (Some(f), Some(t)) => (f, t),
+            _ => {
+                let mut parts = args.split_ascii_whitespace();
+                let (Some(f), Some(t)) = (
+                    parts.next().and_then(|v| v.parse::<usize>().ok()),
+                    parts.next().and_then(|v| v.parse::<usize>().ok()),
+                ) else {
+                    return (SemanticOutcome::Unsupported, None);
+                };
+                (f, t)
+            }
+        };
+        if from_1 == 0 || to_1 == 0 || from_1 > wb.pages.len() || to_1 > wb.pages.len() {
+            return (SemanticOutcome::Unsupported, None);
+        }
+        wb.reorder_page(from_1 - 1, to_1 - 1);
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "page.reverse") || verb_eq(verb, "reverse") {
+        wb.reverse_order();
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "page.dup") || verb_eq(verb, "page.duplicate") || verb_eq(verb, "duplicate") {
+        wb.duplicate_selected();
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "page.delete") || verb_eq(verb, "delete") {
+        wb.delete_selected();
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "page.title") {
+        let text = unquote_if_wrapped(args);
+        if text.is_empty() {
+            return (SemanticOutcome::Unsupported, None);
+        }
+        return if wb.set_focused_page_title(text) {
+            (SemanticOutcome::Ok, None)
+        } else {
+            (SemanticOutcome::NotFound, None)
+        };
+    }
+
+    if verb_eq(verb, "page.size") {
+        let a = args.trim();
+        let sz = if verb_eq(a, "a4") {
+            Some(PageSize::A4)
+        } else if verb_eq(a, "letter") || verb_eq(a, "ltr") {
+            Some(PageSize::Letter)
+        } else if verb_eq(a, "slide") || verb_eq(a, "16:9") || verb_eq(a, "slide16x9") {
+            Some(PageSize::Slide16x9)
+        } else if verb_eq(a, "legal") || verb_eq(a, "lgl") {
+            Some(PageSize::Legal)
+        } else if verb_eq(a, "square") || verb_eq(a, "sq") {
+            Some(PageSize::Square)
+        } else {
+            None
+        };
+        let Some(size) = sz else {
+            return (SemanticOutcome::Unsupported, None);
+        };
+        wb.set_selected_size(size);
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "page.crop") || verb_eq(verb, "crop") {
+        return (handle_crop_arg(wb, args), None);
+    }
+
+    if verb_eq(verb, "page.layout") {
+        let a = args.trim();
+        if verb_eq(a, "next") || verb_eq(a, "cycle") {
+            wb.cycle_focused_layout();
+            return (SemanticOutcome::Ok, None);
+        }
+        let kind = if verb_eq(a, "cover") {
+            Some(PageKind::Cover)
+        } else if verb_eq(a, "report") {
+            Some(PageKind::Report)
+        } else if verb_eq(a, "chart") {
+            Some(PageKind::Chart)
+        } else if verb_eq(a, "table") {
+            Some(PageKind::Table)
+        } else if verb_eq(a, "invoice") {
+            Some(PageKind::Invoice)
+        } else if verb_eq(a, "notes") {
+            Some(PageKind::Notes)
+        } else if verb_eq(a, "blank") {
+            Some(PageKind::Blank)
+        } else {
+            None
+        };
+        let Some(k) = kind else {
+            return (SemanticOutcome::Unsupported, None);
+        };
+        wb.set_selected_layout(k);
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "split.toggle") || verb_eq(verb, "split") {
+        let a = args.trim();
+        let idx = if a.is_empty() {
+            wb.focused_page
+        } else if let Ok(p) = a.parse::<usize>() {
+            if p == 0 || p > wb.pages.len() {
+                return (SemanticOutcome::Unsupported, None);
+            }
+            p - 1
+        } else {
+            return (SemanticOutcome::Unsupported, None);
+        };
+        wb.toggle_split_after(idx);
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "split.export") {
+        let op = wb.build_split_export();
+        return (SemanticOutcome::Ok, op);
+    }
+
+    if verb_eq(verb, "extract") {
+        let op = wb.build_extract_export();
+        return (SemanticOutcome::Ok, op);
+    }
+
+    if verb_eq(verb, "export") {
+        if let Some(name) = parse_kv_arg(args, "name") {
+            wb.set_doc_name(name);
+            wb.focus_field = FocusField::None;
+        }
+        let op = wb.build_full_export();
+        return (SemanticOutcome::Ok, op);
+    }
+
+    if verb_eq(verb, "doc.name") {
+        let name = unquote_if_wrapped(args);
+        if name.is_empty() {
+            return (SemanticOutcome::Unsupported, None);
+        }
+        wb.set_doc_name(name);
+        wb.focus_field = FocusField::None;
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "meta") || verb_eq(verb, "metadata") {
+        let title_arg = parse_kv_arg(args, "title");
+        let author_arg = parse_kv_arg(args, "author");
+        if title_arg.is_none() && author_arg.is_none() {
+            return (SemanticOutcome::Unsupported, None);
+        }
+        if let Some(t) = title_arg {
+            wb.set_doc_name(t);
+            wb.focus_field = FocusField::None;
+        }
+        if let Some(a) = author_arg {
+            wb.set_author(a);
+        }
+        wb.set_status(
+            StatusKind::Success,
+            format!("Meta updated: {} | Author: {}", wb.output_filename(), wb.author),
+        );
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "watermark") {
+        if args.trim().is_empty() {
+            return (SemanticOutcome::Unsupported, None);
+        }
+        wb.set_watermark(unquote_if_wrapped(args));
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "lib.select") {
+        let Some(idx) = resolve_library_index(wb, args) else {
+            return (SemanticOutcome::Unsupported, None);
+        };
+        wb.select_library(idx);
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "lib.open") {
+        if !args.trim().is_empty() {
+            let Some(idx) = resolve_library_index(wb, args) else {
+                return (SemanticOutcome::Unsupported, None);
+            };
+            wb.select_library(idx);
+        }
+        let op = wb.load_or_merge_selected_library(false);
+        return (SemanticOutcome::Ok, op);
+    }
+
+    if verb_eq(verb, "lib.merge") || verb_eq(verb, "merge") {
+        if !args.trim().is_empty() {
+            let Some(idx) = resolve_library_index(wb, args) else {
+                return (SemanticOutcome::Unsupported, None);
+            };
+            wb.select_library(idx);
+        }
+        let op = wb.load_or_merge_selected_library(true);
+        return (SemanticOutcome::Ok, op);
+    }
+
+    if verb_eq(verb, "lib.refresh") {
+        wb.set_status(
+            StatusKind::Info,
+            String::from("Refreshed /home/.appdata/pdfcraft"),
+        );
+        return (SemanticOutcome::Ok, Some(PendingFsOp::RefreshDiskFiles));
+    }
+
+    if verb_eq(verb, "scroll") {
+        return (handle_grid_scroll(wb, args), None);
+    }
+
+    if verb_eq(verb, "undo") {
+        wb.undo();
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "help") {
+        wb.set_status(
+            StatusKind::Info,
+            String::from(
+                "Cmds: page.* split.* extract export doc.name meta watermark lib.* scroll undo",
+            ),
+        );
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "schema") {
+        let js = schema_json(wb);
+        wb.set_status(
+            StatusKind::Info,
+            format!("Schema v3: {} cmds, {} bytes", COMMANDS.len(), js.len()),
+        );
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "status") {
+        let (_, est_bytes) = wb.estimate_output();
+        wb.set_status(
+            StatusKind::Info,
+            format!(
+                "{} | {}p ({} sel, {} parts) | ~{} KB | by {}{}",
+                wb.output_filename(),
+                wb.pages.len(),
+                wb.selected_count(),
+                wb.split_part_count(),
+                (est_bytes + 512) / 1024,
+                wb.author,
+                if wb.watermark.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | WM:{}", wb.watermark)
+                }
+            ),
+        );
+        return (SemanticOutcome::Ok, None);
+    }
+
+    (SemanticOutcome::Unsupported, None)
 }
 
 /// Dispatch a direct zero-coordinate OS-native `OP_SEMANTIC_ACT` request onto `Workbench`.
@@ -485,6 +1157,18 @@ pub fn handle_semantic_act(
     node_id: u32,
     action: SemanticAction<'_>,
 ) -> (SemanticOutcome, Option<PendingFsOp>) {
+    // Root Command/Action Controller (`NID_APP_CTL = 1`) — supports Command + SetValue fallback.
+    if node_id == NID_APP_CTL {
+        wb.focus_field = FocusField::None;
+        return match action {
+            SemanticAction::Command(cmd) | SemanticAction::SetValue(cmd) => {
+                execute_command(wb, cmd)
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, None),
+            _ => (SemanticOutcome::Unsupported, None),
+        };
+    }
+
     // Keep text input focus only when acting on that input itself.
     if node_id != ids::INPUT_DOC_NAME && node_id != ids::INPUT_PAGE_TITLE {
         wb.focus_field = FocusField::None;
@@ -511,11 +1195,27 @@ pub fn handle_semantic_act(
                 wb.rotate_selected_ccw();
                 (SemanticOutcome::Ok, None)
             }
+            SemanticAction::Adjust(arg) => {
+                if arg.trim().starts_with('+') || verb_eq(arg.trim(), "inc") {
+                    wb.rotate_selected_cw();
+                } else {
+                    wb.rotate_selected_ccw();
+                }
+                (SemanticOutcome::Ok, None)
+            }
             _ => (SemanticOutcome::Unsupported, None),
         },
         ids::BTN_ROT_R | ids::BTN_INSP_ROT_R => match action {
             SemanticAction::Invoke => {
                 wb.rotate_selected_cw();
+                (SemanticOutcome::Ok, None)
+            }
+            SemanticAction::Adjust(arg) => {
+                if arg.trim().starts_with('-') || verb_eq(arg.trim(), "dec") {
+                    wb.rotate_selected_ccw();
+                } else {
+                    wb.rotate_selected_cw();
+                }
                 (SemanticOutcome::Ok, None)
             }
             _ => (SemanticOutcome::Unsupported, None),
@@ -644,11 +1344,17 @@ pub fn handle_semantic_act(
             }
             _ => (SemanticOutcome::Unsupported, None),
         },
+        ids::INFO_LIBRARY_LIST => match action {
+            SemanticAction::Scroll(arg) => (handle_lib_scroll(wb, arg), None),
+            SemanticAction::Focus => (SemanticOutcome::Ok, None),
+            _ => (SemanticOutcome::Unsupported, None),
+        },
         ids::BTN_LIB_UP => match action {
             SemanticAction::Invoke => {
                 wb.scroll_lib_by(-1);
                 (SemanticOutcome::Ok, None)
             }
+            SemanticAction::Scroll(arg) => (handle_lib_scroll(wb, arg), None),
             _ => (SemanticOutcome::Unsupported, None),
         },
         ids::BTN_LIB_DN => match action {
@@ -656,12 +1362,13 @@ pub fn handle_semantic_act(
                 wb.scroll_lib_by(1);
                 (SemanticOutcome::Ok, None)
             }
+            SemanticAction::Scroll(arg) => (handle_lib_scroll(wb, arg), None),
             _ => (SemanticOutcome::Unsupported, None),
         },
         ids::BTN_REFRESH_LIB => match action {
             SemanticAction::Invoke => {
                 wb.set_status(
-                    crate::engine::StatusKind::Info,
+                    StatusKind::Info,
                     String::from("Refreshed /home/.appdata/pdfcraft"),
                 );
                 (SemanticOutcome::Ok, Some(PendingFsOp::RefreshDiskFiles))
@@ -669,6 +1376,9 @@ pub fn handle_semantic_act(
             _ => (SemanticOutcome::Unsupported, None),
         },
         id if (ids::LIB_ROW_BASE..ids::LIB_ROW_BASE + LIB_VISIBLE_ROWS as u32).contains(&id) => {
+            if let SemanticAction::Scroll(arg) = action {
+                return (handle_lib_scroll(wb, arg), None);
+            }
             let slot = (id - ids::LIB_ROW_BASE) as usize;
             let idx = wb.lib_scroll + slot;
             if idx >= wb.library.len() {
@@ -698,11 +1408,18 @@ pub fn handle_semantic_act(
         },
 
         // --- Center page grid ---
+        ids::INFO_CANVAS_HEADER => match action {
+            SemanticAction::Scroll(arg) => (handle_grid_scroll(wb, arg), None),
+            SemanticAction::Focus => (SemanticOutcome::Ok, None),
+            SemanticAction::Command(cmd) => execute_command(wb, cmd),
+            _ => (SemanticOutcome::Unsupported, None),
+        },
         ids::BTN_SCROLL_UP => match action {
             SemanticAction::Invoke => {
                 wb.scroll_by(-1);
                 (SemanticOutcome::Ok, None)
             }
+            SemanticAction::Scroll(arg) => (handle_grid_scroll(wb, arg), None),
             _ => (SemanticOutcome::Unsupported, None),
         },
         ids::BTN_SCROLL_DN => match action {
@@ -710,11 +1427,15 @@ pub fn handle_semantic_act(
                 wb.scroll_by(1);
                 (SemanticOutcome::Ok, None)
             }
+            SemanticAction::Scroll(arg) => (handle_grid_scroll(wb, arg), None),
             _ => (SemanticOutcome::Unsupported, None),
         },
         id if (ids::PAGE_CARD_BASE..ids::PAGE_CARD_BASE + GRID_VISIBLE_SLOTS as u32)
             .contains(&id) =>
         {
+            if let SemanticAction::Scroll(arg) = action {
+                return (handle_grid_scroll(wb, arg), None);
+            }
             let slot = (id - ids::PAGE_CARD_BASE) as usize;
             let idx = wb.scroll_row * GRID_COLS + slot;
             if idx >= wb.pages.len() {
@@ -811,10 +1532,14 @@ pub fn handle_semantic_act(
                 wb.cycle_selected_crop();
                 (SemanticOutcome::Ok, None)
             }
+            SemanticAction::Adjust(arg) | SemanticAction::SetValue(arg) => {
+                (handle_crop_arg(wb, arg), None)
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, None),
             _ => (SemanticOutcome::Unsupported, None),
         },
         ids::BTN_INSP_LAYOUT => match action {
-            SemanticAction::Invoke => {
+            SemanticAction::Invoke | SemanticAction::Select => {
                 wb.cycle_focused_layout();
                 (SemanticOutcome::Ok, None)
             }
@@ -823,13 +1548,25 @@ pub fn handle_semantic_act(
         ids::INFO_STREAM_PREVIEW => match action {
             SemanticAction::Focus | SemanticAction::Invoke => {
                 wb.set_status(
-                    crate::engine::StatusKind::Info,
+                    StatusKind::Info,
                     format!("Inspecting PDF stream text for page #{}", wb.focused_page + 1),
                 );
                 (SemanticOutcome::Ok, None)
             }
+            SemanticAction::SetValue(text) => {
+                if wb.set_focused_subtitle(text) {
+                    (SemanticOutcome::Ok, None)
+                } else {
+                    (SemanticOutcome::NotFound, None)
+                }
+            }
+            SemanticAction::Scroll(arg) => (handle_grid_scroll(wb, arg), None),
             _ => (SemanticOutcome::Unsupported, None),
         },
+        ids::INFO_INSPECTOR_HDR
+        | ids::INFO_PAGE_META
+        | ids::INFO_PDF_SUMMARY
+        | ids::INFO_STATUS => (SemanticOutcome::Unsupported, None),
 
         _ => (SemanticOutcome::NotFound, None),
     }
@@ -840,17 +1577,47 @@ mod tests {
     use super::*;
     use crate::{
         engine::{WIN_H, WIN_W},
-        pdf::{PageKind, Rotation},
+        pdf::{parse_pdf, verify_pdf_structure, PageKind, Rotation},
     };
     use alloc::{string::ToString, vec};
-    use app_semantic::ST_CHECKED;
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, CAP_COMMAND,
+        CAP_SCROLL, SCHEMA_JSON_MAX, ST_CHECKED,
+    };
 
     #[test]
-    fn semantic_tree_valid_on_default_and_alternate_states() {
+    fn semantic_tree_valid_v3_on_default_and_alternate_states() {
         let mut wb = Workbench::new();
         let t0 = build_semantic_tree(&wb);
-        t0.assert_valid(WIN_W as i32, WIN_H as i32);
+        t0.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert!(t0.len() >= 55 && t0.len() <= app_semantic::MAX_NODES);
+
+        let ctl = t0.find(NID_APP_CTL).unwrap();
+        assert_eq!(ctl.role, Role::Command);
+        assert_eq!(ctl.label, "PDFCraft Control");
+        assert_ne!(ctl.states & CAP_COMMAND, 0);
+        assert_ne!(ctl.states & CAP_SET_VALUE, 0);
+
+        let grid = t0.find(ids::INFO_CANVAS_HEADER).unwrap();
+        assert_eq!(grid.role, Role::ScrollArea);
+        assert_ne!(grid.states & CAP_SCROLL, 0);
+        assert_eq!(
+            t0.find(ids::PAGE_CARD_BASE).unwrap().parent_id,
+            ids::INFO_CANVAS_HEADER
+        );
+
+        let lib = t0.find(ids::INFO_LIBRARY_LIST).unwrap();
+        assert_eq!(lib.role, Role::ScrollArea);
+        assert_ne!(lib.states & CAP_SCROLL, 0);
+        assert_eq!(
+            t0.find(ids::LIB_ROW_BASE).unwrap().parent_id,
+            ids::INFO_LIBRARY_LIST
+        );
+
+        let crop = t0.find(ids::BTN_INSP_CROP).unwrap();
+        assert_eq!(crop.role, Role::Slider);
+        assert_ne!(crop.states & CAP_ADJUST, 0);
+
         assert_eq!(t0.find(ids::INPUT_DOC_NAME).unwrap().value, "q4_packet");
         assert_eq!(t0.find(ids::INPUT_PAGE_TITLE).unwrap().value, "Q4 Launch Plan");
         assert!(t0.find(ids::INFO_STATUS).unwrap().value.contains("Ready"));
@@ -866,7 +1633,7 @@ mod tests {
         wb.rotate_selected_cw();
         wb.cycle_selected_crop();
         let t1 = build_semantic_tree(&wb);
-        t1.assert_valid(WIN_W as i32, WIN_H as i32);
+        t1.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert_ne!(t1.find(ids::INPUT_DOC_NAME).unwrap().states & ST_FOCUSED, 0);
         assert_ne!(t1.find(ids::BTN_INSP_SPLIT).unwrap().states & ST_CHECKED, 0);
         assert!(t1.find(ids::INFO_PAGE_META).unwrap().value.contains("Rot 90d"));
@@ -884,13 +1651,13 @@ mod tests {
         ]); // 3 disk + 4 builtin = 7 entries
         wb.scroll_lib_by(2);
         let t2 = build_semantic_tree(&wb);
-        t2.assert_valid(WIN_W as i32, WIN_H as i32);
+        t2.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert_ne!(t2.find(ids::BTN_SCROLL_UP).unwrap().states & ST_ENABLED, 0);
         assert_ne!(t2.find(ids::BTN_LIB_UP).unwrap().states & ST_ENABLED, 0);
         assert!(t2.find(ids::PAGE_CARD_BASE).unwrap().label.starts_with("Page 7:"));
         wb.scroll_by(-1);
         let t2b = build_semantic_tree(&wb);
-        t2b.assert_valid(WIN_W as i32, WIN_H as i32);
+        t2b.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert!(t2b.find(ids::PAGE_CARD_BASE).unwrap().label.starts_with("Page 4:"));
 
         // Alternate state 3: single-page document (Blank sheet)
@@ -903,22 +1670,22 @@ mod tests {
         wb.load_or_merge_selected_library(false);
         assert_eq!(wb.pages.len(), 1);
         let t3 = build_semantic_tree(&wb);
-        t3.assert_valid(WIN_W as i32, WIN_H as i32);
+        t3.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert!(t3.find(ids::PAGE_SPLIT_BASE).is_none());
         assert_eq!(t3.find(ids::BTN_DEL).unwrap().states & ST_ENABLED, 0);
     }
 
     #[test]
-    fn semantic_act_supports_invoke_select_toggle_setvalue_focus_and_notfound() {
+    fn semantic_act_supports_all_8_actions_and_notfound() {
         let mut wb = Workbench::new();
 
-        // Invoke: Rotate Right
+        // 1. Invoke: Rotate Right
         let (out, op) = handle_semantic_act(&mut wb, ids::BTN_ROT_R, SemanticAction::Invoke);
         assert_eq!(out, SemanticOutcome::Ok);
         assert!(op.is_none());
         assert_eq!(wb.pages[0].spec.rotation, Rotation::Deg90);
 
-        // Toggle: Page #2 checkbox (multi-select) & Split cut after Page #1
+        // 2. Toggle: Page #2 checkbox (multi-select) & Split cut after Page #1
         let (out, _) = handle_semantic_act(&mut wb, ids::PAGE_CHECK_BASE + 1, SemanticAction::Toggle);
         assert_eq!(out, SemanticOutcome::Ok);
         assert_eq!(wb.selected_count(), 2);
@@ -927,7 +1694,7 @@ mod tests {
         assert_eq!(out, SemanticOutcome::Ok);
         assert_eq!(wb.split_part_count(), 2);
 
-        // Select: Page #3 card & Page Size 16:9 & Library row #2 (Invoice Kit)
+        // 3. Select: Page #3 card & Page Size 16:9 & Library row #2 (Invoice Kit)
         let (out, _) = handle_semantic_act(&mut wb, ids::PAGE_CARD_BASE + 2, SemanticAction::Select);
         assert_eq!(out, SemanticOutcome::Ok);
         assert_eq!(wb.focused_page, 2);
@@ -940,7 +1707,7 @@ mod tests {
         assert_eq!(out, SemanticOutcome::Ok);
         assert_eq!(wb.selected_lib, 2);
 
-        // SetValue: Output PDF Filename & Focused Page Title
+        // 4. SetValue: Output PDF Filename & Focused Page Title & Stream Subtitle
         let (out, _) = handle_semantic_act(
             &mut wb,
             ids::INPUT_DOC_NAME,
@@ -957,7 +1724,15 @@ mod tests {
         assert_eq!(out, SemanticOutcome::Ok);
         assert_eq!(wb.pages[2].spec.title, "Board Metrics Q4");
 
-        // Focus: Output PDF Filename & Stream Preview
+        let (out, _) = handle_semantic_act(
+            &mut wb,
+            ids::INFO_STREAM_PREVIEW,
+            SemanticAction::SetValue("Quarterly KPI breakdown"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(wb.pages[2].spec.subtitle, "Quarterly KPI breakdown");
+
+        // 5. Focus: Output PDF Filename & Stream Preview
         let (out, _) = handle_semantic_act(&mut wb, ids::INPUT_DOC_NAME, SemanticAction::Focus);
         assert_eq!(out, SemanticOutcome::Ok);
         assert_eq!(wb.focus_field, FocusField::DocName);
@@ -965,6 +1740,71 @@ mod tests {
         let (out, _) = handle_semantic_act(&mut wb, ids::INFO_STREAM_PREVIEW, SemanticAction::Focus);
         assert_eq!(out, SemanticOutcome::Ok);
         assert_eq!(wb.focus_field, FocusField::None);
+
+        // 6. Adjust: Crop slider (+10, -4, =15, min, max)
+        assert_eq!(
+            handle_semantic_act(&mut wb, ids::BTN_INSP_CROP, SemanticAction::Adjust("+10")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(wb.pages[2].spec.crop_pct, 10);
+        assert_eq!(
+            handle_semantic_act(&mut wb, ids::BTN_INSP_CROP, SemanticAction::Adjust("-4")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(wb.pages[2].spec.crop_pct, 6);
+        assert_eq!(
+            handle_semantic_act(&mut wb, ids::BTN_INSP_CROP, SemanticAction::Adjust("max")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(wb.pages[2].spec.crop_pct, 25);
+        assert_eq!(
+            handle_semantic_act(&mut wb, ids::BTN_INSP_CROP, SemanticAction::Adjust("min")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(wb.pages[2].spec.crop_pct, 0);
+
+        // 7. Scroll: Merge pages so grid has >2 rows, then scroll page grid & library
+        wb.load_or_merge_selected_library(true); // +2 pages -> 8 pages (3 rows, max_scroll=1)
+        wb.load_or_merge_selected_library(true); // +2 pages -> 10 pages (4 rows, max_scroll=2)
+        assert_eq!(
+            handle_semantic_act(&mut wb, ids::INFO_CANVAS_HEADER, SemanticAction::Scroll("top")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(wb.scroll_row, 0);
+        assert_eq!(
+            handle_semantic_act(&mut wb, ids::INFO_CANVAS_HEADER, SemanticAction::Scroll("down")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(wb.scroll_row, 1);
+        assert_eq!(
+            handle_semantic_act(&mut wb, ids::INFO_CANVAS_HEADER, SemanticAction::Scroll("bottom"))
+                .0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(wb.scroll_row, wb.max_scroll_row());
+
+        wb.refresh_library_entries(&[
+            ("a.pdf".to_string(), 1024),
+            ("b.pdf".to_string(), 2048),
+            ("c.pdf".to_string(), 3072),
+        ]);
+        assert_eq!(
+            handle_semantic_act(&mut wb, ids::INFO_LIBRARY_LIST, SemanticAction::Scroll("top")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(wb.lib_scroll, 0);
+        assert_eq!(
+            handle_semantic_act(&mut wb, ids::INFO_LIBRARY_LIST, SemanticAction::Scroll("down")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(wb.lib_scroll, 1);
+
+        // 8. Command: on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(&mut wb, NID_APP_CTL, SemanticAction::Command("page.select 3")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(wb.focused_page, 2);
 
         // Invoke: Cycle template layout & Export PDF returns PendingFsOp
         let prev_kind = wb.pages[2].spec.kind;
@@ -977,23 +1817,23 @@ mod tests {
         assert_eq!(out, SemanticOutcome::Ok);
         assert!(matches!(op, Some(PendingFsOp::ExportSingle { .. })));
 
-        // Unsupported action on a valid button
+        // Unsupported action on a valid button & status label
         let (out, _) = handle_semantic_act(
             &mut wb,
             ids::BTN_EXPORT,
             SemanticAction::SetValue("invalid"),
         );
         assert_eq!(out, SemanticOutcome::Unsupported);
+        let (out, _) = handle_semantic_act(&mut wb, ids::INFO_STATUS, SemanticAction::Invoke);
+        assert_eq!(out, SemanticOutcome::Unsupported);
 
-        // NotFound for unknown node ID 999999 and out-of-range dynamic slots
+        // NotFound for unknown node ID 999999
         let (out, _) = handle_semantic_act(&mut wb, 999_999, SemanticAction::Invoke);
         assert_eq!(out, SemanticOutcome::NotFound);
-        let (out, _) = handle_semantic_act(&mut wb, ids::LIB_ROW_BASE + 4, SemanticAction::Select);
-        assert_eq!(out, SemanticOutcome::NotFound);
 
-        // Verify updated semantic tree reflects every mutation cleanly
+        // Verify updated semantic tree passes strict v3 invariants
         let tree = build_semantic_tree(&wb);
-        tree.assert_valid(WIN_W as i32, WIN_H as i32);
+        tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert_eq!(tree.find(ids::INPUT_DOC_NAME).unwrap().value, "release_board_2026");
         assert_eq!(tree.find(ids::INPUT_PAGE_TITLE).unwrap().value, "Board Metrics Q4");
         assert!(tree
@@ -1001,6 +1841,233 @@ mod tests {
             .unwrap()
             .value
             .contains("release_board_2026.pdf"));
+    }
+
+    #[test]
+    fn v3_commands_cover_merge_split_rotate_reorder_watermark_meta_and_export() {
+        let mut wb = Workbench::new();
+
+        // SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(
+                &mut wb,
+                NID_APP_CTL,
+                SemanticAction::SetValue("meta title=\"Release Brief\" author=\"Alice Engineer\"")
+            )
+            .0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(wb.output_filename(), "release_brief.pdf");
+        assert_eq!(wb.author, "Alice Engineer");
+
+        // Watermark command + roundtrip in PDF 1.4 export!
+        assert_eq!(
+            handle_semantic_act(
+                &mut wb,
+                NID_APP_CTL,
+                SemanticAction::Command("watermark \"CONFIDENTIAL DRAFT\"")
+            )
+            .0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(wb.watermark, "CONFIDENTIAL DRAFT");
+
+        let (out_exp, op_exp) =
+            handle_semantic_act(&mut wb, NID_APP_CTL, SemanticAction::Command("export"));
+        assert_eq!(out_exp, SemanticOutcome::Ok);
+        let PendingFsOp::ExportSingle { bytes, .. } = op_exp.expect("export op") else {
+            panic!("expected ExportSingle");
+        };
+        verify_pdf_structure(&bytes).expect("watermarked PDF 1.4 must validate strictly");
+        let parsed = parse_pdf(&bytes, "release_brief.pdf").expect("parse watermarked pdf");
+        assert_eq!(parsed.meta.author, "Alice Engineer");
+        assert_eq!(parsed.meta.watermark, "CONFIDENTIAL DRAFT");
+        assert_eq!(parsed.pages[0].title, "Q4 Launch Plan");
+
+        // Clear watermark
+        assert_eq!(
+            handle_semantic_act(&mut wb, NID_APP_CTL, SemanticAction::Command("watermark clear")).0,
+            SemanticOutcome::Ok
+        );
+        assert!(wb.watermark.is_empty());
+
+        // Rotate, reorder, reverse, size, crop, layout, page title, add, dup, delete, undo
+        assert_eq!(
+            handle_semantic_act(&mut wb, NID_APP_CTL, SemanticAction::Command("page.rotate cw")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(wb.pages[0].spec.rotation, Rotation::Deg90);
+        assert_eq!(
+            handle_semantic_act(&mut wb, NID_APP_CTL, SemanticAction::Command("page.rotate 270")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(wb.pages[0].spec.rotation, Rotation::Deg270);
+
+        let first_title = wb.pages[0].spec.title.clone();
+        assert_eq!(
+            handle_semantic_act(
+                &mut wb,
+                NID_APP_CTL,
+                SemanticAction::Command("page.reorder from=1 to=4")
+            )
+            .0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(wb.pages[3].spec.title, first_title);
+
+        assert_eq!(
+            handle_semantic_act(&mut wb, NID_APP_CTL, SemanticAction::Command("page.size letter"))
+                .0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(wb.pages[3].spec.size, PageSize::Letter);
+
+        assert_eq!(
+            handle_semantic_act(&mut wb, NID_APP_CTL, SemanticAction::Command("page.crop =12")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(wb.pages[3].spec.crop_pct, 12);
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut wb,
+                NID_APP_CTL,
+                SemanticAction::Command("page.layout invoice")
+            )
+            .0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(wb.pages[3].spec.kind, PageKind::Invoice);
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut wb,
+                NID_APP_CTL,
+                SemanticAction::Command("page.title \"Updated Sheet\"")
+            )
+            .0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(wb.pages[3].spec.title, "Updated Sheet");
+
+        // Merge library pack, split toggle, split export, extract, help, schema, status
+        assert_eq!(
+            handle_semantic_act(
+                &mut wb,
+                NID_APP_CTL,
+                SemanticAction::Command("lib.merge tech_specs")
+            )
+            .0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(wb.pages.len(), 9);
+
+        assert_eq!(
+            handle_semantic_act(&mut wb, NID_APP_CTL, SemanticAction::Command("split.toggle 3")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(wb.split_part_count(), 2);
+
+        let (out_sp, op_sp) =
+            handle_semantic_act(&mut wb, NID_APP_CTL, SemanticAction::Command("split.export"));
+        assert_eq!(out_sp, SemanticOutcome::Ok);
+        assert!(matches!(op_sp, Some(PendingFsOp::ExportSplitParts { .. })));
+
+        let (out_ex, op_ex) =
+            handle_semantic_act(&mut wb, NID_APP_CTL, SemanticAction::Command("extract"));
+        assert_eq!(out_ex, SemanticOutcome::Ok);
+        assert!(matches!(op_ex, Some(PendingFsOp::ExportSingle { .. })));
+
+        assert_eq!(
+            handle_semantic_act(&mut wb, NID_APP_CTL, SemanticAction::Command("help")).0,
+            SemanticOutcome::Ok
+        );
+        assert!(wb.status_text.contains("watermark"));
+        assert_eq!(
+            handle_semantic_act(&mut wb, NID_APP_CTL, SemanticAction::Command("schema")).0,
+            SemanticOutcome::Ok
+        );
+        assert!(wb.status_text.contains("Schema v3"));
+        assert_eq!(
+            handle_semantic_act(&mut wb, NID_APP_CTL, SemanticAction::Command("status")).0,
+            SemanticOutcome::Ok
+        );
+        assert!(wb.status_text.contains("release_brief.pdf"));
+
+        // Malformed commands return Unsupported cleanly
+        for bad in [
+            "",
+            "bogus_cmd",
+            "page.select 999",
+            "page.rotate 45",
+            "page.reorder from=1 to=99",
+            "page.size tabloid",
+            "page.crop bogus",
+            "page.layout unknown",
+            "meta",
+            "watermark",
+            "lib.select nonexistent_doc",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut wb, NID_APP_CTL, SemanticAction::Command(bad)).0,
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+
+        build_semantic_tree(&wb).assert_valid_v3(WIN_W as i32, WIN_H as i32);
+    }
+
+    #[test]
+    fn semantic_logger_dispatch_bounded_and_redacted() {
+        let mut wb = Workbench::new();
+        let tree = build_semantic_tree(&wb);
+        let mut logger = wb.sem_log.clone();
+
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            7,
+            Some(SemanticAction::SetValue("watermark \"INTERNAL\"")),
+            &mut logger,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut wb, nid, act).0,
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(wb.watermark, "INTERNAL");
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().verb, "command");
+        assert_eq!(logger.last().unwrap().target, "PDFCraft Control");
+
+        wb.sem_log = logger;
+        assert_logger_bounded_and_redacted(&mut wb.sem_log);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_synced() {
+        let wb = Workbench::new();
+        let json = schema_json(&wb);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"pdfcraft\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                json.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&Workbench::new())"
+        );
     }
 
     #[test]

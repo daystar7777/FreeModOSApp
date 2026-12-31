@@ -8,9 +8,23 @@ use alloc::{
     vec,
     vec::Vec,
 };
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use studio_io::FsBackend;
 
 use crate::eval::{evaluate_sheet, AnswerKind, LineEval, Quantity};
+
+/// Monotonic millisecond timestamp on FreeModOS bare-metal; deterministic `0` on host.
+#[inline]
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
 
 pub const MAX_UNDO: usize = 24;
 pub const MAX_LINES: usize = 128;
@@ -156,6 +170,7 @@ pub struct NumPadDoc {
     pub file_path: String,
     pub last_copied: String,
     pub status: String,
+    pub sem_log: SemanticLogger,
     undo_stack: Vec<Snapshot>,
     redo_stack: Vec<Snapshot>,
 }
@@ -175,10 +190,29 @@ impl NumPadDoc {
             file_path: String::from(DEFAULT_JSON_PATH),
             last_copied: String::new(),
             status: String::from("Ready — 14-line Power User Mix loaded (pure Q4 fixed-point)"),
+            sem_log: SemanticLogger::new("numpadpro"),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
         doc.recalc();
+        doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "numpadpro",
+            &format!(
+                "preset={} lines={} vars={}",
+                PRESETS[0].short_name,
+                doc.lines.len(),
+                doc.vars.len()
+            ),
+        );
         doc
     }
 
@@ -312,6 +346,24 @@ impl NumPadDoc {
         };
         self.recalc();
         self.status = format!("CSS root font base: {}px", self.css_base_px);
+    }
+
+    pub fn set_css_base(&mut self, px: i32) {
+        let clamped = px.clamp(8, 32);
+        if clamped != self.css_base_px {
+            self.push_undo();
+            self.css_base_px = clamped;
+            self.recalc();
+        }
+        self.status = format!("CSS root font base: {}px", self.css_base_px);
+    }
+
+    /// Evaluate an expression against the current sheet's variables/context without mutating lines.
+    pub fn eval_ad_hoc(&self, expr: &str) -> LineEval {
+        let mut probe = self.lines.clone();
+        probe.push(sanitize_line(expr));
+        let (evals, _) = evaluate_sheet(&probe, self.css_base_px);
+        evals.into_iter().last().unwrap_or_else(LineEval::empty)
     }
 
     pub fn select_line(&mut self, idx: usize) {
@@ -678,8 +730,19 @@ impl NumPadDoc {
             self.file_path.trim().to_string()
         };
         let data = self.serialize_json();
-        fs.write_file(&path, data.as_bytes())?;
+        let ts = now_ms();
+        if let Err(e) = fs.write_file(&path, data.as_bytes()) {
+            self.sem_log.log_error(ts, 19, "sheet.save", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Saved {path} ({} B)", data.len());
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "sheet.save",
+            &path,
+            &format!("{}B {} lines", data.len(), self.lines.len()),
+        );
         Ok(path)
     }
 
@@ -689,26 +752,72 @@ impl NumPadDoc {
         } else {
             self.file_path.trim().to_string()
         };
-        let bytes = fs.read_file(&path, 256 * 1024)?;
-        let text = core::str::from_utf8(&bytes).map_err(|_| String::from("Invalid UTF-8 JSON"))?;
-        self.load_json_str(text)?;
+        let ts = now_ms();
+        let bytes = match fs.read_file(&path, 256 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(ts, 20, "sheet.load", &path, &e);
+                return Err(e);
+            }
+        };
+        let text = match core::str::from_utf8(&bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                let err = String::from("Invalid UTF-8 JSON");
+                self.sem_log.log_error(ts, 20, "sheet.load", &path, &err);
+                return Err(err);
+            }
+        };
+        if let Err(e) = self.load_json_str(text) {
+            self.sem_log.log_error(ts, 20, "sheet.load", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Loaded {path} ({} lines)", self.lines.len());
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "sheet.load",
+            &path,
+            &format!("{} lines", self.lines.len()),
+        );
         Ok(path)
     }
 
     pub fn export_markdown_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<String, String> {
         let path = self.derived_export_path("md");
         let md = self.render_markdown();
-        fs.write_file(&path, md.as_bytes())?;
+        let ts = now_ms();
+        if let Err(e) = fs.write_file(&path, md.as_bytes()) {
+            self.sem_log.log_error(ts, 21, "export.md", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Exported MD: {path} ({} B)", md.len());
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.md",
+            &path,
+            &format!("{}B", md.len()),
+        );
         Ok(path)
     }
 
     pub fn export_plain_text_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<String, String> {
         let path = self.derived_export_path("txt");
         let txt = self.render_plain_text();
-        fs.write_file(&path, txt.as_bytes())?;
+        let ts = now_ms();
+        if let Err(e) = fs.write_file(&path, txt.as_bytes()) {
+            self.sem_log.log_error(ts, 22, "export.txt", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Exported TXT: {path} ({} B)", txt.len());
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.txt",
+            &path,
+            &format!("{}B", txt.len()),
+        );
         Ok(path)
     }
 }

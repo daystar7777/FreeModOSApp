@@ -5,8 +5,21 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::Rect;
 use studio_io::{encode_png, FsBackend, RgbaImage};
+
+#[inline]
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
 
 use crate::graph::{
     GraphHistory, MaterialGraph, NodeKind, ParamField, PresetKind, NODE_W,
@@ -359,6 +372,7 @@ pub struct AppState {
     pub pending_wire_from: Option<u32>,
     pub drag_wire_cursor: Option<(i32, i32)>,
     pub status: String,
+    pub sem_log: SemanticLogger,
 }
 
 impl AppState {
@@ -369,6 +383,27 @@ impl AppState {
         let sphere_lut = SphereLut::new(SPHERE_RENDER_SIZE);
         let sphere_preview = render_pbr_sphere_with_lut(&maps, &sphere_lut, light_yaw_deg);
         let map2d_preview = build_2d_preview(&maps, PbrChannel::Albedo, false, PREVIEW_2D_SIZE);
+        let mut sem_log = SemanticLogger::new("materialstudio");
+        let start_detail = format!(
+            "preset={} nodes={} res={}x{}",
+            graph.preset_label,
+            graph.nodes.len(),
+            graph.map_size,
+            graph.map_size
+        );
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "materialstudio",
+            &start_detail,
+        );
         Self {
             graph,
             history: GraphHistory::new(),
@@ -385,6 +420,7 @@ impl AppState {
             pending_wire_from: None,
             drag_wire_cursor: None,
             status: String::from("Ready — Red Brick Wall PBR graph (128x128 seamless)"),
+            sem_log,
         }
     }
 
@@ -469,6 +505,13 @@ impl AppState {
             Some(id)
         } else {
             self.status = String::from("Node limit reached (max 24)");
+            self.sem_log.log_error(
+                now_ms(),
+                0,
+                "node.add",
+                kind.label(),
+                "node limit reached (max 24)",
+            );
             None
         }
     }
@@ -485,6 +528,13 @@ impl AppState {
             // Revert unused snapshot
             let _ = self.history.undo(&mut self.graph);
             self.status = String::from("Cannot delete PBR Output sink");
+            self.sem_log.log_error(
+                now_ms(),
+                0,
+                "node.delete",
+                "PBR Output",
+                "cannot delete PBR Output sink",
+            );
             false
         }
     }
@@ -520,6 +570,13 @@ impl AppState {
     pub fn connect_pins(&mut self, from_node: u32, to_node: u32, to_pin: u8) -> bool {
         if self.graph.would_create_cycle(from_node, to_node) {
             self.status = String::from("Rejected wire: would create a DAG cycle");
+            self.sem_log.log_error(
+                now_ms(),
+                0,
+                "wire.connect",
+                &format!("#{}->#{}", from_node, to_node),
+                "rejected DAG cycle",
+            );
             return false;
         }
         self.push_undo();
@@ -531,6 +588,13 @@ impl AppState {
         } else {
             let _ = self.history.undo(&mut self.graph);
             self.status = String::from("Invalid wire connection");
+            self.sem_log.log_error(
+                now_ms(),
+                0,
+                "wire.connect",
+                &format!("#{}->#{}", from_node, to_node),
+                "invalid wire connection",
+            );
             false
         }
     }
@@ -542,10 +606,21 @@ impl AppState {
     }
 
     pub fn toggle_resolution(&mut self) {
-        self.push_undo();
-        self.graph.map_size = if self.graph.map_size == 128 { 256 } else { 128 };
-        self.reevaluate();
-        self.status = format!("Procedural resolution: {}x{}", self.graph.map_size, self.graph.map_size);
+        let next = if self.graph.map_size == 128 { 256 } else { 128 };
+        self.set_resolution(next);
+    }
+
+    pub fn set_resolution(&mut self, size: u32) {
+        let clamped = if size >= 256 { 256 } else { 128 };
+        if self.graph.map_size != clamped {
+            self.push_undo();
+            self.graph.map_size = clamped;
+            self.reevaluate();
+        }
+        self.status = format!(
+            "Procedural resolution: {}x{}",
+            self.graph.map_size, self.graph.map_size
+        );
     }
 
     pub fn select_node(&mut self, id: u32) {
@@ -559,6 +634,13 @@ impl AppState {
 
     pub fn select_next_node(&mut self) {
         self.graph.select_next_node();
+        if let Some(n) = self.graph.selected() {
+            self.status = format!("Selected #{} '{}' ({})", n.id, n.name, n.kind.label());
+        }
+    }
+
+    pub fn select_prev_node(&mut self) {
+        self.graph.select_prev_node();
         if let Some(n) = self.graph.selected() {
             self.status = format!("Selected #{} '{}' ({})", n.id, n.name, n.kind.label());
         }
@@ -585,6 +667,24 @@ impl AppState {
         }
     }
 
+    pub fn set_param(&mut self, field: ParamField, val: i32) -> bool {
+        if self.graph.selected().is_none() {
+            return false;
+        }
+        self.push_undo();
+        if let Some(n) = self.graph.selected_mut() {
+            n.params.set(field, val);
+            let clamped = n.params.get(field);
+            let nm = n.name.clone();
+            self.active_preset = None;
+            self.reevaluate();
+            self.status = format!("{}: {:?} = {}", nm, field, clamped);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn cycle_mode(&mut self) {
         self.push_undo();
         if let Some(n) = self.graph.selected_mut() {
@@ -595,6 +695,25 @@ impl AppState {
             self.active_preset = None;
             self.reevaluate();
             self.status = format!("{} mode -> {}", nm, lbl);
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: u8) -> bool {
+        if self.graph.selected().is_none() {
+            return false;
+        }
+        self.push_undo();
+        if let Some(n) = self.graph.selected_mut() {
+            let cnt = n.kind.mode_count();
+            n.params.mode = mode % cnt;
+            let lbl = n.kind.mode_label(n.params.mode);
+            let nm = n.name.clone();
+            self.active_preset = None;
+            self.reevaluate();
+            self.status = format!("{} mode -> {}", nm, lbl);
+            true
+        } else {
+            false
         }
     }
 
@@ -609,6 +728,23 @@ impl AppState {
         }
     }
 
+    pub fn set_palette(&mut self, idx: usize) -> bool {
+        if self.graph.selected().is_none() {
+            return false;
+        }
+        self.push_undo();
+        if let Some(n) = self.graph.selected_mut() {
+            let pal_name = n.params.set_palette(idx);
+            let nm = n.name.clone();
+            self.active_preset = None;
+            self.reevaluate();
+            self.status = format!("{} palette -> {}", nm, pal_name);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn set_channel(&mut self, ch: PbrChannel) {
         self.preview_channel = ch;
         self.refresh_2d();
@@ -620,7 +756,11 @@ impl AppState {
     }
 
     pub fn toggle_tile_2x2(&mut self) {
-        self.tile_2x2 = !self.tile_2x2;
+        self.set_tile_2x2(!self.tile_2x2);
+    }
+
+    pub fn set_tile_2x2(&mut self, enabled: bool) {
+        self.tile_2x2 = enabled;
         self.refresh_2d();
         self.status = if self.tile_2x2 {
             String::from("2x2 Seamless Tile Check: ON")
@@ -630,7 +770,11 @@ impl AppState {
     }
 
     pub fn step_light_yaw(&mut self, delta_deg: i32) {
-        self.light_yaw_deg = (self.light_yaw_deg + delta_deg).rem_euclid(360);
+        self.set_light_yaw(self.light_yaw_deg + delta_deg);
+    }
+
+    pub fn set_light_yaw(&mut self, yaw_deg: i32) {
+        self.light_yaw_deg = yaw_deg.rem_euclid(360);
         self.refresh_sphere();
         self.status = format!("3D PBR light angle: {} deg", self.light_yaw_deg);
     }
@@ -674,21 +818,72 @@ impl AppState {
     // Persistence & Real Industry PBR PNG Pack Export
     // ------------------------------------------------------------------------
 
+    #[cfg(not(target_os = "none"))]
     pub fn save_mgraph(&mut self, fs: &mut impl FsBackend) -> Result<String, String> {
+        self.save_mgraph_as(fs, LogActor::App)
+    }
+
+    pub fn save_mgraph_as(
+        &mut self,
+        fs: &mut impl FsBackend,
+        actor: LogActor,
+    ) -> Result<String, String> {
         let stem = String::from(self.stem());
         self.graph.name = stem.clone();
         let path = format!("/home/{}.mgraph.json", stem);
         let json = serialize_mgraph_json(&self.graph);
-        fs.write_file(&path, json.as_bytes())?;
-        self.status = format!("Saved {} ({} B)", path, json.len());
-        Ok(path)
+        match fs.write_file(&path, json.as_bytes()) {
+            Ok(()) => {
+                self.status = format!("Saved {} ({} B)", path, json.len());
+                self.sem_log.log_file(
+                    now_ms(),
+                    actor,
+                    "mgraph.save",
+                    &path,
+                    &format!("{}B {} nodes", json.len(), self.graph.nodes.len()),
+                );
+                Ok(path)
+            }
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 10, "mgraph.save", &path, &e);
+                Err(e)
+            }
+        }
     }
 
+    #[cfg(not(target_os = "none"))]
     pub fn load_mgraph(&mut self, fs: &impl FsBackend) -> Result<String, String> {
+        self.load_mgraph_as(fs, LogActor::App)
+    }
+
+    pub fn load_mgraph_as(
+        &mut self,
+        fs: &impl FsBackend,
+        actor: LogActor,
+    ) -> Result<String, String> {
         let path = format!("/home/{}.mgraph.json", self.stem());
-        let bytes = fs.read_file(&path, 512 * 1024)?;
-        let text = core::str::from_utf8(&bytes).map_err(|_| String::from("Invalid UTF-8"))?;
-        let loaded = parse_mgraph_json(text)?;
+        let bytes = match fs.read_file(&path, 512 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 11, "mgraph.load", &path, &e);
+                return Err(e);
+            }
+        };
+        let text = match core::str::from_utf8(&bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                let msg = String::from("Invalid UTF-8");
+                self.sem_log.log_error(now_ms(), 11, "mgraph.load", &path, &msg);
+                return Err(msg);
+            }
+        };
+        let loaded = match parse_mgraph_json(text) {
+            Ok(g) => g,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 11, "mgraph.load", &path, &e);
+                return Err(e);
+            }
+        };
         self.push_undo();
         let count = loaded.nodes.len();
         self.graph = loaded;
@@ -696,12 +891,28 @@ impl AppState {
         self.pending_wire_from = None;
         self.reevaluate();
         self.status = format!("Loaded {} ({} nodes)", path, count);
+        self.sem_log.log_file(
+            now_ms(),
+            actor,
+            "mgraph.load",
+            &path,
+            &format!("{} nodes", count),
+        );
         Ok(path)
     }
 
     /// Export all 4 standard PBR texture maps (`albedo`, `roughness`, `metallic`, `normal`)
     /// as real PNGs via `studio_io::encode_png`.
+    #[cfg(not(target_os = "none"))]
     pub fn export_pbr_png_pack(&mut self, fs: &mut impl FsBackend) -> Result<Vec<String>, String> {
+        self.export_pbr_png_pack_as(fs, LogActor::App)
+    }
+
+    pub fn export_pbr_png_pack_as(
+        &mut self,
+        fs: &mut impl FsBackend,
+        actor: LogActor,
+    ) -> Result<Vec<String>, String> {
         let stem = String::from(self.stem());
         let entries: [(&str, &RgbaImage); 4] = [
             ("albedo", &self.maps.albedo),
@@ -715,13 +926,23 @@ impl AppState {
             let path = format!("/home/{}_{}.png", stem, suffix);
             let png = encode_png(img);
             total_bytes += png.len();
-            fs.write_file(&path, &png)?;
+            if let Err(e) = fs.write_file(&path, &png) {
+                self.sem_log.log_error(now_ms(), 12, "pbr.export", &path, &e);
+                return Err(e);
+            }
             written.push(path);
         }
         let kb = (total_bytes + 512) / 1024;
         self.status = format!(
             "Exported 4 PBR PNGs (/home/{}_*.png, {}x{}, {} KiB)",
             stem, self.maps.size, self.maps.size, kb.max(1)
+        );
+        self.sem_log.log_file(
+            now_ms(),
+            actor,
+            "pbr.export",
+            &format!("/home/{}_*.png", stem),
+            &format!("4 PNGs {}x{} {}KiB", self.maps.size, self.maps.size, kb.max(1)),
         );
         Ok(written)
     }

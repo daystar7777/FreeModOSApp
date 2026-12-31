@@ -12,7 +12,20 @@ use alloc::{
     vec,
     vec::Vec,
 };
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use studio_io::{decode_midi, encode_midi, MidiNote};
+
+#[inline]
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
 
 pub const NUM_TRACKS: usize = 8;
 pub const NUM_STEPS: usize = 16;
@@ -473,6 +486,7 @@ pub struct Project {
     pub home_files: Vec<FileListEntry>,
     pub selected_file: Option<usize>,
     pub file_scroll: usize,
+    pub sem_log: SemanticLogger,
     rng_state: u64,
     undo_stack: Vec<ProjectSnapshot>,
     redo_stack: Vec<ProjectSnapshot>,
@@ -522,11 +536,25 @@ impl Project {
             home_files: Vec::new(),
             selected_file: None,
             file_scroll: 0,
+            sem_log: SemanticLogger::new("loopstudio"),
             rng_state: 0x5EED_1009_C0DE_BEEF,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
         p.apply_preset_inner(BeatPreset::Synthwave);
+        p.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "loopstudio",
+            &format!("preset=Synthwave bpm={} sr={}", p.bpm, p.sample_rate),
+        );
         p
     }
 
@@ -715,6 +743,17 @@ impl Project {
 
     pub fn adjust_swing(&mut self, delta: i32) {
         let next = (self.swing as i32 + delta).clamp(0, 50) as u8;
+        if next != self.swing {
+            self.push_undo();
+            self.swing = next;
+            self.audio_dirty = true;
+            self.status = format!("Swing: {}%", self.swing);
+            self.status_ok = true;
+        }
+    }
+
+    pub fn set_swing(&mut self, swing: u8) {
+        let next = swing.clamp(0, 50);
         if next != self.swing {
             self.push_undo();
             self.swing = next;
@@ -1081,6 +1120,76 @@ impl Project {
         self.audio_dirty = true;
         self.status = format!("Lowpass Filter: {}", if self.fx.filter_enabled { "ON" } else { "OFF" });
         self.status_ok = true;
+    }
+
+    pub fn set_track_volume(&mut self, track: usize, vol: u8) {
+        if track < NUM_TRACKS {
+            let next = vol.clamp(0, 100);
+            if next != self.tracks[track].volume {
+                self.push_undo();
+                self.tracks[track].volume = next;
+                self.audio_dirty = true;
+                self.status = format!("{} volume: {}%", self.tracks[track].name, next);
+                self.status_ok = true;
+            }
+        }
+    }
+
+    pub fn set_track_pan(&mut self, track: usize, pan: i8) {
+        if track < NUM_TRACKS {
+            let next = pan.clamp(-50, 50);
+            if next != self.tracks[track].pan {
+                self.push_undo();
+                self.tracks[track].pan = next;
+                self.audio_dirty = true;
+                self.status = format!("{} pan: {}", self.tracks[track].name, format_pan(next));
+                self.status_ok = true;
+            }
+        }
+    }
+
+    pub fn set_filter_cutoff(&mut self, cutoff: u8) {
+        let next = cutoff.clamp(10, 100);
+        if next != self.fx.filter_cutoff {
+            self.push_undo();
+            self.fx.filter_cutoff = next;
+            self.audio_dirty = true;
+            self.status = format!("Filter Cutoff: {}%", next);
+            self.status_ok = true;
+        }
+    }
+
+    pub fn set_filter_res(&mut self, res: u8) {
+        let next = res.clamp(0, 85);
+        if next != self.fx.filter_res {
+            self.push_undo();
+            self.fx.filter_res = next;
+            self.audio_dirty = true;
+            self.status = format!("Filter Resonance: {}%", next);
+            self.status_ok = true;
+        }
+    }
+
+    pub fn set_delay_mix(&mut self, mix: u8) {
+        let next = mix.clamp(0, 70);
+        if next != self.fx.delay_mix {
+            self.push_undo();
+            self.fx.delay_mix = next;
+            self.audio_dirty = true;
+            self.status = format!("Delay Mix: {}%", next);
+            self.status_ok = true;
+        }
+    }
+
+    pub fn set_delay_feedback(&mut self, fb: u8) {
+        let next = fb.clamp(0, 75);
+        if next != self.fx.delay_feedback {
+            self.push_undo();
+            self.fx.delay_feedback = next;
+            self.audio_dirty = true;
+            self.status = format!("Delay Feedback: {}%", next);
+            self.status_ok = true;
+        }
     }
 
     pub fn adjust_filter_cutoff(&mut self, delta: i32) {

@@ -6,6 +6,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::Rect;
 use studio_io::FsBackend;
 
@@ -457,6 +458,7 @@ pub struct NoteStudioState {
     pub status_msg: String,
     pub status_is_err: bool,
     pub drag: Option<DragOp>,
+    pub sem_log: SemanticLogger,
 
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
@@ -464,6 +466,20 @@ pub struct NoteStudioState {
 
 impl NoteStudioState {
     pub fn new() -> Self {
+        let mut sem_log = SemanticLogger::new("notestudio");
+        sem_log.record(
+            0,
+            0,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            false,
+            "app.start",
+            "notestudio",
+            "NoteStudio Pro started",
+        );
         Self {
             workspace: Workspace::showcase(),
             nb_idx: 0,
@@ -490,6 +506,7 @@ impl NoteStudioState {
             status_msg: String::from("Ready — Drag canvas cards, toggle checklists, or draw in Sketch!"),
             status_is_err: false,
             drag: None,
+            sem_log,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -1273,7 +1290,6 @@ impl NoteStudioState {
         self.set_status(format!("Deleted card '{}'", removed.title), false);
     }
 
-    #[cfg(not(target_os = "none"))]
     pub fn move_block_to(&mut self, block_idx: usize, x: i32, y: i32) {
         if block_idx >= self.active_page().blocks.len() {
             return;
@@ -1282,6 +1298,17 @@ impl NoteStudioState {
         if let Some(blk) = self.active_page_mut().blocks.get_mut(block_idx) {
             blk.x = x.clamp(4, 1400);
             blk.y = y.clamp(4, 2000);
+        }
+    }
+
+    pub fn resize_block_to(&mut self, block_idx: usize, w: i32, h: i32) {
+        if block_idx >= self.active_page().blocks.len() {
+            return;
+        }
+        self.push_undo();
+        if let Some(blk) = self.active_page_mut().blocks.get_mut(block_idx) {
+            blk.w = w.clamp(160, 640);
+            blk.h = h.clamp(96, 520);
         }
     }
 

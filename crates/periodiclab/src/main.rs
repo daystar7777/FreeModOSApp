@@ -20,12 +20,21 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::PeriodicDoc::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use alloc::collections::BTreeSet;
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticOutcome, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE, SCHEMA_JSON_MAX,
+        ST_INTERACTIVE,
+    };
     use studio_io::{FsBackend, MemoryFs};
 
     use crate::elements::{
@@ -34,16 +43,17 @@ mod tests {
     };
     use crate::engine::PeriodicDoc;
     use crate::export::{CSV_PATH, MD_PATH, PDF_PATH};
-    use crate::formula::{parse_formula, SAMPLE_FORMULAS};
+    use crate::formula::{balance_equation, parse_formula, SAMPLE_FORMULAS};
     use crate::layout::{
         element_cell_rect, grid_cell_rect, hit_element_cell, hit_ui, temp_from_slider_x,
         temp_slider_rect, UiTarget, TABLE_HERO_RECT, TABLE_RECT, WIN_H, WIN_W,
     };
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_ADD_TO_FORMULA, NID_CAT_ALL, NID_CAT_BASE,
-        NID_EXPORT_CSV, NID_EXPORT_MD, NID_EXPORT_PDF, NID_FORMULA_CLEAR, NID_FORMULA_INPUT,
-        NID_FORMULA_PRESET_BASE, NID_MODE_BASE, NID_NEXT_ELEM, NID_ORBIT_TOGGLE, NID_PREV_ELEM,
-        NID_QUICK_ELEM_BASE, NID_QUIZ_EXIT, NID_QUIZ_NEXT, NID_QUIZ_OPT_BASE, NID_QUIZ_TOGGLE,
+        build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_ADD_TO_FORMULA,
+        NID_APP_CTL, NID_BOHR_PANEL, NID_CAT_ALL, NID_CAT_BASE, NID_EXPORT_CSV, NID_EXPORT_MD,
+        NID_EXPORT_PDF, NID_FORMULA_CLEAR, NID_FORMULA_INPUT, NID_FORMULA_PRESET_BASE,
+        NID_MODE_BASE, NID_NEXT_ELEM, NID_ORBIT_TOGGLE, NID_PREV_ELEM, NID_QUICK_ELEM_BASE,
+        NID_QUIZ_EXIT, NID_QUIZ_NEXT, NID_QUIZ_OPT_BASE, NID_QUIZ_PROMPT, NID_QUIZ_TOGGLE,
         NID_SEARCH, NID_TABLE_DOC, NID_TEMP_DOWN, NID_TEMP_PRESET_BASE, NID_TEMP_SLIDER,
         NID_TEMP_UP,
     };
@@ -291,7 +301,7 @@ mod tests {
 
     fn assert_tree_strict_invariants(doc: &PeriodicDoc) {
         let tree = build_semantic_tree(doc);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
         assert!(
             tree.len() <= app_semantic::MAX_NODES,
             "semantic tree {} exceeds MAX_NODES {}",
@@ -303,6 +313,31 @@ mod tests {
             "expected 50..=75 semantic nodes, got {}",
             tree.len()
         );
+        let ctl = tree.find(NID_APP_CTL).unwrap();
+        assert_eq!(ctl.role, Role::Command);
+        assert_eq!(ctl.label, "PeriodicLab Control");
+        assert_ne!(ctl.states & CAP_COMMAND, 0);
+        assert_ne!(ctl.states & CAP_SET_VALUE, 0);
+
+        let slider = tree.find(NID_TEMP_SLIDER).unwrap();
+        assert_eq!(slider.role, Role::Slider);
+        assert_ne!(slider.states & CAP_ADJUST, 0);
+
+        let tbl = tree.find(NID_TABLE_DOC).unwrap();
+        assert_eq!(tbl.role, Role::Canvas);
+        assert_ne!(tbl.states & CAP_COMMAND, 0);
+        assert_ne!(tbl.states & CAP_SCROLL, 0);
+
+        let bohr = tree.find(NID_BOHR_PANEL).unwrap();
+        assert_eq!(bohr.role, Role::Canvas);
+        assert_ne!(bohr.states & CAP_SCROLL, 0);
+
+        if doc.quiz.active {
+            assert_eq!(
+                tree.find(NID_QUIZ_OPT_BASE).unwrap().parent_id,
+                NID_QUIZ_PROMPT
+            );
+        }
         let interactive = tree
             .nodes()
             .iter()
@@ -481,5 +516,225 @@ mod tests {
         assert!(pdf.starts_with(b"%PDF-1.4\n"));
         assert!(pdf.ends_with(b"%%EOF\n"));
         assert!(pdf.windows(b"/FlateDecode".len()).any(|w| w == b"/FlateDecode"));
+    }
+
+    #[test]
+    fn equation_balancer_exact_integer_stoichiometry() {
+        assert_eq!(
+            balance_equation("H2 + O2 -> H2O").unwrap().formatted,
+            "2 H2 + O2 -> 2 H2O"
+        );
+        assert_eq!(
+            balance_equation("Fe + O2 = Fe2O3").unwrap().formatted,
+            "4 Fe + 3 O2 -> 2 Fe2O3"
+        );
+        assert_eq!(
+            balance_equation("C3H8 + O2 -> CO2 + H2O").unwrap().formatted,
+            "C3H8 + 5 O2 -> 3 CO2 + 4 H2O"
+        );
+        assert_eq!(
+            balance_equation("KMnO4 + HCl -> KCl + MnCl2 + H2O + Cl2")
+                .unwrap()
+                .formatted,
+            "2 KMnO4 + 16 HCl -> 2 KCl + 2 MnCl2 + 8 H2O + 5 Cl2"
+        );
+        assert_eq!(
+            balance_equation("Al + HCl => AlCl3 + H2").unwrap().formatted,
+            "2 Al + 6 HCl -> 2 AlCl3 + 3 H2"
+        );
+        for bad in ["", "H2 + O2", "H2 -> Fe", "Xx -> O2"] {
+            assert!(balance_equation(bad).is_err(), "expected err for {:?}", bad);
+        }
+    }
+
+    #[test]
+    fn v3_commands_scroll_adjust_group_stoich_balance_and_setvalue_fallback() {
+        let mut doc = PeriodicDoc::new();
+        let mut fs = MemoryFs::new();
+
+        // SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("select Au")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_z, 79);
+
+        // Command on NID_APP_CTL: group filter, mode, temp, formula, stoich, balance, orbit, quiz, exports
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("group 17")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.group_filter, Some(17));
+        assert_eq!(doc.selected().group, 17);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("group all")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.group_filter, None);
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("temp +500")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.temp_k, 798);
+
+        // Adjust on Temperature Slider
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_TEMP_SLIDER, SemanticAction::Adjust("-98")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.temp_k, 700);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_TEMP_SLIDER, SemanticAction::Adjust("max")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.temp_k, 4000);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_TEMP_SLIDER, SemanticAction::Adjust("min")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.temp_k, 0);
+
+        // Scroll on Periodic Table Canvas & Bohr Canvas
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_TABLE_DOC, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_z, 1);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_TABLE_DOC, SemanticAction::Scroll("page_down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_z, 11);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_BOHR_PANEL, SemanticAction::Scroll("cw")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.orbit_phase_deg, 15);
+
+        // Stoichiometry & Equation Balancer commands
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("stoich H2O grams=36.03")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("2.000 mol"));
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("stoich C6H12O6 mol=0.5")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("90.078 g"));
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("balance Fe + O2 -> Fe2O3")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.last_balanced.as_deref(), Some("4 Fe + 3 O2 -> 2 Fe2O3"));
+
+        // Exports + help, schema, status via NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export.csv")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export.md")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export.pdf")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("help")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("balance"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("schema")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("Schema v3"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("status")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("4 Fe + 3 O2 -> 2 Fe2O3"));
+
+        // Malformed commands rejected cleanly
+        for bad in ["", "unknown_verb", "group 99", "mode invalid", "balance bad_eq"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+
+        assert_tree_strict_invariants(&doc);
+    }
+
+    #[test]
+    fn semantic_logger_dispatch_bounded_and_redacted() {
+        let mut doc = PeriodicDoc::new();
+        let mut fs = MemoryFs::new();
+        let tree = build_semantic_tree(&doc);
+        let mut logger = doc.sem_log.clone();
+
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            19,
+            Some(SemanticAction::SetValue("balance H2 + O2 -> H2O")),
+            &mut logger,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(doc.last_balanced.as_deref(), Some("2 H2 + O2 -> 2 H2O"));
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().target, "PeriodicLab Control");
+
+        doc.sem_log = logger;
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_synced() {
+        let doc = PeriodicDoc::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"periodiclab\""));
+        for cmd in COMMANDS {
+            let needle = alloc::format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                json.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&PeriodicDoc::new())"
+        );
     }
 }

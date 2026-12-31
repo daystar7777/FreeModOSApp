@@ -14,6 +14,13 @@ pub const WIN_W: i32 = 880;
 pub const WIN_H: i32 = 580;
 
 pub const TITLEBAR_H: i32 = 32;
+
+/// Titlebar command-controller region for `NID_APP_CTL` (`id=1`), strictly disjoint from toolbar.
+pub fn app_control_rect() -> Rect { Rect::from_xywh(8, 4, 780, 24) }
+
+/// Non-overlapping right-side timeline header strip used as `Role::ScrollArea` parent for 24 frames.
+pub fn timeline_scroll_rect() -> Rect { Rect::from_xywh(480, 459, 390, 26) }
+
 pub const TOOLBAR_RECT: Rect = Rect::from_xywh(0, TITLEBAR_H, WIN_W, 36);
 pub const LEFT_PANEL_RECT: Rect = Rect::from_xywh(0, 68, 204, 384);
 pub const VIEWPORT_RECT: Rect = Rect::from_xywh(204, 68, 388, 384);

@@ -21,13 +21,22 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::BenchDocument::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use alloc::collections::BTreeSet;
     use alloc::string::String;
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, SCHEMA_JSON_MAX,
+        ST_INTERACTIVE, ST_SECRET,
+    };
     use gui_core::Rect;
     use studio_io::{FsBackend, MemoryFs};
 
@@ -42,14 +51,15 @@ mod tests {
         AssertionsConfig, ModelProfile, RubricScores, RubricSide, Winner, WinnerOverride,
     };
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_ADD_CASE, NID_ASSERT_CONTAINS_CHK,
-        NID_ASSERT_CONTAINS_INPUT, NID_ASSERT_JSON_CHK, NID_ASSERT_MAXTOK_DEC,
-        NID_ASSERT_MAXTOK_INC, NID_ASSERT_SECRET_CHK, NID_CASE_BASE, NID_CASE_INPUT, NID_DEL_CASE,
-        NID_DUP_CASE, NID_EXPORT_CSV, NID_EXPORT_MD, NID_EXPORT_PDF, NID_LOAD, NID_MODEL_BASE,
-        NID_OUTPUT_A, NID_OUTPUT_B, NID_PATH_INPUT, NID_PROMPT_A, NID_PROMPT_B, NID_REDO,
-        NID_RESET_DEMO, NID_RUBRIC_DEC_BASE, NID_RUBRIC_INC_BASE, NID_RUBRIC_TARGET_A,
-        NID_RUBRIC_TARGET_B, NID_RUN_EVAL, NID_SAVE, NID_TOGGLE_DIFF, NID_UNDO, NID_WINNER_A,
-        NID_WINNER_AUTO, NID_WINNER_B, NID_WINNER_TIE,
+        build_semantic_tree, build_semantic_tree_for_dispatch, handle_semantic_act, schema_json,
+        COMMANDS, NID_ADD_CASE, NID_APP_CTL, NID_ASSERT_CONTAINS_CHK, NID_ASSERT_CONTAINS_INPUT,
+        NID_ASSERT_JSON_CHK, NID_ASSERT_MAXTOK_DEC, NID_ASSERT_MAXTOK_INC,
+        NID_ASSERT_MAXTOK_SLIDER, NID_ASSERT_SECRET_CHK, NID_CASE_BASE, NID_CASE_INPUT,
+        NID_CASE_LIST, NID_DEL_CASE, NID_DUP_CASE, NID_EXPORT_CSV, NID_EXPORT_MD, NID_EXPORT_PDF,
+        NID_LOAD, NID_MODEL_BASE, NID_OUTPUT_A, NID_OUTPUT_B, NID_PATH_INPUT, NID_PROMPT_A,
+        NID_PROMPT_B, NID_REDO, NID_RESET_DEMO, NID_RUBRIC_DEC_BASE, NID_RUBRIC_INC_BASE,
+        NID_RUBRIC_SLIDER_BASE, NID_RUBRIC_TARGET_A, NID_RUBRIC_TARGET_B, NID_RUN_EVAL, NID_SAVE,
+        NID_TOGGLE_DIFF, NID_UNDO, NID_WINNER_A, NID_WINNER_AUTO, NID_WINNER_B, NID_WINNER_TIE,
     };
 
     fn rects_overlap(a: Rect, b: Rect) -> bool {
@@ -330,7 +340,7 @@ mod tests {
         let mut doc = BenchDocument::new();
         let mut fs = MemoryFs::new();
         let tree = build_semantic_tree(&doc);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
 
         let total_nodes = tree.len();
         let interactive_nodes = tree
@@ -346,6 +356,25 @@ mod tests {
             (35..=80).contains(&interactive_nodes),
             "expected 35-80 interactive controls, got {interactive_nodes}"
         );
+
+        let ctl = tree.find(NID_APP_CTL).expect("app_control");
+        assert_eq!(ctl.role, Role::Command);
+        assert_eq!(ctl.label, "PromptBench Control");
+        assert_ne!(ctl.states & CAP_COMMAND, 0);
+
+        let clist = tree.find(NID_CASE_LIST).expect("case scrollarea");
+        assert_eq!(clist.role, Role::ScrollArea);
+        assert_ne!(clist.states & CAP_SCROLL, 0);
+        assert_eq!(tree.find(NID_CASE_BASE).unwrap().parent_id, NID_CASE_LIST);
+
+        let mt = tree.find(NID_ASSERT_MAXTOK_SLIDER).expect("maxtok slider");
+        assert_eq!(mt.role, Role::Slider);
+        assert_ne!(mt.states & CAP_ADJUST, 0);
+        for axis in 0..4u32 {
+            let rs = tree.find(NID_RUBRIC_SLIDER_BASE + axis).expect("rubric slider");
+            assert_eq!(rs.role, Role::Slider);
+            assert_ne!(rs.states & CAP_ADJUST, 0);
+        }
 
         // Strictly unique IDs & ZERO pairwise overlap across ALL semantic nodes!
         let mut ids = BTreeSet::new();
@@ -573,9 +602,9 @@ mod tests {
             SemanticOutcome::NotFound
         );
 
-        // Re-validate semantic tree after mutations too
+        // Re-validate semantic tree v3 after mutations too
         let tree2 = build_semantic_tree(&doc);
-        tree2.assert_valid(WIN_W, WIN_H);
+        tree2.assert_valid_v3(WIN_W, WIN_H);
     }
 
     #[test]
@@ -634,18 +663,27 @@ mod tests {
     fn layout_hit_testing_covers_all_panels_and_exact_semantic_counts() {
         let doc = BenchDocument::new();
         let tree = build_semantic_tree(&doc);
+        tree.assert_valid_v3(WIN_W, WIN_H);
         let total = tree.len();
         let interactive = tree
             .nodes()
             .iter()
             .filter(|n| (n.states & ST_INTERACTIVE) != 0)
             .count();
-        assert_eq!(total, 59, "6-case default suite should publish 59 semantic nodes");
-        assert_eq!(interactive, 55, "6-case default suite should publish 55 interactive nodes");
+        assert_eq!(total, 66, "6-case default suite should publish 66 semantic nodes");
+        assert_eq!(interactive, 62, "6-case default suite should publish 62 interactive nodes");
 
-        // Hit-test center of every single interactive semantic node -> must hit a UiTarget
+        // Hit-test center of every pointer-clickable interactive semantic node -> must hit a UiTarget
         for node in tree.nodes() {
-            if (node.states & ST_INTERACTIVE) != 0 {
+            if (node.states & ST_INTERACTIVE) != 0
+                && !matches!(
+                    node.id,
+                    NID_APP_CTL
+                        | NID_CASE_LIST
+                        | NID_ASSERT_MAXTOK_SLIDER
+                        | NID_RUBRIC_SLIDER_BASE..=87
+                )
+            {
                 let cx = (node.rect.left + node.rect.right) / 2;
                 let cy = (node.rect.top + node.rect.bottom) / 2;
                 assert!(
@@ -656,5 +694,234 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn v3_app_ctl_commands_sliders_scroll_variables_and_secret_redaction() {
+        let mut doc = BenchDocument::new();
+        let mut fs = MemoryFs::new();
+
+        // SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("model sonnet")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.model, ModelProfile::ClaudeSonnet);
+
+        // Prompt templates & variables
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("prompt.a \"Review {{lang}} code\"")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("prompt.b \"Audit {{lang}} concisely\"")),
+            SemanticOutcome::Ok
+        );
+        let tok_before = doc.active_case().eval_a.in_tokens;
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("var.set lang=Rust_BareMetal_Kernel")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.active_case().eval_a.in_tokens >= tok_before);
+        assert_eq!(doc.render_template(&doc.sys_prompt_a), "Review Rust_BareMetal_Kernel code");
+
+        // Sensitive API key variable MUST be redacted from status!
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("var.set api_key=sk-live-supersecret999")),
+            SemanticOutcome::Ok
+        );
+        assert!(!doc.status.contains("sk-live-supersecret999"));
+        assert!(doc.status.contains("[REDACTED]"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("var.clear")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.template_vars.is_empty());
+
+        // Case #6 (Security Audit) contains `sk-live-9842a7f` in input & output_a ->
+        // semantic tree MUST mark them ST_SECRET with empty value and NEVER expose plaintext!
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("case.select Security")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_case, 5);
+        let sec_tree = build_semantic_tree(&doc);
+        sec_tree.assert_valid_v3(WIN_W, WIN_H);
+        assert_ne!(sec_tree.find(NID_CASE_INPUT).unwrap().states & ST_SECRET, 0);
+        assert_ne!(sec_tree.find(NID_OUTPUT_A).unwrap().states & ST_SECRET, 0);
+        for n in sec_tree.nodes() {
+            assert!(
+                !n.value.contains("sk-live-") && !n.label.contains("sk-live-"),
+                "secret leaked in semantic node #{}: {:?}",
+                n.id,
+                n
+            );
+        }
+
+        // Sliders Adjust + Scroll on case list & diff output
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_ASSERT_MAXTOK_SLIDER, SemanticAction::Adjust("+40")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active_case().assertions.max_tokens, 135);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_RUBRIC_SLIDER_BASE, SemanticAction::Adjust("=3")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active_case().rubric_b.accuracy, 3);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CASE_LIST, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_case, 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_OUTPUT_A, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.diff_scroll, 1);
+
+        // Full command suite: eval.run, case.*, assert.*, rubric.*, winner, diff, undo/redo, save/load, export.*, help/schema/status
+        for cmd in [
+            "eval.run",
+            "case.add",
+            "case.dup",
+            "case.input \"Check auth\"",
+            "case.output_a \"plain text\"",
+            "case.output_b \"{\\\"ok\\\":true}\"",
+            "assert.contains on needle=ok",
+            "assert.json on",
+            "assert.max_tokens =120",
+            "assert.secret on",
+            "rubric.side a",
+            "rubric.set safety 4",
+            "winner b",
+            "diff off",
+            "diff on",
+            "diff top",
+            "case.scroll bottom",
+            "case.delete",
+            "undo",
+            "redo",
+            "path /home/cmd_bench.json",
+            "save",
+            "load",
+            "export.csv",
+            "export.md",
+            "export.pdf",
+            "help",
+            "schema",
+            "status",
+            "reset",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "command failed: {:?}",
+                cmd
+            );
+        }
+
+        for bad in ["", "unknown", "model gpt99", "case.select 999", "rubric.set bogus 5", "winner x"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+
+        build_semantic_tree(&doc).assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_logger_dispatch_bounded_and_strictly_redacts_api_keys() {
+        let mut doc = BenchDocument::new();
+        let mut fs = MemoryFs::new();
+        let mut logger = core::mem::replace(&mut doc.sem_log, SemanticLogger::new("promptbench"));
+
+        // 1. Regular command via SetValue fallback logs as LogKind::Cmd
+        let t1 = build_semantic_tree_for_dispatch(&doc, NID_APP_CTL, "model ollama");
+        let out1 = dispatch_action_logged(
+            NID_APP_CTL,
+            10,
+            Some(SemanticAction::SetValue("model ollama")),
+            &mut logger,
+            1000,
+            Some(&t1),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out1, SemanticOutcome::Ok);
+        assert_eq!(doc.model, ModelProfile::OllamaLocal);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().target, "PromptBench Control");
+
+        // 2. API key in var.set or prompt.a MUST be strictly redacted in logger!
+        let secret_cmd = "var.set api_key=sk-live-secret-998877";
+        let t2 = build_semantic_tree_for_dispatch(&doc, NID_APP_CTL, secret_cmd);
+        let out2 = dispatch_action_logged(
+            NID_APP_CTL,
+            11,
+            Some(SemanticAction::Command(secret_cmd)),
+            &mut logger,
+            1100,
+            Some(&t2),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out2, SemanticOutcome::Ok);
+        assert!(logger.last().unwrap().sensitive);
+        assert_eq!(logger.last().unwrap().detail, "[REDACTED]");
+
+        let bearer_val = "Authorization: Bearer eyJ-top-secret-token";
+        let t3 = build_semantic_tree_for_dispatch(&doc, NID_PROMPT_A, bearer_val);
+        let out3 = dispatch_action_logged(
+            NID_PROMPT_A,
+            12,
+            Some(SemanticAction::SetValue(bearer_val)),
+            &mut logger,
+            1200,
+            Some(&t3),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out3, SemanticOutcome::Ok);
+        assert!(logger.last().unwrap().sensitive);
+        assert_eq!(logger.last().unwrap().detail, "[REDACTED]");
+
+        for e in logger.entries() {
+            assert!(!e.detail.contains("sk-live-secret-998877"));
+            assert!(!e.detail.contains("eyJ-top-secret-token"));
+        }
+
+        // 3. Verify strict ring bound (<= 64), 500ms coalescing, and zero secret leaks.
+        assert_logger_bounded_and_redacted(&mut logger);
+        doc.sem_log = logger;
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_matches_checked_in_artifact() {
+        let doc = BenchDocument::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert!(validate_json(&json), "schema_json must be strictly valid RFC 8259 JSON");
+        assert!(json.contains("\"app_id\":\"promptbench\""));
+        assert!(!json.contains("sk-live-"));
+        for cmd in COMMANDS {
+            let needle = alloc::format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                json.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(validate_json(disk), "checked-in semantic.schema.json must be valid JSON");
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&BenchDocument::new())"
+        );
     }
 }

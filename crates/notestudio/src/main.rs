@@ -17,9 +17,11 @@ mod ui;
 mod app {
     use alloc::boxed::Box;
     use alloc::format;
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
     use gui_core::Font8x16;
     use studio_io::NativeFs;
     use uitk::{key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
+    use userlib::syscall;
     use winproto::{
         CLIENT_FLAG_NONE, CURSOR_ARROW, CURSOR_CROSS, CURSOR_HAND, CURSOR_IBEAM, CURSOR_SIZEALL,
         CURSOR_SIZENWSE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, MOD_SHIFT,
@@ -34,6 +36,84 @@ mod app {
     use crate::model::{ViewMode, BUILTIN_TAGS};
     use crate::semantic::{self, SemanticEffects};
     use crate::ui::{self, PointerUi};
+
+    fn now_ms() -> u64 {
+        syscall::clock_ns() / 1_000_000
+    }
+
+    fn log_exit(state: &mut NoteStudioState, client: &mut GuiClient, wid: u32, reason: &str) {
+        state.sem_log.record(
+            now_ms(),
+            0,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "notestudio",
+            reason,
+        );
+        let _ = state.sem_log.flush_to_os(client, wid);
+    }
+
+    fn run_save_logged(state: &mut NoteStudioState, fs: &mut NativeFs, actor: LogActor) {
+        let ts = now_ms();
+        let path = state.workspace_path.clone();
+        if state.save_workspace(fs) {
+            state.sem_log.log_file(ts, actor, "save", &path, "workspace json");
+        } else {
+            state.sem_log.log_error(ts, semantic::ID_BTN_SAVE, "save", &path, &state.status_msg.clone());
+        }
+    }
+
+    fn run_load_logged(state: &mut NoteStudioState, fs: &NativeFs, actor: LogActor) {
+        let ts = now_ms();
+        let path = state.workspace_path.clone();
+        if state.load_workspace(fs) {
+            state.sem_log.log_file(ts, actor, "load", &path, "workspace json");
+        } else {
+            state.sem_log.log_error(ts, semantic::ID_BTN_LOAD, "load", &path, &state.status_msg.clone());
+        }
+    }
+
+    fn run_import_md_logged(state: &mut NoteStudioState, fs: &NativeFs, actor: LogActor) {
+        let ts = now_ms();
+        let path = state.workspace_path.clone();
+        if state.import_markdown_or_text(fs, None) {
+            state.sem_log.log_file(ts, actor, "import.md", &path, "ok");
+        } else {
+            state.sem_log.log_error(ts, semantic::ID_BTN_IMPORT_MD, "import.md", &path, &state.status_msg.clone());
+        }
+    }
+
+    fn run_export_md_logged(state: &mut NoteStudioState, fs: &mut NativeFs, actor: LogActor) {
+        let ts = now_ms();
+        if let Some(out) = state.export_markdown_file(fs) {
+            state.sem_log.log_file(ts, actor, "export.md", &out, "ok");
+        } else {
+            state.sem_log.log_error(ts, semantic::ID_BTN_EXPORT_MD, "export.md", "markdown", &state.status_msg.clone());
+        }
+    }
+
+    fn run_export_html_logged(state: &mut NoteStudioState, fs: &mut NativeFs, actor: LogActor) {
+        let ts = now_ms();
+        if let Some(out) = state.export_html_file(fs) {
+            state.sem_log.log_file(ts, actor, "export.html", &out, "ok");
+        } else {
+            state.sem_log.log_error(ts, semantic::ID_BTN_EXPORT_HTML, "export.html", "html", &state.status_msg.clone());
+        }
+    }
+
+    fn run_export_pdf_logged(state: &mut NoteStudioState, fs: &mut NativeFs, actor: LogActor) {
+        let ts = now_ms();
+        if let Some(out) = state.export_pdf_file(fs) {
+            state.sem_log.log_file(ts, actor, "export.pdf", &out, "ok");
+        } else {
+            state.sem_log.log_error(ts, semantic::ID_BTN_EXPORT_PDF, "export.pdf", "pdf", &state.status_msg.clone());
+        }
+    }
 
     fn decode_printable(vk: u16, mods: u32, input: u32) -> Option<char> {
         if let Some(ch) = key_char(vk, mods, input) {
@@ -78,30 +158,39 @@ mod app {
     }
 
     fn handle_ribbon1(state: &mut NoteStudioState, fs: &mut NativeFs, btn: Ribbon1Btn) {
+        let ts = now_ms();
         match btn {
             Ribbon1Btn::Save => {
-                state.save_workspace(fs);
+                state.sem_log.log_human(ts, semantic::ID_BTN_SAVE, "invoke", "Save Workspace", "click");
+                run_save_logged(state, fs, LogActor::Human);
             }
             Ribbon1Btn::Load => {
-                state.load_workspace(fs);
+                state.sem_log.log_human(ts, semantic::ID_BTN_LOAD, "invoke", "Load Workspace", "click");
+                run_load_logged(state, fs, LogActor::Human);
             }
             Ribbon1Btn::ImportMd => {
-                state.import_markdown_or_text(fs, None);
+                state.sem_log.log_human(ts, semantic::ID_BTN_IMPORT_MD, "invoke", "Import Markdown", "click");
+                run_import_md_logged(state, fs, LogActor::Human);
             }
             Ribbon1Btn::ExportMd => {
-                state.export_markdown_file(fs);
+                state.sem_log.log_human(ts, semantic::ID_BTN_EXPORT_MD, "invoke", "Export Markdown", "click");
+                run_export_md_logged(state, fs, LogActor::Human);
             }
             Ribbon1Btn::ExportHtml => {
-                state.export_html_file(fs);
+                state.sem_log.log_human(ts, semantic::ID_BTN_EXPORT_HTML, "invoke", "Export HTML", "click");
+                run_export_html_logged(state, fs, LogActor::Human);
             }
             Ribbon1Btn::ExportPdf => {
-                state.export_pdf_file(fs);
+                state.sem_log.log_human(ts, semantic::ID_BTN_EXPORT_PDF, "invoke", "Export PDF", "click");
+                run_export_pdf_logged(state, fs, LogActor::Human);
             }
             Ribbon1Btn::Undo => {
                 state.undo();
+                state.sem_log.log_human(ts, semantic::ID_BTN_UNDO, "invoke", "Undo", "click");
             }
             Ribbon1Btn::Redo => {
                 state.redo();
+                state.sem_log.log_human(ts, semantic::ID_BTN_REDO, "invoke", "Redo", "click");
             }
             Ribbon1Btn::ViewMode => {
                 state.view_mode = state.view_mode.toggle();
@@ -109,91 +198,184 @@ mod app {
                 state.scroll_y = 0;
                 let lbl = state.view_mode.short_label();
                 state.set_status(format!("View Mode -> {lbl}"), false);
+                state.sem_log.log_human(ts, semantic::ID_BTN_VIEW_MODE, "toggle", "View Mode", lbl);
             }
             Ribbon1Btn::Grid => {
                 state.grid = state.grid.next();
                 let lbl = state.grid.short_label();
                 state.set_status(format!("Canvas Grid -> {lbl}"), false);
+                state.sem_log.log_human(ts, semantic::ID_BTN_GRID, "toggle", "Canvas Grid", lbl);
             }
             Ribbon1Btn::Theme => {
                 state.theme = state.theme.toggle();
                 let lbl = state.theme.short_label();
                 state.set_status(format!("Theme -> {lbl}"), false);
+                state.sem_log.log_human(ts, semantic::ID_BTN_THEME, "toggle", "Theme", lbl);
             }
         }
     }
 
     fn handle_ribbon2(state: &mut NoteStudioState, btn: Ribbon2Btn) {
+        let ts = now_ms();
         match btn {
-            Ribbon2Btn::AddNote => state.add_note_card(),
-            Ribbon2Btn::AddChecklist => state.add_checklist_card(),
-            Ribbon2Btn::AddCode => state.add_code_card(),
-            Ribbon2Btn::AddSticky => state.add_sticky_card(),
-            Ribbon2Btn::AddTable => state.add_table_card(),
-            Ribbon2Btn::AddSketch => state.add_sketch_card(),
-            Ribbon2Btn::DeleteBlock => state.delete_selected_block(),
-            Ribbon2Btn::ClearSearch => state.clear_search_and_filter(),
+            Ribbon2Btn::AddNote => {
+                state.add_note_card();
+                state.sem_log.log_human(ts, semantic::ID_BTN_ADD_NOTE, "block.add", "note", "click");
+            }
+            Ribbon2Btn::AddChecklist => {
+                state.add_checklist_card();
+                state.sem_log.log_human(ts, semantic::ID_BTN_ADD_CHECKLIST, "block.add", "checklist", "click");
+            }
+            Ribbon2Btn::AddCode => {
+                state.add_code_card();
+                state.sem_log.log_human(ts, semantic::ID_BTN_ADD_CODE, "block.add", "code", "click");
+            }
+            Ribbon2Btn::AddSticky => {
+                state.add_sticky_card();
+                state.sem_log.log_human(ts, semantic::ID_BTN_ADD_STICKY, "block.add", "sticky", "click");
+            }
+            Ribbon2Btn::AddTable => {
+                state.add_table_card();
+                state.sem_log.log_human(ts, semantic::ID_BTN_ADD_TABLE, "block.add", "table", "click");
+            }
+            Ribbon2Btn::AddSketch => {
+                state.add_sketch_card();
+                state.sem_log.log_human(ts, semantic::ID_BTN_ADD_SKETCH, "block.add", "sketch", "click");
+            }
+            Ribbon2Btn::DeleteBlock => {
+                state.delete_selected_block();
+                state.sem_log.log_human(ts, semantic::ID_BTN_DEL_BLOCK, "block.delete", "block", "click");
+            }
+            Ribbon2Btn::ClearSearch => {
+                state.clear_search_and_filter();
+                state.sem_log.log_human(ts, semantic::ID_BTN_CLEAR_SEARCH, "search.clear", "search", "click");
+            }
         }
     }
 
     fn handle_sidebar_crud(state: &mut NoteStudioState, crud: SidebarCrud) {
+        let ts = now_ms();
         match crud {
-            SidebarCrud::AddNotebook => state.add_notebook(None),
-            SidebarCrud::RenameNotebook => state.begin_rename(RenameTarget::Notebook),
-            SidebarCrud::DeleteNotebook => state.delete_active_notebook(),
-            SidebarCrud::AddSection => state.add_section(None),
-            SidebarCrud::RenameSection => state.begin_rename(RenameTarget::Section),
-            SidebarCrud::DeleteSection => state.delete_active_section(),
-            SidebarCrud::AddPage => state.add_page(None),
-            SidebarCrud::RenamePage => state.begin_rename(RenameTarget::Page),
-            SidebarCrud::DeletePage => state.delete_active_page(),
+            SidebarCrud::AddNotebook => {
+                state.add_notebook(None);
+                state.sem_log.log_human(ts, semantic::ID_BTN_ADD_NB, "nb.add", "Notebook", "click");
+            }
+            SidebarCrud::RenameNotebook => {
+                state.begin_rename(RenameTarget::Notebook);
+                state.sem_log.log_human(ts, semantic::ID_BTN_REN_NB, "nb.rename", "Notebook", "click");
+            }
+            SidebarCrud::DeleteNotebook => {
+                state.delete_active_notebook();
+                state.sem_log.log_human(ts, semantic::ID_BTN_DEL_NB, "nb.delete", "Notebook", "click");
+            }
+            SidebarCrud::AddSection => {
+                state.add_section(None);
+                state.sem_log.log_human(ts, semantic::ID_BTN_ADD_SEC, "sec.add", "Section", "click");
+            }
+            SidebarCrud::RenameSection => {
+                state.begin_rename(RenameTarget::Section);
+                state.sem_log.log_human(ts, semantic::ID_BTN_REN_SEC, "sec.rename", "Section", "click");
+            }
+            SidebarCrud::DeleteSection => {
+                state.delete_active_section();
+                state.sem_log.log_human(ts, semantic::ID_BTN_DEL_SEC, "sec.delete", "Section", "click");
+            }
+            SidebarCrud::AddPage => {
+                state.add_page(None);
+                state.sem_log.log_human(ts, semantic::ID_BTN_ADD_PAGE, "page.add", "Page", "click");
+            }
+            SidebarCrud::RenamePage => {
+                state.begin_rename(RenameTarget::Page);
+                state.sem_log.log_human(ts, semantic::ID_BTN_REN_PAGE, "page.rename", "Page", "click");
+            }
+            SidebarCrud::DeletePage => {
+                state.delete_active_page();
+                state.sem_log.log_human(ts, semantic::ID_BTN_DEL_PAGE, "page.delete", "Page", "click");
+            }
         }
     }
 
     fn handle_click(state: &mut NoteStudioState, fs: &mut NativeFs, target: HitTarget) {
+        let ts = now_ms();
         match target {
             HitTarget::Ribbon1(btn) => handle_ribbon1(state, fs, btn),
             HitTarget::Ribbon2(btn) => handle_ribbon2(state, btn),
-            HitTarget::PathInput => state.focus = FocusTarget::PathInput,
-            HitTarget::SearchInput => state.focus = FocusTarget::SearchInput,
-            HitTarget::TagFilter(0) => state.set_tag_filter(None),
+            HitTarget::PathInput => {
+                state.focus = FocusTarget::PathInput;
+                state.sem_log.log_human(ts, semantic::ID_INPUT_PATH, "focus", "Path Input", "click");
+            }
+            HitTarget::SearchInput => {
+                state.focus = FocusTarget::SearchInput;
+                state.sem_log.log_human(ts, semantic::ID_INPUT_SEARCH, "focus", "Search Input", "click");
+            }
+            HitTarget::TagFilter(0) => {
+                state.set_tag_filter(None);
+                state.sem_log.log_human(ts, semantic::ID_TAG_FILTER_BASE, "tag.filter", "All", "click");
+            }
             HitTarget::TagFilter(i) => {
                 if let Some(&tag) = BUILTIN_TAGS.get(i - 1) {
                     state.set_tag_filter(Some(tag));
+                    state.sem_log.log_human(ts, semantic::ID_TAG_FILTER_BASE + i as u32, "tag.filter", tag, "click");
                 }
             }
             HitTarget::SidebarCrud(c) => handle_sidebar_crud(state, c),
-            HitTarget::NotebookRow(idx) => state.select_notebook(idx),
-            HitTarget::SectionRow(idx) => state.select_section(idx),
+            HitTarget::NotebookRow(idx) => {
+                state.select_notebook(idx);
+                state.sem_log.log_human(ts, semantic::ID_NB_ROW_BASE, "nb.select", "Notebook", &format!("idx={idx}"));
+            }
+            HitTarget::SectionRow(idx) => {
+                state.select_section(idx);
+                state.sem_log.log_human(ts, semantic::ID_SEC_ROW_BASE, "sec.select", "Section", &format!("idx={idx}"));
+            }
             HitTarget::PageRow(idx) => {
                 let filtered = state.filtered_pages();
                 if let Some(pref) = filtered.get(idx) {
                     state.select_page_ref(pref);
+                    state.sem_log.log_human(ts, semantic::ID_PAGE_ROW_BASE, "page.select", "Page", &format!("idx={idx}"));
                 }
             }
-            HitTarget::HeaderTitleInput => state.focus = FocusTarget::HeaderTitleInput,
+            HitTarget::HeaderTitleInput => {
+                state.focus = FocusTarget::HeaderTitleInput;
+                state.sem_log.log_human(ts, semantic::ID_INPUT_HEADER_TITLE, "focus", "Page Title", "click");
+            }
             HitTarget::PageTagToggle(idx) => {
                 if let Some(&tag) = BUILTIN_TAGS.get(idx) {
                     state.toggle_active_page_tag(tag);
+                    state.sem_log.log_human(ts, semantic::ID_PAGE_TAG_BASE + idx as u32, "page.tag", tag, "click");
                 }
             }
             HitTarget::ChecklistRow(bi, ii) => {
                 state.toggle_checklist_item(bi, ii);
+                state.sem_log.log_human(ts, semantic::ID_CHECKBOX_BASE, "task.toggle", "Checklist", &format!("b={bi},i={ii}"));
             }
             HitTarget::TableCell(bi, r, c) => {
                 state.selected_block = Some(bi);
                 state.selected_table_cell = (r, c);
                 state.focus = FocusTarget::BlockBodyInput;
                 state.set_status(format!("Editing table cell R{}C{}", r + 1, c + 1), false);
+                state.sem_log.log_human(ts, semantic::ID_BLOCK_BASE, "table.cell", "Table", &format!("R{}C{}", r + 1, c + 1));
             }
             HitTarget::BlockBody(bi) => {
                 state.selected_block = Some(bi);
                 state.focus = FocusTarget::BlockBodyInput;
+                state.sem_log.log_human(ts, semantic::ID_BLOCK_BASE, "block.select", "Block", &format!("idx={bi}"));
             }
-            HitTarget::BlockTitleInput => state.focus = FocusTarget::BlockTitleInput,
-            HitTarget::BlockBodyInput => state.focus = FocusTarget::BlockBodyInput,
-            HitTarget::InspectorAction(slot) => state.run_inspector_action(slot),
-            HitTarget::CanvasEmpty => state.focus = FocusTarget::CanvasBody,
+            HitTarget::BlockTitleInput => {
+                state.focus = FocusTarget::BlockTitleInput;
+                state.sem_log.log_human(ts, semantic::ID_INPUT_BLOCK_TITLE, "focus", "Block Title", "click");
+            }
+            HitTarget::BlockBodyInput => {
+                state.focus = FocusTarget::BlockBodyInput;
+                state.sem_log.log_human(ts, semantic::ID_INPUT_BLOCK_BODY, "focus", "Block Body", "click");
+            }
+            HitTarget::InspectorAction(slot) => {
+                state.run_inspector_action(slot);
+                state.sem_log.log_human(ts, semantic::ID_INSP_ACT_BASE + slot as u32, "block.action", "Inspector", &format!("slot={slot}"));
+            }
+            HitTarget::CanvasEmpty => {
+                state.focus = FocusTarget::CanvasBody;
+                state.sem_log.log_human(ts, semantic::ID_CANVAS_DOC, "focus", "Canvas", "click");
+            }
             HitTarget::BlockDrag(_) | HitTarget::BlockResize(_) | HitTarget::SketchPad(_) | HitTarget::Scrollbar => {}
         }
     }
@@ -211,39 +393,64 @@ mod app {
         if alt {
             return false;
         }
+        let ts = now_ms();
         if ctrl {
             match vk {
                 0x53 => {
                     // Ctrl+S
-                    state.save_workspace(fs);
+                    state.sem_log.log_human(ts, semantic::ID_BTN_SAVE, "shortcut", "ctrl+s", "save");
+                    run_save_logged(state, fs, LogActor::Human);
                     return true;
                 }
                 0x4F => {
                     // Ctrl+O
-                    state.load_workspace(fs);
+                    state.sem_log.log_human(ts, semantic::ID_BTN_LOAD, "shortcut", "ctrl+o", "load");
+                    run_load_logged(state, fs, LogActor::Human);
                     return true;
                 }
                 0x4E => {
                     // Ctrl+N
                     state.add_page(None);
+                    state.sem_log.log_human(ts, semantic::ID_BTN_ADD_PAGE, "shortcut", "ctrl+n", "page.add");
                     return true;
                 }
                 0x46 => {
                     // Ctrl+F
                     state.focus = FocusTarget::SearchInput;
+                    state.sem_log.log_human(ts, semantic::ID_INPUT_SEARCH, "shortcut", "ctrl+f", "search");
                     return true;
                 }
-                0x5A if shift => return state.redo(),
-                0x5A => return state.undo(),
-                0x59 => return state.redo(),
+                0x5A if shift => {
+                    let ok = state.redo();
+                    if ok {
+                        state.sem_log.log_human(ts, semantic::ID_BTN_REDO, "shortcut", "ctrl+shift+z", "redo");
+                    }
+                    return ok;
+                }
+                0x5A => {
+                    let ok = state.undo();
+                    if ok {
+                        state.sem_log.log_human(ts, semantic::ID_BTN_UNDO, "shortcut", "ctrl+z", "undo");
+                    }
+                    return ok;
+                }
+                0x59 => {
+                    let ok = state.redo();
+                    if ok {
+                        state.sem_log.log_human(ts, semantic::ID_BTN_REDO, "shortcut", "ctrl+y", "redo");
+                    }
+                    return ok;
+                }
                 0x4D => {
                     // Ctrl+M -> Canvas/Page mode
                     state.view_mode = state.view_mode.toggle();
+                    state.sem_log.log_human(ts, semantic::ID_BTN_VIEW_MODE, "shortcut", "ctrl+m", state.view_mode.short_label());
                     return true;
                 }
                 0x44 => {
                     // Ctrl+D -> Light/Dark theme
                     state.theme = state.theme.toggle();
+                    state.sem_log.log_human(ts, semantic::ID_BTN_THEME, "shortcut", "ctrl+d", state.theme.short_label());
                     return true;
                 }
                 _ => return false,
@@ -256,20 +463,34 @@ mod app {
                 state.focus = FocusTarget::CanvasBody;
                 return true;
             }
-            VK_BACK => return state.backspace(),
+            VK_BACK => {
+                let changed = state.backspace();
+                if changed {
+                    state.sem_log.log_human(ts, semantic::ID_CANVAS_DOC, "edit", "text", "backspace");
+                }
+                return changed;
+            }
             VK_RETURN => {
                 if state.focus == FocusTarget::PathInput {
-                    state.save_workspace(fs);
+                    run_save_logged(state, fs, LogActor::Human);
                     state.focus = FocusTarget::CanvasBody;
                     return true;
                 }
-                return state.insert_newline();
+                let changed = state.insert_newline();
+                if changed {
+                    state.sem_log.log_human(ts, semantic::ID_CANVAS_DOC, "edit", "text", "newline");
+                }
+                return changed;
             }
             _ => {}
         }
 
         if let Some(ch) = decode_printable(vk, mods, input) {
-            return state.insert_char(ch);
+            let changed = state.insert_char(ch);
+            if changed {
+                state.sem_log.log_human(ts, semantic::ID_CANVAS_DOC, "type", "text", "char");
+            }
+            return changed;
         }
         false
     }
@@ -303,7 +524,12 @@ mod app {
         // Heap-allocate state to stay safely inside FreeModOS's 64 KiB bare-metal user stack
         let mut state = Box::new(NoteStudioState::new());
         // If the user already saved a workspace in /home/.appdata/notestudio, restore it automatically
-        let _ = state.load_workspace(&fs);
+        if state.load_workspace(&fs) {
+            let p = state.workspace_path.clone();
+            state
+                .sem_log
+                .log_file(now_ms(), LogActor::App, "load", &p, "startup");
+        }
         if state.status_is_err {
             state.set_status(
                 "Ready — Drag canvas cards, toggle checklists, or draw in Sketch!",
@@ -323,6 +549,7 @@ mod app {
             &win,
             &mut semantic_hash,
         );
+        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -334,37 +561,52 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
+                        log_exit(&mut state, &mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
                     UiEvent::SemanticAct(act) => {
+                        let ts = now_ms();
+                        let act_id = act.act_id;
+                        let pre_tree = semantic::build_semantic_tree(&state);
                         let mut effects = SemanticEffects::default();
-                        let mutated = app_semantic::dispatch_semantic_act(
+                        let mut log_for_dispatch = core::mem::replace(
+                            &mut state.sem_log,
+                            SemanticLogger::new("notestudio"),
+                        );
+                        let mutated = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut log_for_dispatch,
+                            ts,
+                            Some(&pre_tree),
                             |nid, action| {
                                 semantic::handle_semantic_act(&mut state, nid, action, &mut effects)
                             },
                         );
+                        let inner_logs =
+                            core::mem::replace(&mut state.sem_log, log_for_dispatch);
+                        semantic::merge_semantic_log(&mut state.sem_log, &inner_logs, act_id);
                         if effects.save_workspace {
-                            state.save_workspace(&mut fs);
+                            run_save_logged(&mut state, &mut fs, LogActor::Agent);
                         }
                         if effects.load_workspace {
-                            state.load_workspace(&fs);
+                            run_load_logged(&mut state, &fs, LogActor::Agent);
                         }
                         if effects.import_md {
-                            state.import_markdown_or_text(&fs, None);
+                            run_import_md_logged(&mut state, &fs, LogActor::Agent);
                         }
                         if effects.export_md {
-                            state.export_markdown_file(&mut fs);
+                            run_export_md_logged(&mut state, &mut fs, LogActor::Agent);
                         }
                         if effects.export_html {
-                            state.export_html_file(&mut fs);
+                            run_export_html_logged(&mut state, &mut fs, LogActor::Agent);
                         }
                         if effects.export_pdf {
-                            state.export_pdf_file(&mut fs);
+                            run_export_pdf_logged(&mut state, &mut fs, LogActor::Agent);
                         }
+                        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
                         if mutated {
                             redraw = true;
                         }
@@ -381,6 +623,7 @@ mod app {
                     UiEvent::Key(k) => {
                         if k.flags & KEY_FLAG_DOWN != 0 {
                             if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                                log_exit(&mut state, &mut client, win.wid, "alt_f4");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -390,6 +633,7 @@ mod app {
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                log_exit(&mut state, &mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -437,6 +681,13 @@ mod app {
                                     let h = sb.height().max(1);
                                     let rel = (p.y - sb.top).clamp(0, h);
                                     state.scroll_y = (rel * max_s) / h;
+                                    state.sem_log.log_human(
+                                        now_ms(),
+                                        semantic::ID_SCROLL_SLIDER,
+                                        "scroll",
+                                        "Canvas Scroll",
+                                        &format!("y={}", state.scroll_y),
+                                    );
                                 }
                                 None if win.is_in_titlebar(p.x, p.y) => {
                                     drag_win = Some((p.x, p.y));
@@ -464,8 +715,20 @@ mod app {
                             }
                         }
                         POINTER_KIND_UP => {
-                            if state.drag.is_some() {
+                            if let Some(drag_op) = state.drag {
                                 state.end_drag();
+                                let ts = now_ms();
+                                match drag_op {
+                                    DragOp::MoveCard { block_idx, .. } => {
+                                        state.sem_log.log_human(ts, semantic::ID_CANVAS_DOC, "block.move", "Card", &format!("idx={block_idx}"));
+                                    }
+                                    DragOp::ResizeCard { block_idx, .. } => {
+                                        state.sem_log.log_human(ts, semantic::ID_CANVAS_DOC, "block.resize", "Card", &format!("idx={block_idx}"));
+                                    }
+                                    DragOp::DrawSketch { block_idx } => {
+                                        state.sem_log.log_human(ts, semantic::ID_CANVAS_DOC, "sketch.stroke", "Sketch", &format!("idx={block_idx}"));
+                                    }
+                                }
                                 ptr.pressed = None;
                                 redraw = true;
                             } else if let Some(target) = ptr.pressed.take() {
@@ -487,6 +750,7 @@ mod app {
                                 0
                             };
                             if step != 0 {
+                                let ts = now_ms();
                                 if Layout::notebook_zone().contains_point(p.x, p.y) {
                                     if step < 0 {
                                         state.nb_scroll = state.nb_scroll.saturating_sub(1);
@@ -494,6 +758,7 @@ mod app {
                                     {
                                         state.nb_scroll += 1;
                                     }
+                                    state.sem_log.log_human(ts, semantic::ID_NB_SCROLL, "scroll", "Notebooks List", &format!("offset={}", state.nb_scroll));
                                 } else if Layout::section_zone().contains_point(p.x, p.y) {
                                     if step < 0 {
                                         state.sec_scroll = state.sec_scroll.saturating_sub(1);
@@ -502,6 +767,7 @@ mod app {
                                     {
                                         state.sec_scroll += 1;
                                     }
+                                    state.sem_log.log_human(ts, semantic::ID_SEC_SCROLL, "scroll", "Sections List", &format!("offset={}", state.sec_scroll));
                                 } else if Layout::page_zone().contains_point(p.x, p.y) {
                                     let max_p = state.filtered_pages().len();
                                     if step < 0 {
@@ -509,8 +775,10 @@ mod app {
                                     } else if state.page_scroll + 1 < max_p {
                                         state.page_scroll += 1;
                                     }
+                                    state.sem_log.log_human(ts, semantic::ID_PAGE_SCROLL, "scroll", "Pages List", &format!("offset={}", state.page_scroll));
                                 } else {
                                     state.scroll_viewport(step);
+                                    state.sem_log.log_human(ts, semantic::ID_CANVAS_DOC, "scroll", "NoteStudio Canvas", &format!("y={}", state.scroll_y));
                                 }
                                 redraw = true;
                             }
@@ -532,6 +800,7 @@ mod app {
                     &mut semantic_hash,
                 );
             }
+            let _ = state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -543,7 +812,12 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let st = engine::NoteStudioState::new();
+        println!("{}", semantic::schema_json(&st));
+    }
+}
 
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
@@ -1017,7 +1291,399 @@ mod tests {
 
         // Re-validate semantic tree after state mutations
         let tree2 = semantic::build_semantic_tree(&st);
-        tree2.assert_valid(WIN_W as i32, WIN_H as i32);
+        tree2.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+    }
+
+    fn validate_json(s: &str) -> Result<(), String> {
+        struct P<'a> {
+            b: &'a [u8],
+            i: usize,
+        }
+        impl<'a> P<'a> {
+            fn ws(&mut self) {
+                while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t')
+                {
+                    self.i += 1;
+                }
+            }
+            fn peek(&self) -> Option<u8> {
+                self.b.get(self.i).copied()
+            }
+            fn val(&mut self) -> Result<(), String> {
+                self.ws();
+                match self.peek() {
+                    Some(b'{') => self.obj(),
+                    Some(b'[') => self.arr(),
+                    Some(b'"') => self.str(),
+                    Some(b'0'..=b'9' | b'-') => self.num(),
+                    Some(b't') if self.b[self.i..].starts_with(b"true") => {
+                        self.i += 4;
+                        Ok(())
+                    }
+                    Some(b'f') if self.b[self.i..].starts_with(b"false") => {
+                        self.i += 5;
+                        Ok(())
+                    }
+                    Some(b'n') if self.b[self.i..].starts_with(b"null") => {
+                        self.i += 4;
+                        Ok(())
+                    }
+                    other => Err(format!("unexpected {:?} at {}", other, self.i)),
+                }
+            }
+            fn obj(&mut self) -> Result<(), String> {
+                self.i += 1;
+                self.ws();
+                if self.peek() == Some(b'}') {
+                    self.i += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.ws();
+                    self.str()?;
+                    self.ws();
+                    if self.peek() != Some(b':') {
+                        return Err(format!("expected ':' at {}", self.i));
+                    }
+                    self.i += 1;
+                    self.val()?;
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b'}') => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        other => return Err(format!("bad obj delim {:?} at {}", other, self.i)),
+                    }
+                }
+            }
+            fn arr(&mut self) -> Result<(), String> {
+                self.i += 1;
+                self.ws();
+                if self.peek() == Some(b']') {
+                    self.i += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.val()?;
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b']') => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        other => return Err(format!("bad arr delim {:?} at {}", other, self.i)),
+                    }
+                }
+            }
+            fn str(&mut self) -> Result<(), String> {
+                if self.peek() != Some(b'"') {
+                    return Err(format!("expected '\"' at {}", self.i));
+                }
+                self.i += 1;
+                while self.i < self.b.len() {
+                    match self.b[self.i] {
+                        b'"' => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        b'\\' => {
+                            self.i += 1;
+                            if self.i >= self.b.len() {
+                                return Err(String::from("truncated escape"));
+                            }
+                            if self.b[self.i] == b'u' {
+                                self.i += 5;
+                            } else {
+                                self.i += 1;
+                            }
+                        }
+                        c if c < 0x20 => return Err(format!("control byte {} at {}", c, self.i)),
+                        _ => self.i += 1,
+                    }
+                }
+                Err(String::from("unterminated string"))
+            }
+            fn num(&mut self) -> Result<(), String> {
+                if self.peek() == Some(b'-') {
+                    self.i += 1;
+                }
+                let s = self.i;
+                while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                    self.i += 1;
+                }
+                if self.i == s {
+                    return Err(format!("bad number at {}", self.i));
+                }
+                Ok(())
+            }
+        }
+        let mut p = P { b: s.as_bytes(), i: 0 };
+        p.val()?;
+        p.ws();
+        if p.i != p.b.len() {
+            return Err(format!("trailing bytes at {}", p.i));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn semantic_v3_tree_commands_set_value_fallback_scroll_and_adjust() {
+        use crate::semantic::{
+            ID_CANVAS_DOC, ID_NB_ROW_BASE, ID_NB_SCROLL, ID_PAGE_ROW_BASE, ID_PAGE_SCROLL,
+            ID_SCROLL_SLIDER, ID_SEC_ROW_BASE, ID_SEC_SCROLL, NID_APP_CTL,
+        };
+        use app_semantic::Role as SemRole;
+
+        let mut st = NoteStudioState::new();
+        let tree = semantic::build_semantic_tree(&st);
+        tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+        assert_eq!(tree.find(NID_APP_CTL).unwrap().label, "NoteStudio Pro Control");
+        assert_eq!(tree.find(ID_CANVAS_DOC).unwrap().role, SemRole::Canvas);
+        assert_eq!(tree.find(ID_SCROLL_SLIDER).unwrap().role, SemRole::Slider);
+        assert_eq!(tree.find(ID_NB_ROW_BASE).unwrap().parent_id, ID_NB_SCROLL);
+        assert_eq!(tree.find(ID_SEC_ROW_BASE).unwrap().parent_id, ID_SEC_SCROLL);
+        assert_eq!(tree.find(ID_PAGE_ROW_BASE).unwrap().parent_id, ID_PAGE_SCROLL);
+        assert_eq!(tree.find(ID_BLOCK_BASE).unwrap().parent_id, ID_CANVAS_DOC);
+        assert_eq!(tree.find(ID_CHECKBOX_BASE).unwrap().parent_id, ID_CANVAS_DOC);
+
+        let mut fx = SemanticEffects::default();
+
+        // Command + SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("nb.add name=\"Research Lab\""),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.active_notebook().name, "Research Lab");
+
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::SetValue("page.add title=\"Semantic v3 Spec\""),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.active_page().title, "Semantic v3 Spec");
+
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("block.add note"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("block.body # Heading\nMarkdown content"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("block.move x=120 y=80"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("block.resize w=320 h=200"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        let blk = st.active_block().unwrap();
+        assert_eq!((blk.x, blk.y, blk.w, blk.h), (120, 80, 320, 200));
+
+        // Page tag, search, export, scroll, adjust
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("page.tag #spec"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(st.active_page().has_tag("#spec"));
+
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("export pdf"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(fx.export_pdf);
+
+        // Switch back to rich showcase page to test scrolling & adjust slider
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("nb.select 0"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                ID_CANVAS_DOC,
+                SemanticAction::Scroll("down"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(st.scroll_y > 0);
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                ID_SCROLL_SLIDER,
+                SemanticAction::Adjust("min"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.scroll_y, 0);
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                ID_NB_SCROLL,
+                SemanticAction::Scroll("down"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+
+        // help, schema, status
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("help"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(st.status_msg.contains("Commands"));
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("schema"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(st.status_msg.contains("Schema v3"));
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("status"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+
+        // Invalid commands return Unsupported cleanly
+        for bad in ["", "unknown", "block.add video", "export docx", "grid hex", "view 3d"] {
+            assert_eq!(
+                semantic::handle_semantic_act(
+                    &mut st,
+                    NID_APP_CTL,
+                    SemanticAction::Command(bad),
+                    &mut fx
+                ),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+
+        semantic::build_semantic_tree(&st).assert_valid_v3(WIN_W as i32, WIN_H as i32);
+    }
+
+    #[test]
+    fn semantic_logger_dispatch_bounded_and_redacted() {
+        use crate::semantic::NID_APP_CTL;
+        use app_semantic::{
+            assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, SemanticLogger,
+        };
+
+        let mut st = NoteStudioState::new();
+        let tree = semantic::build_semantic_tree(&st);
+        let mut logger = SemanticLogger::new("notestudio");
+        let mut fx = SemanticEffects::default();
+
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            99,
+            Some(SemanticAction::SetValue("theme dark")),
+            &mut logger,
+            1000,
+            Some(&tree),
+            |nid, act| semantic::handle_semantic_act(&mut st, nid, act, &mut fx),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(st.theme, ThemeMode::DarkStudio);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().target, "NoteStudio Pro Control");
+
+        assert_logger_bounded_and_redacted(&mut logger);
+        assert_logger_bounded_and_redacted(&mut st.sem_log);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_synced_with_file() {
+        use app_semantic::SCHEMA_JSON_MAX;
+
+        let st = NoteStudioState::new();
+        let json = semantic::schema_json(&st);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        validate_json(&json).expect("schema_json must be strictly valid JSON");
+        assert!(json.contains("\"app_id\":\"notestudio\""));
+        for cmd in semantic::COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                json.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+
+        let disk = include_str!("../semantic.schema.json").trim();
+        validate_json(disk).expect("checked-in semantic.schema.json must be valid JSON");
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&default_state)"
+        );
     }
 
     #[test]
