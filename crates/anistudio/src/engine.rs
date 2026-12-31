@@ -2,8 +2,25 @@
 //! showcase, 7 vector/freehand drawing tools, 24-level Undo/Redo, Auto Tween, and I/O.
 
 use alloc::{format, string::String, vec, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use core::f32::consts::PI;
 use studio_io::FsBackend;
+
+/// Cross-target monotonic/wall timestamp in milliseconds (pure integer, zero float).
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 
 use crate::export::{
     export_animated_gif_bytes, export_animated_svg_string, export_spritesheet_png_bytes,
@@ -143,6 +160,7 @@ pub struct AniDocument {
     pub file_path: String,
     pub status: String,
     pub dirty: bool,
+    pub sem_log: SemanticLogger,
 
     next_id: u32,
     next_track_id: u32,
@@ -152,6 +170,20 @@ pub struct AniDocument {
 
 impl AniDocument {
     pub fn new() -> Self {
+        let mut sem_log = SemanticLogger::new("anistudio");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "anistudio",
+            &format!("stage={}x{} frames=12 fps=12", STAGE_W, STAGE_H),
+        );
         let mut doc = Self {
             width: STAGE_W,
             height: STAGE_H,
@@ -181,6 +213,7 @@ impl AniDocument {
             file_path: String::from("/home/animation.ani.json"),
             status: String::from("Ready — 12-frame showcase loaded (Space: Play, O: Onion Skin)"),
             dirty: false,
+            sem_log,
             next_id: 1000,
             next_track_id: 500,
             undo_stack: Vec::new(),
@@ -1031,6 +1064,43 @@ impl AniDocument {
             return true;
         }
         false
+    }
+
+    pub fn add_shape_kind(&mut self, kind: ShapeKind) -> u32 {
+        self.playing = false;
+        self.push_undo();
+        let id = self.alloc_id();
+        let tid = self.alloc_track_id();
+        let col = self.active_color();
+        let is_stroke_only = matches!(kind, ShapeKind::Brush { .. } | ShapeKind::Line { .. });
+        let fill = if !is_stroke_only && self.fill_enabled {
+            Some(col)
+        } else {
+            None
+        };
+        let stroke = if is_stroke_only {
+            Some(col)
+        } else {
+            Some(if self.fill_enabled {
+                ColorRgba::from_hex(0xF8FAFC)
+            } else {
+                col
+            })
+        };
+        let kind_name = kind.type_name();
+        let sh = AnimShape {
+            id,
+            track_id: tid,
+            kind,
+            fill,
+            stroke,
+            stroke_width: self.stroke_width,
+            opacity: 100,
+        };
+        self.frames[self.current_frame].layers[self.active_layer].push(sh);
+        self.selected = Some(id);
+        self.status = format!("Drew {kind_name} #{id} on Frame {}", self.current_frame + 1);
+        id
     }
 
     /// Add a quick vector shape of the current tool onto the active layer/frame (great for UI & AI agents).

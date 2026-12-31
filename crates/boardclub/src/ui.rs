@@ -6,6 +6,7 @@
 //! and full OS-Native Semantic UI (`app-semantic`) publishing & action routing.
 
 use alloc::{boxed::Box, format, string::String};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -13,10 +14,11 @@ use uitk::{
     fonts::{self, Weight},
     vk_to_ascii, widgets, GuiClient, ShmWindow, UiEvent,
 };
+use userlib::syscall;
 use winproto::{
     CLIENT_FLAG_NONE, CURSOR_ARROW, CURSOR_HAND, CURSOR_IBEAM, KEY_FLAG_DOWN, MK_LBUTTON,
-    MOD_CTRL, POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP, VK_BACK, VK_ESCAPE,
-    VK_RETURN, WS_VISIBLE,
+    MOD_CTRL, POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK,
+    VK_ESCAPE, VK_RETURN, WS_VISIBLE,
 };
 
 use crate::checkers::{is_king, piece_owner, CHK_COLS, CHK_SIZE, PIECE_EMPTY};
@@ -38,6 +40,11 @@ use crate::layout::{
 use crate::othello::{OTH_COLS, OTH_SIZE};
 use crate::semantic;
 use crate::types::{Difficulty, FocusField, GameKind, GameStatus, Player};
+
+#[inline]
+fn now_ms() -> u64 {
+    syscall::clock_ns() / 1_000_000
+}
 
 #[inline]
 fn c(rgb: u32) -> Color {
@@ -135,6 +142,19 @@ impl App {
         let fs = NativeFs::new();
         let mut doc = BoardClubDoc::new();
         doc.load_stats(&fs);
+        doc.sem_log.record(
+            now_ms(),
+            0,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            false,
+            "app.start",
+            "boardclub",
+            &doc.board_summary_value(),
+        );
         Self {
             doc,
             fs,
@@ -144,6 +164,23 @@ impl App {
             win_drag: None,
             semantic_hash: 0,
         }
+    }
+
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            0,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "boardclub",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
     }
 
     fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
@@ -251,45 +288,214 @@ impl App {
     // ========================================================================
 
     fn handle_ui_click(&mut self, target: UiTarget) {
+        let ts = now_ms();
         match target {
-            UiTarget::GameTab(i) => self.doc.switch_game(GameKind::from_index(i)),
-            UiTarget::Difficulty(i) => self.doc.set_difficulty(Difficulty::ALL[i]),
-            UiTarget::Hint => self.doc.compute_hint(),
+            UiTarget::GameTab(i) => {
+                let kind = GameKind::from_index(i);
+                self.doc.switch_game(kind);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_TAB_BASE + i as u32,
+                    "game.switch",
+                    kind.title(),
+                    self.doc.difficulty.label(),
+                );
+            }
+            UiTarget::Difficulty(i) => {
+                let diff = Difficulty::ALL[i];
+                self.doc.set_difficulty(diff);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_DIFF_BASE + i as u32,
+                    "difficulty.set",
+                    diff.long_label(),
+                    self.doc.active_game.short_code(),
+                );
+            }
+            UiTarget::Hint => {
+                self.doc.compute_hint();
+                let status = self.doc.status.clone();
+                self.doc
+                    .sem_log
+                    .log_human(ts, semantic::NID_HINT, "hint", "Hint (H)", &status);
+            }
             UiTarget::Undo => {
                 self.doc.undo();
+                let status = self.doc.status.clone();
+                self.doc
+                    .sem_log
+                    .log_human(ts, semantic::NID_UNDO, "undo", "Undo Move (U)", &status);
             }
-            UiTarget::NewGame => self.doc.new_game(),
-            UiTarget::ToggleCoords => self.doc.toggle_coords(),
-            UiTarget::ToggleGuides => self.doc.toggle_guides(),
-            UiTarget::QuickStrip(i) => self.doc.handle_quick_strip(i, &mut self.fs),
-            UiTarget::Pass => self.doc.pass_turn(&mut self.fs),
-            UiTarget::AiStep => self.doc.play_ai_step(&mut self.fs),
-            UiTarget::Demo => self.doc.load_showcase_for_active(),
-            UiTarget::Resign => self.doc.resign(&mut self.fs),
+            UiTarget::NewGame => {
+                self.doc.new_game();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_NEW_GAME,
+                    "game.new",
+                    self.doc.active_game.title(),
+                    "fresh match",
+                );
+            }
+            UiTarget::ToggleCoords => {
+                self.doc.toggle_coords();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_TOGGLE_COORDS,
+                    "toggle.coords",
+                    "Show Board Coordinates",
+                    if self.doc.show_coords { "on" } else { "off" },
+                );
+            }
+            UiTarget::ToggleGuides => {
+                self.doc.toggle_guides();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_TOGGLE_GUIDES,
+                    "toggle.guides",
+                    "Show Move Guides",
+                    if self.doc.show_guides { "on" } else { "off" },
+                );
+            }
+            UiTarget::QuickStrip(i) => {
+                self.doc.handle_quick_strip(i, &mut self.fs);
+                let status = self.doc.status.clone();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_QUICK_BASE + i as u32,
+                    "quick.click",
+                    self.doc.active_game.short_code(),
+                    &status,
+                );
+            }
+            UiTarget::Pass => {
+                self.doc.pass_turn(&mut self.fs);
+                let status = self.doc.status.clone();
+                self.doc
+                    .sem_log
+                    .log_human(ts, semantic::NID_PASS, "pass", "Pass Turn (P)", &status);
+            }
+            UiTarget::AiStep => {
+                self.doc.play_ai_step(&mut self.fs);
+                let status = self.doc.status.clone();
+                self.doc
+                    .sem_log
+                    .log_human(ts, semantic::NID_AI_STEP, "ai.step", "AI Play Step", &status);
+            }
+            UiTarget::Demo => {
+                self.doc.load_showcase_for_active();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_DEMO,
+                    "demo.load",
+                    self.doc.active_game.tab_label(),
+                    "showcase",
+                );
+            }
+            UiTarget::Resign => {
+                self.doc.resign(&mut self.fs);
+                let status = self.doc.status.clone();
+                self.doc
+                    .sem_log
+                    .log_human(ts, semantic::NID_RESIGN, "resign", "Resign Match", &status);
+            }
             UiTarget::Candidate(i) => {
-                self.doc.invoke_candidate(i, &mut self.fs);
+                let ok = self.doc.invoke_candidate(i, &mut self.fs);
+                let status = self.doc.status.clone();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_CAND_BASE + i as u32,
+                    "candidate.play",
+                    if ok { "ok" } else { "miss" },
+                    &status,
+                );
             }
-            UiTarget::HistFirst => self.doc.history_first(),
-            UiTarget::HistPrev => self.doc.history_prev(),
-            UiTarget::HistNext => self.doc.history_next(),
-            UiTarget::HistLast => self.doc.history_last(),
+            UiTarget::HistFirst => {
+                self.doc.history_first();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_HIST_FIRST,
+                    "history.scroll",
+                    "Move History List",
+                    "first",
+                );
+            }
+            UiTarget::HistPrev => {
+                self.doc.history_prev();
+                let detail = format!("offset={}", self.doc.history_scroll);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_HIST_PREV,
+                    "history.scroll",
+                    "Move History List",
+                    &detail,
+                );
+            }
+            UiTarget::HistNext => {
+                self.doc.history_next();
+                let detail = format!("offset={}", self.doc.history_scroll);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_HIST_NEXT,
+                    "history.scroll",
+                    "Move History List",
+                    &detail,
+                );
+            }
+            UiTarget::HistLast => {
+                self.doc.history_last();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_HIST_LAST,
+                    "history.scroll",
+                    "Move History List",
+                    "latest",
+                );
+            }
             UiTarget::HistRow(i) => {
                 if let Some(entry) = self.doc.visible_history_slice().get(i).cloned() {
-                    self.doc.status = format!("Move #{}: {} {}", entry.ply, entry.notation, entry.detail);
+                    self.doc.status =
+                        format!("Move #{}: {} {}", entry.ply, entry.notation, entry.detail);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_HIST_ROW_BASE + i as u32,
+                        "history.select",
+                        &entry.notation,
+                        &entry.detail,
+                    );
                 }
             }
             UiTarget::CmdInput => {
                 self.doc.focus = FocusField::CommandInput;
-                self.doc.status = String::from("Type a move command (e.g. play D5, drop 4, move C3 D4) + Enter");
+                self.doc.status =
+                    String::from("Type a move command (e.g. play D5, drop 4, move C3 D4) + Enter");
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_CMD_INPUT,
+                    "focus",
+                    "Move Command",
+                    "editing",
+                );
             }
             UiTarget::CmdRun => {
                 let cmd = self.doc.command_input.clone();
                 if cmd.trim().is_empty() {
                     self.doc.compute_hint();
+                    let status = self.doc.status.clone();
+                    self.doc
+                        .sem_log
+                        .log_human(ts, semantic::NID_CMD_RUN, "hint", "Run Move Command", &status);
                 } else {
+                    self.doc
+                        .sem_log
+                        .log_cmd(ts, LogActor::Human, 0, "cmd.run", "Move Command", cmd.trim());
                     match self.doc.exec_board_command(&cmd, &mut self.fs) {
                         Ok(_) => self.doc.command_input.clear(),
-                        Err(e) => self.doc.status = format!("Command error: {e}"),
+                        Err(e) => {
+                            self.doc
+                                .sem_log
+                                .log_error(ts, semantic::NID_CMD_RUN, "cmd.err", cmd.trim(), &e);
+                            self.doc.status = format!("Command error: {e}");
+                        }
                     }
                 }
                 self.doc.focus = FocusField::None;
@@ -322,19 +528,44 @@ impl App {
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
         let ctrl = (mods & MOD_CTRL) != 0;
+        let ts = now_ms();
 
         if self.doc.focus == FocusField::CommandInput && !ctrl {
             match vk {
                 VK_ESCAPE => {
                     self.doc.focus = FocusField::None;
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_CMD_INPUT,
+                        "cmd.cancel",
+                        "Move Command",
+                        "esc",
+                    );
                     return true;
                 }
                 VK_RETURN => {
                     let cmd = self.doc.command_input.clone();
                     if !cmd.trim().is_empty() {
+                        self.doc.sem_log.log_cmd(
+                            ts,
+                            LogActor::Human,
+                            0,
+                            "cmd.enter",
+                            "Move Command",
+                            cmd.trim(),
+                        );
                         match self.doc.exec_board_command(&cmd, &mut self.fs) {
                             Ok(_) => self.doc.command_input.clear(),
-                            Err(e) => self.doc.status = format!("Command error: {e}"),
+                            Err(e) => {
+                                self.doc.sem_log.log_error(
+                                    ts,
+                                    semantic::NID_CMD_INPUT,
+                                    "cmd.err",
+                                    cmd.trim(),
+                                    &e,
+                                );
+                                self.doc.status = format!("Command error: {e}");
+                            }
                         }
                     }
                     self.doc.focus = FocusField::None;
@@ -368,14 +599,34 @@ impl App {
         if ctrl {
             if let Some(b) = vk_to_ascii(vk, 0) {
                 match b.to_ascii_lowercase() {
-                    b'z' => return self.doc.undo(),
+                    b'z' => {
+                        let ok = self.doc.undo();
+                        self.doc.sem_log.log_human(
+                            ts,
+                            semantic::NID_UNDO,
+                            "shortcut",
+                            "Ctrl+Z",
+                            if ok { "undo" } else { "empty" },
+                        );
+                        return ok;
+                    }
                     b's' => {
+                        self.doc
+                            .sem_log
+                            .log_human(ts, semantic::NID_SAVE_JSON, "shortcut", "Ctrl+S", "save");
                         if let Err(e) = self.doc.save_board_json_to_fs(&mut self.fs) {
                             self.doc.status = format!("Save JSON failed: {e}");
                         }
                         return true;
                     }
                     b'e' => {
+                        self.doc.sem_log.log_human(
+                            ts,
+                            semantic::NID_EXPORT_SGF,
+                            "shortcut",
+                            "Ctrl+E",
+                            "sgf.export",
+                        );
                         if let Err(e) = self.doc.export_sgf_to_fs(&mut self.fs) {
                             self.doc.status = format!("SGF export failed: {e}");
                         }
@@ -391,6 +642,9 @@ impl App {
             self.doc.focus = FocusField::None;
             self.doc.hint = None;
             self.doc.selected_col_filter = None;
+            self.doc
+                .sem_log
+                .log_human(ts, semantic::NID_BOARD, "shortcut", "Esc", "clear selection");
             return true;
         }
 
@@ -398,55 +652,106 @@ impl App {
             match b.to_ascii_lowercase() {
                 b'1' => {
                     self.doc.switch_game(GameKind::Go);
+                    self.doc
+                        .sem_log
+                        .log_human(ts, semantic::NID_TAB_BASE, "shortcut", "1", "Go");
                     return true;
                 }
                 b'2' => {
                     self.doc.switch_game(GameKind::Othello);
+                    self.doc
+                        .sem_log
+                        .log_human(ts, semantic::NID_TAB_BASE + 1, "shortcut", "2", "Othello");
                     return true;
                 }
                 b'3' => {
                     self.doc.switch_game(GameKind::Checkers);
+                    self.doc
+                        .sem_log
+                        .log_human(ts, semantic::NID_TAB_BASE + 2, "shortcut", "3", "Checkers");
                     return true;
                 }
                 b'4' => {
                     self.doc.switch_game(GameKind::Connect4);
+                    self.doc
+                        .sem_log
+                        .log_human(ts, semantic::NID_TAB_BASE + 3, "shortcut", "4", "Connect4");
                     return true;
                 }
                 b'p' => {
                     self.doc.pass_turn(&mut self.fs);
+                    self.doc
+                        .sem_log
+                        .log_human(ts, semantic::NID_PASS, "shortcut", "P", "pass");
                     return true;
                 }
                 b'h' => {
                     self.doc.compute_hint();
+                    self.doc
+                        .sem_log
+                        .log_human(ts, semantic::NID_HINT, "shortcut", "H", "hint");
                     return true;
                 }
                 b'u' => {
                     self.doc.undo();
+                    self.doc
+                        .sem_log
+                        .log_human(ts, semantic::NID_UNDO, "shortcut", "U", "undo");
                     return true;
                 }
                 b'n' => {
                     self.doc.new_game();
+                    self.doc
+                        .sem_log
+                        .log_human(ts, semantic::NID_NEW_GAME, "shortcut", "N", "new game");
                     return true;
                 }
                 b'd' => {
                     self.doc.load_showcase_for_active();
+                    self.doc
+                        .sem_log
+                        .log_human(ts, semantic::NID_DEMO, "shortcut", "D", "demo");
                     return true;
                 }
                 b'a' => {
                     self.doc.play_ai_step(&mut self.fs);
+                    self.doc
+                        .sem_log
+                        .log_human(ts, semantic::NID_AI_STEP, "shortcut", "A", "ai step");
                     return true;
                 }
                 b'c' => {
                     self.doc.toggle_coords();
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_TOGGLE_COORDS,
+                        "shortcut",
+                        "C",
+                        if self.doc.show_coords { "on" } else { "off" },
+                    );
                     return true;
                 }
                 b'g' => {
                     self.doc.toggle_guides();
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_TOGGLE_GUIDES,
+                        "shortcut",
+                        "G",
+                        if self.doc.show_guides { "on" } else { "off" },
+                    );
                     return true;
                 }
                 b'/' => {
                     self.doc.focus = FocusField::CommandInput;
                     self.doc.status = String::from("Command input active - type move + Enter");
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_CMD_INPUT,
+                        "shortcut",
+                        "/",
+                        "focus command",
+                    );
                     return true;
                 }
                 _ => {}
@@ -1541,6 +1846,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed App guarantees minimal 64 KiB bare-metal stack usage
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1555,6 +1861,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1567,6 +1874,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1576,10 +1884,19 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                 }
                 UiEvent::SemanticAct(act) => {
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let ts = now_ms();
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let mut log = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("boardclub"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log,
+                        ts,
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -1590,6 +1907,9 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let domain_log = core::mem::replace(&mut app.doc.sem_log, log);
+                    semantic::merge_semantic_log(&mut app.doc.sem_log, &domain_log);
+                    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
                     if mutated {
                         redraw = true;
                         publish_sem = true;
@@ -1598,6 +1918,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 UiEvent::Pointer(p) => match p.kind {
                     POINTER_KIND_DOWN if (p.buttons & MK_LBUTTON) != 0 => {
                         if win.close_btn_rect().contains_point(p.x, p.y) {
+                            app.log_exit(&mut client, win.wid, "close_button");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -1612,8 +1933,17 @@ pub fn run_main(_args: &[u8]) -> i32 {
                                 if let Some((bc, br)) =
                                     layout::screen_to_board_cell(app.doc.active_game, p.x, p.y)
                                 {
+                                    let ts = now_ms();
                                     let app_ref = &mut *app;
                                     if app_ref.doc.click_board_cell(bc, br, &mut app_ref.fs) {
+                                        let detail = format!("({bc},{br}) {}", app_ref.doc.status);
+                                        app_ref.doc.sem_log.log_human(
+                                            ts,
+                                            semantic::NID_BOARD,
+                                            "board.click",
+                                            app_ref.doc.active_game.short_code(),
+                                            &detail,
+                                        );
                                         redraw = true;
                                         publish_sem = true;
                                     }
@@ -1661,6 +1991,25 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         app.win_drag = None;
                         let _ = client.set_cursor(app.cursor_for_pos(p.x, p.y));
                     }
+                    POINTER_KIND_WHEEL if p.wheel != 0 => {
+                        if CARD_HISTORY_RECT.contains_point(p.x, p.y) {
+                            if p.wheel > 0 {
+                                app.doc.history_prev();
+                            } else {
+                                app.doc.history_next();
+                            }
+                            let detail = format!("offset={}", app.doc.history_scroll);
+                            app.doc.sem_log.log_human(
+                                now_ms(),
+                                semantic::NID_HIST_LIST,
+                                "wheel.scroll",
+                                "Move History List",
+                                &detail,
+                            );
+                            redraw = true;
+                            publish_sem = true;
+                        }
+                    }
                     _ => {}
                 },
                 _ => {}
@@ -1674,6 +2023,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             app.publish_semantic(&mut client, &win);
             last_win_pos = (win.x, win.y);
         }
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
 
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {

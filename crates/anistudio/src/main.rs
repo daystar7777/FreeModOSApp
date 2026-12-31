@@ -20,7 +20,12 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::AniDocument::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -31,12 +36,18 @@ mod tests {
     };
     use crate::raster::render_frame_rgba;
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_ADD_BLANK_FRAME, NID_AUTO_TWEEN,
-        NID_DEL_FRAME, NID_DUP_FRAME, NID_EXPORT_GIF, NID_EXPORT_SHEET, NID_EXPORT_SVG,
-        NID_FPS_24, NID_FPS_6, NID_LOAD, NID_NEXT_FRAME, NID_ONION_SKIN, NID_PATH_INPUT,
-        NID_PLAY_PAUSE, NID_PREV_FRAME, NID_SAVE, NID_STAGE, NID_SWATCH_BASE, NID_TOOL_BASE,
+        build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_ADD_BLANK_FRAME,
+        NID_APP_CTL, NID_AUTO_TWEEN, NID_DEL_FRAME, NID_DUP_FRAME, NID_EXPORT_GIF,
+        NID_EXPORT_SHEET, NID_EXPORT_SVG, NID_FPS_24, NID_FPS_6, NID_FRAME_CELL_BASE,
+        NID_LAYERS_LIST, NID_LAYER_SEL_BASE, NID_LOAD, NID_NEXT_FRAME, NID_ONION_SKIN,
+        NID_PATH_INPUT, NID_PLAYHEAD_SLIDER, NID_PLAY_PAUSE, NID_PREV_FRAME, NID_SAVE, NID_STAGE,
+        NID_STROKE_SLIDER, NID_SWATCH_BASE, NID_TIMELINE_SCROLL, NID_TOOL_BASE,
     };
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, SCHEMA_JSON_MAX,
+        ST_INTERACTIVE,
+    };
     use studio_io::{decode_image, parse_xml, FsBackend, MemoryFs, RgbaImage};
 
     #[test]
@@ -444,5 +455,208 @@ mod tests {
         assert!(dir.join("anim.svg").exists());
         assert!(dir.join("sheet.png").exists());
         assert!(dir.join("anim.ani.json").exists());
+    }
+
+    #[test]
+    fn semantic_v3_commands_canvas_sliders_scroll_and_set_value_fallback() {
+        let mut doc = AniDocument::new();
+        let mut fs = MemoryFs::new();
+
+        let tree = build_semantic_tree(&doc);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+
+        let ctl = tree.find(NID_APP_CTL).expect("NID_APP_CTL");
+        assert_eq!(ctl.role, Role::Command);
+        assert_ne!(ctl.states & CAP_COMMAND, 0);
+
+        let stage = tree.find(NID_STAGE).expect("NID_STAGE");
+        assert_eq!(stage.role, Role::Canvas);
+        assert_ne!(stage.states & CAP_COMMAND, 0);
+        assert_ne!(stage.states & CAP_SCROLL, 0);
+
+        let stroke_s = tree.find(NID_STROKE_SLIDER).expect("NID_STROKE_SLIDER");
+        assert_eq!(stroke_s.role, Role::Slider);
+        assert_ne!(stroke_s.states & CAP_ADJUST, 0);
+
+        let playhead_s = tree.find(NID_PLAYHEAD_SLIDER).expect("NID_PLAYHEAD_SLIDER");
+        assert_eq!(playhead_s.role, Role::Slider);
+        assert_ne!(playhead_s.states & CAP_ADJUST, 0);
+
+        assert_eq!(
+            tree.find(NID_LAYER_SEL_BASE).unwrap().parent_id,
+            NID_LAYERS_LIST
+        );
+        assert_eq!(
+            tree.find(NID_FRAME_CELL_BASE).unwrap().parent_id,
+            NID_TIMELINE_SCROLL
+        );
+
+        // Slider Adjust & SetValue
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_STROKE_SLIDER, SemanticAction::Adjust("+4")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.stroke_width as i32, 7);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_PLAYHEAD_SLIDER, SemanticAction::Adjust("=5")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.current_frame, 4);
+
+        // ScrollArea Scroll/Adjust on Layers + Timeline + Stage
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_LAYERS_LIST, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active_layer, LAYER_FX);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_STAGE, SemanticAction::Scroll("prev")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.current_frame, 3);
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_STAGE,
+                SemanticAction::Command("draw rect x=40 y=50 w=80 h=60")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.selected.is_some());
+
+        // NID_APP_CTL Command + SetValue fallback
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("move dx=12 dy=-6")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("tool star")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.tool, Tool::StarPoly);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("fps 24")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.fps, 24);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("onion off")),
+            SemanticOutcome::Ok
+        );
+        assert!(!doc.onion_skin);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("frame.add")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.frames.len(), 13);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("tween")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("project.path /home/cmd_anim.ani.json")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("save")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export gif")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export svg")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export sheet")),
+            SemanticOutcome::Ok
+        );
+        assert!(fs.read_file("/home/cmd_anim.ani.json", 4 * 1024 * 1024).is_ok());
+        assert!(fs.read_file("/home/cmd_anim.gif", 4 * 1024 * 1024).is_ok());
+        assert!(fs.read_file("/home/cmd_anim.svg", 4 * 1024 * 1024).is_ok());
+        assert!(fs.read_file("/home/cmd_anim_sheet.png", 8 * 1024 * 1024).is_ok());
+
+        // help, schema, status
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("help")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("AniStudio Commands"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("schema")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("Schema v3"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("status")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("AniStudio"));
+
+        for bad in ["", "unknown_cmd", "tool laser", "fps 99", "export mp4", "layer.select 9"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+
+        build_semantic_tree(&doc).assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_logger_bounded_and_redacted_contract() {
+        let mut doc = AniDocument::new();
+        let mut fs = MemoryFs::new();
+        assert!(!doc.sem_log.is_empty());
+        assert_eq!(doc.sem_log.entries()[0].verb, "app.start");
+
+        let tree = build_semantic_tree(&doc);
+        let mut logger = SemanticLogger::new("anistudio");
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            21,
+            Some(SemanticAction::SetValue("draw star x=100 y=80 w=50 h=50")),
+            &mut logger,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().target, "AniStudio Control");
+
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+    }
+
+    #[test]
+    fn semantic_schema_json_valid_bounded_and_synced() {
+        let doc = AniDocument::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "anistudio schema_json exceeded 8 KiB: {}B",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"anistudio\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                json.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in anistudio/semantic.schema.json must match schema_json(&AniDocument::new())"
+        );
     }
 }

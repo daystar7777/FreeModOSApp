@@ -28,11 +28,19 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::BoardClubDoc::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticOutcome, CAP_COMMAND, CAP_SCROLL, SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use studio_io::{FsBackend, MemoryFs};
 
     use crate::checkers::{
@@ -50,9 +58,10 @@ mod tests {
         BOARD_JSON_PATH, SGF_PATH, STATS_PATH,
     };
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_BOARD, NID_CAND_BASE, NID_CMD_INPUT,
-        NID_DIFF_BASE, NID_EXPORT_SGF, NID_HINT, NID_IMPORT_SGF, NID_LOAD_JSON, NID_NEW_GAME,
-        NID_PASS, NID_QUICK_BASE, NID_SAVE_JSON, NID_TAB_BASE, NID_UNDO,
+        build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_APP_CTL, NID_BOARD,
+        NID_CAND_BASE, NID_CMD_INPUT, NID_DIFF_BASE, NID_EXPORT_SGF, NID_HINT, NID_HIST_LIST,
+        NID_HIST_ROW_BASE, NID_IMPORT_SGF, NID_LOAD_JSON, NID_NEW_GAME, NID_PASS, NID_QUICK_BASE,
+        NID_SAVE_JSON, NID_TAB_BASE, NID_UNDO,
     };
     use crate::types::{Difficulty, GameKind, GameStatus, Player};
 
@@ -432,11 +441,19 @@ mod tests {
         let mut fs = MemoryFs::new();
         let mut doc = BoardClubDoc::new();
 
-        // Verify semantic invariants across ALL 4 games (both initial and empty states)
+        // Verify semantic v3 invariants across ALL 4 games (both initial and empty states)
         for kind in GameKind::ALL {
             doc.switch_game(kind);
             let tree = build_semantic_tree(&doc);
-            tree.assert_valid(WIN_W, WIN_H);
+            tree.assert_valid_v3(WIN_W, WIN_H);
+
+            let ctl = tree.find(NID_APP_CTL).expect("NID_APP_CTL missing");
+            assert_eq!(ctl.role, Role::Command);
+            assert_ne!(ctl.states & CAP_COMMAND, 0);
+            assert_eq!(tree.find(NID_BOARD).unwrap().role, Role::Canvas);
+            let hist_area = tree.find(NID_HIST_LIST).expect("NID_HIST_LIST missing");
+            assert_eq!(hist_area.role, Role::ScrollArea);
+            assert_ne!(hist_area.states & CAP_SCROLL, 0);
 
             let interactive = tree
                 .nodes()
@@ -444,15 +461,35 @@ mod tests {
                 .filter(|n| (n.states & ST_INTERACTIVE) != 0)
                 .count();
             assert!(
-                (35..=80).contains(&interactive),
-                "{kind:?} interactive count {interactive} out of [35..80] (total {})",
+                (35..=85).contains(&interactive),
+                "{kind:?} interactive count {interactive} out of [35..85] (total {})",
                 tree.len()
             );
 
-            // Assert strict pairwise non-overlapping rects across EVERY semantic node!
+            // Assert strict pairwise non-overlapping rects across all unrelated nodes,
+            // and strict containment for parent-child nodes!
             let nodes = tree.nodes();
             for i in 0..nodes.len() {
                 for j in (i + 1)..nodes.len() {
+                    if nodes[i].parent_id == nodes[j].id || nodes[j].parent_id == nodes[i].id {
+                        let (child, parent) = if nodes[i].parent_id == nodes[j].id {
+                            (&nodes[i], &nodes[j])
+                        } else {
+                            (&nodes[j], &nodes[i])
+                        };
+                        assert!(
+                            child.rect.left >= parent.rect.left
+                                && child.rect.top >= parent.rect.top
+                                && child.rect.right <= parent.rect.right
+                                && child.rect.bottom <= parent.rect.bottom,
+                            "{kind:?}: child {} {:?} not inside parent {} {:?}",
+                            child.id,
+                            child.rect,
+                            parent.id,
+                            parent.rect
+                        );
+                        continue;
+                    }
                     let inter = nodes[i].rect.intersect(nodes[j].rect);
                     assert!(
                         inter.is_empty(),
@@ -558,5 +595,253 @@ mod tests {
             SemanticOutcome::Ok
         );
         assert_eq!(doc.go.history.len(), 0);
+    }
+
+    #[test]
+    fn semantic_v3_commands_set_value_fallback_scroll_and_adjust() {
+        let mut fs = MemoryFs::new();
+        let mut doc = BoardClubDoc::new();
+
+        // NID_APP_CTL Command + SetValue fallback across features
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("help")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("game") && doc.status.contains("sgf.export"));
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("schema")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("Schema v3"));
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("status")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("Go 9x9"));
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("coords off")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(!doc.show_coords);
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::SetValue("guides toggle")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(!doc.show_guides);
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("filter D")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_col_filter, Some(3));
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("filter clear")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_col_filter, None);
+
+        // Scroll & Adjust on NID_HIST_LIST and NID_BOARD + Adjust on difficulty
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_HIST_LIST, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.history_scroll, 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_HIST_LIST, SemanticAction::Adjust("+4")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.history_scroll, 4);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_BOARD, SemanticAction::Scroll("bottom")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.history_scroll, doc.max_history_scroll());
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_BOARD, SemanticAction::Adjust("=2")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_col_filter, Some(2));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_DIFF_BASE, SemanticAction::Adjust("max")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.difficulty, Difficulty::TwoPlayer);
+
+        // Command execution on NID_APP_CTL: game switch, play, candidate, demo, file I/O, stats
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("game checkers")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active_game, GameKind::Checkers);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("demo")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("candidate 0")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("game connect4")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("drop 4")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("save")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("sgf.export")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("stats.save")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("stats.reset")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("resign")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.active_status().is_finished());
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "bogus_verb", "game chess", "difficulty impossible", "filter Z9", "history sideways"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+
+        // Verify history row parent_id points to NID_HIST_LIST
+        let tree = build_semantic_tree(&doc);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+        if let Some(row0) = tree.find(NID_HIST_ROW_BASE) {
+            assert_eq!(row0.parent_id, NID_HIST_LIST);
+        }
+    }
+
+    #[test]
+    fn semantic_logger_bounded_redacted_and_dispatch_logged() {
+        let mut fs = MemoryFs::new();
+        let mut doc = BoardClubDoc::new();
+        assert!(!doc.sem_log.is_empty(), "startup should log app.start");
+        assert_eq!(doc.sem_log.entries()[0].verb, "app.start");
+
+        let pre_tree = build_semantic_tree(&doc);
+        let mut log = core::mem::replace(
+            &mut doc.sem_log,
+            app_semantic::SemanticLogger::new("boardclub"),
+        );
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            7,
+            Some(SemanticAction::SetValue("difficulty hard")),
+            &mut log,
+            500,
+            Some(&pre_tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(doc.difficulty, Difficulty::Hard);
+        assert_eq!(log.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(log.last().unwrap().verb, "command");
+        assert_eq!(log.last().unwrap().target, "BoardClub Control");
+
+        assert_logger_bounded_and_redacted(&mut log);
+        doc.sem_log = log;
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_synced_with_checked_in_file() {
+        let doc = BoardClubDoc::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"boardclub\""));
+        for cmd in COMMANDS {
+            let needle = alloc::format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(json.contains(&needle), "missing command verb {}", cmd.verb);
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "boardclub/semantic.schema.json must match schema_json(&BoardClubDoc::new())"
+        );
     }
 }

@@ -4,6 +4,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::Rect;
 
 pub const WIN_X: i32 = 90;
@@ -69,6 +70,14 @@ impl GameTab {
             Self::Tetris => Self::Gomoku,
             Self::Game2048 => Self::Tetris,
             Self::Gomoku => Self::Game2048,
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Tetris => "tetris",
+            Self::Game2048 => "2048",
+            Self::Gomoku => "gomoku",
         }
     }
 }
@@ -1571,6 +1580,7 @@ pub enum HitTarget {
 pub struct Layout;
 
 impl Layout {
+    pub const APP_CTL_RECT: Rect = Rect::from_xywh(1, 0, (WIN_W as i32) - 2, 32);
     pub const HEADER_BAR: Rect = Rect::from_xywh(1, 32, 818, 50);
     pub const BRAND_PILL: Rect = Rect::from_xywh(14, 41, 66, 32);
     pub const TAB_TETRIS: Rect = Rect::from_xywh(90, 41, 134, 32);
@@ -1767,6 +1777,8 @@ pub struct ArcadeState {
     pub saved_ok: bool,
     pub focused_node: u32,
     pub status_override: Option<&'static str>,
+    pub status_dyn: Option<String>,
+    pub sem_log: SemanticLogger,
     seed: u64,
 }
 
@@ -1780,6 +1792,24 @@ impl ArcadeState {
     }
 
     pub fn new(seed: u64, scores: HighScores) -> Self {
+        let mut sem_log = SemanticLogger::new("arcadepack");
+        #[cfg(target_os = "none")]
+        let start_ms = userlib::syscall::clock_ns() / 1_000_000;
+        #[cfg(not(target_os = "none"))]
+        let start_ms = 1u64;
+        sem_log.record(
+            start_ms,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "arcadepack",
+            "tab=tetris",
+        );
         Self {
             tab: GameTab::Tetris,
             tetris: TetrisGame::new_starter(seed),
@@ -1790,11 +1820,26 @@ impl ArcadeState {
             saved_ok: true,
             focused_node: 60,
             status_override: None,
+            status_dyn: None,
+            sem_log,
             seed,
         }
     }
 
-    pub fn status_text(&self) -> &'static str {
+    pub fn set_status_dyn(&mut self, msg: String) {
+        self.status_override = None;
+        self.status_dyn = Some(msg);
+    }
+
+    pub fn clear_status_overrides(&mut self) {
+        self.status_override = None;
+        self.status_dyn = None;
+    }
+
+    pub fn status_text(&self) -> &str {
+        if let Some(ref msg) = self.status_dyn {
+            return msg.as_str();
+        }
         if let Some(msg) = self.status_override {
             return msg;
         }
@@ -1819,13 +1864,13 @@ impl ArcadeState {
         }
         self.tab = tab;
         self.focused_node = Self::default_board_node(tab);
-        self.status_override = None;
+        self.clear_status_overrides();
         true
     }
 
     pub fn new_game(&mut self) -> bool {
         let s = self.next_seed();
-        self.status_override = None;
+        self.clear_status_overrides();
         self.focused_node = Self::default_board_node(self.tab);
         match self.tab {
             GameTab::Tetris => {
@@ -1867,7 +1912,7 @@ impl ArcadeState {
     }
 
     pub fn apply_hit(&mut self, hit: HitTarget) -> bool {
-        self.status_override = None;
+        self.clear_status_overrides();
         match hit {
             HitTarget::TabTetris => self.switch_tab(GameTab::Tetris),
             HitTarget::Tab2048 => self.switch_tab(GameTab::Game2048),

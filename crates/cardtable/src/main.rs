@@ -23,12 +23,20 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::CardTableDoc::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use alloc::collections::BTreeSet;
-    use app_semantic::{SemanticAction, SemanticOutcome, MAX_NODES, ST_INTERACTIVE};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticOutcome, MAX_NODES, NID_APP_CTL, SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use gui_core::Rect;
     use studio_io::{FsBackend, MemoryFs};
 
@@ -40,9 +48,10 @@ mod tests {
     use crate::layout::{WIN_H, WIN_W};
     use crate::persist::{load_game_from_fs, load_stats_from_fs, SAVE_PATH, STATS_PATH};
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_AUTO, NID_CMD_INPUT, NID_FELT_BASE, NID_HINT,
-        NID_LOAD_GAME, NID_MODE_BASE, NID_NEW_DEAL, NID_QUICK_BASE, NID_SAVE_GAME, NID_SMART_BASE,
-        NID_TAB_BASE, NID_UNDO,
+        build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_AUTO, NID_CMD_INPUT,
+        NID_FELT_BASE, NID_HINT, NID_LOAD_GAME, NID_LOG_SCROLL, NID_METRIC_2, NID_MODE_BASE,
+        NID_NEW_DEAL, NID_QUICK_BASE, NID_SAVE_GAME, NID_SMART_BASE, NID_SMART_SCROLL,
+        NID_TABLE_BANNER, NID_TAB_BASE, NID_UNDO,
     };
     use crate::spider::{SpiderMode, SpiderState, SP_TOTAL_CARDS};
 
@@ -451,7 +460,7 @@ mod tests {
         for g in GameKind::ALL {
             doc.switch_game(g);
             let tree = build_semantic_tree(&doc);
-            tree.assert_valid(WIN_W, WIN_H);
+            tree.assert_valid_v3(WIN_W, WIN_H);
             assert!(tree.len() <= MAX_NODES, "{:?} exceeded MAX_NODES", g);
 
             let interactive = tree
@@ -677,5 +686,262 @@ mod tests {
         assert!(doc.exec_command("bet 100", &mut fs).is_ok());
         assert_eq!(doc.blackjack.bet, 100);
         assert!(doc.exec_command("deal", &mut fs).is_ok());
+    }
+
+    // ========================================================================
+    // 7. Semantic Control v3 + Bounded Semantic Log v1 + Schema Contract Tests
+    // ========================================================================
+
+    #[test]
+    fn semantic_v3_commands_all_8_actions_setvalue_fallback_scroll_and_adjust() {
+        let mut fs = MemoryFs::new();
+        let mut doc = CardTableDoc::new();
+
+        // Startup lifecycle event recorded immediately
+        assert!(
+            doc.sem_log.entries().iter().any(|e| e.verb == "app.start"),
+            "app.start lifecycle event must be logged on startup"
+        );
+
+        // Verify NID_APP_CTL, Role::Canvas, Role::ScrollArea, parent_id links
+        let tree0 = build_semantic_tree(&doc);
+        tree0.assert_valid_v3(WIN_W, WIN_H);
+        assert_eq!(tree0.find(NID_APP_CTL).unwrap().label, "CardTable Control");
+        assert_eq!(tree0.find(NID_TABLE_BANNER).unwrap().role, Role::Canvas);
+        assert_eq!(tree0.find(NID_SMART_SCROLL).unwrap().role, Role::ScrollArea);
+        assert_eq!(tree0.find(NID_LOG_SCROLL).unwrap().role, Role::ScrollArea);
+        assert_eq!(tree0.find(NID_FELT_BASE).unwrap().parent_id, NID_TABLE_BANNER);
+        assert_eq!(tree0.find(NID_SMART_BASE).unwrap().parent_id, NID_SMART_SCROLL);
+
+        // Command & SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("help")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("Commands"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("schema")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("Schema v3"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("status")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("Klondike"));
+
+        // Mode, Toggle, Focus, Move, Smart, Hint, Undo, Clear, New with deterministic seed
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_MODE_BASE, SemanticAction::Toggle),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.klondike.draw_mode, KlondikeDraw::Three);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_HINT, SemanticAction::Toggle),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.hint.is_some());
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_HINT, SemanticAction::Toggle),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.hint.is_none());
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CMD_INPUT, SemanticAction::Focus),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("mode draw1")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.klondike.draw_mode, KlondikeDraw::One);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("move c6 c4")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("smart 0")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("undo")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("clear")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("new seed=7777")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.klondike.seed, 7777);
+
+        // Scroll log & smart moves via Scroll action and command
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_LOG_SCROLL, SemanticAction::Scroll("up")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.log_scroll >= 1);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_LOG_SCROLL, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.log_scroll, 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_SMART_SCROLL, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("scroll log bottom")),
+            SemanticOutcome::Ok
+        );
+
+        // Switch to FreeCell & Spider via game command
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_TABLE_BANNER, SemanticAction::Command("game freecell")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active_game, GameKind::FreeCell);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("mode fast")),
+            SemanticOutcome::Ok
+        );
+        assert!(!doc.freecell.safe_auto);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("game spider")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("mode 2suit")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.spider.mode, SpiderMode::TwoSuit);
+
+        // Switch to Blackjack: verify Role::Slider on NID_METRIC_2 + Adjust & bet command
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("game blackjack")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("stand")),
+            SemanticOutcome::Ok
+        );
+        let bj_tree = build_semantic_tree(&doc);
+        bj_tree.assert_valid_v3(WIN_W, WIN_H);
+        assert_eq!(bj_tree.find(NID_METRIC_2).unwrap().role, Role::Slider);
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_METRIC_2, SemanticAction::Adjust("+25")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.blackjack.bet, 75);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_METRIC_2, SemanticAction::Adjust("inc")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.blackjack.bet, 100);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_METRIC_2, SemanticAction::SetValue("125")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.blackjack.bet, 125);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("bet -25")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.blackjack.bet, 100);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("rebuy")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.blackjack.bankroll, 1000);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("quick 4")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.blackjack.bet, 25);
+
+        // Save, Load, Stats Save/Reset commands
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("save")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("load")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("stats.save")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("stats.reset")),
+            SemanticOutcome::Ok
+        );
+
+        // Malformed commands cleanly return Unsupported
+        for bad in ["", "unknown_xyz", "game chess", "mode invalid", "smart 99", "quick 99", "bet bogus"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn semantic_logger_dispatch_bounded_and_redacted() {
+        let mut fs = MemoryFs::new();
+        let mut doc = CardTableDoc::new();
+        let tree = build_semantic_tree(&doc);
+        let mut logger = core::mem::replace(
+            &mut doc.sem_log,
+            app_semantic::SemanticLogger::new("cardtable"),
+        );
+
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            77,
+            Some(SemanticAction::SetValue("game freecell")),
+            &mut logger,
+            500,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(doc.active_game, GameKind::FreeCell);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().verb, "command");
+        assert_eq!(logger.last().unwrap().target, "CardTable Control");
+
+        assert_logger_bounded_and_redacted(&mut logger);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_synced_with_checked_in_artifact() {
+        let doc = CardTableDoc::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "cardtable schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"cardtable\""));
+        for cmd in COMMANDS {
+            let needle = alloc::format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                json.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&CardTableDoc::new())"
+        );
     }
 }

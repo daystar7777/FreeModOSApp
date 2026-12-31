@@ -79,6 +79,8 @@ pub enum UiTarget {
 // Top Toolbar Rects (`y = 37..63`, `h = 26`, inside `0..900`)
 // ============================================================================
 
+pub fn app_control_rect() -> Rect { Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H) }
+
 pub fn new_btn_rect() -> Rect { Rect::from_xywh(6, 37, 36, 26) }
 pub fn load_dxf_rect() -> Rect { Rect::from_xywh(45, 37, 58, 26) }
 pub fn save_dxf_rect() -> Rect { Rect::from_xywh(106, 37, 62, 26) }
@@ -111,6 +113,7 @@ pub fn osnap_end_rect() -> Rect { Rect::from_xywh(6, 375, 72, 24) }
 pub fn osnap_mid_rect() -> Rect { Rect::from_xywh(6, 402, 72, 24) }
 pub fn osnap_cen_rect() -> Rect { Rect::from_xywh(6, 429, 72, 24) }
 
+pub fn grid_step_slider_rect() -> Rect { Rect::from_xywh(6, 455, 72, 20) }
 pub fn grid_step_down_rect() -> Rect { Rect::from_xywh(6, 478, 34, 24) }
 pub fn grid_step_up_rect() -> Rect { Rect::from_xywh(44, 478, 34, 24) }
 
@@ -126,6 +129,10 @@ pub fn tab_files_rect() -> Rect { Rect::from_xywh(806, 74, 88, 26) }
 
 // Layers & CAD tab
 pub fn add_layer_rect() -> Rect { Rect::from_xywh(822, 106, 72, 22) }
+
+pub fn layers_list_rect() -> Rect {
+    Rect::from_xywh(674, 134, 220, (MAX_VISIBLE_LAYERS as i32) * 28 - 4)
+}
 
 pub fn layer_vis_rect(row: usize) -> Rect {
     Rect::from_xywh(674, 134 + (row as i32) * 28, 24, 24)
@@ -157,6 +164,10 @@ pub fn files_load_dxf_rect() -> Rect { Rect::from_xywh(750, 158, 72, 26) }
 pub fn files_refresh_rect() -> Rect { Rect::from_xywh(826, 158, 68, 26) }
 pub fn files_export_svg_rect() -> Rect { Rect::from_xywh(674, 190, 108, 26) }
 pub fn files_export_pdf_rect() -> Rect { Rect::from_xywh(786, 190, 108, 26) }
+
+pub fn files_list_rect() -> Rect {
+    Rect::from_xywh(674, 244, 220, (MAX_VISIBLE_FILES as i32) * 28 - 4)
+}
 
 pub fn file_row_rect(row: usize) -> Rect {
     Rect::from_xywh(674, 244 + (row as i32) * 28, 220, 24)

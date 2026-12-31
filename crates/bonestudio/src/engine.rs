@@ -2,6 +2,7 @@
 //! FK Bone Posing, Keyframe Dopesheet Editing, Skin Switching, and Filesystem I/O.
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use studio_io::FsBackend;
 
 use crate::export::{
@@ -76,6 +77,7 @@ pub struct BoneStudioEngine {
     pub drag: Option<StageDrag>,
     pub status: String,
     pub dirty: bool,
+    pub sem_log: SemanticLogger,
 
     undo_stack: Vec<UndoSnapshot>,
     redo_stack: Vec<UndoSnapshot>,
@@ -84,6 +86,20 @@ pub struct BoneStudioEngine {
 impl BoneStudioEngine {
     pub fn new() -> Self {
         let (bones, ik_constraints, clips) = build_cyber_hero_rig();
+        let mut sem_log = SemanticLogger::new("bonestudio");
+        sem_log.record(
+            0,
+            0,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            false,
+            "app.start",
+            "bonestudio",
+            "Cyber-Hero rig Walk F4/16",
+        );
         let mut eng = Self {
             bones,
             ik_constraints,
@@ -107,6 +123,7 @@ impl BoneStudioEngine {
             drag: None,
             status: String::from("Walk F4/16 paused (12 FPS) — Space: Play, Drag IK handle or bone"),
             dirty: false,
+            sem_log,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
@@ -495,6 +512,52 @@ impl BoneStudioEngine {
         self.status = format!("{} scale -> {}%", self.bones[sb].name, self.bones[sb].scale_pct);
     }
 
+    pub fn set_bone_rotation_deg(&mut self, deg: i32) {
+        self.push_undo();
+        let sb = self.selected_bone;
+        self.bones[sb].rot_cdeg = normalize_cdeg(deg.clamp(-180, 180) * 100);
+        self.recompute_pose(true);
+        self.status = format!(
+            "{} rot -> {} deg",
+            self.bones[sb].name,
+            self.bones[sb].rot_cdeg / 100
+        );
+    }
+
+    pub fn set_bone_length_px(&mut self, len_px: i32) {
+        self.push_undo();
+        let sb = self.selected_bone;
+        self.bones[sb].length_px = len_px.clamp(0, 140);
+        self.recompute_pose(true);
+        self.status = format!("{} length -> {}px", self.bones[sb].name, self.bones[sb].length_px);
+    }
+
+    pub fn set_bone_offset_px(&mut self, x_px: Option<i32>, y_px: Option<i32>) {
+        self.push_undo();
+        let sb = self.selected_bone;
+        if let Some(x) = x_px {
+            self.bones[sb].x_fp = px_to_fp(x.clamp(-160, 160));
+        }
+        if let Some(y) = y_px {
+            self.bones[sb].y_fp = px_to_fp(y.clamp(-160, 200));
+        }
+        self.recompute_pose(true);
+        self.status = format!(
+            "{} offset -> ({}, {})",
+            self.bones[sb].name,
+            fp_round_px(self.bones[sb].x_fp),
+            fp_round_px(self.bones[sb].y_fp)
+        );
+    }
+
+    pub fn set_bone_scale_pct(&mut self, pct: i32) {
+        self.push_undo();
+        let sb = self.selected_bone;
+        self.bones[sb].scale_pct = pct.clamp(50, 200);
+        self.recompute_pose(true);
+        self.status = format!("{} scale -> {}%", self.bones[sb].name, self.bones[sb].scale_pct);
+    }
+
     pub fn add_child_bone(&mut self) -> Option<usize> {
         if self.bones.len() >= MAX_BONES {
             self.status = format!("Max bone limit ({MAX_BONES}) reached");
@@ -788,20 +851,48 @@ impl BoneStudioEngine {
     pub fn export_skel_to_fs<F: FsBackend>(&mut self, fs: &mut F) -> Result<String, String> {
         let path = format!("{}.skel.json", self.stem_path());
         let json = self.render_skel_json();
-        fs.write_file(&path, json.as_bytes())?;
+        if let Err(e) = fs.write_file(&path, json.as_bytes()) {
+            self.sem_log.log_error(0, 0, "export.skel", &path, &e);
+            return Err(e);
+        }
         self.dirty = false;
+        let detail = format!("{}B", json.len());
+        self.sem_log
+            .log_file(0, LogActor::App, "export.skel", &path, &detail);
         self.status = format!("Exported Spine JSON: {path} ({} B)", json.len());
         Ok(path)
     }
 
     pub fn load_skel_from_fs<F: FsBackend>(&mut self, fs: &F) -> Result<usize, String> {
         let path = format!("{}.skel.json", self.stem_path());
-        let bytes = fs.read_file(&path, 4 * 1024 * 1024)?;
-        let text = core::str::from_utf8(&bytes).map_err(|_| String::from("Invalid UTF-8"))?;
+        let bytes = match fs.read_file(&path, 4 * 1024 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(0, 0, "load.skel", &path, &e);
+                return Err(e);
+            }
+        };
+        let text = match core::str::from_utf8(&bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                let err = String::from("Invalid UTF-8");
+                self.sem_log.log_error(0, 0, "load.skel", &path, &err);
+                return Err(err);
+            }
+        };
         self.push_undo();
-        let n = apply_spine_skel_json(text, &mut self.bones)?;
+        let n = match apply_spine_skel_json(text, &mut self.bones) {
+            Ok(n) => n,
+            Err(e) => {
+                self.sem_log.log_error(0, 0, "load.skel", &path, &e);
+                return Err(e);
+            }
+        };
         self.recompute_pose(true);
         self.dirty = false;
+        let detail = format!("{n} bones");
+        self.sem_log
+            .log_file(0, LogActor::App, "load.skel", &path, &detail);
         self.status = format!("Loaded {n} bones from {path}");
         Ok(n)
     }
@@ -810,11 +901,22 @@ impl BoneStudioEngine {
         let stem = self.stem_path();
         let atlas_path = format!("{stem}.atlas");
         let png_path = format!("{stem}.png");
-        let (desc, png) = self
-            .render_atlas()
-            .ok_or_else(|| String::from("Atlas packing failed"))?;
-        fs.write_file(&atlas_path, desc.as_bytes())?;
-        fs.write_file(&png_path, &png)?;
+        let Some((desc, png)) = self.render_atlas() else {
+            let err = String::from("Atlas packing failed");
+            self.sem_log.log_error(0, 0, "export.atlas", &atlas_path, &err);
+            return Err(err);
+        };
+        if let Err(e) = fs.write_file(&atlas_path, desc.as_bytes()) {
+            self.sem_log.log_error(0, 0, "export.atlas", &atlas_path, &e);
+            return Err(e);
+        }
+        if let Err(e) = fs.write_file(&png_path, &png) {
+            self.sem_log.log_error(0, 0, "export.atlas", &png_path, &e);
+            return Err(e);
+        }
+        let detail = format!("{} KiB", png.len() / 1024);
+        self.sem_log
+            .log_file(0, LogActor::App, "export.atlas", &atlas_path, &detail);
         self.status = format!(
             "Exported Atlas: {atlas_path} + {png_path} ({} KiB)",
             png.len() / 1024
@@ -824,10 +926,18 @@ impl BoneStudioEngine {
 
     pub fn export_gif_to_fs<F: FsBackend>(&mut self, fs: &mut F) -> Result<String, String> {
         let path = format!("{}_anim.gif", self.stem_path());
-        let gif = self
-            .render_gif()
-            .ok_or_else(|| String::from("GIF encoding failed"))?;
-        fs.write_file(&path, &gif)?;
+        let Some(gif) = self.render_gif() else {
+            let err = String::from("GIF encoding failed");
+            self.sem_log.log_error(0, 0, "export.gif", &path, &err);
+            return Err(err);
+        };
+        if let Err(e) = fs.write_file(&path, &gif) {
+            self.sem_log.log_error(0, 0, "export.gif", &path, &e);
+            return Err(e);
+        }
+        let detail = format!("{} frames, {} KiB", self.active_clip().frame_count, gif.len() / 1024);
+        self.sem_log
+            .log_file(0, LogActor::App, "export.gif", &path, &detail);
         self.status = format!(
             "Exported GIF89a: {path} ({} frames, {} KiB)",
             self.active_clip().frame_count,
@@ -838,10 +948,18 @@ impl BoneStudioEngine {
 
     pub fn export_sheet_to_fs<F: FsBackend>(&mut self, fs: &mut F) -> Result<String, String> {
         let path = format!("{}_sheet.png", self.stem_path());
-        let (w, h, png) = self
-            .render_spritesheet()
-            .ok_or_else(|| String::from("Spritesheet encoding failed"))?;
-        fs.write_file(&path, &png)?;
+        let Some((w, h, png)) = self.render_spritesheet() else {
+            let err = String::from("Spritesheet encoding failed");
+            self.sem_log.log_error(0, 0, "export.sheet", &path, &err);
+            return Err(err);
+        };
+        if let Err(e) = fs.write_file(&path, &png) {
+            self.sem_log.log_error(0, 0, "export.sheet", &path, &e);
+            return Err(e);
+        }
+        let detail = format!("{w}x{h}, {} KiB", png.len() / 1024);
+        self.sem_log
+            .log_file(0, LogActor::App, "export.sheet", &path, &detail);
         self.status = format!(
             "Exported Spritesheet: {path} ({w}x{h}, {} KiB)",
             png.len() / 1024

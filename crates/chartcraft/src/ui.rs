@@ -4,6 +4,7 @@
 //! stack safety, zero text overflow/clipping via `uitk::fonts::text_width`.
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -18,7 +19,7 @@ use winproto::{
     VK_TAB, VK_UP, WS_VISIBLE,
 };
 
-use crate::engine::ChartDocument;
+use crate::engine::{now_ms, ChartDocument};
 use crate::layout::{
     self, UiTarget, CANVAS_RECT, INSPECTOR_RECT, MERMAID_EDITOR_RECT, MERMAID_HEADER_RECT,
     MERMAID_PANEL_RECT, STATUS_RECT, TOOLBAR_RECT, WIN_H, WIN_W, WIN_X, WIN_Y,
@@ -304,6 +305,23 @@ impl App {
         tree.commit_if_changed(client, win, &mut self.semantic_hash);
     }
 
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            semantic::NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "chartcraft",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
     fn cursor_for_pos(&self, x: i32, y: i32) -> u32 {
         if self.doc.connect_mode && CANVAS_RECT.contains_point(x, y) {
             return CURSOR_CROSS;
@@ -330,22 +348,48 @@ impl App {
     }
 
     fn handle_ui_click(&mut self, target: UiTarget) {
+        let ts = now_ms();
         self.doc.focus = FocusField::None;
         match target {
-            UiTarget::Preset(i) => self.doc.load_preset(DiagramMode::from_index(i)),
-            UiTarget::LayoutLr => self.doc.apply_auto_layout(LayoutDir::Lr),
-            UiTarget::LayoutTd => self.doc.apply_auto_layout(LayoutDir::Td),
-            UiTarget::ToggleOrtho => self.doc.toggle_orthogonal(),
-            UiTarget::ToggleSnap => self.doc.toggle_snap(),
-            UiTarget::AddNode => {
-                let _ = self.doc.add_node(None, None);
+            UiTarget::Preset(i) => {
+                let m = DiagramMode::from_index(i);
+                self.doc.load_preset(m);
+                self.doc.sem_log.log_human(ts, semantic::NID_PRESET_BASE + i as u32, "preset", m.full_name(), "loaded");
             }
-            UiTarget::ConnectMode => self.doc.toggle_connect_mode(),
+            UiTarget::LayoutLr => {
+                self.doc.apply_auto_layout(LayoutDir::Lr);
+                self.doc.sem_log.log_human(ts, semantic::NID_LAYOUT_LR, "layout", "LR", "applied");
+            }
+            UiTarget::LayoutTd => {
+                self.doc.apply_auto_layout(LayoutDir::Td);
+                self.doc.sem_log.log_human(ts, semantic::NID_LAYOUT_TD, "layout", "TD", "applied");
+            }
+            UiTarget::ToggleOrtho => {
+                self.doc.toggle_orthogonal();
+                self.doc.sem_log.log_human(ts, semantic::NID_ORTHO, "toggle", "Ortho", if self.doc.orthogonal { "on" } else { "off" });
+            }
+            UiTarget::ToggleSnap => {
+                self.doc.toggle_snap();
+                self.doc.sem_log.log_human(ts, semantic::NID_SNAP, "toggle", "Snap", if self.doc.snap_to_grid { "on" } else { "off" });
+            }
+            UiTarget::AddNode => {
+                if let Some(id) = self.doc.add_node(None, None) {
+                    self.doc.sem_log.log_human(ts, semantic::NID_ADD_NODE, "node.add", &format!("N{id}"), "added");
+                }
+            }
+            UiTarget::ConnectMode => {
+                self.doc.toggle_connect_mode();
+                self.doc.sem_log.log_human(ts, semantic::NID_CONNECT_MODE, "toggle", "Connect", if self.doc.connect_mode { "on" } else { "off" });
+            }
             UiTarget::Undo => {
                 self.doc.undo();
+                let detail = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_UNDO, "undo", "chartcraft", &detail);
             }
             UiTarget::Redo => {
                 self.doc.redo();
+                let detail = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_REDO, "redo", "chartcraft", &detail);
             }
             UiTarget::ExportSvg => {
                 if let Err(e) = self.doc.export_svg_to_fs(&mut self.fs) {
@@ -379,85 +423,141 @@ impl App {
             }
 
             UiTarget::ApplyMmd => {
-                if let Err(e) = self.doc.apply_mermaid_text() {
-                    self.doc.status = format!("Mermaid parse error: {e}");
+                match self.doc.apply_mermaid_text() {
+                    Ok(()) => self.doc.sem_log.log_human(ts, semantic::NID_APPLY_MMD, "mermaid.apply", "mermaid", &format!("{}N {}E", self.doc.nodes.len(), self.doc.edges.len())),
+                    Err(e) => self.doc.status = format!("Mermaid parse error: {e}"),
                 }
             }
             UiTarget::SyncMmd => {
                 self.doc.sync_mermaid_from_graph();
                 self.doc.status = String::from("Synced Mermaid code from canvas");
+                self.doc.sem_log.log_human(ts, semantic::NID_SYNC_MMD, "mermaid.sync", "mermaid", "synced");
             }
-            UiTarget::DemoMmd => self.doc.load_next_demo_mermaid(),
-            UiTarget::ReloadPreset => self.doc.load_preset(self.doc.mode),
+            UiTarget::DemoMmd => {
+                self.doc.load_next_demo_mermaid();
+                self.doc.sem_log.log_human(ts, semantic::NID_DEMO_MMD, "mermaid.demo", "mermaid", "loaded");
+            }
+            UiTarget::ReloadPreset => {
+                self.doc.load_preset(self.doc.mode);
+                self.doc.sem_log.log_human(ts, semantic::NID_RELOAD_PRESET, "preset.reload", self.doc.mode.full_name(), "reloaded");
+            }
             UiTarget::MermaidEditor => {
                 self.doc.focus = FocusField::MermaidCode;
                 self.doc.status = String::from("Editing Mermaid (.mmd) — Ctrl+Enter to apply");
+                self.doc.sem_log.log_human(ts, semantic::NID_MERMAID_CODE, "focus", "Mermaid Source", "editing");
             }
 
-            UiTarget::PrevNode => self.doc.select_prev_node(),
-            UiTarget::NextNode => self.doc.select_next_node(),
+            UiTarget::PrevNode => {
+                self.doc.select_prev_node();
+                let detail = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_PREV_NODE, "node.prev", "node", &detail);
+            }
+            UiTarget::NextNode => {
+                self.doc.select_next_node();
+                let detail = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_NEXT_NODE, "node.next", "node", &detail);
+            }
             UiTarget::DeleteNode => {
                 self.doc.delete_selected_node();
+                let detail = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_DEL_NODE, "node.del", "node", &detail);
             }
             UiTarget::NodeLabelInput => {
                 self.doc.focus = FocusField::NodeLabel;
+                self.doc.sem_log.log_human(ts, semantic::NID_NODE_LABEL, "focus", "Node Label", "editing");
             }
             UiTarget::Shape(i) => {
-                self.doc.set_selected_node_shape(NodeShape::from_index(i));
+                let sh = NodeShape::from_index(i);
+                self.doc.set_selected_node_shape(sh);
+                self.doc.sem_log.log_human(ts, semantic::NID_SHAPE_BASE + i as u32, "node.shape", sh.full_name(), "set");
             }
             UiTarget::Color(i) => {
                 self.doc.set_selected_node_color(i);
+                self.doc.sem_log.log_human(ts, semantic::NID_COLOR_BASE + i as u32, "node.color", ACCENT_PALETTE[i % ACCENT_PALETTE.len()].name, "set");
             }
             UiTarget::NudgeLeft => {
                 self.doc.nudge_selected_node(-1, 0);
+                self.doc.sem_log.log_human(ts, semantic::NID_NUDGE_LEFT, "node.nudge", "node", "left");
             }
             UiTarget::NudgeRight => {
                 self.doc.nudge_selected_node(1, 0);
+                self.doc.sem_log.log_human(ts, semantic::NID_NUDGE_RIGHT, "node.nudge", "node", "right");
             }
             UiTarget::NudgeUp => {
                 self.doc.nudge_selected_node(0, -1);
+                self.doc.sem_log.log_human(ts, semantic::NID_NUDGE_UP, "node.nudge", "node", "up");
             }
             UiTarget::NudgeDown => {
                 self.doc.nudge_selected_node(0, 1);
+                self.doc.sem_log.log_human(ts, semantic::NID_NUDGE_DOWN, "node.nudge", "node", "down");
             }
             UiTarget::DuplicateNode => {
-                let _ = self.doc.duplicate_selected_node();
+                if let Some(id) = self.doc.duplicate_selected_node() {
+                    self.doc.sem_log.log_human(ts, semantic::NID_DUP_NODE, "node.dup", &format!("N{id}"), "duplicated");
+                }
             }
 
-            UiTarget::PrevEdge => self.doc.select_prev_edge(),
-            UiTarget::NextEdge => self.doc.select_next_edge(),
+            UiTarget::PrevEdge => {
+                self.doc.select_prev_edge();
+                let detail = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_PREV_EDGE, "edge.prev", "edge", &detail);
+            }
+            UiTarget::NextEdge => {
+                self.doc.select_next_edge();
+                let detail = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_NEXT_EDGE, "edge.next", "edge", &detail);
+            }
             UiTarget::DeleteEdge => {
                 self.doc.delete_selected_edge();
+                let detail = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_DEL_EDGE, "edge.del", "edge", &detail);
             }
             UiTarget::EdgeLabelInput => {
                 self.doc.focus = FocusField::EdgeLabel;
+                self.doc.sem_log.log_human(ts, semantic::NID_EDGE_LABEL, "focus", "Edge Label", "editing");
             }
-            UiTarget::CycleTarget => self.doc.cycle_connect_target(),
+            UiTarget::CycleTarget => {
+                self.doc.cycle_connect_target();
+                let detail = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_CYCLE_TARGET, "edge.target", "target", &detail);
+            }
             UiTarget::ConnectTarget => {
                 let lbl = self
                     .doc
                     .selected_edge_ref()
                     .map(|e| e.label.clone())
                     .filter(|s| !s.trim().is_empty());
-                let _ = self.doc.connect_selected_to_target(lbl.as_deref());
+                if self.doc.connect_selected_to_target(lbl.as_deref()).is_some() {
+                    let detail = self.doc.status.clone();
+                    self.doc.sem_log.log_human(ts, semantic::NID_CONNECT_TARGET, "edge.connect", "edge", &detail);
+                }
             }
             UiTarget::ReverseEdge => {
                 self.doc.reverse_selected_edge();
+                self.doc.sem_log.log_human(ts, semantic::NID_REVERSE_EDGE, "edge.reverse", "edge", "reversed");
             }
             UiTarget::ToggleDashed => {
                 self.doc.toggle_selected_edge_dashed();
+                self.doc.sem_log.log_human(ts, semantic::NID_DASHED_EDGE, "edge.dashed", "edge", "toggled");
             }
-            UiTarget::ToggleGrid => self.doc.toggle_grid(),
+            UiTarget::ToggleGrid => {
+                self.doc.toggle_grid();
+                self.doc.sem_log.log_human(ts, semantic::NID_GRID_TOGGLE, "toggle", "Grid", if self.doc.show_grid { "on" } else { "off" });
+            }
 
             UiTarget::PathInput => {
                 self.doc.focus = FocusField::FilePath;
+                self.doc.sem_log.log_human(ts, semantic::NID_PATH_INPUT, "focus", "Project Path", "editing");
             }
             UiTarget::LoadMmd => {
                 if let Err(e) = self.doc.load_mmd_from_fs(&self.fs) {
                     self.doc.status = format!("Load .mmd failed: {e}");
                 }
             }
-            UiTarget::NewDiagram => self.doc.new_minimal_diagram(),
+            UiTarget::NewDiagram => {
+                self.doc.new_minimal_diagram();
+                self.doc.sem_log.log_human(ts, semantic::NID_NEW_DIAGRAM, "diagram.new", "chartcraft", "2N 1E");
+            }
             UiTarget::Canvas => {}
         }
     }
@@ -600,19 +700,52 @@ impl App {
         }
 
         // Global shortcuts when not editing text
+        let ts = now_ms();
         match vk {
             VK_ESCAPE => {
                 self.doc.connect_mode = false;
                 self.doc.drag = None;
+                self.doc.sem_log.log_human(ts, semantic::NID_CANVAS, "key.esc", "canvas", "cancel");
                 return true;
             }
-            VK_DELETE | VK_BACK => return self.doc.delete_selected_node(),
-            VK_LEFT => return self.doc.nudge_selected_node(-1, 0),
-            VK_RIGHT => return self.doc.nudge_selected_node(1, 0),
-            VK_UP => return self.doc.nudge_selected_node(0, -1),
-            VK_DOWN => return self.doc.nudge_selected_node(0, 1),
+            VK_DELETE | VK_BACK => {
+                let ok = self.doc.delete_selected_node();
+                if ok {
+                    self.doc.sem_log.log_human(ts, semantic::NID_DEL_NODE, "key.del", "node", "deleted");
+                }
+                return ok;
+            }
+            VK_LEFT => {
+                let ok = self.doc.nudge_selected_node(-1, 0);
+                if ok {
+                    self.doc.sem_log.log_human(ts, semantic::NID_NUDGE_LEFT, "key.left", "node", "nudge");
+                }
+                return ok;
+            }
+            VK_RIGHT => {
+                let ok = self.doc.nudge_selected_node(1, 0);
+                if ok {
+                    self.doc.sem_log.log_human(ts, semantic::NID_NUDGE_RIGHT, "key.right", "node", "nudge");
+                }
+                return ok;
+            }
+            VK_UP => {
+                let ok = self.doc.nudge_selected_node(0, -1);
+                if ok {
+                    self.doc.sem_log.log_human(ts, semantic::NID_NUDGE_UP, "key.up", "node", "nudge");
+                }
+                return ok;
+            }
+            VK_DOWN => {
+                let ok = self.doc.nudge_selected_node(0, 1);
+                if ok {
+                    self.doc.sem_log.log_human(ts, semantic::NID_NUDGE_DOWN, "key.down", "node", "nudge");
+                }
+                return ok;
+            }
             VK_TAB => {
                 self.doc.select_next_node();
+                self.doc.sem_log.log_human(ts, semantic::NID_NEXT_NODE, "key.tab", "node", "next");
                 return true;
             }
             _ => {}
@@ -1856,6 +1989,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed state guarantees safe 64 KiB bare-metal user stack usage
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1870,6 +2004,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1883,6 +2018,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1892,10 +2028,20 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                 }
                 UiEvent::SemanticAct(act) => {
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let act_id = act.act_id;
+                    let ts = now_ms();
+                    let mut log_for_dispatch = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("chartcraft"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log_for_dispatch,
+                        ts,
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -1906,6 +2052,23 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let inner_logs = core::mem::replace(&mut app.doc.sem_log, log_for_dispatch);
+                    for e in inner_logs.entries() {
+                        app.doc.sem_log.record(
+                            e.ts_ms,
+                            e.node_id,
+                            if e.act_id != 0 { e.act_id } else { act_id },
+                            e.kind,
+                            e.level,
+                            e.actor,
+                            e.sensitive,
+                            e.no_coalesce,
+                            &e.verb,
+                            &e.target,
+                            &e.detail,
+                        );
+                    }
+                    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
                     if mutated {
                         redraw = true;
                         user_interaction = true;
@@ -1915,6 +2078,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1924,8 +2088,18 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             }
                             match layout::hit_ui(p.x, p.y) {
                                 Some(UiTarget::Canvas) => {
+                                    let ts = now_ms();
                                     let (cx, cy) = layout::window_to_canvas(p.x, p.y);
-                                    app.doc.begin_canvas_press(cx, cy);
+                                    if app.doc.begin_canvas_press(cx, cy) {
+                                        let detail = app.doc.status.clone();
+                                        app.doc.sem_log.log_human(
+                                            ts,
+                                            semantic::NID_CANVAS,
+                                            "canvas.click",
+                                            "Diagram Canvas",
+                                            &detail,
+                                        );
+                                    }
                                     redraw = true;
                                     user_interaction = true;
                                 }
@@ -1966,6 +2140,14 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_UP => {
                         app.win_drag = None;
                         if app.doc.drag.is_some() && app.doc.finish_canvas_drag() {
+                            let detail = app.doc.status.clone();
+                            app.doc.sem_log.log_human(
+                                now_ms(),
+                                semantic::NID_CANVAS,
+                                "node.drag",
+                                "Diagram Canvas",
+                                &detail,
+                            );
                             redraw = true;
                             user_interaction = true;
                         }
@@ -1974,11 +2156,26 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_WHEEL => {
                         if MERMAID_PANEL_RECT.contains_point(p.x, p.y) {
                             let line_cnt = app.doc.mermaid_text.lines().count();
+                            let ts = now_ms();
                             if p.wheel < 0 && app.doc.mermaid_scroll + 1 < line_cnt {
                                 app.doc.mermaid_scroll += 1;
+                                app.doc.sem_log.log_human(
+                                    ts,
+                                    semantic::NID_MERMAID_SCROLL,
+                                    "wheel.scroll",
+                                    "Mermaid Source",
+                                    "down",
+                                );
                                 redraw = true;
                             } else if p.wheel > 0 && app.doc.mermaid_scroll > 0 {
                                 app.doc.mermaid_scroll -= 1;
+                                app.doc.sem_log.log_human(
+                                    ts,
+                                    semantic::NID_MERMAID_SCROLL,
+                                    "wheel.scroll",
+                                    "Mermaid Source",
+                                    "up",
+                                );
                                 redraw = true;
                             }
                         }
@@ -1997,6 +2194,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             last_win_pos = (win.x, win.y);
         }
 
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {
             return 0;

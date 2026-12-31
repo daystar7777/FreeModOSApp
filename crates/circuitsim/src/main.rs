@@ -26,7 +26,11 @@ fn main() {}
 #[cfg(test)]
 mod tests {
     use alloc::collections::BTreeSet;
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use alloc::{format, string::String};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use studio_io::{decode_image, FsBackend, MemoryFs};
 
     use crate::engine::{
@@ -35,15 +39,17 @@ mod tests {
     };
     use crate::layout::{hit_ui, UiTarget, WIN_H, WIN_W};
     use crate::model::{
-        fmt_mv, fmt_ohm, fmt_ua, fmt_uw, seven_seg_mask, CompKind, LedColor, PresetKind,
+        fmt_mv, fmt_ohm, fmt_ua, fmt_uw, seven_seg_mask, CompKind, LedColor, PresetKind, ToolMode,
         SCOPE_HISTORY_LEN,
     };
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_ADD_PART_QUICK, NID_CANVAS, NID_DELETE_COMP,
-        NID_EXPORT_ALL, NID_EXPORT_CIR, NID_EXPORT_PDF, NID_EXPORT_PNG, NID_EXPORT_SVG,
-        NID_LOAD_PROJ, NID_PARAM_INC, NID_PART_BASE, NID_PATH_INPUT, NID_PRESET_BASE,
+        build_semantic_tree, handle_semantic_act, merge_semantic_log, schema_json, COMMANDS,
+        NID_ADD_PART_QUICK, NID_APP_CTL, NID_CANVAS, NID_DELETE_COMP, NID_EXPORT_ALL,
+        NID_EXPORT_CIR, NID_EXPORT_PDF, NID_EXPORT_PNG, NID_EXPORT_SVG, NID_LOAD_PROJ,
+        NID_PARAM_INC, NID_PARAM_NOMINAL, NID_PART_BASE, NID_PATH_INPUT, NID_PRESET_BASE,
         NID_QUICK_INPUT_BASE, NID_REDO, NID_ROTATE_COMP, NID_RUN_PAUSE, NID_SAVE_PROJ,
-        NID_SCOPE_CYCLE, NID_SCOPE_TICK, NID_STEP_CLOCK, NID_UNDO, NID_WIRE_MODE, NID_WIRE_NEXT,
+        NID_SCOPE_CYCLE, NID_SCOPE_TICK, NID_SCOPE_WAVE, NID_STEP_CLOCK, NID_UNDO, NID_WIRE_MODE,
+        NID_WIRE_NEXT,
     };
 
     #[test]
@@ -348,8 +354,12 @@ mod tests {
         let mut fs = MemoryFs::new();
         let tree = build_semantic_tree(&doc);
 
-        // 1. Structural validity (bounds <= 880x580, unique non-zero IDs, non-empty labels)
-        tree.assert_valid(WIN_W, WIN_H);
+        // 1. Structural validity (bounds <= 880x580, unique non-zero IDs, non-empty labels, v3 contract)
+        tree.assert_valid_v3(WIN_W, WIN_H);
+        assert_eq!(tree.find(NID_APP_CTL).unwrap().label, "CircuitSim Control");
+        assert_eq!(tree.find(NID_CANVAS).unwrap().role, Role::Canvas);
+        assert_eq!(tree.find(NID_PARAM_NOMINAL).unwrap().role, Role::Slider);
+        assert_eq!(tree.find(NID_SCOPE_WAVE).unwrap().role, Role::ScrollArea);
         let total_nodes = tree.len();
         let interactive_count = tree
             .nodes()
@@ -560,10 +570,415 @@ mod tests {
         for preset in PresetKind::ALL {
             doc.load_preset(preset);
             let tree = build_semantic_tree(&doc);
-            tree.assert_valid(WIN_W, WIN_H);
-            assert_eq!(tree.len(), 60);
+            tree.assert_valid_v3(WIN_W, WIN_H);
+            assert_eq!(tree.len(), 61);
             assert_eq!(doc.scope.len(), 4);
             assert!(doc.telemetry.settle_passes >= 1);
         }
+    }
+
+    fn validate_json(s: &str) -> Result<(), String> {
+        struct Parser<'a> {
+            b: &'a [u8],
+            i: usize,
+        }
+        impl<'a> Parser<'a> {
+            fn ws(&mut self) {
+                while self.i < self.b.len()
+                    && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t')
+                {
+                    self.i += 1;
+                }
+            }
+            fn peek(&self) -> Option<u8> {
+                self.b.get(self.i).copied()
+            }
+            fn value(&mut self) -> Result<(), String> {
+                self.ws();
+                match self.peek() {
+                    Some(b'{') => self.object(),
+                    Some(b'[') => self.array(),
+                    Some(b'"') => self.string(),
+                    Some(b'0'..=b'9' | b'-') => self.number(),
+                    Some(b't') if self.b[self.i..].starts_with(b"true") => {
+                        self.i += 4;
+                        Ok(())
+                    }
+                    Some(b'f') if self.b[self.i..].starts_with(b"false") => {
+                        self.i += 5;
+                        Ok(())
+                    }
+                    Some(b'n') if self.b[self.i..].starts_with(b"null") => {
+                        self.i += 4;
+                        Ok(())
+                    }
+                    other => Err(format!("unexpected {:?} at {}", other, self.i)),
+                }
+            }
+            fn object(&mut self) -> Result<(), String> {
+                self.i += 1;
+                self.ws();
+                if self.peek() == Some(b'}') {
+                    self.i += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.ws();
+                    self.string()?;
+                    self.ws();
+                    if self.peek() != Some(b':') {
+                        return Err(format!("expected ':' at {}", self.i));
+                    }
+                    self.i += 1;
+                    self.value()?;
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b'}') => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        other => return Err(format!("expected ',' or '}}' at {}: {:?}", self.i, other)),
+                    }
+                }
+            }
+            fn array(&mut self) -> Result<(), String> {
+                self.i += 1;
+                self.ws();
+                if self.peek() == Some(b']') {
+                    self.i += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.value()?;
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b']') => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        other => return Err(format!("expected ',' or ']' at {}: {:?}", self.i, other)),
+                    }
+                }
+            }
+            fn string(&mut self) -> Result<(), String> {
+                if self.peek() != Some(b'"') {
+                    return Err(format!("expected '\"' at {}", self.i));
+                }
+                self.i += 1;
+                while self.i < self.b.len() {
+                    match self.b[self.i] {
+                        b'"' => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        b'\\' => {
+                            self.i += 1;
+                            match self.peek() {
+                                Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
+                                    self.i += 1;
+                                }
+                                Some(b'u') => {
+                                    self.i += 1;
+                                    if self.i + 4 > self.b.len()
+                                        || !self.b[self.i..self.i + 4]
+                                            .iter()
+                                            .all(|c| c.is_ascii_hexdigit())
+                                    {
+                                        return Err(format!("bad \\u escape at {}", self.i));
+                                    }
+                                    self.i += 4;
+                                }
+                                other => return Err(format!("bad escape {:?} at {}", other, self.i)),
+                            }
+                        }
+                        c if c < 0x20 => return Err(format!("control byte {} at {}", c, self.i)),
+                        _ => self.i += 1,
+                    }
+                }
+                Err(String::from("unterminated string"))
+            }
+            fn number(&mut self) -> Result<(), String> {
+                if self.peek() == Some(b'-') {
+                    self.i += 1;
+                }
+                let start = self.i;
+                while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                    self.i += 1;
+                }
+                if self.i == start {
+                    return Err(format!("bad number at {}", self.i));
+                }
+                Ok(())
+            }
+        }
+        let mut p = Parser {
+            b: s.as_bytes(),
+            i: 0,
+        };
+        p.value()?;
+        p.ws();
+        if p.i != p.b.len() {
+            return Err(format!("trailing bytes at {}", p.i));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn semantic_v3_commands_set_value_fallback_adjust_and_scroll() {
+        let mut doc = CircuitDocument::new();
+        let mut fs = MemoryFs::new();
+
+        // SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("preset divider")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.preset, PresetKind::LedDivider);
+
+        // Adjust & SetValue on Slider (NID_PARAM_NOMINAL)
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("select R1")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_PARAM_NOMINAL, SemanticAction::Adjust("+500")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            doc.components.iter().find(|c| c.label == "R1").unwrap().resistance_ohm,
+            1_500
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_PARAM_NOMINAL, SemanticAction::SetValue("=2000")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            doc.components.iter().find(|c| c.label == "R1").unwrap().resistance_ohm,
+            2_000
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("param nominal")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            doc.components.iter().find(|c| c.label == "R1").unwrap().resistance_ohm,
+            1_000
+        );
+
+        // Scroll on Scope & Canvas
+        let ticks_before = doc.tick_count;
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_SCOPE_WAVE, SemanticAction::Scroll("+3")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.tick_count, ticks_before + 3);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_SCOPE_WAVE, SemanticAction::Scroll("clear")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CANVAS, SemanticAction::Scroll("right")),
+            SemanticOutcome::Ok
+        );
+
+        // Full command suite: clear, place, wire, toggle, run, step, tool, part, rotate, move,
+        // wire.select, delete, undo, redo, grid, probes, scope, path, save, load, export, reset, help, schema, status
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("clear")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.components.is_empty());
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("place sw x=96 y=128")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("place not x=224 y=128")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("place led x=352 y=128")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("wire SW1 U2")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("wire U2 D3")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.wires.len(), 2);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("toggle SW1")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("run on")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.running);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("run off")),
+            SemanticOutcome::Ok
+        );
+        assert!(!doc.running);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("step 2")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("tool wire")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.tool, ToolMode::Wire);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("part xor")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.place_kind, CompKind::Xor);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("rotate")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("move dx=16 dy=-16")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("wire.select next")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("delete wire")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.wires.len(), 1);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("undo")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.wires.len(), 2);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("redo")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.wires.len(), 1);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("grid off")),
+            SemanticOutcome::Ok
+        );
+        assert!(!doc.show_grid);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("probes off")),
+            SemanticOutcome::Ok
+        );
+        assert!(!doc.show_probes);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("scope cycle")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("path /home/v3.circuit.json")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("save")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("load")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export cir")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("reset")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("help")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("Cmds:"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("schema")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("Schema v3"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("status")),
+            SemanticOutcome::Ok
+        );
+
+        for bad in ["", "unknown", "preset 99", "tool laser", "part quantum", "step 0", "export gif", "scope sideways"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+
+        let tree = build_semantic_tree(&doc);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_logger_dispatch_bounded_and_redacted() {
+        let mut doc = CircuitDocument::new();
+        let mut fs = MemoryFs::new();
+        let tree = build_semantic_tree(&doc);
+
+        let mut log = core::mem::replace(&mut doc.sem_log, SemanticLogger::new("circuitsim"));
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            9,
+            Some(SemanticAction::SetValue("preset latch")),
+            &mut log,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        let domain = core::mem::replace(&mut doc.sem_log, log);
+        merge_semantic_log(&mut doc.sem_log, &domain);
+
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(doc.preset, PresetKind::SrNandLatch);
+        assert!(doc.sem_log.entries().iter().any(|e| e.kind == LogKind::Cmd));
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_matches_checked_in_artifact() {
+        let doc = CircuitDocument::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        validate_json(&json).expect("schema_json must produce strictly valid JSON");
+        assert!(json.contains("\"app_id\":\"circuitsim\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                json.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+
+        let disk = include_str!("../semantic.schema.json").trim();
+        validate_json(disk).expect("checked-in semantic.schema.json must be valid JSON");
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&CircuitDocument::new())"
+        );
     }
 }

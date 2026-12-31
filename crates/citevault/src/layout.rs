@@ -12,6 +12,7 @@ pub const WIN_W: i32 = 880;
 pub const WIN_H: i32 = 580;
 
 pub const TITLEBAR_H: i32 = 32;
+pub const APP_CONTROL_RECT: Rect = Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H);
 pub const TOOLBAR_RECT: Rect = Rect::from_xywh(0, TITLEBAR_H, WIN_W, 36);
 pub const SIDEBAR_RECT: Rect = Rect::from_xywh(0, 68, 168, 486);
 pub const LIST_PANE_RECT: Rect = Rect::from_xywh(168, 68, 380, 486);
@@ -151,6 +152,8 @@ pub fn sort_btn_rect(idx: usize) -> Rect {
 
 pub fn scroll_up_rect() -> Rect { Rect::from_xywh(486, 104, 25, 24) }
 pub fn scroll_down_rect() -> Rect { Rect::from_xywh(515, 104, 25, 24) }
+
+pub fn paper_list_header_rect() -> Rect { Rect::from_xywh(176, 130, 364, 9) }
 
 pub fn paper_row_rect(row: usize) -> Rect {
     Rect::from_xywh(176, 140 + (row as i32) * 51, 364, 48)

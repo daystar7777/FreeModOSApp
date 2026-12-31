@@ -3,7 +3,22 @@
 //! smart move execution, text command parser, hints, career stats, and save/load persistence.
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
+use app_semantic::{
+    parse_adjust_delta, verb_eq, LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL,
+};
 use studio_io::FsBackend;
+
+#[inline]
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
 
 use crate::blackjack::{format_hand_val, BjPhase, BlackjackState};
 use crate::cards::{
@@ -45,6 +60,9 @@ pub struct CardTableDoc {
     pub focus: FocusField,
     pub command_input: String,
     pub status: String,
+    pub log_scroll: usize,
+    pub smart_scroll: usize,
+    pub sem_log: SemanticLogger,
 }
 
 impl CardTableDoc {
@@ -54,6 +72,21 @@ impl CardTableDoc {
         let freecell = FreeCellState::new_deal(3001);
         let spider = SpiderState::new_deal(4001, SpiderMode::OneSuit);
         let blackjack = BlackjackState::new_table(5001, stats.bj_bankroll);
+
+        let mut sem_log = SemanticLogger::new("cardtable");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "cardtable",
+            "game=klondike deal=#2026",
+        );
 
         let mut doc = Self {
             active_game: GameKind::Klondike,
@@ -73,6 +106,9 @@ impl CardTableDoc {
             status: String::from(
                 "Klondike Deal #2026 live (AS, 2S, AH on foundations) — Click cards, Hint (H), or Auto (A)",
             ),
+            log_scroll: 0,
+            smart_scroll: 0,
+            sem_log,
         };
         doc.push_log(GameKind::Klondike, String::from("Opening deal #2026 ready (4 moves played)"));
         doc.push_log(GameKind::Klondike, String::from("Try: 6C -> 7H, KD -> Col 1, or QS -> KD"));
@@ -85,6 +121,13 @@ impl CardTableDoc {
             if self.blackjack.phase != BjPhase::PlayerTurn {
                 self.blackjack.bankroll = self.stats.bj_bankroll;
             }
+            self.sem_log.log_file(
+                now_ms(),
+                LogActor::App,
+                "stats.load",
+                STATS_PATH,
+                &format!("bj_bank=${}", self.stats.bj_bankroll),
+            );
         }
     }
 
@@ -92,8 +135,21 @@ impl CardTableDoc {
         self.stats.bj_bankroll = self.blackjack.bankroll;
         self.stats.bj_best_bankroll = self.stats.bj_best_bankroll.max(self.blackjack.bankroll);
         match save_stats_to_fs(fs, &self.stats) {
-            Ok(()) => self.status = format!("Saved stats to {STATS_PATH}"),
-            Err(e) => self.status = format!("Stats save failed: {e}"),
+            Ok(()) => {
+                self.status = format!("Saved stats to {STATS_PATH}");
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "stats.save",
+                    STATS_PATH,
+                    &format!("bj_bank=${}", self.stats.bj_bankroll),
+                );
+            }
+            Err(e) => {
+                self.status = format!("Stats save failed: {e}");
+                self.sem_log
+                    .log_error(now_ms(), 0, "stats.save", STATS_PATH, &e);
+            }
         }
     }
 
@@ -102,6 +158,13 @@ impl CardTableDoc {
         self.blackjack.bankroll = self.stats.bj_bankroll;
         let _ = save_stats_to_fs(fs, &self.stats);
         self.status = String::from("Career stats & bankroll reset ($1,000)");
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "stats.reset",
+            STATS_PATH,
+            "bankroll=$1000",
+        );
     }
 
     pub fn save_game<F: FsBackend>(&mut self, fs: &mut F) -> Result<(), String> {
@@ -113,15 +176,33 @@ impl CardTableDoc {
             spider: self.spider.clone(),
             blackjack: self.blackjack.clone(),
         };
-        save_game_to_fs(fs, &bundle)?;
+        if let Err(e) = save_game_to_fs(fs, &bundle) {
+            self.sem_log
+                .log_error(now_ms(), 0, "game.save", SAVE_PATH, &e);
+            return Err(e);
+        }
         let _ = save_stats_to_fs(fs, &self.stats);
         self.status = format!("Saved active table to {SAVE_PATH}");
         self.push_log(self.active_game, String::from("Saved game snapshot"));
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "game.save",
+            SAVE_PATH,
+            self.active_game.tab_label(),
+        );
         Ok(())
     }
 
     pub fn load_game<F: FsBackend>(&mut self, fs: &F) -> Result<(), String> {
-        let bundle = load_game_from_fs(fs)?;
+        let bundle = match load_game_from_fs(fs) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log
+                    .log_error(now_ms(), 0, "game.load", SAVE_PATH, &e);
+                return Err(e);
+            }
+        };
         self.active_game = bundle.active_game;
         self.seed_counter = bundle.seed_counter;
         self.klondike = bundle.klondike;
@@ -131,12 +212,21 @@ impl CardTableDoc {
         self.stats.bj_bankroll = self.blackjack.bankroll;
         self.selected = None;
         self.hint = None;
+        self.log_scroll = 0;
+        self.smart_scroll = 0;
         self.undo_stack.clear();
         self.status = format!(
             "Loaded {} from {SAVE_PATH}",
             self.active_game.title()
         );
         self.push_log(self.active_game, String::from("Loaded saved game snapshot"));
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "game.load",
+            SAVE_PATH,
+            self.active_game.tab_label(),
+        );
         Ok(())
     }
 
@@ -151,12 +241,87 @@ impl CardTableDoc {
             let excess = self.move_log.len() - MAX_LOG;
             self.move_log.drain(0..excess);
         }
+        let max_scroll = self.move_log.len().saturating_sub(2);
+        if self.log_scroll > max_scroll {
+            self.log_scroll = max_scroll;
+        }
     }
 
     pub fn recent_logs(&self) -> Vec<MoveLogEntry> {
         let n = self.move_log.len();
-        let start = n.saturating_sub(2);
-        self.move_log[start..].iter().rev().cloned().collect()
+        if n == 0 {
+            return Vec::new();
+        }
+        let max_scroll = n.saturating_sub(2);
+        let offset = self.log_scroll.min(max_scroll);
+        let end = n.saturating_sub(offset);
+        let start = end.saturating_sub(2);
+        self.move_log[start..end].iter().rev().cloned().collect()
+    }
+
+    pub fn visible_smart_moves(&self) -> Vec<SmartMove> {
+        let all = self.smart_moves();
+        let max_scroll = all.len().saturating_sub(crate::layout::MAX_SMART_MOVES);
+        let offset = self.smart_scroll.min(max_scroll);
+        all.into_iter()
+            .skip(offset)
+            .take(crate::layout::MAX_SMART_MOVES)
+            .collect()
+    }
+
+    pub fn scroll_log(&mut self, raw: &str) -> bool {
+        let s = raw.trim();
+        if s.is_empty() {
+            return false;
+        }
+        let max_scroll = self.move_log.len().saturating_sub(2);
+        if verb_eq(s, "up") || verb_eq(s, "older") {
+            self.log_scroll = (self.log_scroll + 1).min(max_scroll);
+        } else if verb_eq(s, "down") || verb_eq(s, "newer") {
+            self.log_scroll = self.log_scroll.saturating_sub(1);
+        } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+            self.log_scroll = (self.log_scroll + 2).min(max_scroll);
+        } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+            self.log_scroll = self.log_scroll.saturating_sub(2);
+        } else if verb_eq(s, "top") || verb_eq(s, "home") {
+            self.log_scroll = 0;
+        } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+            self.log_scroll = max_scroll;
+        } else if let Some(v) = parse_adjust_delta(s, self.log_scroll as i32, 1, 0, max_scroll as i32) {
+            self.log_scroll = v.max(0) as usize;
+        } else {
+            return false;
+        }
+        self.status = format!("Move log offset {}/{}", self.log_scroll, max_scroll);
+        true
+    }
+
+    pub fn scroll_smart(&mut self, raw: &str) -> bool {
+        let s = raw.trim();
+        if s.is_empty() {
+            return false;
+        }
+        let total = self.smart_moves().len();
+        let max_scroll = total.saturating_sub(crate::layout::MAX_SMART_MOVES);
+        if verb_eq(s, "up") {
+            self.smart_scroll = self.smart_scroll.saturating_sub(1);
+        } else if verb_eq(s, "down") {
+            self.smart_scroll = (self.smart_scroll + 1).min(max_scroll);
+        } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+            self.smart_scroll = self.smart_scroll.saturating_sub(crate::layout::MAX_SMART_MOVES);
+        } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+            self.smart_scroll = (self.smart_scroll + crate::layout::MAX_SMART_MOVES).min(max_scroll);
+        } else if verb_eq(s, "top") || verb_eq(s, "home") {
+            self.smart_scroll = 0;
+        } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+            self.smart_scroll = max_scroll;
+        } else if let Some(v) = parse_adjust_delta(s, self.smart_scroll as i32, 1, 0, max_scroll as i32) {
+            self.smart_scroll = v.max(0) as usize;
+        } else {
+            return false;
+        }
+        self.status = format!("Smart moves scroll {}/{}", self.smart_scroll, max_scroll);
+        true
     }
 
     pub fn can_undo(&self) -> bool {
@@ -212,6 +377,7 @@ impl CardTableDoc {
             self.selected = None;
             self.hint = None;
             self.focus = FocusField::None;
+            self.smart_scroll = 0;
             self.status = format!("Switched to {}", game.title());
         }
     }
@@ -224,8 +390,13 @@ impl CardTableDoc {
 
     pub fn new_deal<F: FsBackend>(&mut self, fs: &mut F) {
         let seed = self.next_seed();
+        self.new_deal_with_seed(seed, fs);
+    }
+
+    pub fn new_deal_with_seed<F: FsBackend>(&mut self, seed: u64, fs: &mut F) {
         self.selected = None;
         self.hint = None;
+        self.smart_scroll = 0;
         match self.active_game {
             GameKind::Klondike => {
                 if self.klondike.moves >= 6 && !self.klondike.won {
@@ -500,7 +671,7 @@ impl CardTableDoc {
     }
 
     pub fn invoke_smart_move<F: FsBackend>(&mut self, idx: usize, fs: &mut F) -> bool {
-        let moves = self.smart_moves();
+        let moves = self.visible_smart_moves();
         let Some(m) = moves.get(idx) else {
             return false;
         };

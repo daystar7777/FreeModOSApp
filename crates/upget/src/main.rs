@@ -35,7 +35,12 @@ fn entry_main(args: &[u8]) -> i32 {
 userlib::entry!(entry_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let st = engine::UpgetState::new(None);
+        println!("{}", semantic::schema_json(&st));
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -61,11 +66,14 @@ mod tests {
     use lzma_rust2::Read as LzmaRead;
     use crate::layout::{WIN_H, WIN_W};
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, SemanticEffect, NID_CAT_BASE,
-        NID_CONSENT_CHECKBOX, NID_INSTALL_DEP, NID_INSTALL_LOCAL, NID_INSTALL_OFFICIAL,
-        NID_LIST_ROW_BASE, NID_SEARCH_INPUT,
+        build_semantic_tree, handle_semantic_act, schema_json, SemanticEffect, COMMANDS,
+        NID_APP_CTL, NID_CAT_BASE, NID_CONSENT_CHECKBOX, NID_INSTALL_DEP, NID_INSTALL_LOCAL,
+        NID_INSTALL_OFFICIAL, NID_LIST_CONTAINER, NID_LIST_ROW_BASE, NID_SEARCH_INPUT,
     };
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, CAP_COMMAND, CAP_SCROLL, SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use std::fs;
     use std::path::Path;
 
@@ -827,5 +835,248 @@ mod tests {
             );
             prev_right = rect.right;
         }
+    }
+
+    #[test]
+    fn semantic_v3_commands_scroll_adjust_and_set_value_fallback() {
+        let mut st = UpgetState::new(None);
+        let tree = build_semantic_tree(&st);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+
+        let ctl = tree.find(NID_APP_CTL).expect("NID_APP_CTL present");
+        assert_eq!(ctl.role, Role::Command);
+        assert_ne!(ctl.states & CAP_COMMAND, 0);
+        let list_node = tree.find(NID_LIST_CONTAINER).expect("list scrollarea present");
+        assert_eq!(list_node.role, Role::ScrollArea);
+        assert_ne!(list_node.states & CAP_SCROLL, 0);
+        assert_eq!(
+            tree.find(NID_LIST_ROW_BASE).expect("row 0").parent_id,
+            NID_LIST_CONTAINER
+        );
+
+        // Command execution + SetValue fallback on NID_APP_CTL
+        let (out, eff) = handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("category creator"));
+        assert_eq!((out, eff), (SemanticOutcome::Ok, SemanticEffect::None));
+        assert_eq!(st.category, Category::Creator);
+
+        let (out, _) = handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::SetValue("tier verified"));
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(st.tier_filter, TierFilter::Verified);
+
+        let (out, _) = handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("category all"));
+        assert_eq!(out, SemanticOutcome::Ok);
+        let (out, _) = handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("tier all"));
+        assert_eq!(out, SemanticOutcome::Ok);
+
+        // Runtime jump + search + select + consent + local_path + install/launch/verify/remove/refresh/copy_url/clear_log
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("runtime python")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.selected_recipe().id, "up-runtime-python");
+
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("search blender")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.selected_recipe().id, "up-blender");
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("install_dep")),
+            (
+                SemanticOutcome::Ok,
+                SemanticEffect::InstallDependency {
+                    dep_id: String::from("up-runtime-mesa")
+                }
+            )
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("search")).0,
+            SemanticOutcome::Ok
+        );
+        assert!(st.search.is_empty());
+
+        // Scroll & Adjust on NID_LIST_CONTAINER
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_LIST_CONTAINER, SemanticAction::Scroll("down")).0,
+            SemanticOutcome::Ok
+        );
+        assert!(st.list_scroll >= 2);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_LIST_CONTAINER, SemanticAction::Scroll("top")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.list_scroll, 0);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_LIST_CONTAINER, SemanticAction::Adjust("min")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.selected_idx, 0);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_LIST_CONTAINER, SemanticAction::Adjust("+3")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.selected_idx, 3);
+
+        // Select, consent, local_path, install, install_local, launch, verify, remove, refresh, copy_url, clear_log
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("select up-vscode")).0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.selected_recipe().id, "up-vscode");
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("consent on")).0,
+            SemanticOutcome::Ok
+        );
+        assert!(st.consent_checked());
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("install")),
+            (
+                SemanticOutcome::Ok,
+                SemanticEffect::InstallOfficial {
+                    id: String::from("up-vscode")
+                }
+            )
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("local_path /home/Downloads/custom.zip")
+            )
+            .0,
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.local_path, "/home/Downloads/custom.zip");
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("install_local")),
+            (
+                SemanticOutcome::Ok,
+                SemanticEffect::InstallLocal {
+                    id: String::from("up-vscode"),
+                    path: String::from("/home/Downloads/custom.zip")
+                }
+            )
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("launch")),
+            (
+                SemanticOutcome::Ok,
+                SemanticEffect::Launch {
+                    id: String::from("up-vscode")
+                }
+            )
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("verify")),
+            (
+                SemanticOutcome::Ok,
+                SemanticEffect::Verify {
+                    id: String::from("up-vscode")
+                }
+            )
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("remove")),
+            (
+                SemanticOutcome::Ok,
+                SemanticEffect::Remove {
+                    id: String::from("up-vscode")
+                }
+            )
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("refresh")),
+            (SemanticOutcome::Ok, SemanticEffect::RefreshInstalled)
+        );
+        assert!(matches!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("copy_url")),
+            (SemanticOutcome::Ok, SemanticEffect::CopyUrl { .. })
+        ));
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("clear_log")).0,
+            SemanticOutcome::Ok
+        );
+
+        // help, schema, status
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("help")).0,
+            SemanticOutcome::Ok
+        );
+        assert!(st.status_line.contains("Commands"));
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("schema")).0,
+            SemanticOutcome::Ok
+        );
+        assert!(st.status_line.contains("Schema v3"));
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("status")).0,
+            SemanticOutcome::Ok
+        );
+        assert!(st.status_line.contains("up-vscode"));
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "unknown_cmd", "category bogus", "tier bogus", "runtime bogus", "install up-nonexistent"] {
+            assert_eq!(
+                handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command(bad)).0,
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+
+        build_semantic_tree(&st).assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_logger_bounded_and_redacted_contract() {
+        let mut st = UpgetState::new(None);
+        assert!(!st.sem_log.is_empty(), "startup event should be logged");
+        assert_eq!(st.sem_log.entries()[0].verb, "app.start");
+
+        let tree = build_semantic_tree(&st);
+        let mut logger = SemanticLogger::new("upget");
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            7,
+            Some(SemanticAction::SetValue("select up-blender")),
+            &mut logger,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut st, nid, act).0,
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(st.selected_recipe().id, "up-blender");
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().verb, "command");
+        assert_eq!(logger.last().unwrap().target, "UpGet Control");
+
+        assert_logger_bounded_and_redacted(&mut st.sem_log);
+    }
+
+    #[test]
+    fn semantic_schema_json_valid_bounded_and_synced() {
+        let st = UpgetState::new(None);
+        let json = schema_json(&st);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "upget schema_json exceeded 8 KiB: {}B",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"upget\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                json.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in upget/semantic.schema.json must match schema_json(&UpgetState::new(None))"
+        );
     }
 }

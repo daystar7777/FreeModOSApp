@@ -13,6 +13,7 @@ pub const WIN_W: i32 = 880;
 pub const WIN_H: i32 = 580;
 
 pub const TITLEBAR_H: i32 = 32;
+pub const APP_CTL_RECT: Rect = Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H);
 pub const TOPBAR_RECT: Rect = Rect::from_xywh(0, TITLEBAR_H, WIN_W, 38);
 pub const SIDEBAR_RECT: Rect = Rect::from_xywh(0, 70, 236, 482);
 pub const WORKSPACE_RECT: Rect = Rect::from_xywh(236, 70, WIN_W - 236, 482);
@@ -42,6 +43,7 @@ pub enum UiTarget {
     WipeSecrets,
 
     // Tab 1: X.509 / PEM
+    CertScrollArea,
     CertViewFields,
     CertViewDer,
     CertViewPem,
@@ -70,6 +72,7 @@ pub enum UiTarget {
     JwtScrollUp,
     JwtScrollDown,
     JwtCopyClaims,
+    JwtJsonScroll,
     JwtHeaderRow(usize),
     JwtClaimRow(usize),
 
@@ -189,6 +192,8 @@ pub fn jwt_copy_claims_rect() -> Rect { Rect::from_xywh(778, 208, 92, 24) }
 
 pub fn jwt_left_card_rect() -> Rect { Rect::from_xywh(246, 238, 302, 224) }
 pub fn jwt_right_card_rect() -> Rect { Rect::from_xywh(556, 238, 314, 224) }
+pub fn jwt_hdr_list_rect() -> Rect { Rect::from_xywh(252, 240, 290, 22) }
+pub fn jwt_claims_list_rect() -> Rect { Rect::from_xywh(562, 240, 302, 22) }
 
 pub fn jwt_header_row_rect(idx: usize) -> Rect {
     Rect::from_xywh(252, 264 + (idx as i32) * 23, 290, 21)
@@ -206,6 +211,7 @@ pub fn jwt_detail_box_rect() -> Rect { Rect::from_xywh(246, 468, 624, 76) }
 // ============================================================================
 
 pub fn ssh_card_rect() -> Rect { Rect::from_xywh(246, 78, 624, 224) }
+pub fn ssh_list_hdr_rect() -> Rect { Rect::from_xywh(254, 80, 608, 22) }
 pub fn ssh_key_input_rect() -> Rect { Rect::from_xywh(254, 104, 404, 26) }
 pub fn ssh_parse_btn_rect() -> Rect { Rect::from_xywh(664, 104, 92, 26) }
 pub fn ssh_gen_btn_rect() -> Rect { Rect::from_xywh(762, 104, 100, 26) }
@@ -221,6 +227,7 @@ pub fn ssh_copy_md5_rect() -> Rect { Rect::from_xywh(610, 266, 104, 26) }
 pub fn ssh_save_pub_rect() -> Rect { Rect::from_xywh(720, 266, 142, 26) }
 
 pub fn pwd_card_rect() -> Rect { Rect::from_xywh(246, 310, 624, 234) }
+pub fn pwd_list_hdr_rect() -> Rect { Rect::from_xywh(254, 312, 608, 22) }
 pub fn pwd_input_rect() -> Rect { Rect::from_xywh(330, 336, 306, 26) }
 pub fn pwd_audit_btn_rect() -> Rect { Rect::from_xywh(642, 336, 66, 26) }
 pub fn pwd_clear_btn_rect() -> Rect { Rect::from_xywh(714, 336, 64, 26) }
@@ -297,6 +304,7 @@ pub fn hit_ui(x: i32, y: i32, tab: Tab) -> Option<UiTarget> {
     match tab {
         Tab::X509 => {
             let btns = [
+                (cert_banner_rect(), UiTarget::CertScrollArea),
                 (cert_view_fields_rect(), UiTarget::CertViewFields),
                 (cert_view_der_rect(), UiTarget::CertViewDer),
                 (cert_view_pem_rect(), UiTarget::CertViewPem),
@@ -336,6 +344,7 @@ pub fn hit_ui(x: i32, y: i32, tab: Tab) -> Option<UiTarget> {
                 (jwt_scroll_up_rect(), UiTarget::JwtScrollUp),
                 (jwt_scroll_down_rect(), UiTarget::JwtScrollDown),
                 (jwt_copy_claims_rect(), UiTarget::JwtCopyClaims),
+                (jwt_header_json_rect(), UiTarget::JwtJsonScroll),
             ];
             for &(r, t) in &btns {
                 if r.contains_point(x, y) {

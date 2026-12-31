@@ -6,6 +6,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpMethod {
@@ -48,6 +49,36 @@ impl HttpMethod {
             Self::Patch => Self::Delete,
             Self::Delete => Self::Head,
             Self::Head => Self::Get,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Get => Self::Head,
+            Self::Post => Self::Get,
+            Self::Put => Self::Post,
+            Self::Patch => Self::Put,
+            Self::Delete => Self::Patch,
+            Self::Head => Self::Delete,
+        }
+    }
+
+    pub fn from_str_exact(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("GET") {
+            Some(Self::Get)
+        } else if t.eq_ignore_ascii_case("POST") {
+            Some(Self::Post)
+        } else if t.eq_ignore_ascii_case("PUT") {
+            Some(Self::Put)
+        } else if t.eq_ignore_ascii_case("PATCH") || t.eq_ignore_ascii_case("PAT") {
+            Some(Self::Patch)
+        } else if t.eq_ignore_ascii_case("DELETE") || t.eq_ignore_ascii_case("DEL") {
+            Some(Self::Delete)
+        } else if t.eq_ignore_ascii_case("HEAD") {
+            Some(Self::Head)
+        } else {
+            None
         }
     }
 
@@ -209,6 +240,14 @@ impl Environment {
             Self::Live => Self::Local,
             Self::Local => Self::Mock,
             Self::Mock => Self::Live,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Live => Self::Mock,
+            Self::Local => Self::Live,
+            Self::Mock => Self::Local,
         }
     }
 
@@ -1777,16 +1816,46 @@ pub struct AppState {
     pub mock_seq: u64,
     pub status_msg: String,
     pub params_cache: Vec<KvRow>,
+    pub sem_log: SemanticLogger,
+    pub clock_ms: u64,
 }
 
 impl AppState {
     pub fn new(loaded: Option<Vec<ApiRequest>>) -> Self {
+        let from_disk = loaded.as_ref().is_some_and(|v| !v.is_empty());
         let requests = match loaded {
             Some(v) if !v.is_empty() => v,
             _ => default_starter_collection(),
         };
         let params_cache = parse_query_params(&requests[0].url);
         let count = requests.len();
+        let mut sem_log = SemanticLogger::new("apiclient");
+        #[cfg(target_os = "none")]
+        let start_ms = userlib::syscall::clock_ns() / 1_000_000;
+        #[cfg(not(target_os = "none"))]
+        let start_ms = 1u64;
+        if from_disk {
+            sem_log.log_file(
+                start_ms,
+                LogActor::App,
+                "collection.load",
+                "/home/.appdata/apiclient/collections.bru",
+                &format!("{count} requests"),
+            );
+        }
+        sem_log.record(
+            start_ms,
+            app_semantic::NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "apiclient",
+            &format!("requests={count} env=live"),
+        );
         Self {
             requests,
             selected: 0,
@@ -1807,6 +1876,213 @@ impl AppState {
             mock_seq: 1,
             status_msg: format!("Loaded {count} requests  |  /home/.appdata/apiclient"),
             params_cache,
+            sem_log,
+            clock_ms: start_ms,
+        }
+    }
+
+    pub fn now_ms(&mut self) -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            let ts = userlib::syscall::clock_ns() / 1_000_000;
+            self.clock_ms = ts;
+            ts
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            self.clock_ms = self.clock_ms.saturating_add(10);
+            self.clock_ms
+        }
+    }
+
+    pub fn select_request_index(&mut self, idx: usize) -> bool {
+        if idx >= self.requests.len() {
+            return false;
+        }
+        self.sidebar_filter = SidebarFilter::All;
+        self.selected = idx;
+        self.selected_history = None;
+        self.focus = FocusField::None;
+        self.kv_scroll = 0;
+        self.body_scroll = 0;
+        self.resp_scroll = 0;
+        self.sync_params_from_url();
+        self.ensure_selected_visible();
+        let has_body =
+            self.current().method.has_body_typically() && !self.current().body.trim().is_empty();
+        self.req_tab = if has_body {
+            RequestTab::Body
+        } else {
+            RequestTab::Headers
+        };
+        let name = self.current().name.clone();
+        let method = self.current().method.as_str();
+        let url = resolve_template(&self.current().url, self.env);
+        self.status_msg = format!("Selected [{method}] {name}  ({url})");
+        true
+    }
+
+    pub fn select_history_index(&mut self, idx: usize) -> bool {
+        if idx >= self.history.len() {
+            return false;
+        }
+        self.sidebar_filter = SidebarFilter::History;
+        self.selected_history = Some(idx);
+        self.resp_scroll = 0;
+        let vis = crate::layout::SIDEBAR_VISIBLE_ROWS;
+        if idx < self.sidebar_scroll {
+            self.sidebar_scroll = idx;
+        } else if idx >= self.sidebar_scroll + vis {
+            self.sidebar_scroll = idx + 1 - vis;
+        }
+        if let Some(h) = self.history.get(idx) {
+            self.status_msg = format!(
+                "History: {} {} -> {} ({} ms)",
+                h.method.as_str(),
+                h.resolved_url,
+                h.status,
+                h.elapsed_ms
+            );
+        }
+        true
+    }
+
+    pub fn rename_current(&mut self, name: &str) -> bool {
+        let cleaned: String = name
+            .trim()
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n')
+            .take(48)
+            .collect();
+        if cleaned.is_empty() {
+            return false;
+        }
+        self.current_mut().name = cleaned.clone();
+        self.dirty = true;
+        self.status_msg = format!("Renamed request to '{cleaned}'");
+        true
+    }
+
+    pub fn upsert_param(&mut self, key: &str, value: &str) -> bool {
+        let k = key.trim();
+        if k.is_empty() {
+            return false;
+        }
+        let v = value.trim();
+        if let Some(pos) = self.params_cache.iter().position(|r| r.key == k) {
+            self.params_cache[pos].value = v.to_string();
+            self.params_cache[pos].enabled = true;
+            self.ensure_kv_visible(pos);
+        } else {
+            self.params_cache.push(KvRow::new(k, v));
+            let pos = self.params_cache.len() - 1;
+            self.ensure_kv_visible(pos);
+        }
+        self.sync_url_from_params();
+        self.status_msg = format!("Set query param '{k}'");
+        true
+    }
+
+    pub fn upsert_header(&mut self, key: &str, value: &str) -> bool {
+        let k = key.trim();
+        if k.is_empty() {
+            return false;
+        }
+        let v = value.trim();
+        let headers = &mut self.current_mut().headers;
+        let idx = if let Some(pos) = headers.iter().position(|r| r.key.eq_ignore_ascii_case(k)) {
+            headers[pos].value = v.to_string();
+            headers[pos].enabled = true;
+            pos
+        } else {
+            headers.push(KvRow::new(k, v));
+            headers.len() - 1
+        };
+        self.dirty = true;
+        if self.req_tab == RequestTab::Headers {
+            self.ensure_kv_visible(idx);
+        }
+        self.status_msg = format!("Set header '{k}'");
+        true
+    }
+
+    pub fn delete_param_by_index_or_key(&mut self, spec: &str) -> bool {
+        let s = spec.trim();
+        let idx = if let Ok(i) = s.parse::<usize>() {
+            (i < self.params_cache.len()).then_some(i)
+        } else {
+            self.params_cache.iter().position(|r| r.key == s)
+        };
+        let Some(i) = idx else {
+            return false;
+        };
+        let removed = self.params_cache.remove(i);
+        let max_scroll = self
+            .params_cache
+            .len()
+            .saturating_sub(crate::layout::KV_VISIBLE_ROWS);
+        self.kv_scroll = self.kv_scroll.min(max_scroll);
+        self.sync_url_from_params();
+        self.focus = FocusField::None;
+        self.status_msg = format!("Removed query param '{}'", removed.key);
+        true
+    }
+
+    pub fn delete_header_by_index_or_key(&mut self, spec: &str) -> bool {
+        let s = spec.trim();
+        let idx = if let Ok(i) = s.parse::<usize>() {
+            (i < self.current().headers.len()).then_some(i)
+        } else {
+            self.current()
+                .headers
+                .iter()
+                .position(|r| r.key.eq_ignore_ascii_case(s))
+        };
+        let Some(i) = idx else {
+            return false;
+        };
+        let removed = self.current_mut().headers.remove(i);
+        let max_scroll = self
+            .current()
+            .headers
+            .len()
+            .saturating_sub(crate::layout::KV_VISIBLE_ROWS);
+        self.kv_scroll = self.kv_scroll.min(max_scroll);
+        self.dirty = true;
+        self.focus = FocusField::None;
+        self.status_msg = format!("Removed header '{}'", removed.key);
+        true
+    }
+
+    pub fn toggle_param_index(&mut self, idx: usize) -> bool {
+        if let Some(row) = self.params_cache.get_mut(idx) {
+            row.enabled = !row.enabled;
+            let en = row.enabled;
+            let k = row.key.clone();
+            self.sync_url_from_params();
+            self.status_msg = format!(
+                "{} query param '{k}'",
+                if en { "Enabled" } else { "Disabled" }
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn toggle_header_index(&mut self, idx: usize) -> bool {
+        if let Some(row) = self.current_mut().headers.get_mut(idx) {
+            row.enabled = !row.enabled;
+            let en = row.enabled;
+            let k = row.key.clone();
+            self.dirty = true;
+            self.status_msg = format!(
+                "{} header '{k}'",
+                if en { "Enabled" } else { "Disabled" }
+            );
+            true
+        } else {
+            false
         }
     }
 

@@ -3,6 +3,7 @@
 //! and persistent reading positions under `/home/.appdata/bookread/`.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
+#![cfg_attr(not(target_os = "none"), allow(dead_code))]
 
 extern crate alloc;
 
@@ -16,6 +17,7 @@ mod app {
     use alloc::format;
     use alloc::string::String;
     use alloc::vec::Vec;
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
     use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
     use uitk::{
         file_picker::{self, PickerMode, PickerRequest},
@@ -87,10 +89,47 @@ mod app {
         ok
     }
 
+    #[inline]
+    fn now_ms() -> u64 {
+        syscall::clock_ns() / 1_000_000
+    }
+
+    fn log_exit(state: &mut ReaderState, client: &mut GuiClient, wid: u32, reason: &str) {
+        state.sem_log.record(
+            now_ms(),
+            0,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "bookread",
+            reason,
+        );
+        let _ = state.sem_log.flush_to_os(client, wid);
+    }
+
     fn load_persisted_state(state: &mut ReaderState) {
         if let Some(raw) = read_file_bounded(STATE_PATH, MAX_STATE_BYTES) {
-            if let Ok(text) = core::str::from_utf8(&raw) {
-                state.deserialize_state(text);
+            match core::str::from_utf8(&raw) {
+                Ok(text) => {
+                    state.deserialize_state(text);
+                    let detail = format!("{}B", raw.len());
+                    state
+                        .sem_log
+                        .log_file(now_ms(), LogActor::App, "state.load", STATE_PATH, &detail);
+                }
+                Err(_) => {
+                    state.sem_log.log_error(
+                        now_ms(),
+                        0,
+                        "state.load",
+                        STATE_PATH,
+                        "invalid UTF-8 state",
+                    );
+                }
             }
         }
     }
@@ -100,7 +139,16 @@ mod app {
             return;
         }
         let data = state.serialize_state();
-        let _ = write_file_bytes(STATE_PATH, data.as_bytes());
+        if write_file_bytes(STATE_PATH, data.as_bytes()) {
+            let detail = format!("{}B", data.len());
+            state
+                .sem_log
+                .log_file(now_ms(), LogActor::App, "state.save", STATE_PATH, &detail);
+        } else {
+            state
+                .sem_log
+                .log_error(now_ms(), 0, "state.save", STATE_PATH, "write failed");
+        }
         state.dirty_persist = false;
     }
 
@@ -164,17 +212,28 @@ mod app {
     }
 
     fn open_local_file(state: &mut ReaderState, path: &str) {
+        let ts = now_ms();
         let Some(bytes) = read_file_bounded(path, MAX_BOOK_BYTES) else {
+            state
+                .sem_log
+                .log_error(ts, semantic::NODE_BTN_PICK_FILE, "file.open", path, "read failed");
             state.status_msg = format!("Could not read {path}");
             return;
         };
         match epub::load_book_bytes(path, &bytes) {
             Ok(book) => {
+                let detail = format!("{} ({} ch)", book.title, book.chapters.len());
+                state
+                    .sem_log
+                    .log_file(ts, LogActor::App, "file.open", path, &detail);
                 state.add_or_open_book(book);
                 rebuild_layout_with_fonts(state);
                 save_persisted_state(state);
             }
             Err(err) => {
+                state
+                    .sem_log
+                    .log_error(ts, semantic::NODE_BTN_PICK_FILE, "file.open", path, &err);
                 state.status_msg = format!("Open failed: {err}");
             }
         }
@@ -188,6 +247,10 @@ mod app {
             PendingOsAction::ScanLocalFiles => {
                 state.local_files = scan_local_files();
                 state.clamp_sidebar_cursor();
+                let detail = format!("{} local files", state.local_files.len());
+                state
+                    .sem_log
+                    .log_file(now_ms(), LogActor::App, "file.scan", "/home", &detail);
                 if state.sidebar_tab == SidebarTab::Library {
                     state.status_msg = format!(
                         "Library: {} books, {} local files",
@@ -205,9 +268,25 @@ mod app {
                 };
                 match file_picker::pick_file(&req) {
                     Ok(Some(chosen)) => open_local_file(state, &chosen),
-                    Ok(None) => state.status_msg = String::from("File open cancelled"),
+                    Ok(None) => {
+                        state.sem_log.log_human(
+                            now_ms(),
+                            semantic::NODE_BTN_PICK_FILE,
+                            "file.pick",
+                            "File Picker",
+                            "cancelled",
+                        );
+                        state.status_msg = String::from("File open cancelled");
+                    }
                     Err(_) => {
                         state.local_files = scan_local_files();
+                        state.sem_log.log_error(
+                            now_ms(),
+                            semantic::NODE_BTN_PICK_FILE,
+                            "file.pick",
+                            "/home",
+                            "picker unavailable, fell back to scan",
+                        );
                         state.status_msg = String::from("Scanned /home for local books");
                     }
                 }
@@ -1619,27 +1698,80 @@ mod app {
     // ========================================================================
 
     fn handle_click(state: &mut ReaderState, target: HitTarget) -> bool {
+        let ts = now_ms();
         if target != HitTarget::SearchBox && state.focus == FocusZone::SearchBox {
             state.focus = FocusZone::ReadingPane;
         }
         match target {
-            HitTarget::ToggleSidebar => state.toggle_sidebar(),
+            HitTarget::ToggleSidebar => {
+                state.toggle_sidebar();
+                state.sem_log.log_human(
+                    ts,
+                    semantic::NODE_BTN_TOGGLE_SIDEBAR,
+                    "sidebar.toggle",
+                    "Toggle Sidebar",
+                    if state.sidebar_open { "open" } else { "closed" },
+                );
+            }
             HitTarget::Tab(tab) => {
                 state.set_tab(tab);
-                if tab == SidebarTab::Library {
-                    state.local_files = scan_local_files();
-                    state.status_msg = format!(
-                        "Library: {} books, {} local files",
-                        state.books.len(),
-                        state.local_files.len()
-                    );
-                }
+                let (nid, name) = match tab {
+                    SidebarTab::Chapters => (semantic::NODE_TAB_CHAPTERS, "Chapters"),
+                    SidebarTab::Bookmarks => (semantic::NODE_TAB_BOOKMARKS, "Bookmarks"),
+                    SidebarTab::Library => {
+                        state.local_files = scan_local_files();
+                        state.status_msg = format!(
+                            "Library: {} books, {} local files",
+                            state.books.len(),
+                            state.local_files.len()
+                        );
+                        (semantic::NODE_TAB_LIBRARY, "Library")
+                    }
+                };
+                state.sem_log.log_human(ts, nid, "tab.select", name, "click");
             }
-            HitTarget::Theme(theme) => state.set_theme(theme),
-            HitTarget::FontDown => state.decrease_font(),
-            HitTarget::FontUp => state.increase_font(),
+            HitTarget::Theme(theme) => {
+                state.set_theme(theme);
+                let nid = match theme {
+                    ReadingTheme::Light => semantic::NODE_BTN_THEME_LIGHT,
+                    ReadingTheme::Sepia => semantic::NODE_BTN_THEME_SEPIA,
+                    ReadingTheme::Dark => semantic::NODE_BTN_THEME_DARK,
+                };
+                state
+                    .sem_log
+                    .log_human(ts, nid, "theme.set", theme.name(), "click");
+            }
+            HitTarget::FontDown => {
+                state.decrease_font();
+                let detail = format!("{}px", state.font_px());
+                state.sem_log.log_human(
+                    ts,
+                    semantic::NODE_BTN_FONT_DOWN,
+                    "font.dec",
+                    "Font Size",
+                    &detail,
+                );
+            }
+            HitTarget::FontUp => {
+                state.increase_font();
+                let detail = format!("{}px", state.font_px());
+                state.sem_log.log_human(
+                    ts,
+                    semantic::NODE_BTN_FONT_UP,
+                    "font.inc",
+                    "Font Size",
+                    &detail,
+                );
+            }
             HitTarget::ToggleBookmark => {
-                state.toggle_bookmark();
+                let added = state.toggle_bookmark();
+                state.sem_log.log_human(
+                    ts,
+                    semantic::NODE_BTN_BOOKMARK_TOGGLE,
+                    "bookmark.toggle",
+                    "Bookmark Page",
+                    if added { "added" } else { "removed" },
+                );
             }
             HitTarget::OpenLibrary => {
                 state.local_files = scan_local_files();
@@ -1649,53 +1781,194 @@ mod app {
                     state.books.len(),
                     state.local_files.len()
                 );
+                state.sem_log.log_human(
+                    ts,
+                    semantic::NODE_BTN_OPEN_LIBRARY,
+                    "library.open",
+                    "Open Library",
+                    &format!("{} files", state.local_files.len()),
+                );
             }
             HitTarget::SearchBox => {
                 state.focus = FocusZone::SearchBox;
+                state.sem_log.log_human(
+                    ts,
+                    semantic::NODE_INPUT_SEARCH,
+                    "focus",
+                    "Search in book",
+                    "editing",
+                );
             }
-            HitTarget::SearchPrev => state.search_prev(),
-            HitTarget::SearchNext => state.search_next(),
+            HitTarget::SearchPrev => {
+                state.search_prev();
+                let st = state.status_msg.clone();
+                state.sem_log.log_human(
+                    ts,
+                    semantic::NODE_BTN_SEARCH_PREV,
+                    "search.prev",
+                    "Search in book",
+                    &st,
+                );
+            }
+            HitTarget::SearchNext => {
+                state.search_next();
+                let st = state.status_msg.clone();
+                state.sem_log.log_human(
+                    ts,
+                    semantic::NODE_BTN_SEARCH_NEXT,
+                    "search.next",
+                    "Search in book",
+                    &st,
+                );
+            }
             HitTarget::ChapterRow(idx) => {
                 state.select_chapter(idx);
                 state.focus = FocusZone::ReadingPane;
+                let title = state.current_chapter().title.clone();
+                state.sem_log.log_human(
+                    ts,
+                    semantic::chapter_node_id(idx),
+                    "chapter.select",
+                    &title,
+                    &format!("Ch {}", idx + 1),
+                );
             }
-            HitTarget::AddBookmarkBtn => state.add_bookmark_here(),
+            HitTarget::AddBookmarkBtn => {
+                state.add_bookmark_here();
+                let st = state.status_msg.clone();
+                state.sem_log.log_human(
+                    ts,
+                    semantic::NODE_BTN_ADD_BOOKMARK,
+                    "bookmark.add",
+                    "Bookmarks",
+                    &st,
+                );
+            }
             HitTarget::BookmarkJump(idx) => {
                 state.jump_to_bookmark(idx);
                 state.focus = FocusZone::ReadingPane;
+                let st = state.status_msg.clone();
+                state.sem_log.log_human(
+                    ts,
+                    semantic::NODE_BOOKMARK_JUMP_BASE + idx as u32,
+                    "bookmark.jump",
+                    "Bookmarks",
+                    &st,
+                );
             }
-            HitTarget::BookmarkDelete(idx) => state.delete_bookmark(idx),
+            HitTarget::BookmarkDelete(idx) => {
+                state.delete_bookmark(idx);
+                state.sem_log.log_human(
+                    ts,
+                    semantic::NODE_BOOKMARK_DEL_BASE + idx as u32,
+                    "bookmark.delete",
+                    "Bookmarks",
+                    &format!("idx={idx}"),
+                );
+            }
             HitTarget::PickFileBtn => {
+                state.sem_log.log_human(
+                    ts,
+                    semantic::NODE_BTN_PICK_FILE,
+                    "file.pick",
+                    "Open File",
+                    "click",
+                );
                 state.pending_os_action = Some(PendingOsAction::PickFile);
                 process_pending_os_action(state);
             }
             HitTarget::RescanBtn => {
                 state.local_files = scan_local_files();
                 state.clamp_sidebar_cursor();
+                let detail = format!("{} local file(s)", state.local_files.len());
+                state.sem_log.log_human(
+                    ts,
+                    semantic::NODE_BTN_SCAN_HOME,
+                    "file.scan",
+                    "Scan Home Files",
+                    &detail,
+                );
                 state.status_msg = format!("Found {} local file(s) in /home", state.local_files.len());
             }
             HitTarget::LibraryBook(idx) => {
                 state.open_book_index(idx);
                 state.set_tab(SidebarTab::Chapters);
                 state.focus = FocusZone::ReadingPane;
+                let title = state.current_book().title.clone();
+                state.sem_log.log_human(
+                    ts,
+                    semantic::NODE_LIB_BOOK_BASE + idx as u32,
+                    "book.open",
+                    &title,
+                    "click",
+                );
             }
             HitTarget::LibraryLocalFile(idx) => {
                 if let Some(path) = state.local_files.get(idx).map(|f| f.path.clone()) {
+                    state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_LIB_FILE_BASE + idx as u32,
+                        "file.open",
+                        &path,
+                        "click",
+                    );
                     open_local_file(state, &path);
                     state.focus = FocusZone::ReadingPane;
                 }
             }
             HitTarget::PrevChapter => {
                 state.prev_chapter();
+                state.sem_log.log_human(
+                    ts,
+                    semantic::NODE_BTN_PREV_CHAPTER,
+                    "chapter.prev",
+                    "Reading Pane",
+                    &format!("Ch {}", state.chapter_idx + 1),
+                );
             }
             HitTarget::NextChapter => {
                 state.next_chapter();
+                state.sem_log.log_human(
+                    ts,
+                    semantic::NODE_BTN_NEXT_CHAPTER,
+                    "chapter.next",
+                    "Reading Pane",
+                    &format!("Ch {}", state.chapter_idx + 1),
+                );
             }
-            HitTarget::PrevPage => state.page_up(),
-            HitTarget::NextPage => state.page_down(),
-            HitTarget::Scrollbar(rel_y) => state.scroll_to_track_y(rel_y),
+            HitTarget::PrevPage => {
+                state.page_up();
+                let st = state.status_msg.clone();
+                state
+                    .sem_log
+                    .log_human(ts, semantic::NODE_BTN_PREV_PAGE, "page.prev", "Reading Pane", &st);
+            }
+            HitTarget::NextPage => {
+                state.page_down();
+                let st = state.status_msg.clone();
+                state
+                    .sem_log
+                    .log_human(ts, semantic::NODE_BTN_NEXT_PAGE, "page.next", "Reading Pane", &st);
+            }
+            HitTarget::Scrollbar(rel_y) => {
+                state.scroll_to_track_y(rel_y);
+                state.sem_log.log_human(
+                    ts,
+                    semantic::NODE_SCROLLBAR,
+                    "scroll.track",
+                    "Reading Scrollbar",
+                    &format!("y={}", state.scroll_y),
+                );
+            }
             HitTarget::ReadingCanvas => {
                 state.focus = FocusZone::ReadingPane;
+                state.sem_log.log_human(
+                    ts,
+                    semantic::NODE_DOCUMENT_PAGE,
+                    "focus",
+                    "Reading Pane",
+                    "click",
+                );
             }
         }
         if state.layout_dirty {
@@ -1706,6 +1979,7 @@ mod app {
     }
 
     fn handle_key(state: &mut ReaderState, vk: u16, mods: u32) -> bool {
+        let ts = now_ms();
         // Global Ctrl shortcuts work regardless of active focus zone.
         if mods & MOD_CTRL != 0 {
             if let Some(ch) = vk_to_ascii(vk, 0) {
@@ -1715,6 +1989,13 @@ mod app {
                         state.focus = FocusZone::SearchBox;
                         state.status_msg =
                             String::from("Search focused — type query, Enter for next match");
+                        state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_INPUT_SEARCH,
+                            "shortcut",
+                            "Ctrl+F",
+                            "focus search",
+                        );
                         return true;
                     }
                     b's' | b'S' => {
@@ -1722,24 +2003,59 @@ mod app {
                         state.dirty_persist = true;
                         save_persisted_state(state);
                         state.status_msg = String::from("Reading progress & bookmarks saved");
+                        state.sem_log.log_human(
+                            ts,
+                            semantic::NID_APP_CTL,
+                            "shortcut",
+                            "Ctrl+S",
+                            "save",
+                        );
                         return true;
                     }
                     b'b' | b'B' => {
-                        state.toggle_bookmark();
+                        let added = state.toggle_bookmark();
                         save_persisted_state(state);
+                        state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_BTN_BOOKMARK_TOGGLE,
+                            "shortcut",
+                            "Ctrl+B",
+                            if added { "bookmarked" } else { "removed" },
+                        );
                         return true;
                     }
                     b'1' => {
                         state.set_tab(SidebarTab::Chapters);
+                        state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_TAB_CHAPTERS,
+                            "shortcut",
+                            "Ctrl+1",
+                            "Chapters",
+                        );
                         return true;
                     }
                     b'2' => {
                         state.set_tab(SidebarTab::Bookmarks);
+                        state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_TAB_BOOKMARKS,
+                            "shortcut",
+                            "Ctrl+2",
+                            "Bookmarks",
+                        );
                         return true;
                     }
                     b'3' => {
                         state.local_files = scan_local_files();
                         state.set_tab(SidebarTab::Library);
+                        state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_TAB_LIBRARY,
+                            "shortcut",
+                            "Ctrl+3",
+                            "Library",
+                        );
                         return true;
                     }
                     _ => {}
@@ -1758,6 +2074,13 @@ mod app {
                     } else {
                         String::from("Search unfocused (press Esc again to clear)")
                     };
+                    state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_INPUT_SEARCH,
+                        "search.blur",
+                        "Search in book",
+                        "esc",
+                    );
                     return true;
                 }
                 VK_TAB => {
@@ -1770,6 +2093,14 @@ mod app {
                     } else {
                         state.search_next();
                     }
+                    let q = state.search_query.clone();
+                    state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_INPUT_SEARCH,
+                        "search.step",
+                        "Search in book",
+                        &q,
+                    );
                     if state.layout_dirty {
                         rebuild_layout_with_fonts(state);
                     }
@@ -1792,7 +2123,14 @@ mod app {
                 VK_BACK => {
                     let mut q = state.search_query.clone();
                     q.pop();
-                    state.set_search_query(q);
+                    state.set_search_query(q.clone());
+                    state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_INPUT_SEARCH,
+                        "search.edit",
+                        "Search in book",
+                        &q,
+                    );
                     if state.layout_dirty {
                         rebuild_layout_with_fonts(state);
                     }
@@ -1804,7 +2142,14 @@ mod app {
                             if state.search_query.len() < 48 {
                                 let mut q = state.search_query.clone();
                                 q.push(b as char);
-                                state.set_search_query(q);
+                                state.set_search_query(q.clone());
+                                state.sem_log.log_human(
+                                    ts,
+                                    semantic::NODE_INPUT_SEARCH,
+                                    "search.edit",
+                                    "Search in book",
+                                    &q,
+                                );
                                 if state.layout_dirty {
                                     rebuild_layout_with_fonts(state);
                                 }
@@ -1831,19 +2176,48 @@ mod app {
                 }
                 VK_DOWN => {
                     state.move_sidebar_cursor(1);
+                    state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_LIST_SIDEBAR,
+                        "list.move",
+                        "Sidebar",
+                        &format!("cursor={}", state.sidebar_cursor),
+                    );
                     return true;
                 }
                 VK_UP => {
                     state.move_sidebar_cursor(-1);
+                    state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_LIST_SIDEBAR,
+                        "list.move",
+                        "Sidebar",
+                        &format!("cursor={}", state.sidebar_cursor),
+                    );
                     return true;
                 }
                 VK_RETURN | VK_SPACE => {
                     state.activate_sidebar_cursor();
+                    let st = state.status_msg.clone();
+                    state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_LIST_SIDEBAR,
+                        "list.activate",
+                        "Sidebar",
+                        &st,
+                    );
                     return true;
                 }
                 VK_DELETE | VK_BACK if state.sidebar_tab == SidebarTab::Bookmarks => {
                     if !state.bookmarks.is_empty() {
                         state.delete_bookmark(state.sidebar_cursor);
+                        state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_LIST_SIDEBAR,
+                            "bookmark.delete",
+                            "Bookmarks",
+                            "key",
+                        );
                     }
                     return true;
                 }
@@ -1877,32 +2251,50 @@ mod app {
 
         let mut handled = true;
         match vk {
-            VK_DOWN => state.scroll_by(36),
-            VK_UP => state.scroll_by(-36),
-            VK_NEXT | VK_SPACE | VK_RETURN => state.page_down(),
-            VK_PRIOR => state.page_up(),
+            VK_DOWN => {
+                state.scroll_by(36);
+                state.sem_log.log_human(ts, semantic::NODE_DOCUMENT_PAGE, "key.scroll", "Reading Pane", "down");
+            }
+            VK_UP => {
+                state.scroll_by(-36);
+                state.sem_log.log_human(ts, semantic::NODE_DOCUMENT_PAGE, "key.scroll", "Reading Pane", "up");
+            }
+            VK_NEXT | VK_SPACE | VK_RETURN => {
+                state.page_down();
+                state.sem_log.log_human(ts, semantic::NODE_BTN_NEXT_PAGE, "key.page", "Reading Pane", "next");
+            }
+            VK_PRIOR => {
+                state.page_up();
+                state.sem_log.log_human(ts, semantic::NODE_BTN_PREV_PAGE, "key.page", "Reading Pane", "prev");
+            }
             VK_HOME => {
                 state.scroll_y = 0;
                 state.save_current_position();
                 state.status_msg = String::from("Top of chapter");
+                state.sem_log.log_human(ts, semantic::NODE_DOCUMENT_PAGE, "key.scroll", "Reading Pane", "top");
             }
             VK_END => {
                 state.scroll_y = state.max_scroll();
                 state.save_current_position();
                 state.status_msg = String::from("End of chapter");
+                state.sem_log.log_human(ts, semantic::NODE_DOCUMENT_PAGE, "key.scroll", "Reading Pane", "bottom");
             }
             VK_RIGHT => {
                 state.next_chapter();
+                state.sem_log.log_human(ts, semantic::NODE_BTN_NEXT_CHAPTER, "shortcut", "Right", "next chapter");
             }
             VK_LEFT => {
                 state.prev_chapter();
+                state.sem_log.log_human(ts, semantic::NODE_BTN_PREV_CHAPTER, "shortcut", "Left", "prev chapter");
             }
             VK_TAB => {
                 state.cycle_focus(mods & MOD_SHIFT != 0);
+                state.sem_log.log_human(ts, semantic::NODE_DOCUMENT_PAGE, "focus.cycle", "BookRead", "tab");
             }
             VK_ESCAPE => {
                 if !state.search_query.is_empty() {
                     state.set_search_query(String::new());
+                    state.sem_log.log_human(ts, semantic::NODE_INPUT_SEARCH, "search.clear", "Search in book", "esc");
                 } else {
                     handled = false;
                 }
@@ -1910,32 +2302,63 @@ mod app {
             _ => {
                 if let Some(ch) = vk_to_ascii(vk, mods) {
                     match ch {
-                        b'j' | b'J' => state.scroll_by(42),
-                        b'k' | b'K' => state.scroll_by(-42),
+                        b'j' | b'J' => {
+                            state.scroll_by(42);
+                            state.sem_log.log_human(ts, semantic::NODE_DOCUMENT_PAGE, "key.scroll", "Reading Pane", "j");
+                        }
+                        b'k' | b'K' => {
+                            state.scroll_by(-42);
+                            state.sem_log.log_human(ts, semantic::NODE_DOCUMENT_PAGE, "key.scroll", "Reading Pane", "k");
+                        }
                         b'n' | b'N' => {
                             state.next_chapter();
+                            state.sem_log.log_human(ts, semantic::NODE_BTN_NEXT_CHAPTER, "shortcut", "N", "next chapter");
                         }
                         b'p' | b'P' => {
                             state.prev_chapter();
+                            state.sem_log.log_human(ts, semantic::NODE_BTN_PREV_CHAPTER, "shortcut", "P", "prev chapter");
                         }
                         b'b' | b'B' => {
-                            state.toggle_bookmark();
+                            let added = state.toggle_bookmark();
+                            state.sem_log.log_human(ts, semantic::NODE_BTN_BOOKMARK_TOGGLE, "shortcut", "B", if added { "added" } else { "removed" });
                         }
-                        b't' | b'T' => state.cycle_theme(),
-                        b's' | b'S' => state.toggle_sidebar(),
-                        b'+' | b'=' | b']' => state.increase_font(),
-                        b'-' | b'_' | b'[' => state.decrease_font(),
+                        b't' | b'T' => {
+                            state.cycle_theme();
+                            state.sem_log.log_human(ts, semantic::NODE_BTN_THEME_DARK, "shortcut", "T", state.theme.name());
+                        }
+                        b's' | b'S' => {
+                            state.toggle_sidebar();
+                            state.sem_log.log_human(ts, semantic::NODE_BTN_TOGGLE_SIDEBAR, "shortcut", "S", if state.sidebar_open { "open" } else { "closed" });
+                        }
+                        b'+' | b'=' | b']' => {
+                            state.increase_font();
+                            let d = format!("{}px", state.font_px());
+                            state.sem_log.log_human(ts, semantic::NODE_BTN_FONT_UP, "shortcut", "+", &d);
+                        }
+                        b'-' | b'_' | b'[' => {
+                            state.decrease_font();
+                            let d = format!("{}px", state.font_px());
+                            state.sem_log.log_human(ts, semantic::NODE_BTN_FONT_DOWN, "shortcut", "-", &d);
+                        }
                         b'/' => {
                             state.set_tab(SidebarTab::Chapters);
                             state.focus = FocusZone::SearchBox;
                             state.status_msg =
                                 String::from("Search focused — type query, Enter for next match");
+                            state.sem_log.log_human(ts, semantic::NODE_INPUT_SEARCH, "shortcut", "/", "focus search");
                         }
-                        b'1' => state.set_tab(SidebarTab::Chapters),
-                        b'2' => state.set_tab(SidebarTab::Bookmarks),
+                        b'1' => {
+                            state.set_tab(SidebarTab::Chapters);
+                            state.sem_log.log_human(ts, semantic::NODE_TAB_CHAPTERS, "shortcut", "1", "Chapters");
+                        }
+                        b'2' => {
+                            state.set_tab(SidebarTab::Bookmarks);
+                            state.sem_log.log_human(ts, semantic::NODE_TAB_BOOKMARKS, "shortcut", "2", "Bookmarks");
+                        }
                         b'3' => {
                             state.local_files = scan_local_files();
                             state.set_tab(SidebarTab::Library);
+                            state.sem_log.log_human(ts, semantic::NODE_TAB_LIBRARY, "shortcut", "3", "Library");
                         }
                         _ => handled = false,
                     }
@@ -1969,6 +2392,24 @@ mod app {
         let mut state = ReaderState::new();
         load_persisted_state(&mut state);
         state.local_files = scan_local_files();
+        let start_detail = format!(
+            "{} books, {} local files",
+            state.books.len(),
+            state.local_files.len()
+        );
+        state.sem_log.record(
+            now_ms(),
+            0,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            false,
+            "app.start",
+            "bookread",
+            &start_detail,
+        );
 
         // If launched with a file path argument, open it cleanly.
         if let Ok(arg_str) = core::str::from_utf8(args) {
@@ -2002,6 +2443,7 @@ mod app {
             &win,
             &mut semantic_hash,
         );
+        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
         let mut last_win_pos = (win.x, win.y);
 
         loop {
@@ -2020,16 +2462,26 @@ mod app {
                     UiEvent::CloseRequest(_) => {
                         state.save_current_position();
                         save_persisted_state(&mut state);
+                        log_exit(&mut state, &mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
                     UiEvent::SemanticAct(act) => {
-                        let mutated = app_semantic::dispatch_semantic_act(
+                        let ts = now_ms();
+                        let pre_tree = semantic::build_semantic_tree(&state);
+                        let mut log =
+                            core::mem::replace(&mut state.sem_log, SemanticLogger::new("bookread"));
+                        let mutated = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut log,
+                            ts,
+                            Some(&pre_tree),
                             |nid, action| semantic::handle_semantic_act(&mut state, nid, action),
                         );
+                        let domain_log = core::mem::replace(&mut state.sem_log, log);
+                        semantic::merge_semantic_log(&mut state.sem_log, &domain_log);
                         if mutated {
                             process_pending_os_action(&mut state);
                             if state.layout_dirty {
@@ -2038,6 +2490,7 @@ mod app {
                             save_persisted_state(&mut state);
                             redraw = true;
                         }
+                        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
                     }
                     UiEvent::ThemeChanged(_) | UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
                         if !win.focused {
@@ -2050,6 +2503,7 @@ mod app {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
                             state.save_current_position();
                             save_persisted_state(&mut state);
+                            log_exit(&mut state, &mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -2067,6 +2521,7 @@ mod app {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
                                 state.save_current_position();
                                 save_persisted_state(&mut state);
+                                log_exit(&mut state, &mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -2103,18 +2558,40 @@ mod app {
                         }
                         POINTER_KIND_UP => {
                             if dragging_scrollbar {
+                                state.sem_log.log_human(
+                                    now_ms(),
+                                    semantic::NODE_SCROLLBAR,
+                                    "scroll.drag",
+                                    "Reading Scrollbar",
+                                    &format!("y={}", state.scroll_y),
+                                );
                                 save_persisted_state(&mut state);
                                 dragging_scrollbar = false;
                             }
                             drag = None;
                         }
                         POINTER_KIND_WHEEL if p.wheel != 0 => {
+                            let ts = now_ms();
                             let step = if p.wheel > 0 { -54 } else { 54 };
                             let l = state.layout();
                             if state.sidebar_open && l.sidebar.contains_point(p.x, p.y) {
                                 state.scroll_sidebar_by(step);
+                                state.sem_log.log_human(
+                                    ts,
+                                    semantic::NODE_LIST_SIDEBAR,
+                                    "wheel.scroll",
+                                    "Sidebar",
+                                    &format!("y={}", state.sidebar_scroll),
+                                );
                             } else {
                                 state.scroll_by(step);
+                                state.sem_log.log_human(
+                                    ts,
+                                    semantic::NODE_DOCUMENT_PAGE,
+                                    "wheel.scroll",
+                                    "Reading Pane",
+                                    &format!("y={}", state.scroll_y),
+                                );
                                 save_persisted_state(&mut state);
                             }
                             redraw = true;
@@ -2144,6 +2621,7 @@ mod app {
                 );
                 last_win_pos = (win.x, win.y);
             }
+            let _ = state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 state.save_current_position();
@@ -2157,4 +2635,10 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let mut st = engine::ReaderState::new();
+        st.rebuild_layout(engine::estimate_text_width);
+        println!("{}", semantic::schema_json(&st));
+    }
+}

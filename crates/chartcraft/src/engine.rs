@@ -3,7 +3,22 @@
 //! bidirectional Mermaid sync/parse, 24-level Undo/Redo, and industry file I/O.
 
 use alloc::{format, string::String, vec, vec::Vec};
+use app_semantic::{
+    parse_adjust_delta, verb_eq, LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL,
+};
 use studio_io::{parent_dir, FsBackend};
+
+#[inline]
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
 
 use crate::export::{
     parse_project_json, render_pdf, render_png, render_svg, serialize_project_json, ProjectData,
@@ -43,6 +58,7 @@ pub struct ChartDocument {
     pub undo_stack: Vec<Snapshot>,
     pub redo_stack: Vec<Snapshot>,
     pub status: String,
+    pub sem_log: SemanticLogger,
 }
 
 impl ChartDocument {
@@ -51,6 +67,20 @@ impl ChartDocument {
         let next_node_id = preset.nodes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
         let next_edge_id = preset.edges.iter().map(|e| e.id).max().unwrap_or(0) + 1;
         let mmd = serialize_mermaid(preset.mode, preset.layout_dir, &preset.nodes, &preset.edges);
+        let mut sem_log = SemanticLogger::new("chartcraft");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "chartcraft",
+            &format!("mode=flowchart nodes={} edges={}", preset.nodes.len(), preset.edges.len()),
+        );
         let mut doc = Self {
             mode: preset.mode,
             title: preset.title,
@@ -76,6 +106,7 @@ impl ChartDocument {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             status: String::from("Loaded FreeModOS AI Agent Architecture (7 nodes, 7 edges)"),
+            sem_log,
         };
         doc.ensure_valid_connect_target();
         doc
@@ -360,6 +391,52 @@ impl ChartDocument {
         self.selected_node = Some(node.id);
         self.status = format!("Selected {} ({})", node.code_id, node.label);
         self.ensure_valid_connect_target();
+    }
+
+    pub fn select_node_by_1based_index(&mut self, one_based: usize) -> bool {
+        if self.nodes.is_empty() || one_based == 0 || one_based > self.nodes.len() {
+            return false;
+        }
+        let node = &self.nodes[one_based - 1];
+        self.selected_node = Some(node.id);
+        self.status = format!("Selected {} ({})", node.code_id, node.label);
+        self.ensure_valid_connect_target();
+        true
+    }
+
+    pub fn selected_node_1based_index(&self) -> usize {
+        self.selected_node
+            .and_then(|id| self.nodes.iter().position(|n| n.id == id))
+            .map(|i| i + 1)
+            .unwrap_or(if self.nodes.is_empty() { 0 } else { 1 })
+    }
+
+    pub fn scroll_mermaid_arg(&mut self, raw: &str) -> bool {
+        let s = raw.trim();
+        if s.is_empty() {
+            return false;
+        }
+        let line_cnt = self.mermaid_text.lines().count();
+        let max_scroll = line_cnt.saturating_sub(1);
+        if verb_eq(s, "up") {
+            self.mermaid_scroll = self.mermaid_scroll.saturating_sub(1);
+        } else if verb_eq(s, "down") {
+            self.mermaid_scroll = (self.mermaid_scroll + 1).min(max_scroll);
+        } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+            self.mermaid_scroll = self.mermaid_scroll.saturating_sub(5);
+        } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+            self.mermaid_scroll = (self.mermaid_scroll + 5).min(max_scroll);
+        } else if verb_eq(s, "top") || verb_eq(s, "home") {
+            self.mermaid_scroll = 0;
+        } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+            self.mermaid_scroll = max_scroll;
+        } else if let Some(v) = parse_adjust_delta(s, self.mermaid_scroll as i32, 1, 0, max_scroll as i32) {
+            self.mermaid_scroll = v.max(0) as usize;
+        } else {
+            return false;
+        }
+        self.status = format!("Mermaid scroll line {}/{}", self.mermaid_scroll + 1, line_cnt.max(1));
+        true
     }
 
     pub fn select_prev_edge(&mut self) {
@@ -885,7 +962,14 @@ impl ChartDocument {
     // ========================================================================
 
     pub fn apply_mermaid_text(&mut self) -> Result<(), String> {
-        let parsed = parse_mermaid(&self.mermaid_text)?;
+        let parsed = match parse_mermaid(&self.mermaid_text) {
+            Ok(p) => p,
+            Err(e) => {
+                self.sem_log
+                    .log_error(now_ms(), crate::semantic::NID_MERMAID_CODE, "mermaid.parse", "mermaid", &e);
+                return Err(e);
+            }
+        };
         self.push_undo();
         self.mode = parsed.mode;
         self.layout_dir = parsed.layout_dir;
@@ -1123,24 +1207,64 @@ impl ChartDocument {
     pub fn export_svg_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<String, String> {
         let path = format!("{}/diagram.svg", self.export_dir().trim_end_matches('/'));
         let svg = self.render_svg_string();
-        fs.write_file(&path, svg.as_bytes())?;
+        if let Err(e) = fs.write_file(&path, svg.as_bytes()) {
+            self.sem_log
+                .log_error(now_ms(), crate::semantic::NID_EXPORT_SVG, "export.svg", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Exported SVG -> {path} ({} B)", svg.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.svg",
+            &path,
+            &format!("{}B {}N {}E", svg.len(), self.nodes.len(), self.edges.len()),
+        );
         Ok(path)
     }
 
     pub fn export_png_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<String, String> {
         let path = format!("{}/diagram.png", self.export_dir().trim_end_matches('/'));
-        let (w, h, bytes) = self.render_png_bytes()?;
-        fs.write_file(&path, &bytes)?;
+        let (w, h, bytes) = match self.render_png_bytes() {
+            Ok(v) => v,
+            Err(e) => {
+                self.sem_log
+                    .log_error(now_ms(), crate::semantic::NID_EXPORT_PNG, "export.png", &path, &e);
+                return Err(e);
+            }
+        };
+        if let Err(e) = fs.write_file(&path, &bytes) {
+            self.sem_log
+                .log_error(now_ms(), crate::semantic::NID_EXPORT_PNG, "export.png", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Exported PNG {w}x{h} -> {path} ({} B)", bytes.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.png",
+            &path,
+            &format!("{}x{} {}B", w, h, bytes.len()),
+        );
         Ok(path)
     }
 
     pub fn export_pdf_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<String, String> {
         let path = format!("{}/diagram.pdf", self.export_dir().trim_end_matches('/'));
         let bytes = self.render_pdf_bytes();
-        fs.write_file(&path, &bytes)?;
+        if let Err(e) = fs.write_file(&path, &bytes) {
+            self.sem_log
+                .log_error(now_ms(), crate::semantic::NID_EXPORT_PDF, "export.pdf", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Exported A4 PDF -> {path} ({} B)", bytes.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.pdf",
+            &path,
+            &format!("{}B", bytes.len()),
+        );
         Ok(path)
     }
 
@@ -1149,19 +1273,44 @@ impl ChartDocument {
         if !self.mermaid_dirty {
             self.sync_mermaid_from_graph();
         }
-        fs.write_file(&path, self.mermaid_text.as_bytes())?;
+        if let Err(e) = fs.write_file(&path, self.mermaid_text.as_bytes()) {
+            self.sem_log
+                .log_error(now_ms(), crate::semantic::NID_EXPORT_MMD, "export.mmd", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Exported Mermaid -> {path} ({} B)", self.mermaid_text.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.mmd",
+            &path,
+            &format!("{}B", self.mermaid_text.len()),
+        );
         Ok(path)
     }
 
     pub fn load_mmd_from_fs(&mut self, fs: &dyn FsBackend) -> Result<String, String> {
         let path = format!("{}/diagram.mmd", self.export_dir().trim_end_matches('/'));
-        let data = fs.read_file(&path, 256 * 1024)?;
+        let data = match fs.read_file(&path, 256 * 1024) {
+            Ok(d) => d,
+            Err(e) => {
+                self.sem_log
+                    .log_error(now_ms(), crate::semantic::NID_LOAD_MMD, "load.mmd", &path, &e);
+                return Err(e);
+            }
+        };
         let text = core::str::from_utf8(&data)
             .map_err(|_| String::from("Invalid UTF-8 in .mmd file"))?;
         self.mermaid_text = String::from(text);
         self.apply_mermaid_text()?;
         self.status = format!("Loaded Mermaid <- {path}");
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "load.mmd",
+            &path,
+            &format!("{}N {}E", self.nodes.len(), self.edges.len()),
+        );
         Ok(path)
     }
 
@@ -1172,8 +1321,19 @@ impl ChartDocument {
             self.file_path.clone()
         };
         let json = self.serialize_project();
-        fs.write_file(&path, json.as_bytes())?;
+        if let Err(e) = fs.write_file(&path, json.as_bytes()) {
+            self.sem_log
+                .log_error(now_ms(), crate::semantic::NID_SAVE, "project.save", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Saved project -> {path} ({} B)", json.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "project.save",
+            &path,
+            &format!("{}B {}N {}E", json.len(), self.nodes.len(), self.edges.len()),
+        );
         Ok(path)
     }
 
@@ -1183,11 +1343,29 @@ impl ChartDocument {
         } else {
             self.file_path.clone()
         };
-        let data = fs.read_file(&path, 512 * 1024)?;
+        let data = match fs.read_file(&path, 512 * 1024) {
+            Ok(d) => d,
+            Err(e) => {
+                self.sem_log
+                    .log_error(now_ms(), crate::semantic::NID_LOAD, "project.load", &path, &e);
+                return Err(e);
+            }
+        };
         let text = core::str::from_utf8(&data)
             .map_err(|_| String::from("Invalid UTF-8 in .chart.json"))?;
-        self.load_project_str(text)?;
+        if let Err(e) = self.load_project_str(text) {
+            self.sem_log
+                .log_error(now_ms(), crate::semantic::NID_LOAD, "project.load", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Loaded project <- {path}");
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "project.load",
+            &path,
+            &format!("{}N {}E", self.nodes.len(), self.edges.len()),
+        );
         Ok(path)
     }
 }

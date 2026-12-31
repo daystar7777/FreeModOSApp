@@ -5,6 +5,7 @@
 use alloc::{boxed::Box, format, string::String};
 use core::f64::consts::PI;
 
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -25,12 +26,12 @@ use crate::cad::{
     sample_circle_points, CadEntity, EntityKind, LineType, OsnapKind, Pt,
 };
 use crate::cadfont;
-use crate::engine::{CadDoc, CadTool, FocusField, InspectorTab};
+use crate::engine::{now_ms, CadDoc, CadTool, FocusField, InspectorTab};
 use crate::layout::{
     self, UiTarget, INSPECTOR_RECT, MAX_VISIBLE_FILES, MAX_VISIBLE_LAYERS, STATUS_RECT,
     TOOLBAR_RECT, TOOL_RAIL_RECT, VIEWPORT_RECT, WIN_H, WIN_W, WIN_X, WIN_Y,
 };
-use crate::semantic;
+use crate::semantic::{self, NID_APP_CTL};
 
 const VK_F3: u16 = 0x72;
 const VK_F7: u16 = 0x76;
@@ -216,6 +217,23 @@ impl App {
         tree.commit_if_changed(client, win, &mut self.semantic_hash);
     }
 
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "cadstudio",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
     fn w2s(&self, p: Pt) -> (f64, f64) {
         self.doc.camera.world_to_screen(
             VIEWPORT_RECT.left,
@@ -238,25 +256,44 @@ impl App {
     }
 
     fn handle_ui_click(&mut self, target: UiTarget) {
+        let ts = now_ms();
         match target {
-            UiTarget::NewDoc => self.doc.new_blank_drawing(),
+            UiTarget::NewDoc => {
+                self.doc.new_blank_drawing();
+                self.doc
+                    .sem_log
+                    .log_human(ts, semantic::NID_NEW, "doc.new", "sheet", "blank");
+            }
             UiTarget::LoadDxf | UiTarget::FilesLoadDxf => {
                 let path = self.doc.normalized_dxf_path();
+                self.doc
+                    .sem_log
+                    .log_human(ts, semantic::NID_LOAD_DXF, "dxf.load", &path, "click");
                 if let Err(e) = self.doc.load_dxf_from_fs(&self.fs, &path) {
                     self.doc.status = format!("Load DXF failed: {e}");
                 }
             }
             UiTarget::SaveDxf | UiTarget::InspectorSaveDxf | UiTarget::FilesSaveDxf => {
+                let path = self.doc.normalized_dxf_path();
+                self.doc
+                    .sem_log
+                    .log_human(ts, semantic::NID_SAVE_DXF, "dxf.save", &path, "click");
                 if let Err(e) = self.doc.save_dxf_to_fs(&mut self.fs) {
                     self.doc.status = format!("Save DXF failed: {e}");
                 }
             }
             UiTarget::ExportSvg | UiTarget::InspectorExportSvg | UiTarget::FilesExportSvg => {
+                self.doc
+                    .sem_log
+                    .log_human(ts, semantic::NID_EXPORT_SVG, "export.svg", "svg", "click");
                 if let Err(e) = self.doc.export_svg_to_fs(&mut self.fs) {
                     self.doc.status = format!("Export SVG failed: {e}");
                 }
             }
             UiTarget::ExportPdf | UiTarget::InspectorExportPdf | UiTarget::FilesExportPdf => {
+                self.doc
+                    .sem_log
+                    .log_human(ts, semantic::NID_EXPORT_PDF, "export.pdf", "pdf", "click");
                 if let Err(e) = self.doc.export_pdf_to_fs(&mut self.fs) {
                     self.doc.status = format!("Export PDF failed: {e}");
                 }
@@ -264,24 +301,106 @@ impl App {
             UiTarget::FilesRefresh => {
                 self.doc.refresh_home_files(&self.fs);
                 self.doc.status = format!("Refreshed /home ({} DXF)", self.doc.home_files.len());
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_FILES_REFRESH,
+                    "files.refresh",
+                    "/home",
+                    &format!("{} files", self.doc.home_files.len()),
+                );
             }
-            UiTarget::Undo => { self.doc.undo(); }
-            UiTarget::Redo => { self.doc.redo(); }
-            UiTarget::DelEntity => { self.doc.delete_selected(); }
-            UiTarget::ZoomOut => self.doc.zoom_out(),
-            UiTarget::ZoomIn => self.doc.zoom_in(),
-            UiTarget::ZoomFit => self.doc.zoom_fit(VIEWPORT_RECT.width(), VIEWPORT_RECT.height()),
+            UiTarget::Undo => {
+                self.doc.undo();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_UNDO,
+                    "undo",
+                    "history",
+                    &self.doc.status.clone(),
+                );
+            }
+            UiTarget::Redo => {
+                self.doc.redo();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_REDO,
+                    "redo",
+                    "history",
+                    &self.doc.status.clone(),
+                );
+            }
+            UiTarget::DelEntity => {
+                self.doc.delete_selected();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_DEL,
+                    "entity.delete",
+                    "selected",
+                    &self.doc.status.clone(),
+                );
+            }
+            UiTarget::ZoomOut => {
+                self.doc.zoom_out();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_ZOOM_OUT,
+                    "zoom",
+                    "camera",
+                    &format!("{}%", self.doc.camera.zoom_percent()),
+                );
+            }
+            UiTarget::ZoomIn => {
+                self.doc.zoom_in();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_ZOOM_IN,
+                    "zoom",
+                    "camera",
+                    &format!("{}%", self.doc.camera.zoom_percent()),
+                );
+            }
+            UiTarget::ZoomFit => {
+                self.doc.zoom_fit(VIEWPORT_RECT.width(), VIEWPORT_RECT.height());
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_ZOOM_FIT,
+                    "zoom",
+                    "fit",
+                    &format!("{}%", self.doc.camera.zoom_percent()),
+                );
+            }
             UiTarget::OsnapToggle => {
                 self.doc.osnap.enabled = !self.doc.osnap.enabled;
                 self.doc.status = String::from(if self.doc.osnap.enabled { "OSNAP ON" } else { "OSNAP OFF" });
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_OSNAP,
+                    "osnap",
+                    "toggle",
+                    if self.doc.osnap.enabled { "on" } else { "off" },
+                );
             }
             UiTarget::OrthoToggle => {
                 self.doc.ortho = !self.doc.ortho;
                 self.doc.status = String::from(if self.doc.ortho { "ORTHO 90-deg ON" } else { "ORTHO OFF" });
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_ORTHO,
+                    "ortho",
+                    "toggle",
+                    if self.doc.ortho { "on" } else { "off" },
+                );
             }
             UiTarget::GridToggle => {
                 self.doc.show_grid = !self.doc.show_grid;
                 self.doc.status = String::from(if self.doc.show_grid { "Blueprint Grid ON" } else { "Blueprint Grid OFF" });
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_GRID,
+                    "grid",
+                    "toggle",
+                    if self.doc.show_grid { "on" } else { "off" },
+                );
             }
             UiTarget::Tool(i) => {
                 if self.doc.tool == CadTool::Polyline && self.doc.draft_pts.len() >= 2 {
@@ -292,21 +411,67 @@ impl App {
                 self.doc.tool = CadTool::from_index(i);
                 self.doc.focus = FocusField::None;
                 self.doc.status = format!("Tool: {}", self.doc.tool.name());
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_TOOL_BASE + (i as u32),
+                    "tool",
+                    self.doc.tool.name(),
+                    "click",
+                );
             }
             UiTarget::OsnapEnd => {
                 self.doc.osnap.endpoint = !self.doc.osnap.endpoint;
                 self.doc.status = String::from(if self.doc.osnap.endpoint { "OSNAP Endpoint ON" } else { "OSNAP Endpoint OFF" });
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_OSNAP_END,
+                    "osnap.end",
+                    "toggle",
+                    if self.doc.osnap.endpoint { "on" } else { "off" },
+                );
             }
             UiTarget::OsnapMid => {
                 self.doc.osnap.midpoint = !self.doc.osnap.midpoint;
                 self.doc.status = String::from(if self.doc.osnap.midpoint { "OSNAP Midpoint ON" } else { "OSNAP Midpoint OFF" });
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_OSNAP_MID,
+                    "osnap.mid",
+                    "toggle",
+                    if self.doc.osnap.midpoint { "on" } else { "off" },
+                );
             }
             UiTarget::OsnapCenter => {
                 self.doc.osnap.center = !self.doc.osnap.center;
                 self.doc.status = String::from(if self.doc.osnap.center { "OSNAP Center ON" } else { "OSNAP Center OFF" });
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_OSNAP_CEN,
+                    "osnap.cen",
+                    "toggle",
+                    if self.doc.osnap.center { "on" } else { "off" },
+                );
             }
-            UiTarget::GridStepDown => self.doc.step_grid_size(-1),
-            UiTarget::GridStepUp => self.doc.step_grid_size(1),
+            UiTarget::GridStepDown => {
+                self.doc.step_grid_size(-1);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_GRID_STEP,
+                    "grid.step",
+                    "down",
+                    &format!("{:.0}mm", self.doc.osnap.grid_step_mm),
+                );
+            }
+            UiTarget::GridStepUp => {
+                self.doc.step_grid_size(1);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_GRID_STEP,
+                    "grid.step",
+                    "up",
+                    &format!("{:.0}mm", self.doc.osnap.grid_step_mm),
+                );
+            }
             UiTarget::FinishDraft => {
                 if self.doc.draft_pts.len() >= 2 {
                     self.doc.finish_polyline(true);
@@ -315,19 +480,80 @@ impl App {
                     self.doc.measure.clear();
                     self.doc.status = String::from("Cleared draft / measure");
                 }
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_FINISH_DRAFT,
+                    "draft.finish",
+                    "draft",
+                    &self.doc.status.clone(),
+                );
             }
-            UiTarget::LoadShowcase => self.doc.load_showcase_drawing(),
+            UiTarget::LoadShowcase => {
+                self.doc.load_showcase_drawing();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_LOAD_SHOWCASE,
+                    "doc.showcase",
+                    "sheet",
+                    &format!("{} ents", self.doc.entities.len()),
+                );
+            }
             UiTarget::TabLayers => {
                 self.doc.inspector_tab = InspectorTab::LayersCad;
+                self.doc
+                    .sem_log
+                    .log_human(ts, semantic::NID_TAB_LAYERS, "tab", "layers", "click");
             }
             UiTarget::TabFiles => {
                 self.doc.inspector_tab = InspectorTab::Files;
                 self.doc.refresh_home_files(&self.fs);
+                self.doc
+                    .sem_log
+                    .log_human(ts, semantic::NID_TAB_FILES, "tab", "files", "click");
             }
-            UiTarget::AddLayer => self.doc.add_layer(),
-            UiTarget::LayerVis(row) => self.doc.toggle_layer_visible(row),
-            UiTarget::LayerLock(row) => self.doc.toggle_layer_locked(row),
-            UiTarget::LayerRow(row) => self.doc.select_layer(row),
+            UiTarget::AddLayer => {
+                self.doc.add_layer();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_ADD_LAYER,
+                    "layer.add",
+                    &String::from(self.doc.active_layer_name()),
+                    "click",
+                );
+            }
+            UiTarget::LayerVis(row) => {
+                let idx = self.doc.layer_scroll + row;
+                self.doc.toggle_layer_visible(idx);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_LAYER_VIS_BASE + (row as u32),
+                    "layer.vis",
+                    &format!("row={idx}"),
+                    &self.doc.status.clone(),
+                );
+            }
+            UiTarget::LayerLock(row) => {
+                let idx = self.doc.layer_scroll + row;
+                self.doc.toggle_layer_locked(idx);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_LAYER_LOCK_BASE + (row as u32),
+                    "layer.lock",
+                    &format!("row={idx}"),
+                    &self.doc.status.clone(),
+                );
+            }
+            UiTarget::LayerRow(row) => {
+                let idx = self.doc.layer_scroll + row;
+                self.doc.select_layer(idx);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_LAYER_ROW_BASE + (row as u32),
+                    "layer.select",
+                    &String::from(self.doc.active_layer_name()),
+                    &format!("idx={idx}"),
+                );
+            }
             UiTarget::ClearMeasureOrClose => {
                 if self.doc.tool == CadTool::Measure {
                     self.doc.measure.clear();
@@ -338,18 +564,56 @@ impl App {
                     self.doc.measure.clear();
                     self.doc.draft_pts.clear();
                 }
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_CLEAR_MEAS_OR_CLOSE,
+                    "measure.clear",
+                    "draft",
+                    &self.doc.status.clone(),
+                );
             }
-            UiTarget::AddQuickEntity => { self.doc.add_quick_entity_for_tool(); }
+            UiTarget::AddQuickEntity => {
+                self.doc.add_quick_entity_for_tool();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_ADD_QUICK_ENTITY,
+                    "draw.quick",
+                    self.doc.tool.name(),
+                    &self.doc.status.clone(),
+                );
+            }
             UiTarget::TextInput => {
                 self.doc.focus = FocusField::TextLabel;
                 self.doc.status = String::from("Editing Text/Dim label — Enter to finish");
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_TEXT_INPUT,
+                    "focus",
+                    "Text / Dimension Label",
+                    "edit",
+                );
             }
             UiTarget::FilenameInput => {
                 self.doc.focus = FocusField::Filename;
                 self.doc.status = String::from("Editing DXF file path — Enter to save");
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_FILENAME,
+                    "focus",
+                    "DXF File Path",
+                    "edit",
+                );
             }
             UiTarget::FileRow(row) => {
-                if let Some(path) = self.doc.home_files.get(row).cloned() {
+                let idx = self.doc.file_scroll + row;
+                if let Some(path) = self.doc.home_files.get(idx).cloned() {
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_FILE_ROW_BASE + (row as u32),
+                        "dxf.load",
+                        &path,
+                        "click",
+                    );
                     if let Err(e) = self.doc.load_dxf_from_fs(&self.fs, &path) {
                         self.doc.status = format!("Open DXF failed: {e}");
                     }
@@ -420,12 +684,32 @@ impl App {
         }
 
         // Ctrl shortcuts
+        let ts = now_ms();
         if ctrl {
             if let Some(b) = vk_to_ascii(vk, 0) {
                 match b.to_ascii_lowercase() {
-                    b'z' => return self.doc.undo(),
-                    b'y' => return self.doc.redo(),
+                    b'z' => {
+                        let ok = self.doc.undo();
+                        self.doc
+                            .sem_log
+                            .log_human(ts, semantic::NID_UNDO, "shortcut", "Ctrl+Z", "undo");
+                        return ok;
+                    }
+                    b'y' => {
+                        let ok = self.doc.redo();
+                        self.doc
+                            .sem_log
+                            .log_human(ts, semantic::NID_REDO, "shortcut", "Ctrl+Y", "redo");
+                        return ok;
+                    }
                     b's' => {
+                        self.doc.sem_log.log_human(
+                            ts,
+                            semantic::NID_SAVE_DXF,
+                            "shortcut",
+                            "Ctrl+S",
+                            "save dxf",
+                        );
                         if let Err(e) = self.doc.save_dxf_to_fs(&mut self.fs) {
                             self.doc.status = format!("Save DXF failed: {e}");
                         }
@@ -442,19 +726,52 @@ impl App {
             VK_F8 => {
                 self.doc.ortho = !self.doc.ortho;
                 self.doc.status = String::from(if self.doc.ortho { "ORTHO 90-deg ON (F8)" } else { "ORTHO OFF (F8)" });
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_ORTHO,
+                    "shortcut",
+                    "F8",
+                    if self.doc.ortho { "on" } else { "off" },
+                );
                 return true;
             }
             VK_F3 => {
                 self.doc.osnap.enabled = !self.doc.osnap.enabled;
                 self.doc.status = String::from(if self.doc.osnap.enabled { "OSNAP ON (F3)" } else { "OSNAP OFF (F3)" });
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_OSNAP,
+                    "shortcut",
+                    "F3",
+                    if self.doc.osnap.enabled { "on" } else { "off" },
+                );
                 return true;
             }
             VK_F7 => {
                 self.doc.show_grid = !self.doc.show_grid;
                 self.doc.status = String::from(if self.doc.show_grid { "Blueprint Grid ON (F7)" } else { "Blueprint Grid OFF (F7)" });
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_GRID,
+                    "shortcut",
+                    "F7",
+                    if self.doc.show_grid { "on" } else { "off" },
+                );
                 return true;
             }
-            VK_DELETE | VK_BACK => return self.doc.delete_selected(),
+            VK_DELETE | VK_BACK => {
+                let ok = self.doc.delete_selected();
+                if ok {
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_DEL,
+                        "shortcut",
+                        "Delete",
+                        &self.doc.status.clone(),
+                    );
+                }
+                return ok;
+            }
             VK_RETURN => {
                 if self.doc.tool == CadTool::Polyline && self.doc.draft_pts.len() >= 2 {
                     return self.doc.finish_polyline(false);
@@ -1394,6 +1711,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
 
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1407,6 +1725,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1424,65 +1743,65 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
                     redraw |= app.handle_key(k.vk, k.modifiers, k.input);
                 }
                 UiEvent::SemanticAct(act) => {
-                    if act.wid != win.wid {
-                        let _ = client.reply_semantic_act(
-                            act.act_id,
-                            act.wid,
-                            winproto::SEM_ACT_STATUS_NOT_FOUND,
-                            winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
+                    let ts = now_ms();
+                    let act_id = act.act_id;
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let app_ref = &mut *app;
+                    let mut log_for_dispatch = core::mem::replace(
+                        &mut app_ref.doc.sem_log,
+                        SemanticLogger::new("cadstudio"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
+                        act,
+                        &win,
+                        &mut client,
+                        &mut log_for_dispatch,
+                        ts,
+                        Some(&pre_tree),
+                        |nid, action| {
+                            semantic::handle_semantic_act(
+                                &mut app_ref.doc,
+                                &mut app_ref.fs,
+                                nid,
+                                action,
+                            )
+                        },
+                    );
+                    let inner_logs =
+                        core::mem::replace(&mut app_ref.doc.sem_log, log_for_dispatch);
+                    for e in inner_logs.entries() {
+                        app_ref.doc.sem_log.record(
+                            e.ts_ms,
+                            e.node_id,
+                            if e.act_id != 0 { e.act_id } else { act_id },
+                            e.kind,
+                            e.level,
+                            e.actor,
+                            e.sensitive,
+                            e.no_coalesce,
+                            &e.verb,
+                            &e.target,
+                            &e.detail,
                         );
-                    } else {
-                        let arg_len = (act.arg_len as usize).min(act.arg.len());
-                        let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
-                        let parsed = match act.action {
-                            winproto::SEM_ACT_INVOKE => Some(app_semantic::SemanticAction::Invoke),
-                            winproto::SEM_ACT_SET_VALUE => Some(app_semantic::SemanticAction::SetValue(arg_str)),
-                            winproto::SEM_ACT_TOGGLE => Some(app_semantic::SemanticAction::Toggle),
-                            winproto::SEM_ACT_SELECT => Some(app_semantic::SemanticAction::Select),
-                            winproto::SEM_ACT_FOCUS => Some(app_semantic::SemanticAction::Focus),
-                            _ => None,
-                        };
-                        let outcome = match parsed {
-                            Some(a) => {
-                                let app_ref = &mut *app;
-                                semantic::handle_semantic_act(&mut app_ref.doc, &mut app_ref.fs, act.node_id, a)
-                            }
-                            None => app_semantic::SemanticOutcome::Unsupported,
-                        };
-                        let (status, flags, mutated) = match outcome {
-                            app_semantic::SemanticOutcome::Ok => (
-                                winproto::SEM_ACT_STATUS_OK,
-                                winproto::SEM_ACT_RES_WIN32_NATIVE,
-                                true,
-                            ),
-                            app_semantic::SemanticOutcome::Unsupported => (
-                                winproto::SEM_ACT_STATUS_UNSUPPORTED,
-                                winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
-                                false,
-                            ),
-                            app_semantic::SemanticOutcome::NotFound => (
-                                winproto::SEM_ACT_STATUS_NOT_FOUND,
-                                winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
-                                false,
-                            ),
-                        };
-                        if mutated {
-                            app.draw(&mut client, &mut win);
-                            last_win_pos = (win.x, win.y);
-                        }
-                        let _ = client.reply_semantic_act(act.act_id, act.wid, status, flags);
+                    }
+                    let _ = app_ref.doc.sem_log.flush_to_os(&mut client, win.wid);
+                    if mutated {
+                        app.draw(&mut client, &mut win);
+                        last_win_pos = (win.x, win.y);
                     }
                 }
                 UiEvent::Pointer(p) => match p.kind {
                     POINTER_KIND_DOWN => {
                         if p.buttons & MK_LBUTTON != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1501,6 +1820,14 @@ pub fn run_main(_args: &[u8]) -> i32 {
                                 Some(UiTarget::Viewport) => {
                                     let wpt = app.s2w(p.x, p.y);
                                     redraw |= app.doc.handle_canvas_click(wpt);
+                                    let st = app.doc.status.clone();
+                                    app.doc.sem_log.log_human(
+                                        now_ms(),
+                                        semantic::NID_VIEWPORT,
+                                        "canvas.click",
+                                        app.doc.tool.name(),
+                                        &st,
+                                    );
                                 }
                                 Some(target) => {
                                     app.handle_ui_click(target);
@@ -1560,6 +1887,13 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             let factor = if p.wheel > 0 { 1.18 } else { 0.85 };
                             app.doc.camera.zoom_at(factor, anchor);
                             app.doc.status = format!("Zoom {}%", app.doc.camera.zoom_percent());
+                            app.doc.sem_log.log_human(
+                                now_ms(),
+                                semantic::NID_VIEWPORT,
+                                "wheel.zoom",
+                                "camera",
+                                &format!("{}%", app.doc.camera.zoom_percent()),
+                            );
                             redraw = true;
                         }
                     }
@@ -1576,6 +1910,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             app.publish_semantic(&mut client, &win);
             last_win_pos = (win.x, win.y);
         }
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {
             return 0;

@@ -5,6 +5,7 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use app_semantic::SemanticLogger;
 
 use crate::engine::{
     board_theme_name, format_eval_cp, ChessGame, ChessMove, GameOutcome, OpponentMode, PresetKind,
@@ -39,6 +40,7 @@ pub struct UiState {
     pub pending_export_pgn: bool,
     pub pending_save: bool,
     pub pending_ai_reply: bool,
+    pub sem_log: SemanticLogger,
 }
 
 impl UiState {
@@ -64,6 +66,7 @@ impl UiState {
             pending_export_pgn: false,
             pending_save: false,
             pending_ai_reply: false,
+            sem_log: SemanticLogger::new("chess"),
         };
         ui.scroll_moves_to_end();
         ui

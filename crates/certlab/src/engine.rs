@@ -4,7 +4,35 @@
 #![deny(clippy::float_arithmetic)]
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{
+    parse_adjust_delta, verb_eq, LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL,
+};
 use studio_io::FsBackend;
+
+#[inline]
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
+
+/// Detect PEM/OpenSSH private key headers or material (case-insensitive) so private keys
+/// are strictly redacted and never leaked into semantic trees, status lines, or logs.
+pub fn contains_private_key_material(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("private key")
+        || lower.contains("-----begin rsa private")
+        || lower.contains("-----begin ec private")
+        || lower.contains("-----begin openssh private")
+        || lower.contains("-----begin encrypted private")
+        || lower.contains("-----begin pgp private")
+        || lower.contains("proc-type: 4,encrypted")
+}
 
 use crate::export::{
     export_audit_json, export_audit_markdown, export_audit_pdf, RedactedAuditSnapshot,
@@ -110,6 +138,8 @@ pub struct CertLabDoc {
     pub pwd_audit: PasswordAudit,
     pub pwd_gen_seed: u32,
     pub pwd_selected_check: usize,
+
+    pub sem_log: SemanticLogger,
 }
 
 impl CertLabDoc {
@@ -129,6 +159,21 @@ impl CertLabDoc {
 
         let initial_pwd = generate_strong_demo_password(1);
         let pwd_audit = audit_password(&initial_pwd);
+
+        let mut sem_log = SemanticLogger::new("certlab");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "certlab",
+            "tab=x509 shield=zero-leak",
+        );
 
         let mut doc = Self {
             tab: Tab::X509,
@@ -170,6 +215,8 @@ impl CertLabDoc {
             pwd_audit,
             pwd_gen_seed: 2,
             pwd_selected_check: 0,
+
+            sem_log,
         };
         doc.refresh_cert_detail();
         doc.refresh_jwt_detail();
@@ -204,6 +251,13 @@ impl CertLabDoc {
             self.jwt_secret.len(),
             self.jwt_report.sig_status.badge()
         );
+        self.sem_log.log_secret(
+            now_ms(),
+            LogActor::App,
+            crate::semantic::NID_JWT_SECRET,
+            "jwt.secret",
+            "JWT HMAC Secret",
+        );
     }
 
     pub fn push_jwt_secret_char(&mut self, ch: char) {
@@ -215,6 +269,13 @@ impl CertLabDoc {
                 "HMAC secret edited ({} bytes, redacted) — {}",
                 self.jwt_secret.len(),
                 self.jwt_report.sig_status.badge()
+            );
+            self.sem_log.log_secret(
+                now_ms(),
+                LogActor::Human,
+                crate::semantic::NID_JWT_SECRET,
+                "jwt.secret.edit",
+                "JWT HMAC Secret",
             );
         }
     }
@@ -228,6 +289,13 @@ impl CertLabDoc {
                 self.jwt_secret.len(),
                 self.jwt_report.sig_status.badge()
             );
+            self.sem_log.log_secret(
+                now_ms(),
+                LogActor::Human,
+                crate::semantic::NID_JWT_SECRET,
+                "jwt.secret.edit",
+                "JWT HMAC Secret",
+            );
         }
     }
 
@@ -240,6 +308,13 @@ impl CertLabDoc {
             self.jwt_secret.len(),
             self.jwt_report.sig_status.badge()
         );
+        self.sem_log.log_secret(
+            now_ms(),
+            LogActor::App,
+            crate::semantic::NID_JWT_SECRET,
+            "jwt.secret.demo",
+            "JWT HMAC Secret",
+        );
     }
 
     pub fn clear_jwt_secret(&mut self) {
@@ -247,6 +322,13 @@ impl CertLabDoc {
         self.jwt_report = inspect_jwt(&self.jwt_token, self.jwt_secret.as_bytes());
         self.refresh_jwt_detail();
         self.status = String::from("HMAC secret wiped from memory (0 bytes)");
+        self.sem_log.log_secret(
+            now_ms(),
+            LogActor::App,
+            crate::semantic::NID_JWT_SECRET,
+            "jwt.secret.clear",
+            "JWT HMAC Secret",
+        );
     }
 
     pub fn set_password_input(&mut self, pwd: &str) {
@@ -259,6 +341,13 @@ impl CertLabDoc {
             self.pwd_audit.effective_entropy_tenths / 10,
             self.pwd_audit.effective_entropy_tenths % 10,
             self.pwd_audit.tier.label()
+        );
+        self.sem_log.log_secret(
+            now_ms(),
+            LogActor::App,
+            crate::semantic::NID_PWD_INPUT,
+            "pwd.audit",
+            "Password Input",
         );
     }
 
@@ -273,6 +362,13 @@ impl CertLabDoc {
                 self.pwd_audit.effective_entropy_tenths % 10,
                 self.pwd_audit.tier.label()
             );
+            self.sem_log.log_secret(
+                now_ms(),
+                LogActor::Human,
+                crate::semantic::NID_PWD_INPUT,
+                "pwd.edit",
+                "Password Input",
+            );
         }
     }
 
@@ -286,6 +382,13 @@ impl CertLabDoc {
                 self.pwd_audit.effective_entropy_tenths % 10,
                 self.pwd_audit.tier.label()
             );
+            self.sem_log.log_secret(
+                now_ms(),
+                LogActor::Human,
+                crate::semantic::NID_PWD_INPUT,
+                "pwd.edit",
+                "Password Input",
+            );
         }
     }
 
@@ -293,6 +396,13 @@ impl CertLabDoc {
         self.pwd_input.clear();
         self.pwd_audit = audit_password("");
         self.status = String::from("Password auditor buffer wiped (0 chars)");
+        self.sem_log.log_secret(
+            now_ms(),
+            LogActor::App,
+            crate::semantic::NID_PWD_INPUT,
+            "pwd.clear",
+            "Password Input",
+        );
     }
 
     pub fn load_password_preset(&mut self, tier_idx: usize) {
@@ -321,6 +431,13 @@ impl CertLabDoc {
         self.pwd_audit = audit_password("");
         self.refresh_jwt_detail();
         self.status = String::from("Zero-Leak Wipe: HMAC secret & password buffer cleared");
+        self.sem_log.log_secret(
+            now_ms(),
+            LogActor::App,
+            crate::semantic::NID_WIPE_SECRETS,
+            "secrets.wipe",
+            "Zero-Leak Shield",
+        );
     }
 
     // ---- Navigation & Global Actions ----
@@ -332,7 +449,10 @@ impl CertLabDoc {
     }
 
     pub fn reset_all_demos(&mut self) {
+        let mut prev_log = core::mem::replace(&mut self.sem_log, SemanticLogger::new("certlab"));
         *self = Self::new();
+        prev_log.log_state(now_ms(), "demo.reset", "certlab", "reset all demos");
+        self.sem_log = prev_log;
         self.status = String::from("Reset all CertLab demos (X.509 / JWT / SSH / Password)");
     }
 
@@ -422,6 +542,43 @@ impl CertLabDoc {
         self.status = format!("X.509 scroll offset: {}", self.cert_scroll);
     }
 
+    pub fn scroll_cert_arg(&mut self, raw: &str) -> bool {
+        let s = raw.trim();
+        if s.is_empty() {
+            return false;
+        }
+        let max_rows = match self.cert_view {
+            CertSubView::Fields => 10usize,
+            CertSubView::Asn1Der => self
+                .cert_parsed
+                .as_ref()
+                .map(|c| c.der_tree.len())
+                .unwrap_or(0),
+            CertSubView::PemArmor => self.cert_raw_pem.lines().count(),
+        };
+        let max_scroll = max_rows.saturating_sub(10);
+        if verb_eq(s, "up") {
+            self.cert_scroll = self.cert_scroll.saturating_sub(4);
+        } else if verb_eq(s, "down") {
+            self.cert_scroll = (self.cert_scroll + 4).min(max_scroll);
+        } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+            self.cert_scroll = self.cert_scroll.saturating_sub(10);
+        } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+            self.cert_scroll = (self.cert_scroll + 10).min(max_scroll);
+        } else if verb_eq(s, "top") || verb_eq(s, "home") {
+            self.cert_scroll = 0;
+        } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+            self.cert_scroll = max_scroll;
+        } else if let Some(v) = parse_adjust_delta(s, self.cert_scroll as i32, 4, 0, max_scroll as i32) {
+            self.cert_scroll = v.max(0) as usize;
+        } else {
+            return false;
+        }
+        self.refresh_cert_detail();
+        self.status = format!("X.509 scroll offset: {}/{}", self.cert_scroll, max_scroll);
+        true
+    }
+
     pub fn verify_cert_chain(&mut self) {
         self.tab = Tab::X509;
         let root_cn = "FreeModOS Official Root CA";
@@ -504,12 +661,44 @@ impl CertLabDoc {
 
     pub fn load_cert_from_fs(&mut self, fs: &dyn FsBackend) -> Result<(), String> {
         self.tab = Tab::X509;
-        let path = self.cert_path.trim();
+        let path = String::from(self.cert_path.trim());
         if path.is_empty() {
-            return Err(String::from("Certificate file path is empty"));
+            let err = String::from("Certificate file path is empty");
+            self.sem_log.log_error(now_ms(), 0, "cert.load", "path", &err);
+            return Err(err);
         }
-        let bytes = fs.read_file(path, 256 * 1024)?;
-        let parsed = parse_x509(&bytes)?;
+        let bytes = match fs.read_file(&path, 256 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "cert.load", &path, &e);
+                return Err(e);
+            }
+        };
+        if let Ok(as_text) = core::str::from_utf8(&bytes) {
+            if contains_private_key_material(as_text) {
+                self.sem_log.log_secret(
+                    now_ms(),
+                    LogActor::App,
+                    crate::semantic::NID_CERT_LOAD,
+                    "cert.private_key_redacted",
+                    &path,
+                );
+                if !as_text.contains("-----BEGIN CERTIFICATE-----") {
+                    let err = String::from(
+                        "Private key block detected and redacted — load a public X.509 certificate only",
+                    );
+                    self.status = err.clone();
+                    return Err(err);
+                }
+            }
+        }
+        let parsed = match parse_x509(&bytes) {
+            Ok(p) => p,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "cert.load", &path, &e);
+                return Err(e);
+            }
+        };
         self.cert_preset_idx = None;
         self.cert_raw_pem = parsed.pem_text.clone();
         self.status = format!(
@@ -518,6 +707,13 @@ impl CertLabDoc {
             parsed.subject.cn,
             parsed.der_len,
             parsed.validity_status.badge()
+        );
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "cert.load",
+            &path,
+            &format!("cn={} {}B", parsed.subject.cn, parsed.der_len),
         );
         self.cert_parsed = Ok(parsed);
         self.cert_selected_row = 0;
@@ -528,7 +724,13 @@ impl CertLabDoc {
 
     pub fn scan_home_certs(&mut self, fs: &dyn FsBackend) -> Result<usize, String> {
         self.tab = Tab::X509;
-        let entries = fs.list_dir("/home")?;
+        let entries = match fs.list_dir("/home") {
+            Ok(e) => e,
+            Err(err) => {
+                self.sem_log.log_error(now_ms(), 0, "cert.scan", "/home", &err);
+                return Err(err);
+            }
+        };
         let mut found = Vec::new();
         for e in entries {
             if !e.is_dir {
@@ -556,6 +758,13 @@ impl CertLabDoc {
             );
             self.status = String::from("Scanned /home: 0 .pem/.crt/.der files found");
         }
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "cert.scan",
+            "/home",
+            &format!("{} cert(s)", count),
+        );
         Ok(count)
     }
 
@@ -569,8 +778,18 @@ impl CertLabDoc {
             Ok(c) => c.pem_text.clone(),
             Err(_) => self.cert_raw_pem.clone(),
         };
-        fs.write_file(&path, pem.as_bytes())?;
+        if let Err(e) = fs.write_file(&path, pem.as_bytes()) {
+            self.sem_log.log_error(now_ms(), 0, "cert.save", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Saved PEM certificate to {} ({} bytes)", path, pem.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "cert.save",
+            &path,
+            &format!("{}B", pem.len()),
+        );
         Ok(())
     }
 
@@ -776,6 +995,32 @@ impl CertLabDoc {
         self.status = format!("JWT JSON scroll: line {}", self.jwt_scroll + 1);
     }
 
+    pub fn scroll_jwt_arg(&mut self, raw: &str) -> bool {
+        let s = raw.trim();
+        if s.is_empty() {
+            return false;
+        }
+        if verb_eq(s, "up") {
+            self.jwt_scroll = self.jwt_scroll.saturating_sub(3);
+        } else if verb_eq(s, "down") {
+            self.jwt_scroll = (self.jwt_scroll + 3).min(24);
+        } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+            self.jwt_scroll = self.jwt_scroll.saturating_sub(8);
+        } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+            self.jwt_scroll = (self.jwt_scroll + 8).min(24);
+        } else if verb_eq(s, "top") || verb_eq(s, "home") {
+            self.jwt_scroll = 0;
+        } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+            self.jwt_scroll = 24;
+        } else if let Some(v) = parse_adjust_delta(s, self.jwt_scroll as i32, 3, 0, 24) {
+            self.jwt_scroll = v.max(0) as usize;
+        } else {
+            return false;
+        }
+        self.status = format!("JWT JSON scroll: line {}", self.jwt_scroll + 1);
+        true
+    }
+
     pub fn jwt_header_rows(&self) -> [(String, String); 4] {
         let r = &self.jwt_report;
         let sec = if r.alg_none_vuln {
@@ -854,6 +1099,22 @@ impl CertLabDoc {
 
     pub fn set_ssh_key(&mut self, key_line: &str) {
         self.ssh_preset_idx = None;
+        if contains_private_key_material(key_line) {
+            self.ssh_parsed = Err(String::from(
+                "Private SSH key rejected & redacted — paste a public key (.pub) only",
+            ));
+            self.status = String::from(
+                "Private SSH key blocked by Zero-Leak Shield (redacted)",
+            );
+            self.sem_log.log_secret(
+                now_ms(),
+                LogActor::App,
+                crate::semantic::NID_SSH_KEY_INPUT,
+                "ssh.private_key_blocked",
+                "SSH Key Input",
+            );
+            return;
+        }
         self.ssh_input = String::from(key_line.trim());
         self.parse_ssh();
     }
@@ -942,11 +1203,22 @@ impl CertLabDoc {
         if !content.ends_with('\n') {
             content.push('\n');
         }
-        fs.write_file(DEFAULT_SSH_PUB_PATH, content.as_bytes())?;
+        if let Err(e) = fs.write_file(DEFAULT_SSH_PUB_PATH, content.as_bytes()) {
+            self.sem_log
+                .log_error(now_ms(), 0, "ssh.save", DEFAULT_SSH_PUB_PATH, &e);
+            return Err(e);
+        }
         self.status = format!(
             "Saved SSH public key to {} ({} bytes)",
             DEFAULT_SSH_PUB_PATH,
             content.len()
+        );
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "ssh.save",
+            DEFAULT_SSH_PUB_PATH,
+            &format!("{}B", content.len()),
         );
         Ok(())
     }
@@ -976,25 +1248,58 @@ impl CertLabDoc {
 
     pub fn export_markdown_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
         let md = export_audit_markdown(&self.snapshot());
-        fs.write_file(EXPORT_MD_PATH, md.as_bytes())?;
+        if let Err(e) = fs.write_file(EXPORT_MD_PATH, md.as_bytes()) {
+            self.sem_log
+                .log_error(now_ms(), 0, "export.md", EXPORT_MD_PATH, &e);
+            return Err(e);
+        }
         let n = md.len();
         self.status = format!("Exported redacted audit to {EXPORT_MD_PATH} ({n} bytes)");
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.md",
+            EXPORT_MD_PATH,
+            &format!("{}B redacted", n),
+        );
         Ok(n)
     }
 
     pub fn export_pdf_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
         let pdf = export_audit_pdf(&self.snapshot());
-        fs.write_file(EXPORT_PDF_PATH, &pdf)?;
+        if let Err(e) = fs.write_file(EXPORT_PDF_PATH, &pdf) {
+            self.sem_log
+                .log_error(now_ms(), 0, "export.pdf", EXPORT_PDF_PATH, &e);
+            return Err(e);
+        }
         let n = pdf.len();
         self.status = format!("Exported redacted A4 PDF 1.4 to {EXPORT_PDF_PATH} ({n} bytes)");
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.pdf",
+            EXPORT_PDF_PATH,
+            &format!("{}B redacted", n),
+        );
         Ok(n)
     }
 
     pub fn export_json_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
         let json = export_audit_json(&self.snapshot());
-        fs.write_file(EXPORT_JSON_PATH, json.as_bytes())?;
+        if let Err(e) = fs.write_file(EXPORT_JSON_PATH, json.as_bytes()) {
+            self.sem_log
+                .log_error(now_ms(), 0, "export.json", EXPORT_JSON_PATH, &e);
+            return Err(e);
+        }
         let n = json.len();
         self.status = format!("Exported redacted JSON to {EXPORT_JSON_PATH} ({n} bytes)");
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.json",
+            EXPORT_JSON_PATH,
+            &format!("{}B redacted", n),
+        );
         Ok(n)
     }
 }

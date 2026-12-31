@@ -11,6 +11,10 @@ pub const WIN_H: i32 = 600;
 pub const WIN_X: i32 = 60;
 pub const WIN_Y: i32 = 44;
 
+/// Reserved root `NID_APP_CTL` (`id=1`) semantic command controller rect in the titlebar band
+/// (strictly in-bounds, disjoint from close/minimize buttons and `HEADER_BAR`).
+pub const APP_CTL_RECT: Rect = Rect::from_xywh(12, 4, 800, 24);
+
 pub const HEADER_BAR: Rect = Rect::from_xywh(0, 32, WIN_W, 38);
 pub const LEFT_PANE: Rect = Rect::from_xywh(12, 74, 332, 494);
 pub const STATUS_BAR: Rect = Rect::from_xywh(0, 572, WIN_W, 28);

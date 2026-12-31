@@ -21,7 +21,12 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let eng = engine::BoneStudioEngine::new();
+        println!("{}", semantic::schema_json(&eng));
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -37,13 +42,19 @@ mod tests {
         BONE_TORSO, IK_FOOT_L, IK_HAND_R,
     };
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_ADD_BONE, NID_CLIP_BASE, NID_CURVE_STEPPED,
-        NID_DELETE_KEY, NID_EXPORT_ATLAS, NID_EXPORT_GIF, NID_EXPORT_SHEET, NID_EXPORT_SKEL,
-        NID_IK_X_INC, NID_IK_Y_INC, NID_INSERT_KEY, NID_LOAD_SKEL, NID_NEXT_FRAME, NID_PATH_INPUT,
-        NID_PLAY_PAUSE, NID_REDO, NID_ROT_INC, NID_SKIN_BASE, NID_TOGGLE_BONES, NID_TOGGLE_IK,
+        build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_ADD_BONE, NID_APP_CTL,
+        NID_BONE_LIST, NID_BONE_ROW_BASE, NID_CLIP_BASE, NID_CURVE_STEPPED, NID_DELETE_KEY,
+        NID_EXPORT_ATLAS, NID_EXPORT_GIF, NID_EXPORT_SHEET, NID_EXPORT_SKEL, NID_FRAME_BASE,
+        NID_FRAME_SCRUB, NID_IK_X_INC, NID_IK_X_SLIDER, NID_IK_Y_INC, NID_IK_Y_SLIDER,
+        NID_INSERT_KEY, NID_LEN_SLIDER, NID_LOAD_SKEL, NID_NEXT_FRAME, NID_OFFX_SLIDER,
+        NID_OFFY_SLIDER, NID_PATH_INPUT, NID_PLAY_PAUSE, NID_REDO, NID_ROT_INC, NID_ROT_SLIDER,
+        NID_SCALE_SLIDER, NID_SKIN_BASE, NID_STAGE, NID_TOGGLE_BONES, NID_TOGGLE_IK,
         NID_TOGGLE_MESH, NID_UNDO,
     };
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticOutcome, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use studio_io::{decode_image, FsBackend, MemoryFs};
 
     #[test]
@@ -271,7 +282,17 @@ mod tests {
         let mut fs = MemoryFs::new();
 
         let tree = build_semantic_tree(&eng);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+        assert_eq!(tree.find(NID_APP_CTL).unwrap().role, Role::Command);
+        assert_ne!(tree.find(NID_APP_CTL).unwrap().states & CAP_COMMAND, 0);
+        assert_eq!(tree.find(NID_STAGE).unwrap().role, Role::Canvas);
+        assert_eq!(tree.find(NID_BONE_LIST).unwrap().role, Role::ScrollArea);
+        assert_ne!(tree.find(NID_BONE_LIST).unwrap().states & CAP_SCROLL, 0);
+        assert_eq!(tree.find(NID_BONE_ROW_BASE).unwrap().parent_id, NID_BONE_LIST);
+        assert_eq!(tree.find(NID_FRAME_SCRUB).unwrap().role, Role::Slider);
+        assert_ne!(tree.find(NID_FRAME_SCRUB).unwrap().states & CAP_ADJUST, 0);
+        assert_eq!(tree.find(NID_FRAME_BASE).unwrap().parent_id, NID_FRAME_SCRUB);
+        assert_eq!(tree.find(NID_ROT_SLIDER).unwrap().role, Role::Slider);
         let interactive = tree
             .nodes()
             .iter()
@@ -330,7 +351,292 @@ mod tests {
         assert!(fs.read_file("/home/hero_anim.gif", 8 * 1024 * 1024).is_ok());
         assert!(fs.read_file("/home/hero_sheet.png", 8 * 1024 * 1024).is_ok());
 
-        build_semantic_tree(&eng).assert_valid(WIN_W, WIN_H);
+        build_semantic_tree(&eng).assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_v3_commands_set_value_fallback_scroll_and_adjust_sliders() {
+        let mut eng = BoneStudioEngine::new();
+        let mut fs = MemoryFs::new();
+
+        // NID_APP_CTL Command + SetValue fallback covering rigging, IK, playback, keyframes, exports
+        assert_eq!(
+            handle_semantic_act(&mut eng, &mut fs, NID_APP_CTL, SemanticAction::Command("help")),
+            SemanticOutcome::Ok
+        );
+        assert!(eng.status.contains("bone.select") && eng.status.contains("export.gif"));
+
+        assert_eq!(
+            handle_semantic_act(&mut eng, &mut fs, NID_APP_CTL, SemanticAction::Command("schema")),
+            SemanticOutcome::Ok
+        );
+        assert!(eng.status.contains("Schema v3"));
+
+        assert_eq!(
+            handle_semantic_act(&mut eng, &mut fs, NID_APP_CTL, SemanticAction::SetValue("status")),
+            SemanticOutcome::Ok
+        );
+        assert!(eng.status.contains("Walk"));
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut eng,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("bone.select torso")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.selected_bone, BONE_TORSO);
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut eng,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::SetValue("bone.rotate =15")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.bones[BONE_TORSO].rot_cdeg, 1500);
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut eng,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("bone.length =60")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.bones[BONE_TORSO].length_px, 60);
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut eng,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("bone.offset x=4 y=-2")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(fp_round_px(eng.bones[BONE_TORSO].x_fp), 4);
+        assert_eq!(fp_round_px(eng.bones[BONE_TORSO].y_fp), -2);
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut eng,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("bone.scale =120")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.bones[BONE_TORSO].scale_pct, 120);
+
+        // Inspector sliders via Adjust & SetValue
+        assert_eq!(
+            handle_semantic_act(&mut eng, &mut fs, NID_ROT_SLIDER, SemanticAction::Adjust("+10")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.bones[BONE_TORSO].rot_cdeg, 2500);
+        assert_eq!(
+            handle_semantic_act(&mut eng, &mut fs, NID_LEN_SLIDER, SemanticAction::Adjust("-4")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.bones[BONE_TORSO].length_px, 56);
+        assert_eq!(
+            handle_semantic_act(&mut eng, &mut fs, NID_OFFX_SLIDER, SemanticAction::SetValue("=8")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut eng, &mut fs, NID_OFFY_SLIDER, SemanticAction::Adjust("+4")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut eng, &mut fs, NID_SCALE_SLIDER, SemanticAction::Adjust("min")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.bones[BONE_TORSO].scale_pct, 50);
+
+        // IK commands & sliders
+        assert_eq!(
+            handle_semantic_act(
+                &mut eng,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("ik.select hand_r")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.selected_ik, IK_HAND_R);
+        assert_eq!(
+            handle_semantic_act(
+                &mut eng,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("ik.move x=36 y=150")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut eng, &mut fs, NID_IK_X_SLIDER, SemanticAction::Adjust("+4")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut eng, &mut fs, NID_IK_Y_SLIDER, SemanticAction::Adjust("-4")),
+            SemanticOutcome::Ok
+        );
+
+        // Bone hierarchy scroll, timeline frame scrubber, stage scroll/adjust/command
+        assert_eq!(
+            handle_semantic_act(
+                &mut eng,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("bone.add")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut eng, &mut fs, NID_BONE_LIST, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.bone_scroll, 0);
+        assert_eq!(
+            handle_semantic_act(&mut eng, &mut fs, NID_BONE_LIST, SemanticAction::Scroll("bottom")),
+            SemanticOutcome::Ok
+        );
+        assert!(eng.bone_scroll > 0);
+
+        assert_eq!(
+            handle_semantic_act(&mut eng, &mut fs, NID_FRAME_SCRUB, SemanticAction::Adjust("=8")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.current_frame, 7);
+        assert_eq!(
+            handle_semantic_act(&mut eng, &mut fs, NID_FRAME_SCRUB, SemanticAction::Scroll("next")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.current_frame, 8);
+        assert_eq!(
+            handle_semantic_act(&mut eng, &mut fs, NID_STAGE, SemanticAction::Scroll("prev")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.current_frame, 7);
+        assert_eq!(
+            handle_semantic_act(&mut eng, &mut fs, NID_STAGE, SemanticAction::Adjust("+5")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut eng,
+                &mut fs,
+                NID_STAGE,
+                SemanticAction::Command("skin emerald")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.skin, SkinId::EmeraldRanger);
+
+        // Clip, play, loop, keyframe, curve, overlay, path, export/load commands
+        for cmd in [
+            "clip idle",
+            "frame 5",
+            "play on",
+            "play off",
+            "loop off",
+            "loop on",
+            "overlay bones off",
+            "overlay mesh off",
+            "overlay mesh on",
+            "ik.toggle off",
+            "ik.toggle on",
+            "curve linear",
+            "key.insert",
+            "key.delete",
+            "undo",
+            "redo",
+            "path /home/v3_rig.skel.json",
+            "export.skel",
+            "load.skel",
+            "export.atlas",
+            "export.gif",
+            "export.sheet",
+            "reset",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut eng, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "command {:?} should succeed",
+                cmd
+            );
+        }
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "unknown_cmd", "bone.select nonexistent", "skin neon", "clip fly", "curve cubic"] {
+            assert_eq!(
+                handle_semantic_act(&mut eng, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+
+        build_semantic_tree(&eng).assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_logger_bounded_redacted_and_dispatch_logged() {
+        let mut eng = BoneStudioEngine::new();
+        let mut fs = MemoryFs::new();
+        assert!(!eng.sem_log.is_empty(), "startup should log app.start");
+        assert_eq!(eng.sem_log.entries()[0].verb, "app.start");
+
+        let pre_tree = build_semantic_tree(&eng);
+        let mut log = core::mem::replace(
+            &mut eng.sem_log,
+            app_semantic::SemanticLogger::new("bonestudio"),
+        );
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            19,
+            Some(SemanticAction::SetValue("clip jump")),
+            &mut log,
+            1000,
+            Some(&pre_tree),
+            |nid, act| handle_semantic_act(&mut eng, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(eng.current_clip, 2);
+        assert_eq!(log.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(log.last().unwrap().verb, "command");
+        assert_eq!(log.last().unwrap().target, "BoneStudio Control");
+
+        assert_logger_bounded_and_redacted(&mut log);
+        eng.sem_log = log;
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_synced_with_checked_in_file() {
+        let eng = BoneStudioEngine::new();
+        let json = schema_json(&eng);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"bonestudio\""));
+        for cmd in COMMANDS {
+            let needle = alloc::format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(json.contains(&needle), "missing command verb {}", cmd.verb);
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "bonestudio/semantic.schema.json must match schema_json(&BoneStudioEngine::new())"
+        );
     }
 
     #[test]

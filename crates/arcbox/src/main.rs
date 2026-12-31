@@ -1,6 +1,7 @@
 //! ArcBox Archive Manager — 100% original MIT-licensed native FreeModOS `uitk` Rust app.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
+#![cfg_attr(not(target_os = "none"), allow(dead_code))]
 #![deny(clippy::float_arithmetic)]
 
 extern crate alloc;
@@ -15,6 +16,7 @@ mod app {
     use alloc::{format, string::String, vec::Vec};
 
     use abi::{DirEntryEx, Errno, O_CREAT, O_DIRECTORY, O_RDONLY, O_TRUNC, O_WRONLY};
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
     use gui_core::Font8x16;
     use uitk::{vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use userlib::{errno_name, io, syscall};
@@ -28,12 +30,23 @@ mod app {
 
     use crate::{
         engine::{ArcBoxEngine, DiskFile, FsBackend, PreviewTab, SourceKind, StatusKind},
-        semantic,
+        semantic::{
+            self, NID_APP_CTL, NODE_BTN_ADD_SAMPLE, NODE_BTN_CREATE_TAR, NODE_BTN_EXTRACT_ALL,
+            NODE_BTN_EXTRACT_SEL, NODE_BTN_NEW_ZIP, NODE_BTN_REFRESH, NODE_BTN_VERIFY,
+            NODE_DISK_BASE, NODE_PREVIEW_PANEL, NODE_ROW_BASE, NODE_SEARCH_BOX, NODE_SEARCH_CLEAR,
+            NODE_TABLE_LIST, NODE_TAB_DEMO_TAR, NODE_TAB_DEMO_ZIP, NODE_TAB_HOME_FILES,
+            NODE_TAB_LOG, NODE_TAB_PREVIEW, NODE_TAB_REPO_FMP,
+        },
         ui::{
             paint, AppLayout, HitTarget, ToolbarBtn, HEIGHT, VISIBLE_TABLE_ROWS, WIDTH, WIN_X,
             WIN_Y,
         },
     };
+
+    #[inline]
+    fn now_ms() -> u64 {
+        syscall::clock_ns() / 1_000_000
+    }
 
     struct NativeFs;
 
@@ -153,6 +166,23 @@ mod app {
             }
         }
 
+        fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+            self.engine.sem_log.record(
+                now_ms(),
+                NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::Human,
+                false,
+                true,
+                "app.exit",
+                "arcbox",
+                reason,
+            );
+            let _ = self.engine.sem_log.flush_to_os(client, wid);
+        }
+
         fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
             self.last_win_pos = (win.x, win.y);
             let tree = semantic::build_semantic_tree(&self.engine, &self.layout);
@@ -168,18 +198,45 @@ mod app {
         }
 
         fn handle_toolbar(&mut self, btn: ToolbarBtn) {
-            match btn {
-                ToolbarBtn::NewZip => self.engine.action_new_zip(&mut self.fs),
-                ToolbarBtn::AddSample => self.engine.action_add_sample_txt(&mut self.fs),
-                ToolbarBtn::ExtractSelected => self.engine.action_extract_selected(&mut self.fs),
-                ToolbarBtn::ExtractAll => self.engine.action_extract_all(&mut self.fs),
-                ToolbarBtn::VerifyIntegrity => self.engine.action_verify_integrity(),
-                ToolbarBtn::CreateTar => self.engine.action_create_tar(&mut self.fs),
-                ToolbarBtn::RefreshHome => self.engine.action_refresh_home(&self.fs),
-            }
+            let ts = now_ms();
+            let (nid, verb) = match btn {
+                ToolbarBtn::NewZip => {
+                    self.engine.action_new_zip(&mut self.fs);
+                    (NODE_BTN_NEW_ZIP, "new_zip")
+                }
+                ToolbarBtn::AddSample => {
+                    self.engine.action_add_sample_txt(&mut self.fs);
+                    (NODE_BTN_ADD_SAMPLE, "add_sample")
+                }
+                ToolbarBtn::ExtractSelected => {
+                    self.engine.action_extract_selected(&mut self.fs);
+                    (NODE_BTN_EXTRACT_SEL, "extract.selected")
+                }
+                ToolbarBtn::ExtractAll => {
+                    self.engine.action_extract_all(&mut self.fs);
+                    (NODE_BTN_EXTRACT_ALL, "extract.all")
+                }
+                ToolbarBtn::VerifyIntegrity => {
+                    self.engine.action_verify_integrity();
+                    (NODE_BTN_VERIFY, "verify")
+                }
+                ToolbarBtn::CreateTar => {
+                    self.engine.action_create_tar(&mut self.fs);
+                    (NODE_BTN_CREATE_TAR, "create_tar")
+                }
+                ToolbarBtn::RefreshHome => {
+                    self.engine.action_refresh_home(&self.fs);
+                    (NODE_BTN_REFRESH, "refresh")
+                }
+            };
+            let aname = self.engine.archive.name.clone();
+            self.engine
+                .sem_log
+                .log_human(ts, nid, verb, &aname, "toolbar");
         }
 
         fn handle_click(&mut self, x: i32, y: i32) -> bool {
+            let ts = now_ms();
             let has_filter = !self.engine.filter.is_empty();
             let Some(hit) = self.layout.hit_test(x, y, has_filter) else {
                 if self.engine.filter_focused {
@@ -196,11 +253,31 @@ mod app {
                 }
                 HitTarget::SourceTab(src) => {
                     self.engine.select_source(&self.fs, src);
+                    let nid = match src {
+                        SourceKind::DemoZip => NODE_TAB_DEMO_ZIP,
+                        SourceKind::DemoTar => NODE_TAB_DEMO_TAR,
+                        SourceKind::HomeFiles => NODE_TAB_HOME_FILES,
+                        SourceKind::RepoFmp => NODE_TAB_REPO_FMP,
+                    };
+                    self.engine
+                        .sem_log
+                        .log_human(ts, nid, "source", src.label(), "tab");
                     true
                 }
                 HitTarget::DiskArchive(idx) => {
                     self.engine.filter_focused = false;
-                    self.engine.open_discovered_archive(&self.fs, idx)
+                    let ok = self.engine.open_discovered_archive(&self.fs, idx);
+                    if ok {
+                        let name = self.engine.archive.name.clone();
+                        self.engine.sem_log.log_human(
+                            ts,
+                            NODE_DISK_BASE + idx as u32,
+                            "open",
+                            &name,
+                            "click",
+                        );
+                    }
+                    ok
                 }
                 HitTarget::SearchBox => {
                     self.engine.filter_focused = true;
@@ -208,16 +285,34 @@ mod app {
                         "Type to filter archive entries (Esc to clear)",
                         StatusKind::Info,
                     );
+                    self.engine
+                        .sem_log
+                        .log_human(ts, NODE_SEARCH_BOX, "focus", "Filter Entries", "click");
                     true
                 }
                 HitTarget::SearchClear => {
                     self.engine.clear_filter();
+                    self.engine
+                        .sem_log
+                        .log_human(ts, NODE_SEARCH_CLEAR, "filter.clear", "Filter Entries", "click");
                     true
                 }
                 HitTarget::TableRow(row_i) => {
                     self.engine.filter_focused = false;
                     if self.engine.select_visible_row(row_i, VISIBLE_TABLE_ROWS) {
                         self.engine.activate_selected();
+                        let ename = self
+                            .engine
+                            .selected_entry()
+                            .map(|e| e.name.clone())
+                            .unwrap_or_default();
+                        self.engine.sem_log.log_human(
+                            ts,
+                            NODE_ROW_BASE + row_i as u32,
+                            "entry.select",
+                            &ename,
+                            "click",
+                        );
                         true
                     } else {
                         false
@@ -227,12 +322,18 @@ mod app {
                     self.engine.filter_focused = false;
                     self.engine.preview_tab = PreviewTab::Content;
                     self.engine.preview_scroll = 0;
+                    self.engine
+                        .sem_log
+                        .log_human(ts, NODE_TAB_PREVIEW, "preview.tab", "content", "click");
                     true
                 }
                 HitTarget::PreviewTabLog => {
                     self.engine.filter_focused = false;
                     self.engine.preview_tab = PreviewTab::Log;
                     self.engine.preview_scroll = 0;
+                    self.engine
+                        .sem_log
+                        .log_human(ts, NODE_TAB_LOG, "preview.tab", "log", "click");
                     true
                 }
                 HitTarget::PreviewBody => {
@@ -246,19 +347,35 @@ mod app {
         }
 
         fn handle_wheel(&mut self, x: i32, y: i32, wheel: i32) -> bool {
+            let ts = now_ms();
             let step: isize = if wheel > 0 { -2 } else { 2 };
             if self.layout.table_body.contains_point(x, y) {
                 self.engine.move_selection(step, VISIBLE_TABLE_ROWS);
+                self.engine.sem_log.log_human(
+                    ts,
+                    NODE_TABLE_LIST,
+                    "wheel.scroll",
+                    "Archive Entries",
+                    &format!("row={}", self.engine.selected_row),
+                );
                 return true;
             }
             if self.layout.preview_body.contains_point(x, y) {
                 self.engine.scroll_preview(step);
+                self.engine.sem_log.log_human(
+                    ts,
+                    NODE_PREVIEW_PANEL,
+                    "wheel.scroll",
+                    "Preview Panel",
+                    &format!("offset={}", self.engine.preview_scroll),
+                );
                 return true;
             }
             false
         }
 
         fn handle_key(&mut self, vk: u16, mods: u32) -> bool {
+            let ts = now_ms();
             let ctrl = (mods & MOD_CTRL) != 0;
             let shift = (mods & MOD_SHIFT) != 0;
             let alt = (mods & app_semantic::MOD_ALT_BIT) != 0;
@@ -309,56 +426,148 @@ mod app {
             if ctrl {
                 match vk {
                     0x46 => {
-                        // Ctrl+F -> focus filter
                         self.engine.filter_focused = true;
                         self.engine.set_status(
                             "Type to filter archive entries (Esc to clear)",
                             StatusKind::Info,
                         );
+                        self.engine
+                            .sem_log
+                            .log_human(ts, NODE_SEARCH_BOX, "shortcut", "Ctrl+F", "filter");
                     }
-                    0x4E => self.engine.action_new_zip(&mut self.fs),
-                    0x54 => self.engine.action_create_tar(&mut self.fs),
+                    0x4E => {
+                        self.engine.action_new_zip(&mut self.fs);
+                        self.engine
+                            .sem_log
+                            .log_human(ts, NODE_BTN_NEW_ZIP, "shortcut", "Ctrl+N", "new_zip");
+                    }
+                    0x54 => {
+                        self.engine.action_create_tar(&mut self.fs);
+                        self.engine
+                            .sem_log
+                            .log_human(ts, NODE_BTN_CREATE_TAR, "shortcut", "Ctrl+T", "create_tar");
+                    }
                     0x45 => {
                         if shift {
                             self.engine.action_extract_all(&mut self.fs);
+                            self.engine.sem_log.log_human(
+                                ts,
+                                NODE_BTN_EXTRACT_ALL,
+                                "shortcut",
+                                "Ctrl+Shift+E",
+                                "extract.all",
+                            );
                         } else {
                             self.engine.action_extract_selected(&mut self.fs);
+                            self.engine.sem_log.log_human(
+                                ts,
+                                NODE_BTN_EXTRACT_SEL,
+                                "shortcut",
+                                "Ctrl+E",
+                                "extract.selected",
+                            );
                         }
                     }
-                    0x52 => self.engine.action_refresh_home(&self.fs),
+                    0x52 => {
+                        self.engine.action_refresh_home(&self.fs);
+                        self.engine
+                            .sem_log
+                            .log_human(ts, NODE_BTN_REFRESH, "shortcut", "Ctrl+R", "refresh");
+                    }
                     _ => return false,
                 }
                 return true;
             }
 
             match vk {
-                VK_UP => self.engine.move_selection(-1, VISIBLE_TABLE_ROWS),
-                VK_DOWN => self.engine.move_selection(1, VISIBLE_TABLE_ROWS),
+                VK_UP => {
+                    self.engine.move_selection(-1, VISIBLE_TABLE_ROWS);
+                    self.engine.sem_log.log_human(
+                        ts,
+                        NODE_TABLE_LIST,
+                        "entry.scroll",
+                        "up",
+                        &format!("row={}", self.engine.selected_row),
+                    );
+                }
+                VK_DOWN => {
+                    self.engine.move_selection(1, VISIBLE_TABLE_ROWS);
+                    self.engine.sem_log.log_human(
+                        ts,
+                        NODE_TABLE_LIST,
+                        "entry.scroll",
+                        "down",
+                        &format!("row={}", self.engine.selected_row),
+                    );
+                }
                 VK_PRIOR => {
                     self.engine
-                        .move_selection(-(VISIBLE_TABLE_ROWS as isize), VISIBLE_TABLE_ROWS)
+                        .move_selection(-(VISIBLE_TABLE_ROWS as isize), VISIBLE_TABLE_ROWS);
+                    self.engine.sem_log.log_human(
+                        ts,
+                        NODE_TABLE_LIST,
+                        "entry.scroll",
+                        "page_up",
+                        &format!("row={}", self.engine.selected_row),
+                    );
                 }
                 VK_NEXT => {
                     self.engine
-                        .move_selection(VISIBLE_TABLE_ROWS as isize, VISIBLE_TABLE_ROWS)
+                        .move_selection(VISIBLE_TABLE_ROWS as isize, VISIBLE_TABLE_ROWS);
+                    self.engine.sem_log.log_human(
+                        ts,
+                        NODE_TABLE_LIST,
+                        "entry.scroll",
+                        "page_down",
+                        &format!("row={}", self.engine.selected_row),
+                    );
                 }
                 VK_HOME => self.engine.jump_selection(false, VISIBLE_TABLE_ROWS),
                 VK_END => self.engine.jump_selection(true, VISIBLE_TABLE_ROWS),
-                VK_RETURN => self.engine.activate_selected(),
+                VK_RETURN => {
+                    self.engine.activate_selected();
+                    self.engine
+                        .sem_log
+                        .log_human(ts, NODE_TABLE_LIST, "entry.preview", "Enter", "key");
+                }
                 VK_ESCAPE => self.engine.clear_filter(),
-                VK_F5 => self.engine.action_refresh_home(&self.fs),
+                VK_F5 => {
+                    self.engine.action_refresh_home(&self.fs);
+                    self.engine
+                        .sem_log
+                        .log_human(ts, NODE_BTN_REFRESH, "shortcut", "F5", "refresh");
+                }
                 0xBF => {
-                    // '/' focuses filter
                     self.engine.filter_focused = true;
                     self.engine.set_status(
                         "Type to filter archive entries (Esc to clear)",
                         StatusKind::Info,
                     );
                 }
-                0x31 => self.engine.select_source(&self.fs, SourceKind::DemoZip),
-                0x32 => self.engine.select_source(&self.fs, SourceKind::DemoTar),
-                0x33 => self.engine.select_source(&self.fs, SourceKind::HomeFiles),
-                0x34 => self.engine.select_source(&self.fs, SourceKind::RepoFmp),
+                0x31 => {
+                    self.engine.select_source(&self.fs, SourceKind::DemoZip);
+                    self.engine
+                        .sem_log
+                        .log_human(ts, NODE_TAB_DEMO_ZIP, "source", "demo_zip", "key 1");
+                }
+                0x32 => {
+                    self.engine.select_source(&self.fs, SourceKind::DemoTar);
+                    self.engine
+                        .sem_log
+                        .log_human(ts, NODE_TAB_DEMO_TAR, "source", "demo_tar", "key 2");
+                }
+                0x33 => {
+                    self.engine.select_source(&self.fs, SourceKind::HomeFiles);
+                    self.engine
+                        .sem_log
+                        .log_human(ts, NODE_TAB_HOME_FILES, "source", "home", "key 3");
+                }
+                0x34 => {
+                    self.engine.select_source(&self.fs, SourceKind::RepoFmp);
+                    self.engine
+                        .sem_log
+                        .log_human(ts, NODE_TAB_REPO_FMP, "source", "repo", "key 4");
+                }
                 _ => return false,
             }
             true
@@ -385,6 +594,7 @@ mod app {
         let font = Font8x16::embedded();
         let mut app = App::new();
         app.draw(&mut client, &mut win, &font);
+        let _ = app.engine.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -396,6 +606,7 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
+                        app.log_exit(&mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -409,10 +620,20 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::SemanticAct(act) => {
-                        let handled = app_semantic::dispatch_semantic_act(
+                        let ts = now_ms();
+                        let pre_tree = semantic::build_semantic_tree(&app.engine, &app.layout);
+                        let act_id = act.act_id;
+                        let mut log_for_dispatch = core::mem::replace(
+                            &mut app.engine.sem_log,
+                            SemanticLogger::new("arcbox"),
+                        );
+                        let handled = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut log_for_dispatch,
+                            ts,
+                            Some(&pre_tree),
                             |nid, action| {
                                 semantic::handle_semantic_act(
                                     &mut app.engine,
@@ -422,6 +643,23 @@ mod app {
                                 )
                             },
                         );
+                        let inner_logs =
+                            core::mem::replace(&mut app.engine.sem_log, log_for_dispatch);
+                        for e in inner_logs.entries() {
+                            app.engine.sem_log.record(
+                                e.ts_ms,
+                                e.node_id,
+                                if e.act_id != 0 { e.act_id } else { act_id },
+                                e.kind,
+                                e.level,
+                                e.actor,
+                                e.sensitive,
+                                e.no_coalesce,
+                                &e.verb,
+                                &e.target,
+                                &e.detail,
+                            );
+                        }
                         if handled {
                             app.hover = None;
                             redraw = true;
@@ -429,6 +667,7 @@ mod app {
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            app.log_exit(&mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -437,6 +676,7 @@ mod app {
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -482,6 +722,7 @@ mod app {
                 app.publish_semantic(&mut client, &win);
             }
 
+            let _ = app.engine.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -493,4 +734,12 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let fs = engine::MemoryFs::new();
+        let layout = ui::AppLayout::compute();
+        let mut eng = engine::ArcBoxEngine::new();
+        eng.init(&fs);
+        println!("{}", semantic::schema_json(&eng, &layout));
+    }
+}

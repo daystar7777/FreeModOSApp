@@ -5,11 +5,28 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 
 use crate::catalog::{
     find_recipe, find_recipe_index, json_escape, Category, Recipe, TierFilter, RECIPES,
     RECIPE_COUNT,
 };
+
+/// Cross-target monotonic/wall timestamp in milliseconds (pure integer, zero float).
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 
 pub const UPSTREAM_ROOT: &str = "/home/apps-upstream";
 pub const CACHE_DIR: &str = "/home/apps-upstream/.cache";
@@ -459,6 +476,7 @@ pub struct UpgetState {
     pub status_line: String,
     pub logs: Vec<String>,
     pub launched_default_id: String,
+    pub sem_log: SemanticLogger,
 }
 
 impl UpgetState {
@@ -493,6 +511,24 @@ impl UpgetState {
             RECIPES[selected_idx].id
         ));
 
+        let mut sem_log = SemanticLogger::new("upget");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "upget",
+            &format!(
+                "default={} sel={} recipes={}",
+                launched_default_id, RECIPES[selected_idx].id, RECIPE_COUNT
+            ),
+        );
+
         let mut st = Self {
             category: Category::All,
             tier_filter: TierFilter::All,
@@ -509,6 +545,7 @@ impl UpgetState {
             status_line,
             logs,
             launched_default_id,
+            sem_log,
         };
         st.ensure_selected_visible();
         st

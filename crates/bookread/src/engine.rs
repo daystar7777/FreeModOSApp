@@ -7,6 +7,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{Color, Rect};
 
 use crate::epub::{BlockKind, Book, BookFormat};
@@ -390,6 +391,10 @@ impl Layout {
         )
     }
 
+    pub fn app_control_rect(&self) -> Rect {
+        Rect::from_xywh(0, 0, WIN_W as i32, TITLEBAR_H)
+    }
+
     pub fn status_left(&self) -> Rect {
         Rect::new(
             self.status_bar.left + 12,
@@ -530,11 +535,26 @@ pub struct ReaderState {
     pub status_msg: String,
     pub dirty_persist: bool,
     pub pending_os_action: Option<PendingOsAction>,
+    pub sem_log: SemanticLogger,
 }
 
 impl ReaderState {
     pub fn new() -> Self {
         let books = library::starter_books();
+        let mut sem_log = SemanticLogger::new("bookread");
+        sem_log.record(
+            0,
+            0,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            false,
+            "app.start",
+            "bookread",
+            "4 starter books loaded",
+        );
         let mut st = Self {
             books,
             local_files: Vec::new(),
@@ -561,6 +581,7 @@ impl ReaderState {
             status_msg: String::from("Ready — 4 starter books loaded"),
             dirty_persist: false,
             pending_os_action: None,
+            sem_log,
         };
         st.seed_default_bookmarks();
         st
@@ -979,6 +1000,21 @@ impl ReaderState {
         } else {
             self.status_msg = format!("Font size already at minimum ({}px)", self.font_px());
         }
+    }
+
+    pub fn set_font_idx(&mut self, idx: usize) {
+        let clamped = idx.min(FONT_SIZES.len() - 1);
+        self.font_idx = clamped;
+        self.layout_dirty = true;
+        self.status_msg = format!("Font size: {}px", self.font_px());
+        self.dirty_persist = true;
+    }
+
+    pub fn set_scroll_pct(&mut self, pct: i32) {
+        let clamped = pct.clamp(0, 100);
+        let max_s = self.max_scroll();
+        self.scroll_y = ((clamped as i64 * max_s as i64) / 100) as i32;
+        self.save_current_position();
     }
 
     pub fn toggle_sidebar(&mut self) {
@@ -1918,8 +1954,8 @@ fn wrap_monospace(line: &str, max_chars: usize) -> Vec<String> {
     out
 }
 
-/// Deterministic estimator used in host tests when system MDF faces are unavailable.
-#[cfg(test)]
+/// Deterministic estimator used on host when system MDF faces are unavailable.
+#[cfg(not(target_os = "none"))]
 pub fn estimate_text_width(_bold: bool, px: u16, s: &str) -> i32 {
     let mut w = 0i32;
     let ascii_w = (i32::from(px) * 58) / 100;

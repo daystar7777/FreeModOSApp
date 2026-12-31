@@ -18,6 +18,7 @@ mod ui;
 mod app {
     use alloc::boxed::Box;
     use alloc::format;
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
     use gui_core::Font8x16;
     use studio_io::NativeFs;
     use uitk::{key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
@@ -29,10 +30,28 @@ mod app {
     };
 
     use crate::engine::{
-        AppTab, BoxStudioState, ExportKind, FocusField, HitTarget, WIN_H, WIN_W, WIN_X, WIN_Y,
+        now_ms, AppTab, BoxStudioState, ExportKind, FocusField, HitTarget, WIN_H, WIN_W, WIN_X,
+        WIN_Y,
     };
-    use crate::semantic::{self, SemanticEffects};
+    use crate::semantic::{self, SemanticEffects, NID_APP_CTL};
     use crate::ui::{self, PointerUi};
+
+    fn log_exit(state: &mut BoxStudioState, client: &mut GuiClient, wid: u32, reason: &str) {
+        state.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "boxstudio",
+            reason,
+        );
+        let _ = state.sem_log.flush_to_os(client, wid);
+    }
 
     fn copy_to_clipboard(client: &mut GuiClient, text: &str) {
         if client.clipboard_set_text(text).is_err() {
@@ -87,85 +106,375 @@ mod app {
         fs: &mut NativeFs,
         hit: HitTarget,
     ) {
+        let ts = now_ms();
         match hit {
             HitTarget::Tab(t) => {
                 state.tab = t;
                 state.focus = FocusField::None;
+                let nid = match t {
+                    AppTab::Profiles => semantic::ID_TAB_PROFILES,
+                    AppTab::Inspector => semantic::ID_TAB_INSPECTOR,
+                    AppTab::Preview => semantic::ID_TAB_PREVIEW,
+                };
+                state.sem_log.log_human(ts, nid, "tab", t.title(), "click");
             }
             HitTarget::Export(k) => {
+                let nid = match k {
+                    ExportKind::Json => semantic::ID_BTN_EXPORT_JSON,
+                    ExportKind::QemuSh => semantic::ID_BTN_EXPORT_SH,
+                    ExportKind::AuditMd => semantic::ID_BTN_EXPORT_MD,
+                    ExportKind::AuditPdf => semantic::ID_BTN_EXPORT_PDF,
+                };
+                state.sem_log.log_human(ts, nid, "export", "toolbar", "click");
                 let _ = state.export_artifact(fs, k);
             }
             HitTarget::NewProfile => {
                 state.create_profile_from_tier(crate::model::VmTier::Custom);
+                let nm = state.active_profile().name.clone();
+                state
+                    .sem_log
+                    .log_human(ts, semantic::ID_BTN_NEW_PROFILE, "profile.new", &nm, "click");
             }
             HitTarget::CloneProfile => {
                 state.clone_selected_profile();
+                let nm = state.active_profile().name.clone();
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_BTN_CLONE_PROFILE,
+                    "profile.clone",
+                    &nm,
+                    "click",
+                );
             }
             HitTarget::DeleteProfile => {
-                state.delete_selected_profile();
+                let ok = state.delete_selected_profile();
+                if ok {
+                    state.sem_log.log_human(
+                        ts,
+                        semantic::ID_BTN_DELETE_PROFILE,
+                        "profile.delete",
+                        "profile",
+                        &format!("remaining={}", state.profiles.len()),
+                    );
+                }
             }
             HitTarget::ProfileRow(idx) => {
-                state.select_profile(idx);
+                if state.select_profile(idx) {
+                    let nm = state.active_profile().name.clone();
+                    state.sem_log.log_human(
+                        ts,
+                        semantic::ID_LIST_PROFILES,
+                        "profile.select",
+                        &nm,
+                        &format!("idx={idx}"),
+                    );
+                }
             }
             HitTarget::WizardTemplate(tier) => {
                 state.create_profile_from_tier(tier);
                 state.tab = AppTab::Profiles;
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_WIZARD_CONSOLE,
+                    "wizard.create",
+                    tier.label(),
+                    "click",
+                );
             }
             HitTarget::QuickScanHome => {
                 state.tab = AppTab::Inspector;
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_BTN_QUICK_SCAN,
+                    "scan",
+                    &state.scan_dir.clone(),
+                    "quick_scan",
+                );
                 state.scan_directory(fs);
             }
             HitTarget::QuickSample(s) => {
                 state.inspect_sample(s);
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_BTN_SAMPLE_QCOW2,
+                    "inspect.sample",
+                    s.label(),
+                    "click",
+                );
             }
-            HitTarget::InputName => state.focus = FocusField::ProfileName,
-            HitTarget::DiskFormatBtn => state.cycle_disk_format(),
-            HitTarget::InputImagePath => state.focus = FocusField::ImagePath,
-            HitTarget::InputSharedFolder => state.focus = FocusField::SharedFolder,
-            HitTarget::VcpuDec => state.adjust_vcpus(-1),
-            HitTarget::VcpuInc => state.adjust_vcpus(1),
-            HitTarget::VcpuPreset(v) => state.set_vcpus(v),
-            HitTarget::RamDec => state.adjust_ram(-64),
-            HitTarget::RamInc => state.adjust_ram(64),
-            HitTarget::RamPreset(v) => state.set_ram(v),
-            HitTarget::DiskDec => state.adjust_disk(-64),
-            HitTarget::DiskInc => state.adjust_disk(64),
-            HitTarget::DiskPreset(v) => state.set_disk(v),
-            HitTarget::TierSelect(t) => state.set_tier(t),
-            HitTarget::DisplaySelect(d) => state.set_display(d),
-            HitTarget::NetworkSelect(n) => state.set_network(n),
-            HitTarget::BootSelect(b) => state.set_boot_mode(b),
-            HitTarget::ToggleVirtioBlk => state.toggle_virtio_blk(),
-            HitTarget::ToggleShared9p => state.toggle_shared_folder(),
-            HitTarget::ToggleSerialMcp => state.toggle_serial_mcp(),
+            HitTarget::InputName => {
+                state.focus = FocusField::ProfileName;
+                state
+                    .sem_log
+                    .log_human(ts, semantic::ID_INPUT_NAME, "focus", "VM Profile Name", "edit");
+            }
+            HitTarget::DiskFormatBtn => {
+                state.cycle_disk_format();
+                let lbl = state.active_profile().disk_format.label();
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_BTN_DISK_FORMAT,
+                    "format",
+                    "disk_format",
+                    lbl,
+                );
+            }
+            HitTarget::InputImagePath => {
+                state.focus = FocusField::ImagePath;
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_INPUT_IMAGE_PATH,
+                    "focus",
+                    "Disk Image Path",
+                    "edit",
+                );
+            }
+            HitTarget::InputSharedFolder => {
+                state.focus = FocusField::SharedFolder;
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_INPUT_SHARED_FOLDER,
+                    "focus",
+                    "Shared Folder Path",
+                    "edit",
+                );
+            }
+            HitTarget::VcpuDec => {
+                state.adjust_vcpus(-1);
+                let v = state.active_profile().vcpus;
+                state
+                    .sem_log
+                    .log_human(ts, semantic::ID_VAL_VCPU, "vcpu", "adjust", &format!("{v}"));
+            }
+            HitTarget::VcpuInc => {
+                state.adjust_vcpus(1);
+                let v = state.active_profile().vcpus;
+                state
+                    .sem_log
+                    .log_human(ts, semantic::ID_VAL_VCPU, "vcpu", "adjust", &format!("{v}"));
+            }
+            HitTarget::VcpuPreset(v) => {
+                state.set_vcpus(v);
+                state
+                    .sem_log
+                    .log_human(ts, semantic::ID_VAL_VCPU, "vcpu", "preset", &format!("{v}"));
+            }
+            HitTarget::RamDec => {
+                state.adjust_ram(-64);
+                let v = state.active_profile().ram_mib;
+                state
+                    .sem_log
+                    .log_human(ts, semantic::ID_VAL_RAM, "ram", "adjust", &format!("{v}"));
+            }
+            HitTarget::RamInc => {
+                state.adjust_ram(64);
+                let v = state.active_profile().ram_mib;
+                state
+                    .sem_log
+                    .log_human(ts, semantic::ID_VAL_RAM, "ram", "adjust", &format!("{v}"));
+            }
+            HitTarget::RamPreset(v) => {
+                state.set_ram(v);
+                state
+                    .sem_log
+                    .log_human(ts, semantic::ID_VAL_RAM, "ram", "preset", &format!("{v}"));
+            }
+            HitTarget::DiskDec => {
+                state.adjust_disk(-64);
+                let v = state.active_profile().disk_mib;
+                state
+                    .sem_log
+                    .log_human(ts, semantic::ID_VAL_DISK, "disk", "adjust", &format!("{v}"));
+            }
+            HitTarget::DiskInc => {
+                state.adjust_disk(64);
+                let v = state.active_profile().disk_mib;
+                state
+                    .sem_log
+                    .log_human(ts, semantic::ID_VAL_DISK, "disk", "adjust", &format!("{v}"));
+            }
+            HitTarget::DiskPreset(v) => {
+                state.set_disk(v);
+                state
+                    .sem_log
+                    .log_human(ts, semantic::ID_VAL_DISK, "disk", "preset", &format!("{v}"));
+            }
+            HitTarget::TierSelect(t) => {
+                state.set_tier(t);
+                state
+                    .sem_log
+                    .log_human(ts, semantic::ID_BTN_TIER_SLIM, "tier", t.as_str(), t.label());
+            }
+            HitTarget::DisplaySelect(d) => {
+                state.set_display(d);
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_BTN_DISP_VIRTIO,
+                    "display",
+                    d.as_str(),
+                    d.label(),
+                );
+            }
+            HitTarget::NetworkSelect(n) => {
+                state.set_network(n);
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_BTN_NET_NAT,
+                    "network",
+                    n.as_str(),
+                    n.label(),
+                );
+            }
+            HitTarget::BootSelect(b) => {
+                state.set_boot_mode(b);
+                state
+                    .sem_log
+                    .log_human(ts, semantic::ID_BTN_BOOT_UEFI, "boot", b.as_str(), b.label());
+            }
+            HitTarget::ToggleVirtioBlk => {
+                state.toggle_virtio_blk();
+                let on = state.active_profile().virtio_blk;
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_CHK_VIRTIO_BLK,
+                    "toggle",
+                    "virtio-blk",
+                    if on { "on" } else { "off" },
+                );
+            }
+            HitTarget::ToggleShared9p => {
+                state.toggle_shared_folder();
+                let on = state.active_profile().shared_folder_enabled;
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_CHK_SHARED_9P,
+                    "toggle",
+                    "shared-9p",
+                    if on { "on" } else { "off" },
+                );
+            }
+            HitTarget::ToggleSerialMcp => {
+                state.toggle_serial_mcp();
+                let on = state.active_profile().serial_mcp;
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_CHK_SERIAL_MCP,
+                    "toggle",
+                    "serial-mcp",
+                    if on { "on" } else { "off" },
+                );
+            }
             HitTarget::OpenPreviewBtn => {
                 state.tab = AppTab::Preview;
                 state.preview_mode = crate::engine::PreviewMode::QemuScript;
                 state.preview_scroll = 0;
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_BTN_OPEN_PREVIEW,
+                    "preview",
+                    "QEMU Launch .sh",
+                    "open",
+                );
             }
-            HitTarget::InputScanDir => state.focus = FocusField::ScanDir,
+            HitTarget::InputScanDir => {
+                state.focus = FocusField::ScanDir;
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_INPUT_SCAN_DIR,
+                    "focus",
+                    "Scan Directory Path",
+                    "edit",
+                );
+            }
             HitTarget::RunScanBtn => {
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_BTN_RUN_SCAN,
+                    "scan",
+                    &state.scan_dir.clone(),
+                    "click",
+                );
                 state.scan_directory(fs);
             }
             HitTarget::ImportJsonBtn => {
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_BTN_IMPORT_JSON,
+                    "import.json",
+                    "profile",
+                    "click",
+                );
                 state.import_selected_box_json(fs);
             }
-            HitTarget::FilesScrollUp => state.scroll_files(-3),
-            HitTarget::FilesScrollDown => state.scroll_files(3),
+            HitTarget::FilesScrollUp => {
+                state.scroll_files(-3);
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_SCROLL_FILES,
+                    "files.scroll",
+                    "up",
+                    &format!("pos={}", state.file_scroll),
+                );
+            }
+            HitTarget::FilesScrollDown => {
+                state.scroll_files(3);
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_SCROLL_FILES,
+                    "files.scroll",
+                    "down",
+                    &format!("pos={}", state.file_scroll),
+                );
+            }
             HitTarget::FileRow(idx) => {
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_SCROLL_FILES,
+                    "inspect.file",
+                    "file_row",
+                    &format!("idx={idx}"),
+                );
                 state.select_scanned_file(fs, idx);
             }
             HitTarget::PreviewModeBtn(m) => {
                 state.preview_mode = m;
                 state.preview_scroll = 0;
+                state
+                    .sem_log
+                    .log_human(ts, semantic::ID_DOC_PREVIEW, "preview", m.label(), "click");
             }
             HitTarget::CopyPreviewBtn => {
                 let txt = state.active_preview_text();
                 copy_to_clipboard(client, &txt);
                 state.set_status(format!("Copied {} bytes to clipboard", txt.len()), false);
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_BTN_COPY_PREVIEW,
+                    "preview.copy",
+                    state.preview_mode.label(),
+                    &format!("{} B", txt.len()),
+                );
             }
-            HitTarget::PreviewScrollUp => state.scroll_preview(-4),
-            HitTarget::PreviewScrollDown => state.scroll_preview(4),
+            HitTarget::PreviewScrollUp => {
+                state.scroll_preview(-4);
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_DOC_PREVIEW,
+                    "preview.scroll",
+                    "up",
+                    &format!("pos={}", state.preview_scroll),
+                );
+            }
+            HitTarget::PreviewScrollDown => {
+                state.scroll_preview(4);
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_DOC_PREVIEW,
+                    "preview.scroll",
+                    "down",
+                    &format!("pos={}", state.preview_scroll),
+                );
+            }
         }
     }
 
@@ -184,25 +493,38 @@ mod app {
             return false;
         }
 
+        let ts = now_ms();
         if ctrl {
             match vk {
                 0x53 => {
                     // Ctrl+S -> Export .box.json
+                    state
+                        .sem_log
+                        .log_human(ts, semantic::ID_BTN_EXPORT_JSON, "shortcut", "Ctrl+S", "export json");
                     let _ = state.export_artifact(fs, ExportKind::Json);
                     return true;
                 }
                 0x45 => {
                     // Ctrl+E -> Export QEMU .sh
+                    state
+                        .sem_log
+                        .log_human(ts, semantic::ID_BTN_EXPORT_SH, "shortcut", "Ctrl+E", "export sh");
                     let _ = state.export_artifact(fs, ExportKind::QemuSh);
                     return true;
                 }
                 0x50 => {
                     // Ctrl+P -> Export Audit PDF
+                    state
+                        .sem_log
+                        .log_human(ts, semantic::ID_BTN_EXPORT_PDF, "shortcut", "Ctrl+P", "export pdf");
                     let _ = state.export_artifact(fs, ExportKind::AuditPdf);
                     return true;
                 }
                 0x4D => {
                     // Ctrl+M -> Export Audit Markdown
+                    state
+                        .sem_log
+                        .log_human(ts, semantic::ID_BTN_EXPORT_MD, "shortcut", "Ctrl+M", "export md");
                     let _ = state.export_artifact(fs, ExportKind::AuditMd);
                     return true;
                 }
@@ -211,16 +533,37 @@ mod app {
                     let txt = state.active_preview_text();
                     copy_to_clipboard(client, &txt);
                     state.set_status(format!("Copied {} bytes to clipboard", txt.len()), false);
+                    state.sem_log.log_human(
+                        ts,
+                        semantic::ID_BTN_COPY_PREVIEW,
+                        "shortcut",
+                        "Ctrl+C",
+                        &format!("{} B", txt.len()),
+                    );
                     return true;
                 }
                 0x4E => {
                     // Ctrl+N -> New profile
                     state.create_profile_from_tier(crate::model::VmTier::Custom);
+                    state.sem_log.log_human(
+                        ts,
+                        semantic::ID_BTN_NEW_PROFILE,
+                        "shortcut",
+                        "Ctrl+N",
+                        "new profile",
+                    );
                     return true;
                 }
                 0x44 => {
                     // Ctrl+D -> Clone profile
                     state.clone_selected_profile();
+                    state.sem_log.log_human(
+                        ts,
+                        semantic::ID_BTN_CLONE_PROFILE,
+                        "shortcut",
+                        "Ctrl+D",
+                        "clone profile",
+                    );
                     return true;
                 }
                 _ => return false,
@@ -231,6 +574,9 @@ mod app {
             VK_ESCAPE => {
                 if state.focus != FocusField::None {
                     state.focus = FocusField::None;
+                    state
+                        .sem_log
+                        .log_human(ts, NID_APP_CTL, "key.escape", "focus", "cleared");
                     return true;
                 }
                 false
@@ -238,9 +584,18 @@ mod app {
             VK_TAB => {
                 state.tab = if shift { state.tab.prev() } else { state.tab.next() };
                 state.focus = FocusField::None;
+                state
+                    .sem_log
+                    .log_human(ts, NID_APP_CTL, "key.tab", state.tab.title(), "switch");
                 true
             }
-            VK_BACK if state.focus != FocusField::None => state.edit_focused_backspace(),
+            VK_BACK if state.focus != FocusField::None => {
+                let changed = state.edit_focused_backspace();
+                if changed {
+                    state.sem_log.log_human(ts, NID_APP_CTL, "edit.text", "field", "backspace");
+                }
+                changed
+            }
             VK_RETURN => {
                 if state.focus == FocusField::ScanDir {
                     state.scan_directory(fs);
@@ -249,6 +604,9 @@ mod app {
                 }
                 if state.focus != FocusField::None {
                     state.focus = FocusField::None;
+                    state
+                        .sem_log
+                        .log_human(ts, NID_APP_CTL, "edit.commit", "field", "enter");
                     return true;
                 }
                 false
@@ -257,6 +615,13 @@ mod app {
                 AppTab::Profiles => {
                     if state.selected_profile > 0 {
                         state.select_profile(state.selected_profile - 1);
+                        state.sem_log.log_human(
+                            ts,
+                            semantic::ID_LIST_PROFILES,
+                            "key.up",
+                            "profiles",
+                            &format!("idx={}", state.selected_profile),
+                        );
                         true
                     } else {
                         false
@@ -264,10 +629,24 @@ mod app {
                 }
                 AppTab::Inspector => {
                     state.scroll_files(-1);
+                    state.sem_log.log_human(
+                        ts,
+                        semantic::ID_SCROLL_FILES,
+                        "key.up",
+                        "files",
+                        &format!("pos={}", state.file_scroll),
+                    );
                     true
                 }
                 AppTab::Preview => {
                     state.scroll_preview(-2);
+                    state.sem_log.log_human(
+                        ts,
+                        semantic::ID_DOC_PREVIEW,
+                        "key.up",
+                        "preview",
+                        &format!("pos={}", state.preview_scroll),
+                    );
                     true
                 }
             },
@@ -275,6 +654,13 @@ mod app {
                 AppTab::Profiles => {
                     if state.selected_profile + 1 < state.profiles.len() {
                         state.select_profile(state.selected_profile + 1);
+                        state.sem_log.log_human(
+                            ts,
+                            semantic::ID_LIST_PROFILES,
+                            "key.down",
+                            "profiles",
+                            &format!("idx={}", state.selected_profile),
+                        );
                         true
                     } else {
                         false
@@ -282,20 +668,48 @@ mod app {
                 }
                 AppTab::Inspector => {
                     state.scroll_files(1);
+                    state.sem_log.log_human(
+                        ts,
+                        semantic::ID_SCROLL_FILES,
+                        "key.down",
+                        "files",
+                        &format!("pos={}", state.file_scroll),
+                    );
                     true
                 }
                 AppTab::Preview => {
                     state.scroll_preview(2);
+                    state.sem_log.log_human(
+                        ts,
+                        semantic::ID_DOC_PREVIEW,
+                        "key.down",
+                        "preview",
+                        &format!("pos={}", state.preview_scroll),
+                    );
                     true
                 }
             },
             VK_DELETE if state.focus == FocusField::None && state.tab == AppTab::Profiles => {
-                state.delete_selected_profile()
+                let ok = state.delete_selected_profile();
+                if ok {
+                    state.sem_log.log_human(
+                        ts,
+                        semantic::ID_BTN_DELETE_PROFILE,
+                        "key.delete",
+                        "profile",
+                        &format!("remaining={}", state.profiles.len()),
+                    );
+                }
+                ok
             }
             _ => {
                 if state.focus != FocusField::None {
                     if let Some(ch) = decode_printable(vk, mods, input) {
-                        return state.edit_focused_push(ch);
+                        let changed = state.edit_focused_push(ch);
+                        if changed {
+                            state.sem_log.log_human(ts, NID_APP_CTL, "edit.text", "field", "char");
+                        }
+                        return changed;
                     }
                 }
                 false
@@ -336,6 +750,7 @@ mod app {
             &win,
             &mut semantic_hash,
         );
+        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -347,6 +762,7 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
+                        log_exit(&mut state, &mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -359,15 +775,42 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::SemanticAct(act) => {
+                        let ts = now_ms();
+                        let act_id = act.act_id;
+                        let pre_tree = semantic::build_semantic_tree(&state);
                         let mut eff = SemanticEffects::default();
-                        let mutated = app_semantic::dispatch_semantic_act(
+                        let mut log_for_dispatch = core::mem::replace(
+                            &mut state.sem_log,
+                            SemanticLogger::new("boxstudio"),
+                        );
+                        let mutated = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut log_for_dispatch,
+                            ts,
+                            Some(&pre_tree),
                             |nid, action| {
                                 semantic::handle_semantic_act(&mut state, nid, action, &mut eff)
                             },
                         );
+                        let inner_logs =
+                            core::mem::replace(&mut state.sem_log, log_for_dispatch);
+                        for e in inner_logs.entries() {
+                            state.sem_log.record(
+                                e.ts_ms,
+                                e.node_id,
+                                if e.act_id != 0 { e.act_id } else { act_id },
+                                e.kind,
+                                e.level,
+                                e.actor,
+                                e.sensitive,
+                                e.no_coalesce,
+                                &e.verb,
+                                &e.target,
+                                &e.detail,
+                            );
+                        }
                         if eff.scan_home {
                             state.scan_directory(&fs);
                         }
@@ -385,12 +828,14 @@ mod app {
                             copy_to_clipboard(&mut client, &txt);
                             state.set_status(format!("Copied {} bytes to clipboard", txt.len()), false);
                         }
+                        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
                         if mutated {
                             redraw = true;
                         }
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            log_exit(&mut state, &mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -399,6 +844,7 @@ mod app {
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                log_exit(&mut state, &mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -443,10 +889,38 @@ mod app {
                         POINTER_KIND_WHEEL => {
                             let step = if p.wheel > 0 { -2 } else if p.wheel < 0 { 2 } else { 0 };
                             if step != 0 {
+                                let ts = now_ms();
                                 match state.tab {
-                                    AppTab::Inspector => state.scroll_files(step),
-                                    AppTab::Preview => state.scroll_preview(step * 2),
-                                    AppTab::Profiles => {}
+                                    AppTab::Inspector => {
+                                        state.scroll_files(step);
+                                        state.sem_log.log_human(
+                                            ts,
+                                            semantic::ID_SCROLL_FILES,
+                                            "wheel.scroll",
+                                            "files",
+                                            &format!("delta={step}"),
+                                        );
+                                    }
+                                    AppTab::Preview => {
+                                        state.scroll_preview(step * 2);
+                                        state.sem_log.log_human(
+                                            ts,
+                                            semantic::ID_DOC_PREVIEW,
+                                            "wheel.scroll",
+                                            "preview",
+                                            &format!("delta={}", step * 2),
+                                        );
+                                    }
+                                    AppTab::Profiles => {
+                                        state.scroll_profiles(if step > 0 { 1 } else { -1 });
+                                        state.sem_log.log_human(
+                                            ts,
+                                            semantic::ID_LIST_PROFILES,
+                                            "wheel.scroll",
+                                            "profiles",
+                                            &format!("pos={}", state.profile_scroll),
+                                        );
+                                    }
                                 }
                                 redraw = true;
                             }
@@ -468,6 +942,7 @@ mod app {
                     &mut semantic_hash,
                 );
             }
+            let _ = state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -742,7 +1217,7 @@ mod tests {
     fn semantic_tree_38_plus_controls_and_full_action_routing() {
         let mut st = BoxStudioState::new();
         let tree = semantic::build_semantic_tree(&st);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
 
         let interactive_count = tree
             .nodes()
@@ -817,7 +1292,7 @@ mod tests {
             );
             assert_eq!(st.tab, AppTab::Inspector);
             assert_eq!(st.active_sample, Some(sample));
-            semantic::build_semantic_tree(&st).assert_valid(WIN_W, WIN_H);
+            semantic::build_semantic_tree(&st).assert_valid_v3(WIN_W, WIN_H);
         }
 
         // Switch to Preview tab and cycle modes -> validate tree
@@ -831,14 +1306,251 @@ mod tests {
             SemanticOutcome::Ok
         );
         assert_eq!(st.preview_mode, PreviewMode::JsonProfile);
-        semantic::build_semantic_tree(&st).assert_valid(WIN_W, WIN_H);
+        semantic::build_semantic_tree(&st).assert_valid_v3(WIN_W, WIN_H);
 
         assert_eq!(
             semantic::handle_semantic_act(&mut st, semantic::ID_BTN_PREV_MD, SemanticAction::Invoke, &mut eff),
             SemanticOutcome::Ok
         );
         assert_eq!(st.preview_mode, PreviewMode::MarkdownAudit);
-        semantic::build_semantic_tree(&st).assert_valid(WIN_W, WIN_H);
+        semantic::build_semantic_tree(&st).assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_v3_commands_set_value_fallback_sliders_and_scroll() {
+        use app_semantic::{Role, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE};
+
+        let mut st = BoxStudioState::new();
+        let tree = semantic::build_semantic_tree(&st);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+
+        let ctl = tree.find(semantic::NID_APP_CTL).expect("NID_APP_CTL present");
+        assert_eq!(ctl.role, Role::Command);
+        assert_ne!(ctl.states & CAP_COMMAND, 0);
+        assert_ne!(ctl.states & CAP_SET_VALUE, 0);
+        assert_eq!(tree.find(semantic::ID_VAL_VCPU).unwrap().role, Role::Slider);
+        assert_ne!(tree.find(semantic::ID_VAL_RAM).unwrap().states & CAP_ADJUST, 0);
+        assert_eq!(tree.find(semantic::ID_LIST_PROFILES).unwrap().role, Role::ScrollArea);
+        assert_ne!(tree.find(semantic::ID_LIST_PROFILES).unwrap().states & CAP_SCROLL, 0);
+        assert_eq!(
+            tree.find(semantic::ID_PROFILE_ROW_BASE).unwrap().parent_id,
+            semantic::ID_LIST_PROFILES
+        );
+
+        let mut eff = SemanticEffects::default();
+
+        // SetValue fallback on NID_APP_CTL routes identically to Command
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::NID_APP_CTL,
+                SemanticAction::SetValue("profile.new console"),
+                &mut eff
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.profiles.len(), 5);
+        assert_eq!(st.active_profile().tier, VmTier::Console);
+
+        // Slider Adjust actions on vCPU, RAM, Disk
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::ID_VAL_VCPU,
+                SemanticAction::Adjust("+2"),
+                &mut eff
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.active_profile().vcpus, 4);
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::ID_VAL_RAM,
+                SemanticAction::Adjust("inc"),
+                &mut eff
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.active_profile().ram_mib, 320);
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::ID_VAL_DISK,
+                SemanticAction::Adjust("=256"),
+                &mut eff
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.active_profile().disk_mib, 256);
+
+        // Command surface coverage across all features
+        for cmd in [
+            "profile.name \"QA Sandbox\"",
+            "profile.image /home/images/qa.qcow2",
+            "profile.shared /home/qa-share",
+            "vcpu +2",
+            "ram =1024",
+            "disk +128",
+            "format qcow2",
+            "tier custom",
+            "display vga",
+            "network user-slirp",
+            "boot uefi-ovmf",
+            "toggle virtio-blk off",
+            "toggle shared-9p on",
+            "toggle serial-mcp toggle",
+            "validate",
+            "profile.clone",
+            "profile.scroll bottom",
+            "profile.scroll top",
+            "profile.select 0",
+            "profile.delete",
+            "tab inspector",
+            "scan dir=/home/images",
+            "inspect.sample elf64",
+            "files.scroll top",
+            "import.json",
+            "preview qemu",
+            "preview.scroll down",
+            "preview.scroll top",
+            "preview.copy",
+            "export pdf",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                semantic::handle_semantic_act(
+                    &mut st,
+                    semantic::NID_APP_CTL,
+                    SemanticAction::Command(cmd),
+                    &mut eff
+                ),
+                SemanticOutcome::Ok,
+                "Command failed: {cmd}"
+            );
+        }
+        assert!(eff.scan_home);
+        assert!(eff.import_json);
+        assert!(eff.copy_preview);
+        assert_eq!(eff.export, Some(ExportKind::AuditPdf));
+
+        // Direct Scroll actions on ScrollArea and Document
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::ID_LIST_PROFILES,
+                SemanticAction::Scroll("down"),
+                &mut eff
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::ID_DOC_PREVIEW,
+                SemanticAction::Scroll("down"),
+                &mut eff
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::ID_TAB_INSPECTOR,
+                SemanticAction::Focus,
+                &mut eff
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::ID_SCROLL_FILES,
+                SemanticAction::Scroll("top"),
+                &mut eff
+            ),
+            SemanticOutcome::Ok
+        );
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "unknown_cmd", "vcpu nope", "tier bogus", "export docx", "inspect.sample iso"] {
+            assert_eq!(
+                semantic::handle_semantic_act(
+                    &mut st,
+                    semantic::NID_APP_CTL,
+                    SemanticAction::Command(bad),
+                    &mut eff
+                ),
+                SemanticOutcome::Unsupported,
+                "Expected Unsupported for {bad}"
+            );
+        }
+
+        semantic::build_semantic_tree(&st).assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_logger_bounded_redacted_and_dispatch_logged() {
+        use app_semantic::{
+            assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, SemanticLogger,
+        };
+
+        let mut st = BoxStudioState::new();
+        assert!(
+            st.sem_log.entries().iter().any(|e| e.verb == "app.start"),
+            "app.start lifecycle event must be logged on init"
+        );
+
+        let tree = semantic::build_semantic_tree(&st);
+        let mut logger = SemanticLogger::new("boxstudio");
+        let mut eff = SemanticEffects::default();
+        let out = dispatch_action_logged(
+            semantic::NID_APP_CTL,
+            7,
+            Some(SemanticAction::SetValue("ram =1024")),
+            &mut logger,
+            1000,
+            Some(&tree),
+            |nid, act| semantic::handle_semantic_act(&mut st, nid, act, &mut eff),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(st.active_profile().ram_mib, 1024);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().target, "BoxStudio Pro Control");
+
+        assert_logger_bounded_and_redacted(&mut st.sem_log);
+        assert_logger_bounded_and_redacted(&mut logger);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_synced_with_disk() {
+        use app_semantic::SCHEMA_JSON_MAX;
+
+        let st = BoxStudioState::new();
+        let generated = semantic::schema_json(&st);
+        assert!(
+            generated.len() <= SCHEMA_JSON_MAX,
+            "boxstudio schema exceeded 8 KiB: {} bytes",
+            generated.len()
+        );
+        assert!(generated.contains("\"app_id\":\"boxstudio\""));
+        for cmd in semantic::COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                generated.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, generated,
+            "checked-in semantic.schema.json must match semantic::schema_json(&BoxStudioState::new())"
+        );
     }
 
     #[test]

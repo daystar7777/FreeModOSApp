@@ -4,8 +4,25 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::Rect;
 use studio_io::FsBackend;
+
+/// Cross-target monotonic/wall timestamp in milliseconds (pure integer, zero float).
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 
 use crate::formats::{
     export_chat_markdown, export_chat_pdf, export_workspace_json, import_workspace_json,
@@ -201,6 +218,7 @@ pub struct HubState {
     pub status: String,
     pub status_is_err: bool,
     pub last_live_summary: String,
+    pub sem_log: SemanticLogger,
 }
 
 impl HubState {
@@ -248,6 +266,28 @@ impl HubState {
             },
         ];
 
+        let agents = AgentEntry::catalog();
+        let mcp_servers = McpServerEntry::defaults();
+        let mut sem_log = SemanticLogger::new("agenthub");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "agenthub",
+            &format!(
+                "providers=6 rag_docs={} agents={} mcp={}",
+                rag_docs.len(),
+                agents.len(),
+                mcp_servers.len()
+            ),
+        );
+
         let mut st = Self {
             tab: AppTab::Chat,
             focus: FocusField::ChatInput,
@@ -270,15 +310,16 @@ impl HubState {
             rag_selected_doc: 0,
             rag_doc_page: 0,
             rag_selected_hit: 0,
-            agents: AgentEntry::catalog(),
+            agents,
             agent_filter: AgentFilter::All,
             agent_page: 0,
             selected_agent_idx: 0,
-            mcp_servers: McpServerEntry::defaults(),
+            mcp_servers,
             selected_mcp_idx: 0,
             status: String::from("Ready — Offline RAG active | 6 providers | Zero-Leak BYOK"),
             status_is_err: false,
             last_live_summary: String::from("Live HTTP: idle (Send Live)"),
+            sem_log,
         };
         st.recompute_tokens();
         st
@@ -1051,6 +1092,7 @@ pub fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
 
 /// Deterministic pixel layout for 900x600 window.
 pub struct Layout {
+    pub app_ctl_rect: Rect,
     pub tabs: [Rect; 4],
     pub btn_save: Rect,
     pub btn_exp_md: Rect,
@@ -1200,6 +1242,7 @@ impl Layout {
         }
 
         Self {
+            app_ctl_rect: Rect::from_xywh(10, 4, 800, 24),
             tabs,
             btn_save: Rect::from_xywh(640, 33, 58, 26),
             btn_exp_md: Rect::from_xywh(704, 33, 56, 26),

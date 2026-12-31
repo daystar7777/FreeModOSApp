@@ -23,6 +23,7 @@ mod app {
     use alloc::format;
     use alloc::string::String;
     use alloc::vec::Vec;
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
     use gui_core::Font8x16;
     use uitk::{vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use userlib::{io, syscall};
@@ -37,6 +38,43 @@ mod app {
     use crate::render::{self, ViewState};
     use crate::semantic;
     use crate::ui_state::{FocusArea, UiState};
+
+    #[inline]
+    fn now_ms() -> u64 {
+        syscall::clock_ns() / 1_000_000
+    }
+
+    fn hit_log_info(hit: Hit) -> (u32, &'static str, &'static str) {
+        match hit {
+            Hit::Square(sq) => (semantic::NODE_SQUARE_BASE + sq.0 as u32, "click", "square"),
+            Hit::PromoteChoice(_) => (semantic::NODE_PROMO_BASE, "promote", "pawn"),
+            Hit::PromoteCancel => (semantic::NODE_PROMO_DIALOG, "cancel", "promotion"),
+            Hit::ModeAiBlack => (semantic::NODE_BTN_MODE_AI_W, "mode", "ai_black"),
+            Hit::ModeAiWhite => (semantic::NODE_BTN_MODE_AI_B, "mode", "ai_white"),
+            Hit::ModeTwoPlayer => (semantic::NODE_BTN_MODE_2P, "mode", "two_player"),
+            Hit::Depth(d) => (
+                semantic::NODE_BTN_DEPTH_1 + d.saturating_sub(1) as u32,
+                "depth",
+                "ai_depth",
+            ),
+            Hit::Tab(InspectorTab::Moves) => (semantic::NODE_TAB_MOVES, "tab", "Moves"),
+            Hit::Tab(InspectorTab::Openings) => (semantic::NODE_TAB_OPENINGS, "tab", "Openings"),
+            Hit::Tab(InspectorTab::Pgn) => (semantic::NODE_TAB_PGN, "tab", "PGN"),
+            Hit::ScrollUp => (semantic::NODE_BTN_SCROLL_UP, "scroll", "moves_up"),
+            Hit::ScrollDown => (semantic::NODE_BTN_SCROLL_DOWN, "scroll", "moves_down"),
+            Hit::Preset(p) => (semantic::NODE_PRESET_BASE, "preset", p.id()),
+            Hit::MoveInput => (semantic::NODE_INPUT_MOVE, "focus", "move_input"),
+            Hit::BtnPlayMove => (semantic::NODE_BTN_PLAY_MOVE, "play_move", "move_input"),
+            Hit::BtnNew => (semantic::NODE_BTN_NEW, "new", "game"),
+            Hit::BtnUndo => (semantic::NODE_BTN_UNDO, "undo", "move"),
+            Hit::BtnHint => (semantic::NODE_BTN_HINT, "hint", "ai"),
+            Hit::BtnFlip => (semantic::NODE_BTN_FLIP, "flip", "board"),
+            Hit::BtnAiMove => (semantic::NODE_BTN_AI_MOVE, "ai_move", "ai"),
+            Hit::BtnPgn => (semantic::NODE_BTN_PGN, "export_pgn", "pgn"),
+            Hit::BtnSave => (semantic::NODE_BTN_SAVE, "save", "state"),
+            Hit::BtnTheme => (semantic::NODE_BTN_THEME, "theme", "board"),
+        }
+    }
 
     const APP_ROOT_DIR: &str = "/home/.appdata";
     const APP_DATA_DIR: &str = "/home/.appdata/chess";
@@ -95,18 +133,43 @@ mod app {
 
     impl App {
         fn load_or_new() -> Self {
-            let ui = if let Some(raw) = read_text_file(STATE_PATH, 32_768) {
+            let ts = now_ms();
+            let mut ui = if let Some(raw) = read_text_file(STATE_PATH, 32_768) {
                 if let Some(restored) = ChessGame::deserialize_state(&raw) {
-                    UiState::from_game(
+                    let mut u = UiState::from_game(
                         restored,
                         String::from("Restored saved game from /home/.appdata/chess"),
-                    )
+                    );
+                    u.sem_log.log_file(
+                        ts,
+                        LogActor::App,
+                        "state.load",
+                        STATE_PATH,
+                        &format!("{} plies", u.game.history.len()),
+                    );
+                    u
                 } else {
-                    UiState::new_default()
+                    let mut u = UiState::new_default();
+                    u.sem_log
+                        .log_error(ts, 0, "state.load", STATE_PATH, "corrupt saved state");
+                    u
                 }
             } else {
                 UiState::new_default()
             };
+            ui.sem_log.record(
+                ts,
+                semantic::NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::App,
+                false,
+                true,
+                "app.start",
+                "chess",
+                &format!("preset={} D{}", ui.game.preset.id(), ui.game.ai_depth),
+            );
 
             Self {
                 ui,
@@ -117,16 +180,50 @@ mod app {
             }
         }
 
-        fn save_state_silent(&mut self) -> bool {
+        fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+            self.ui.sem_log.record(
+                now_ms(),
+                semantic::NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::Human,
+                false,
+                true,
+                "app.exit",
+                "chess",
+                reason,
+            );
+            let _ = self.ui.sem_log.flush_to_os(client, wid);
+        }
+
+        fn save_state_silent(&mut self, actor: LogActor) -> bool {
+            let ts = now_ms();
             let data = self.ui.game.serialize_state();
             let ok = write_text_file(STATE_PATH, &data);
             if ok {
                 self.ui.dirty = false;
+                self.ui.sem_log.log_file(
+                    ts,
+                    actor,
+                    "state.save",
+                    STATE_PATH,
+                    &format!("{}B {} plies", data.len(), self.ui.game.history.len()),
+                );
+            } else {
+                self.ui.sem_log.log_error(
+                    ts,
+                    semantic::NODE_BTN_SAVE,
+                    "state.save",
+                    STATE_PATH,
+                    "write failed",
+                );
             }
             ok
         }
 
-        fn flush_side_effects(&mut self) {
+        fn flush_side_effects(&mut self, actor: LogActor) {
+            let ts = now_ms();
             if self.ui.pending_export_pgn {
                 self.ui.pending_export_pgn = false;
                 let pgn = self.ui.game.export_pgn();
@@ -134,6 +231,23 @@ mod app {
                 let clip_ok =
                     uitk::clipboard::fs_set(uitk::clipboard::CF_UTF8, pgn.as_bytes()).is_ok();
                 self.ui.tab = InspectorTab::Pgn;
+                if file_ok {
+                    self.ui.sem_log.log_file(
+                        ts,
+                        actor,
+                        "pgn.export",
+                        PGN_PATH,
+                        &format!("{}B clip={}", pgn.len(), clip_ok),
+                    );
+                } else {
+                    self.ui.sem_log.log_error(
+                        ts,
+                        semantic::NODE_BTN_PGN,
+                        "pgn.export",
+                        PGN_PATH,
+                        "write failed",
+                    );
+                }
                 self.ui.status_msg = match (file_ok, clip_ok) {
                     (true, true) => String::from("PGN saved to export.pgn & copied to clipboard"),
                     (true, false) => String::from("PGN saved to /home/.appdata/chess/export.pgn"),
@@ -143,7 +257,7 @@ mod app {
             }
             if self.ui.pending_save {
                 self.ui.pending_save = false;
-                if self.save_state_silent() {
+                if self.save_state_silent(actor) {
                     self.ui.status_msg =
                         String::from("Saved game to /home/.appdata/chess/state.txt");
                 } else {
@@ -151,7 +265,7 @@ mod app {
                         String::from("Could not write /home/.appdata/chess/state.txt");
                 }
             } else if self.ui.dirty {
-                let _ = self.save_state_silent();
+                let _ = self.save_state_silent(actor);
             }
         }
 
@@ -170,7 +284,13 @@ mod app {
                 // Show human's move immediately before AI thinks
                 self.draw(client, win, font);
                 if self.ui.perform_ai_move("AI replied") {
-                    self.flush_side_effects();
+                    self.ui.sem_log.log_state(
+                        now_ms(),
+                        "ai.reply",
+                        "board",
+                        &self.ui.status_msg,
+                    );
+                    self.flush_side_effects(LogActor::App);
                 }
             }
         }
@@ -182,8 +302,12 @@ mod app {
             win: &mut ShmWindow,
             font: &Font8x16<'_>,
         ) {
+            let (nid, verb, target) = hit_log_info(hit);
             let _ = self.ui.apply_hit(hit);
-            self.flush_side_effects();
+            self.ui
+                .sem_log
+                .log_human(now_ms(), nid, verb, target, &self.ui.status_msg);
+            self.flush_side_effects(LogActor::Human);
             self.maybe_ai_reply(client, win, font);
         }
 
@@ -253,6 +377,13 @@ mod app {
             if vk == VK_TAB {
                 let reverse = (mods & MOD_SHIFT) != 0;
                 self.ui.cycle_focus(reverse);
+                self.ui.sem_log.log_human(
+                    now_ms(),
+                    semantic::NID_APP_CTL,
+                    "focus_cycle",
+                    "tab",
+                    &self.ui.status_msg,
+                );
                 return true;
             }
 
@@ -267,6 +398,13 @@ mod app {
                             self.ui.focus = FocusArea::Board;
                             self.ui.status_msg = String::from("Returned focus to chessboard");
                         }
+                        self.ui.sem_log.log_human(
+                            now_ms(),
+                            semantic::NODE_INPUT_MOVE,
+                            "edit",
+                            "move_input",
+                            &self.ui.status_msg,
+                        );
                         return true;
                     }
                     VK_RETURN => {
@@ -275,6 +413,13 @@ mod app {
                     }
                     VK_BACK | VK_DELETE => {
                         if self.ui.pop_move_input_char() {
+                            self.ui.sem_log.log_human(
+                                now_ms(),
+                                semantic::NODE_INPUT_MOVE,
+                                "edit",
+                                "move_input",
+                                &self.ui.move_input,
+                            );
                             return true;
                         }
                         return false;
@@ -286,6 +431,13 @@ mod app {
                                 || matches!(c, '-' | '=' | '+' | '#' | '/' | ' ')
                             {
                                 self.ui.push_move_input_char(c);
+                                self.ui.sem_log.log_human(
+                                    now_ms(),
+                                    semantic::NODE_INPUT_MOVE,
+                                    "edit",
+                                    "move_input",
+                                    &self.ui.move_input,
+                                );
                                 return true;
                             }
                         }
@@ -379,18 +531,46 @@ mod app {
                 }
                 VK_LEFT => {
                     self.ui.move_cursor(-1, 0);
+                    self.ui.sem_log.log_human(
+                        now_ms(),
+                        semantic::NODE_BOARD_FEN,
+                        "cursor",
+                        "left",
+                        &self.ui.status_msg,
+                    );
                     return true;
                 }
                 VK_RIGHT => {
                     self.ui.move_cursor(1, 0);
+                    self.ui.sem_log.log_human(
+                        now_ms(),
+                        semantic::NODE_BOARD_FEN,
+                        "cursor",
+                        "right",
+                        &self.ui.status_msg,
+                    );
                     return true;
                 }
                 VK_UP => {
                     self.ui.move_cursor(0, 1);
+                    self.ui.sem_log.log_human(
+                        now_ms(),
+                        semantic::NODE_BOARD_FEN,
+                        "cursor",
+                        "up",
+                        &self.ui.status_msg,
+                    );
                     return true;
                 }
                 VK_DOWN => {
                     self.ui.move_cursor(0, -1);
+                    self.ui.sem_log.log_human(
+                        now_ms(),
+                        semantic::NODE_BOARD_FEN,
+                        "cursor",
+                        "down",
+                        &self.ui.status_msg,
+                    );
                     return true;
                 }
                 VK_RETURN | VK_SPACE => {
@@ -398,7 +578,14 @@ mod app {
                         if self.ui.click_square(sq) {
                             self.ui.pending_ai_reply = true;
                         }
-                        self.flush_side_effects();
+                        self.ui.sem_log.log_human(
+                            now_ms(),
+                            semantic::NODE_SQUARE_BASE + sq.0 as u32,
+                            "key_select",
+                            "square",
+                            &self.ui.status_msg,
+                        );
+                        self.flush_side_effects(LogActor::Human);
                         self.maybe_ai_reply(client, win, font);
                         return true;
                     }
@@ -489,6 +676,7 @@ mod app {
             return 2;
         };
         app.draw(&mut client, &mut win, &font);
+        let _ = app.ui.sem_log.flush_to_os(&mut client, win.wid);
         let mut last_win_pos = (win.x, win.y);
 
         loop {
@@ -501,7 +689,8 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
-                        app.save_state_silent();
+                        app.save_state_silent(LogActor::Human);
+                        app.log_exit(&mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -515,22 +704,33 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::SemanticAct(act) => {
-                        let ui = &mut app.ui;
-                        let handled = app_semantic::dispatch_semantic_act(
+                        let pre_tree = semantic::build_semantic_tree(&app.ui);
+                        let mut log = core::mem::replace(
+                            &mut app.ui.sem_log,
+                            SemanticLogger::new("chess"),
+                        );
+                        let handled = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
-                            |nid, action| semantic::handle_semantic_act(ui, nid, action),
+                            &mut log,
+                            now_ms(),
+                            Some(&pre_tree),
+                            |nid, action| semantic::handle_semantic_act(&mut app.ui, nid, action),
                         );
+                        let domain_log = core::mem::replace(&mut app.ui.sem_log, log);
+                        semantic::merge_semantic_log(&mut app.ui.sem_log, &domain_log);
                         if handled {
-                            app.flush_side_effects();
+                            app.flush_side_effects(LogActor::Agent);
                             app.maybe_ai_reply(&mut client, &mut win, &font);
                             redraw = true;
                         }
+                        let _ = app.ui.sem_log.flush_to_os(&mut client, win.wid);
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
-                            app.save_state_silent();
+                            app.save_state_silent(LogActor::Human);
+                            app.log_exit(&mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -539,7 +739,8 @@ mod app {
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
-                                app.save_state_silent();
+                                app.save_state_silent(LogActor::Human);
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -594,8 +795,22 @@ mod app {
                             {
                                 if p.wheel > 0 {
                                     app.ui.scroll_up(1);
+                                    app.ui.sem_log.log_human(
+                                        now_ms(),
+                                        semantic::NODE_MOVES_SCROLL,
+                                        "scroll",
+                                        "Move History",
+                                        "up",
+                                    );
                                 } else if p.wheel < 0 {
                                     app.ui.scroll_down(1);
+                                    app.ui.sem_log.log_human(
+                                        now_ms(),
+                                        semantic::NODE_MOVES_SCROLL,
+                                        "scroll",
+                                        "Move History",
+                                        "down",
+                                    );
                                 }
                                 redraw = true;
                             }
@@ -613,6 +828,7 @@ mod app {
                 app.publish_semantics(&mut client, &win);
                 last_win_pos = (win.x, win.y);
             }
+            let _ = app.ui.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;

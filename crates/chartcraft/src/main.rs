@@ -21,12 +21,20 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::ChartDocument::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use alloc::collections::BTreeSet;
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticOutcome, NID_APP_CTL, SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use studio_io::{decode_image, FsBackend, MemoryFs};
 
     use crate::engine::ChartDocument;
@@ -36,13 +44,14 @@ mod tests {
         DiagramMode, LayoutDir, NodeShape, CANVAS_WORLD_H, CANVAS_WORLD_W, GRID_STEP, MAX_UNDO,
     };
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_ADD_NODE, NID_APPLY_MMD, NID_CANVAS,
-        NID_COLOR_BASE, NID_CONNECT_MODE, NID_CONNECT_TARGET, NID_CYCLE_TARGET, NID_DASHED_EDGE,
-        NID_DEL_EDGE, NID_DEL_NODE, NID_DEMO_MMD, NID_DUP_NODE, NID_EDGE_LABEL, NID_EXPORT_MMD,
-        NID_EXPORT_PDF, NID_EXPORT_PNG, NID_EXPORT_SVG, NID_GRID_TOGGLE, NID_LAYOUT_LR,
-        NID_LAYOUT_TD, NID_LOAD, NID_LOAD_MMD, NID_MERMAID_CODE, NID_NEW_DIAGRAM, NID_NEXT_EDGE,
-        NID_NEXT_NODE, NID_NODE_LABEL, NID_NUDGE_RIGHT, NID_ORTHO, NID_PATH_INPUT,
-        NID_PRESET_BASE, NID_PREV_EDGE, NID_PREV_NODE, NID_REDO, NID_RELOAD_PRESET,
+        build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_ADD_NODE,
+        NID_APPLY_MMD, NID_CANVAS, NID_COLOR_BASE, NID_CONNECT_MODE, NID_CONNECT_TARGET,
+        NID_CYCLE_TARGET, NID_DASHED_EDGE, NID_DEL_EDGE, NID_DEL_NODE, NID_DEMO_MMD, NID_DUP_NODE,
+        NID_EDGE_LABEL, NID_EDGE_PANEL, NID_EXPORT_MMD, NID_EXPORT_PDF, NID_EXPORT_PNG,
+        NID_EXPORT_SVG, NID_GRID_TOGGLE, NID_LAYOUT_LR, NID_LAYOUT_TD, NID_LOAD, NID_LOAD_MMD,
+        NID_MERMAID_CODE, NID_MERMAID_SCROLL, NID_NEW_DIAGRAM, NID_NEXT_EDGE, NID_NEXT_NODE,
+        NID_NODE_LABEL, NID_NODE_PANEL, NID_NODE_SLIDER, NID_NUDGE_RIGHT, NID_ORTHO,
+        NID_PATH_INPUT, NID_PRESET_BASE, NID_PREV_EDGE, NID_PREV_NODE, NID_REDO, NID_RELOAD_PRESET,
         NID_REVERSE_EDGE, NID_SAVE, NID_SHAPE_BASE, NID_SNAP, NID_STATUS, NID_SYNC_MMD, NID_UNDO,
     };
 
@@ -343,7 +352,7 @@ flowchart TD
         let mut fs = MemoryFs::new();
 
         let tree = build_semantic_tree(&doc);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
         assert!(tree.len() <= app_semantic::MAX_NODES);
 
         let interactive_count = tree
@@ -463,7 +472,7 @@ flowchart TD
         assert_eq!(handle_semantic_act(&mut doc, &mut fs, 9999, SemanticAction::Invoke), SemanticOutcome::NotFound);
 
         let after_tree = build_semantic_tree(&doc);
-        after_tree.assert_valid(WIN_W, WIN_H);
+        after_tree.assert_valid_v3(WIN_W, WIN_H);
         assert_eq!(after_tree.len(), tree.len());
     }
 
@@ -557,5 +566,322 @@ erDiagram
         let nl = node_label_rect();
         assert_eq!(hit_ui(nl.left + 4, nl.top + 4), Some(UiTarget::NodeLabelInput));
         assert_eq!(hit_ui(120, 200), Some(UiTarget::Canvas));
+    }
+
+    #[test]
+    fn semantic_v3_commands_all_8_actions_canvas_slider_scroll_and_exports() {
+        let mut doc = ChartDocument::new();
+        let mut fs = MemoryFs::new();
+
+        // Startup lifecycle event recorded
+        assert!(
+            doc.sem_log.entries().iter().any(|e| e.verb == "app.start"),
+            "app.start lifecycle event must be logged"
+        );
+
+        // Verify NID_APP_CTL, Role::Canvas, Role::Slider, Role::ScrollArea, parent_id hierarchy
+        let tree0 = build_semantic_tree(&doc);
+        tree0.assert_valid_v3(WIN_W, WIN_H);
+        assert_eq!(tree0.find(NID_APP_CTL).unwrap().label, "ChartCraft Control");
+        assert_eq!(tree0.find(NID_CANVAS).unwrap().role, Role::Canvas);
+        assert_eq!(tree0.find(NID_NODE_SLIDER).unwrap().role, Role::Slider);
+        assert_eq!(tree0.find(NID_MERMAID_SCROLL).unwrap().role, Role::ScrollArea);
+        assert_eq!(tree0.find(NID_MERMAID_CODE).unwrap().parent_id, NID_MERMAID_SCROLL);
+        assert_eq!(tree0.find(NID_NODE_LABEL).unwrap().parent_id, NID_NODE_PANEL);
+        assert_eq!(tree0.find(NID_EDGE_LABEL).unwrap().parent_id, NID_EDGE_PANEL);
+
+        // Command & SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("help")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("Commands"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("schema")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("Schema v3"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("status")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("7N 7E"));
+
+        // Slider Adjust & SetValue on NID_NODE_SLIDER
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_NODE_SLIDER, SemanticAction::Adjust("max")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_node_1based_index(), doc.nodes.len());
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_NODE_SLIDER, SemanticAction::Adjust("dec")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_node_1based_index(), doc.nodes.len() - 1);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_NODE_SLIDER, SemanticAction::SetValue("1")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_node_1based_index(), 1);
+
+        // Scroll on NID_MERMAID_SCROLL and NID_CANVAS
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_MERMAID_SCROLL, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.mermaid_scroll >= 1);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_MERMAID_SCROLL, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.mermaid_scroll, 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CANVAS, SemanticAction::Scroll("right")),
+            SemanticOutcome::Ok
+        );
+
+        // Full declarative command surface
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("preset sequence")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.mode, DiagramMode::Sequence);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("preset flowchart")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("layout td")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.layout_dir, LayoutDir::Td);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("ortho off")),
+            SemanticOutcome::Ok
+        );
+        assert!(!doc.orthogonal);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("snap off")),
+            SemanticOutcome::Ok
+        );
+        assert!(!doc.snap_to_grid);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("grid off")),
+            SemanticOutcome::Ok
+        );
+        assert!(!doc.show_grid);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("connect.mode on")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.connect_mode);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("connect.mode off")),
+            SemanticOutcome::Ok
+        );
+        assert!(!doc.connect_mode);
+
+        // Node & Edge commands
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("node.add shape=cylinder label=\"Audit Store\"")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_node_ref().unwrap().label, "Audit Store");
+        assert_eq!(doc.selected_node_ref().unwrap().shape, NodeShape::Cylinder);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("node.label \"Event Vault\"")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_node_ref().unwrap().label, "Event Vault");
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("node.shape diamond")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_node_ref().unwrap().shape, NodeShape::Diamond);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("node.color 2")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_node_ref().unwrap().color_idx, 2);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("node.move x=200 y=120")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("node.move dx=1 dy=0")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("node.dup")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("node.del")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("node.select next")),
+            SemanticOutcome::Ok
+        );
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("edge.connect from=U to=O label=FastPath")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_edge_ref().unwrap().label, "FastPath");
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("edge.label Direct")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("edge.dashed on")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.selected_edge_ref().unwrap().dashed);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("edge.reverse")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("edge.select prev")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("edge.del")),
+            SemanticOutcome::Ok
+        );
+
+        // Mermaid, Undo/Redo, Save/Load, Exports
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("mermaid.set flowchart LR\\nA([Start]) -->|Go| B[(Vault)]")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.nodes.len(), 2);
+        assert_eq!(doc.edges.len(), 1);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("mermaid.sync")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("mermaid.scroll bottom")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("mermaid.demo")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("undo")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("redo")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("path /home/v3/diag.chart.json")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export svg")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export png")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export pdf")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export mmd")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("save")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("new")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("load")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("load.mmd")),
+            SemanticOutcome::Ok
+        );
+
+        // Malformed commands cleanly return Unsupported
+        for bad in ["", "unknown_verb", "preset bogus", "layout diag", "node.shape star", "node.color 99", "export bmp"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn semantic_logger_dispatch_bounded_and_redacted() {
+        let mut doc = ChartDocument::new();
+        let mut fs = MemoryFs::new();
+        let tree = build_semantic_tree(&doc);
+        let mut logger = core::mem::replace(
+            &mut doc.sem_log,
+            app_semantic::SemanticLogger::new("chartcraft"),
+        );
+
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            91,
+            Some(SemanticAction::SetValue("node.add shape=stadium label=Gateway")),
+            &mut logger,
+            400,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(doc.selected_node_ref().unwrap().label, "Gateway");
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().verb, "command");
+        assert_eq!(logger.last().unwrap().target, "ChartCraft Control");
+
+        assert_logger_bounded_and_redacted(&mut logger);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_synced_with_checked_in_artifact() {
+        let doc = ChartDocument::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "chartcraft schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"chartcraft\""));
+        for cmd in COMMANDS {
+            let needle = alloc::format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                json.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&ChartDocument::new())"
+        );
     }
 }

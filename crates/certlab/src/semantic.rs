@@ -1,20 +1,32 @@
-//! OS-Native Semantic UI tree builder and `OP_SEMANTIC_ACT` router for CertLab.
+//! OS-Native Semantic Control v3 tree builder, declarative command schema, zero-leak dispatch
+//! sanitizer, and `OP_SEMANTIC_ACT` router for CertLab.
 //!
 //! Invariants enforced on every tab:
-//! - Total nodes `<= 96` (`46-51` labeled interactive controls per tab)
+//! - Reserved `NID_APP_CTL` (`id=1`, `Role::Command`, `CAP_COMMAND | CAP_SET_VALUE`)
+//! - Total nodes `<= 96` (`46-56` labeled interactive controls per tab), every interactive node
+//!   carries `CAP_*` capability bits, hierarchical `parent_id` links (`Role::ScrollArea` / `Role::List`)
 //! - Unique non-zero IDs, strictly in-bounds non-overlapping `Rect`s
 //! - ZERO-LEAK: `NID_JWT_SECRET` and `NID_PWD_INPUT` strictly use `Role::Password` + `ST_SECRET`
-//!   (empty semantic `value`), and no secret ever appears in any node label, value, or status!
+//!   (empty semantic `value`), sensitive commands are marked `ST_SECRET` in `build_semantic_tree_for_dispatch`,
+//!   and no private key, JWT secret, or password ever leaks into labels, values, status, or logs!
 #![deny(clippy::float_arithmetic)]
 
 use alloc::{format, string::String, vec::Vec};
-use app_semantic::{SemanticAction, SemanticOutcome, SemanticTree};
+use app_semantic::{
+    contains_secret_pattern, parse_command_line, parse_kv_arg, verb_eq, CommandSpec, LogActor,
+    Role, SemanticAction, SemanticOutcome, SemanticTree, CAP_INVOKE, CAP_TOGGLE, ST_ENABLED,
+    ST_INTERACTIVE, ST_SECRET, ST_SELECTED, ST_VISIBLE,
+};
 use studio_io::FsBackend;
 
-use crate::engine::{CertLabDoc, CertSubView, FocusField, JwtSubView, Tab};
-use crate::layout::{self, CERT_VISIBLE_ROWS, STATUS_RECT};
+pub use app_semantic::NID_APP_CTL;
 
-// Top Bar (10..=16)
+use crate::engine::{
+    contains_private_key_material, now_ms, CertLabDoc, CertSubView, FocusField, JwtSubView, Tab,
+};
+use crate::layout::{self, APP_CTL_RECT, CERT_VISIBLE_ROWS, STATUS_RECT};
+
+// Top Bar (10..=16) (NID_APP_CTL = 1 is reserved!)
 pub const NID_TAB_X509: u32 = 10;
 pub const NID_TAB_JWT: u32 = 11;
 pub const NID_TAB_SSH_PWD: u32 = 12;
@@ -36,7 +48,7 @@ pub const NID_LOAD_DEMO_SECRET: u32 = 35;
 pub const NID_WIPE_SECRETS: u32 = 36;
 
 // Tab 1: X.509 / PEM (40..=69)
-pub const NID_CERT_BANNER: u32 = 40;
+pub const NID_CERT_BANNER: u32 = 40; // Role::ScrollArea parent for NID_CERT_ROW_BASE..
 pub const NID_CERT_VIEW_FIELDS: u32 = 41;
 pub const NID_CERT_VIEW_DER: u32 = 42;
 pub const NID_CERT_VIEW_PEM: u32 = 43;
@@ -70,6 +82,9 @@ pub const NID_JWT_COPY_CLAIMS: u32 = 83;
 pub const NID_JWT_HEADER_ROW_BASE: u32 = 84; // 84..=87
 pub const NID_JWT_CLAIM_ROW_BASE: u32 = 88; // 88..=95
 pub const NID_JWT_DETAIL: u32 = 96;
+pub const NID_JWT_HDR_LIST: u32 = 97; // Role::List parent for header rows
+pub const NID_JWT_CLAIMS_LIST: u32 = 98; // Role::List parent for claim rows
+pub const NID_JWT_JSON_SCROLL: u32 = 99; // Role::ScrollArea for decoded JSON / audit
 
 // Tab 3: SSH & Password (100..=135)
 pub const NID_SSH_KEY_INPUT: u32 = 100;
@@ -92,13 +107,275 @@ pub const NID_PWD_SAMPLE_FAIR: u32 = 125;
 pub const NID_PWD_SAMPLE_STRONG: u32 = 126;
 pub const NID_PWD_WIPE: u32 = 127;
 pub const NID_PWD_SHIELD: u32 = 128;
+pub const NID_SSH_LIST: u32 = 129; // Role::List parent for SSH rows
+pub const NID_PWD_LIST: u32 = 130; // Role::List parent for password checks
 
 // Global status bar
 pub const NID_STATUS: u32 = 140;
 
-/// Build the bounded (`<= 96` nodes, `46-51` interactive controls) OS-Native Semantic Tree.
+/// Complete declarative Semantic Control v3 command surface for CertLab.
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        verb: "tab",
+        args: "<x509|jwt|ssh>",
+        summary: "Switch active security workbench tab",
+    },
+    CommandSpec {
+        verb: "cert.preset",
+        args: "<0..2|prev|next>",
+        summary: "Load built-in X.509 certificate preset",
+    },
+    CommandSpec {
+        verb: "cert.view",
+        args: "<fields|der|pem>",
+        summary: "Switch X.509 inspector view",
+    },
+    CommandSpec {
+        verb: "cert.path",
+        args: "<path>",
+        summary: "Set certificate file path",
+    },
+    CommandSpec {
+        verb: "cert.load",
+        args: "[path]",
+        summary: "Load and parse PEM/DER certificate",
+    },
+    CommandSpec {
+        verb: "cert.scan",
+        args: "",
+        summary: "Scan /home for certificate files",
+    },
+    CommandSpec {
+        verb: "cert.save",
+        args: "[path]",
+        summary: "Save active certificate as PEM",
+    },
+    CommandSpec {
+        verb: "cert.verify",
+        args: "",
+        summary: "Audit X.509 certificate trust chain",
+    },
+    CommandSpec {
+        verb: "cert.expiry",
+        args: "",
+        summary: "Audit certificate validity window",
+    },
+    CommandSpec {
+        verb: "cert.sha256",
+        args: "",
+        summary: "Copy X.509 SHA-256 fingerprint",
+    },
+    CommandSpec {
+        verb: "cert.row",
+        args: "<0..9>",
+        summary: "Select X.509 inspector row",
+    },
+    CommandSpec {
+        verb: "cert.scroll",
+        args: "<up|down|top|bottom|+N|-N>",
+        summary: "Scroll X.509 DER/PEM inspector",
+    },
+    CommandSpec {
+        verb: "jwt.preset",
+        args: "<0..2>",
+        summary: "Load built-in JWT sample token",
+    },
+    CommandSpec {
+        verb: "jwt.token",
+        args: "<compact_jwt>",
+        summary: "Set and decode compact JWT token",
+    },
+    CommandSpec {
+        verb: "jwt.decode",
+        args: "",
+        summary: "Decode and verify active JWT",
+    },
+    CommandSpec {
+        verb: "jwt.secret",
+        args: "<secret=VAL|demo|clear>",
+        summary: "Set masked HS256 secret (redacted)",
+    },
+    CommandSpec {
+        verb: "jwt.sign",
+        args: "",
+        summary: "Re-sign JWT payload with HS256",
+    },
+    CommandSpec {
+        verb: "jwt.tamper",
+        args: "",
+        summary: "Tamper signature byte for test",
+    },
+    CommandSpec {
+        verb: "jwt.view",
+        args: "<decoded|audit>",
+        summary: "Switch JWT decoded or audit view",
+    },
+    CommandSpec {
+        verb: "jwt.scroll",
+        args: "<up|down|top|bottom|+N|-N>",
+        summary: "Scroll JWT decoded JSON viewport",
+    },
+    CommandSpec {
+        verb: "jwt.copy",
+        args: "",
+        summary: "Copy decoded JWT claims JSON",
+    },
+    CommandSpec {
+        verb: "ssh.preset",
+        args: "<0|1|ed25519|rsa>",
+        summary: "Load OpenSSH public key sample",
+    },
+    CommandSpec {
+        verb: "ssh.key",
+        args: "<openssh_pubkey>",
+        summary: "Parse custom OpenSSH public key",
+    },
+    CommandSpec {
+        verb: "ssh.gen",
+        args: "",
+        summary: "Generate demo Ed25519 public key",
+    },
+    CommandSpec {
+        verb: "ssh.save",
+        args: "",
+        summary: "Save active SSH public key (.pub)",
+    },
+    CommandSpec {
+        verb: "ssh.copy",
+        args: "<sha256|md5>",
+        summary: "Copy SSH SHA256 or MD5 fingerprint",
+    },
+    CommandSpec {
+        verb: "pwd.audit",
+        args: "<password=VAL|weak|fair|strong|gen|clear>",
+        summary: "Audit password entropy (redacted)",
+    },
+    CommandSpec {
+        verb: "wipe",
+        args: "",
+        summary: "Zero-leak wipe all secrets",
+    },
+    CommandSpec {
+        verb: "export",
+        args: "<md|pdf|json>",
+        summary: "Export redacted audit report",
+    },
+    CommandSpec {
+        verb: "reset",
+        args: "",
+        summary: "Reset all CertLab demo samples",
+    },
+    CommandSpec {
+        verb: "help",
+        args: "",
+        summary: "List available commands in status",
+    },
+    CommandSpec {
+        verb: "schema",
+        args: "",
+        summary: "Report Semantic Control v3 schema",
+    },
+    CommandSpec {
+        verb: "status",
+        args: "",
+        summary: "Refresh active security summary",
+    },
+];
+
+/// Format compact Semantic Control v3 JSON schema (`<= 8 KiB`) for CertLab.
+pub fn schema_json(doc: &CertLabDoc) -> String {
+    let tree = build_semantic_tree(doc);
+    app_semantic::format_schema_json("certlab", env!("CARGO_PKG_VERSION"), COMMANDS, &tree)
+}
+
+/// Detect whether a semantic command/arg string may carry a JWT secret, password, or private key.
+pub fn is_sensitive_command_text(raw: &str) -> bool {
+    if contains_secret_pattern(raw) || contains_private_key_material(raw) {
+        return true;
+    }
+    let (verb, args) = parse_command_line(raw);
+    if verb_eq(verb, "jwt.secret") || verb_eq(verb, "jwt.key") {
+        let trimmed = args.trim();
+        return !(trimmed.is_empty()
+            || verb_eq(trimmed, "demo")
+            || verb_eq(trimmed, "clear"));
+    }
+    if verb_eq(verb, "pwd.audit") || verb_eq(verb, "pwd.set") || verb_eq(verb, "pwd.check") {
+        let trimmed = args.trim();
+        return !(trimmed.is_empty()
+            || verb_eq(trimmed, "weak")
+            || verb_eq(trimmed, "fair")
+            || verb_eq(trimmed, "strong")
+            || verb_eq(trimmed, "gen")
+            || verb_eq(trimmed, "clear"));
+    }
+    false
+}
+
+/// Build a semantic tree snapshot for `dispatch_semantic_act_logged` / `dispatch_action_logged`
+/// that automatically flags `node_id` with `ST_SECRET` whenever `raw_arg` carries secret
+/// material (JWT secrets, passwords, or private keys), guaranteeing ZERO plaintext log leakage.
+pub fn build_semantic_tree_for_dispatch(
+    doc: &CertLabDoc,
+    node_id: u32,
+    raw_arg: &str,
+) -> SemanticTree {
+    let base = build_semantic_tree(doc);
+    if !is_sensitive_command_text(raw_arg) {
+        return base;
+    }
+    let mut masked = SemanticTree::new();
+    for n in base.nodes() {
+        let states = if n.id == node_id {
+            n.states | ST_SECRET
+        } else {
+            n.states
+        };
+        masked.push_child(
+            n.id,
+            n.parent_id,
+            n.role,
+            states,
+            n.rect,
+            &n.label,
+            &n.value,
+        );
+    }
+    masked
+}
+
+fn push_toggle_btn(
+    tree: &mut SemanticTree,
+    id: u32,
+    rect: gui_core::Rect,
+    label: &str,
+    selected: bool,
+) {
+    let mut st = ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_INVOKE | CAP_TOGGLE;
+    if selected {
+        st |= ST_SELECTED;
+    }
+    tree.push(id, Role::Button, st, rect, label, "");
+}
+
+/// Build the bounded (`<= 96` nodes, `48-56` interactive controls) OS-Native Semantic Tree v3.
 pub fn build_semantic_tree(doc: &CertLabDoc) -> SemanticTree {
     let mut tree = SemanticTree::new();
+
+    // 0. Reserved Root Command/Action Controller (NID_APP_CTL = 1, strictly zero-leak summary)
+    let cert_cn = doc
+        .cert_parsed
+        .as_ref()
+        .map(|c| c.subject.cn.as_str())
+        .unwrap_or("none");
+    let ctl_summary = format!(
+        "tab={} | cert={} | jwt={} | pwd={} | shield=zero-leak",
+        doc.tab.label(),
+        cert_cn,
+        doc.jwt_report.sig_status.badge(),
+        doc.pwd_audit.tier.label()
+    );
+    tree.app_control(APP_CTL_RECT, "CertLab Control", &ctl_summary);
 
     // 1. Top Navigation & Export Bar (7 interactive controls)
     tree.tab(
@@ -212,7 +489,11 @@ pub fn build_semantic_tree(doc: &CertLabDoc) -> SemanticTree {
         true,
         false,
     );
-    let pwd_preset_names = ["Weak Password Sample", "Fair Password Sample", "Strong Password Sample"];
+    let pwd_preset_names = [
+        "Weak Password Sample",
+        "Fair Password Sample",
+        "Strong Password Sample",
+    ];
     for (i, &name) in pwd_preset_names.iter().enumerate() {
         tree.button(
             NID_PWD_PRESET_BASE + i as u32,
@@ -252,41 +533,42 @@ pub fn build_semantic_tree(doc: &CertLabDoc) -> SemanticTree {
 fn build_x509_nodes(doc: &CertLabDoc, tree: &mut SemanticTree) {
     let banner_val = match &doc.cert_parsed {
         Ok(c) => format!(
-            "CN={} | v{} | {} | {} | CA={}",
+            "CN={} | v{} | {} | {} | CA={} | scroll={}",
             c.subject.cn,
             c.version,
             c.validity_status.badge(),
             c.pubkey_alg_name,
-            if c.is_ca { "TRUE" } else { "FALSE" }
+            if c.is_ca { "TRUE" } else { "FALSE" },
+            doc.cert_scroll
         ),
         Err(e) => format!("Parse Error: {e}"),
     };
-    tree.label_val(
+    tree.scrollarea(
         NID_CERT_BANNER,
         layout::cert_banner_rect(),
-        "Certificate Summary",
+        "X.509 Inspector View",
         &banner_val,
     );
 
-    tree.button(
+    push_toggle_btn(
+        tree,
         NID_CERT_VIEW_FIELDS,
         layout::cert_view_fields_rect(),
         "View X.509 Fields",
-        true,
         doc.cert_view == CertSubView::Fields,
     );
-    tree.button(
+    push_toggle_btn(
+        tree,
         NID_CERT_VIEW_DER,
         layout::cert_view_der_rect(),
         "View ASN.1 DER Tree",
-        true,
         doc.cert_view == CertSubView::Asn1Der,
     );
-    tree.button(
+    push_toggle_btn(
+        tree,
         NID_CERT_VIEW_PEM,
         layout::cert_view_pem_rect(),
         "View PEM Armor",
-        true,
         doc.cert_view == CertSubView::PemArmor,
     );
     tree.button(
@@ -311,7 +593,7 @@ fn build_x509_nodes(doc: &CertLabDoc, tree: &mut SemanticTree) {
         false,
     );
 
-    // 10 interactive rows (Fields / ASN.1 DER / PEM)
+    // 10 interactive rows (children of NID_CERT_BANNER ScrollArea)
     match doc.cert_view {
         CertSubView::Fields => {
             let rows = doc.cert_field_rows();
@@ -320,8 +602,9 @@ fn build_x509_nodes(doc: &CertLabDoc, tree: &mut SemanticTree) {
                     .get(i)
                     .cloned()
                     .unwrap_or_else(|| (format!("Field {}", i + 1), String::from("-")));
-                tree.list_item(
+                tree.list_item_in(
                     NID_CERT_ROW_BASE + i as u32,
+                    NID_CERT_BANNER,
                     layout::cert_row_rect(i),
                     &lbl,
                     &val,
@@ -345,8 +628,9 @@ fn build_x509_nodes(doc: &CertLabDoc, tree: &mut SemanticTree) {
                 } else {
                     (format!("DER Row {}", abs_i + 1), String::from("-"))
                 };
-                tree.list_item(
+                tree.list_item_in(
                     NID_CERT_ROW_BASE + i as u32,
+                    NID_CERT_BANNER,
                     layout::cert_row_rect(i),
                     &lbl,
                     &val,
@@ -358,9 +642,15 @@ fn build_x509_nodes(doc: &CertLabDoc, tree: &mut SemanticTree) {
             let lines: Vec<&str> = doc.cert_raw_pem.lines().collect();
             for i in 0..CERT_VISIBLE_ROWS {
                 let abs_i = doc.cert_scroll + i;
-                let line = lines.get(abs_i).copied().unwrap_or("-");
-                tree.list_item(
+                let raw_line = lines.get(abs_i).copied().unwrap_or("-");
+                let line = if contains_private_key_material(raw_line) {
+                    "[REDACTED]"
+                } else {
+                    raw_line
+                };
+                tree.list_item_in(
                     NID_CERT_ROW_BASE + i as u32,
+                    NID_CERT_BANNER,
                     layout::cert_row_rect(i),
                     &format!("PEM Line {}", abs_i + 1),
                     line,
@@ -493,18 +783,18 @@ fn build_jwt_nodes(doc: &CertLabDoc, tree: &mut SemanticTree) {
         false,
     );
 
-    tree.button(
+    push_toggle_btn(
+        tree,
         NID_JWT_VIEW_DECODED,
         layout::jwt_view_decoded_rect(),
         "Decoded JSON View",
-        true,
         doc.jwt_view == JwtSubView::Decoded,
     );
-    tree.button(
+    push_toggle_btn(
+        tree,
         NID_JWT_VIEW_AUDIT,
         layout::jwt_view_audit_rect(),
         "Security Audit View",
-        true,
         doc.jwt_view == JwtSubView::SecurityAudit,
     );
     tree.button(
@@ -536,10 +826,17 @@ fn build_jwt_nodes(doc: &CertLabDoc, tree: &mut SemanticTree) {
         false,
     );
 
+    tree.list(
+        NID_JWT_HDR_LIST,
+        layout::jwt_hdr_list_rect(),
+        "JWT Header Fields",
+        "4 fields",
+    );
     let h_rows = doc.jwt_header_rows();
     for (i, (k, v)) in h_rows.iter().enumerate() {
-        tree.list_item(
+        tree.list_item_in(
             NID_JWT_HEADER_ROW_BASE + i as u32,
+            NID_JWT_HDR_LIST,
             layout::jwt_header_row_rect(i),
             &format!("JWT Header: {k}"),
             v,
@@ -547,10 +844,33 @@ fn build_jwt_nodes(doc: &CertLabDoc, tree: &mut SemanticTree) {
         );
     }
 
+    let json_scroll_val = format!(
+        "{} | line {}",
+        if doc.jwt_view == JwtSubView::Decoded {
+            "Decoded JSON"
+        } else {
+            "Security Audit"
+        },
+        doc.jwt_scroll + 1
+    );
+    tree.scrollarea(
+        NID_JWT_JSON_SCROLL,
+        layout::jwt_header_json_rect(),
+        "JWT Decoded JSON Scroll",
+        &json_scroll_val,
+    );
+
+    tree.list(
+        NID_JWT_CLAIMS_LIST,
+        layout::jwt_claims_list_rect(),
+        "JWT Payload Claims",
+        "8 claims",
+    );
     let c_rows = doc.jwt_claim_rows();
     for (i, (k, v)) in c_rows.iter().enumerate() {
-        tree.list_item(
+        tree.list_item_in(
             NID_JWT_CLAIM_ROW_BASE + i as u32,
+            NID_JWT_CLAIMS_LIST,
             layout::jwt_claim_row_rect(i),
             &format!("JWT Claim: {k}"),
             v,
@@ -567,11 +887,19 @@ fn build_jwt_nodes(doc: &CertLabDoc, tree: &mut SemanticTree) {
 }
 
 fn build_ssh_pwd_nodes(doc: &CertLabDoc, tree: &mut SemanticTree) {
-    let ssh_preview = if doc.ssh_input.len() > 72 {
+    let ssh_preview = if contains_private_key_material(&doc.ssh_input) {
+        String::from("[REDACTED]")
+    } else if doc.ssh_input.len() > 72 {
         format!("{}...", &doc.ssh_input[..69])
     } else {
         doc.ssh_input.clone()
     };
+    tree.list(
+        NID_SSH_LIST,
+        layout::ssh_list_hdr_rect(),
+        "OpenSSH Key Fields",
+        "5 rows",
+    );
     tree.textbox(
         NID_SSH_KEY_INPUT,
         layout::ssh_key_input_rect(),
@@ -596,8 +924,9 @@ fn build_ssh_pwd_nodes(doc: &CertLabDoc, tree: &mut SemanticTree) {
 
     let ssh_rows = doc.ssh_result_rows();
     for (i, (k, v)) in ssh_rows.iter().enumerate() {
-        tree.list_item(
+        tree.list_item_in(
             NID_SSH_ROW_BASE + i as u32,
+            NID_SSH_LIST,
             layout::ssh_row_rect(i),
             &format!("SSH {k}"),
             v,
@@ -641,6 +970,12 @@ fn build_ssh_pwd_nodes(doc: &CertLabDoc, tree: &mut SemanticTree) {
         false,
     );
 
+    tree.list(
+        NID_PWD_LIST,
+        layout::pwd_list_hdr_rect(),
+        "Password Policy Checks",
+        "6 checks",
+    );
     // STRICT ZERO-LEAK: Role::Password + ST_SECRET, empty value!
     tree.password(
         NID_PWD_INPUT,
@@ -689,8 +1024,9 @@ fn build_ssh_pwd_nodes(doc: &CertLabDoc, tree: &mut SemanticTree) {
 
     for (i, chk) in pa.checks.iter().enumerate().take(6) {
         let state = if chk.passed { "PASS" } else { "FAIL" };
-        tree.list_item(
+        tree.list_item_in(
             NID_PWD_CHECK_BASE + i as u32,
+            NID_PWD_LIST,
             layout::pwd_check_row_rect(i),
             &format!("Check: {}", chk.label),
             state,
@@ -733,7 +1069,491 @@ fn build_ssh_pwd_nodes(doc: &CertLabDoc, tree: &mut SemanticTree) {
     );
 }
 
-/// Dispatch an incoming `OP_SEMANTIC_ACT` directly against `CertLabDoc` and `FsBackend`.
+/// Execute a Semantic Control v3 command string against CertLab state (with strict redaction!).
+pub fn execute_command(
+    doc: &mut CertLabDoc,
+    fs: &mut dyn FsBackend,
+    raw: &str,
+) -> SemanticOutcome {
+    let (verb, args) = parse_command_line(raw);
+    if verb.is_empty() {
+        doc.sem_log
+            .log_error(now_ms(), NID_APP_CTL, "cmd.empty", "certlab", "empty command");
+        return SemanticOutcome::Unsupported;
+    }
+
+    // Immediate private key interception regardless of verb
+    if contains_private_key_material(raw) {
+        doc.status = String::from("Private key material blocked and redacted by Zero-Leak Shield");
+        doc.sem_log.log_secret(
+            now_ms(),
+            LogActor::Agent,
+            NID_APP_CTL,
+            "private_key.blocked",
+            "CertLab Control",
+        );
+        return SemanticOutcome::Unsupported;
+    }
+
+    if verb_eq(verb, "help") {
+        let verbs: Vec<&str> = COMMANDS.iter().map(|c| c.verb).collect();
+        doc.status = format!("Commands ({}): {}", COMMANDS.len(), verbs.join(", "));
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "help", "certlab", "listed commands");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "schema") {
+        let js = schema_json(doc);
+        doc.status = format!(
+            "Schema v3: certlab v{} | {} cmds | {}B",
+            env!("CARGO_PKG_VERSION"),
+            COMMANDS.len(),
+            js.len()
+        );
+        doc.sem_log.log_cmd(
+            now_ms(),
+            LogActor::Agent,
+            0,
+            "schema",
+            "certlab",
+            &format!("{} cmds {}B", COMMANDS.len(), js.len()),
+        );
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "status") {
+        let cert_cn = doc
+            .cert_parsed
+            .as_ref()
+            .map(|c| c.subject.cn.as_str())
+            .unwrap_or("none");
+        let summary = format!(
+            "Tab={} | Cert={} | JWT={} | Pwd={} | Shield=ON",
+            doc.tab.label(),
+            cert_cn,
+            doc.jwt_report.sig_status.badge(),
+            doc.pwd_audit.tier.label()
+        );
+        doc.status = summary.clone();
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "status", "certlab", &summary);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "tab") {
+        let (tok, _) = parse_command_line(args);
+        if verb_eq(tok, "x509") || verb_eq(tok, "cert") || verb_eq(tok, "pem") {
+            doc.select_tab(Tab::X509);
+        } else if verb_eq(tok, "jwt") || verb_eq(tok, "hs256") {
+            doc.select_tab(Tab::Jwt);
+        } else if verb_eq(tok, "ssh") || verb_eq(tok, "pwd") || verb_eq(tok, "ssh_pwd") {
+            doc.select_tab(Tab::SshPwd);
+        } else {
+            doc.sem_log
+                .log_error(now_ms(), NID_APP_CTL, "tab", tok, "unknown tab");
+            return SemanticOutcome::Unsupported;
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "tab", doc.tab.label(), "switched");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "cert.preset") {
+        let (tok, _) = parse_command_line(args);
+        if verb_eq(tok, "prev") {
+            doc.prev_cert_preset();
+        } else if verb_eq(tok, "next") {
+            doc.next_cert_preset();
+        } else if let Ok(idx) = tok.parse::<usize>() {
+            if idx >= doc.cert_presets.len() {
+                doc.sem_log
+                    .log_error(now_ms(), NID_APP_CTL, "cert.preset", tok, "out of range");
+                return SemanticOutcome::Unsupported;
+            }
+            doc.select_cert_preset(idx);
+        } else {
+            doc.sem_log
+                .log_error(now_ms(), NID_APP_CTL, "cert.preset", tok, "invalid preset");
+            return SemanticOutcome::Unsupported;
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "cert.preset", tok, &doc.status.clone());
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "cert.view") {
+        let (tok, _) = parse_command_line(args);
+        if verb_eq(tok, "fields") {
+            doc.set_cert_view(CertSubView::Fields);
+        } else if verb_eq(tok, "der") || verb_eq(tok, "asn1") {
+            doc.set_cert_view(CertSubView::Asn1Der);
+        } else if verb_eq(tok, "pem") {
+            doc.set_cert_view(CertSubView::PemArmor);
+        } else {
+            doc.sem_log
+                .log_error(now_ms(), NID_APP_CTL, "cert.view", tok, "unknown view");
+            return SemanticOutcome::Unsupported;
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "cert.view", tok, "ok");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "cert.path") {
+        let p = parse_kv_arg(args, "path").unwrap_or(args).trim();
+        if p.is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.cert_path = String::from(p);
+        doc.status = format!("Certificate path set: {}", doc.cert_path);
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "cert.path", p, "ok");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "cert.load") {
+        let p = parse_kv_arg(args, "path").unwrap_or(args).trim();
+        if !p.is_empty() {
+            doc.cert_path = String::from(p);
+        }
+        return match doc.load_cert_from_fs(fs) {
+            Ok(()) => SemanticOutcome::Ok,
+            Err(e) => {
+                doc.status = format!("Load cert failed: {e}");
+                SemanticOutcome::Unsupported
+            }
+        };
+    }
+
+    if verb_eq(verb, "cert.scan") {
+        return match doc.scan_home_certs(fs) {
+            Ok(_) => SemanticOutcome::Ok,
+            Err(e) => {
+                doc.status = format!("Scan /home failed: {e}");
+                SemanticOutcome::Unsupported
+            }
+        };
+    }
+
+    if verb_eq(verb, "cert.save") {
+        let p = parse_kv_arg(args, "path").unwrap_or(args).trim();
+        if !p.is_empty() {
+            doc.cert_path = String::from(p);
+        }
+        return match doc.save_current_pem(fs) {
+            Ok(()) => SemanticOutcome::Ok,
+            Err(e) => {
+                doc.status = format!("Save PEM failed: {e}");
+                SemanticOutcome::Unsupported
+            }
+        };
+    }
+
+    if verb_eq(verb, "cert.verify") {
+        doc.verify_cert_chain();
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "cert.verify", "x509", &doc.status.clone());
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "cert.expiry") {
+        doc.check_cert_expiry();
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "cert.expiry", "x509", &doc.status.clone());
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "cert.sha256") {
+        let _ = doc.copy_cert_sha256();
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "cert.sha256", "x509", "copied");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "cert.row") {
+        let (tok, _) = parse_command_line(args);
+        let Ok(row) = tok.parse::<usize>() else {
+            return SemanticOutcome::Unsupported;
+        };
+        if row >= CERT_VISIBLE_ROWS {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.tab = Tab::X509;
+        doc.select_cert_row(row);
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "cert.row", tok, "selected");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "cert.scroll") {
+        doc.tab = Tab::X509;
+        return if doc.scroll_cert_arg(args) {
+            doc.sem_log
+                .log_cmd(now_ms(), LogActor::Agent, 0, "cert.scroll", "x509", args.trim());
+            SemanticOutcome::Ok
+        } else {
+            SemanticOutcome::Unsupported
+        };
+    }
+
+    if verb_eq(verb, "jwt.preset") {
+        let (tok, _) = parse_command_line(args);
+        let Ok(idx) = tok.parse::<usize>() else {
+            return SemanticOutcome::Unsupported;
+        };
+        if idx >= doc.jwt_presets.len() {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.select_jwt_preset(idx);
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "jwt.preset", tok, doc.jwt_report.sig_status.badge());
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "jwt.token") {
+        let tok = parse_kv_arg(args, "token").unwrap_or(args).trim();
+        if tok.is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.set_jwt_token(tok);
+        doc.sem_log.log_cmd(
+            now_ms(),
+            LogActor::Agent,
+            0,
+            "jwt.token",
+            "jwt",
+            doc.jwt_report.sig_status.badge(),
+        );
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "jwt.decode") || verb_eq(verb, "jwt.verify") {
+        doc.decode_jwt();
+        doc.sem_log.log_cmd(
+            now_ms(),
+            LogActor::Agent,
+            0,
+            "jwt.decode",
+            "jwt",
+            doc.jwt_report.sig_status.badge(),
+        );
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "jwt.secret") {
+        doc.tab = Tab::Jwt;
+        let trimmed = args.trim();
+        if trimmed.is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        if verb_eq(trimmed, "demo") {
+            doc.load_demo_jwt_secret();
+        } else if verb_eq(trimmed, "clear") {
+            doc.clear_jwt_secret();
+        } else {
+            let val = parse_kv_arg(args, "secret").unwrap_or(trimmed);
+            doc.set_jwt_secret(val);
+        }
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "jwt.sign") {
+        doc.resign_current_jwt();
+        doc.sem_log.log_cmd(
+            now_ms(),
+            LogActor::Agent,
+            0,
+            "jwt.sign",
+            "jwt",
+            doc.jwt_report.sig_status.badge(),
+        );
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "jwt.tamper") {
+        doc.tamper_jwt_signature();
+        doc.sem_log.log_cmd(
+            now_ms(),
+            LogActor::Agent,
+            0,
+            "jwt.tamper",
+            "jwt",
+            doc.jwt_report.sig_status.badge(),
+        );
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "jwt.view") {
+        let (tok, _) = parse_command_line(args);
+        if verb_eq(tok, "decoded") {
+            doc.set_jwt_view(JwtSubView::Decoded);
+        } else if verb_eq(tok, "audit") {
+            doc.set_jwt_view(JwtSubView::SecurityAudit);
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "jwt.view", tok, "ok");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "jwt.scroll") {
+        doc.tab = Tab::Jwt;
+        return if doc.scroll_jwt_arg(args) {
+            doc.sem_log
+                .log_cmd(now_ms(), LogActor::Agent, 0, "jwt.scroll", "jwt", args.trim());
+            SemanticOutcome::Ok
+        } else {
+            SemanticOutcome::Unsupported
+        };
+    }
+
+    if verb_eq(verb, "jwt.copy") {
+        let _ = doc.copy_jwt_claims();
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "jwt.copy", "jwt", "copied");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "ssh.preset") {
+        let (tok, _) = parse_command_line(args);
+        if tok == "0" || verb_eq(tok, "ed25519") {
+            doc.select_ssh_preset(0);
+        } else if tok == "1" || verb_eq(tok, "rsa") || verb_eq(tok, "rsa2048") {
+            doc.select_ssh_preset(1);
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "ssh.preset", tok, "loaded");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "ssh.key") {
+        let key = args.trim();
+        if key.is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.set_ssh_key(key);
+        doc.sem_log.log_cmd(
+            now_ms(),
+            LogActor::Agent,
+            0,
+            "ssh.key",
+            "ssh",
+            if doc.ssh_parsed.is_ok() { "parsed" } else { "error" },
+        );
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "ssh.gen") {
+        doc.generate_next_demo_ssh();
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "ssh.gen", "ed25519", "generated");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "ssh.save") {
+        return match doc.save_current_ssh_pub(fs) {
+            Ok(()) => SemanticOutcome::Ok,
+            Err(e) => {
+                doc.status = format!("Save SSH .pub failed: {e}");
+                SemanticOutcome::Unsupported
+            }
+        };
+    }
+
+    if verb_eq(verb, "ssh.copy") {
+        let (tok, _) = parse_command_line(args);
+        if verb_eq(tok, "sha256") || tok.is_empty() {
+            let _ = doc.copy_ssh_sha256();
+        } else if verb_eq(tok, "md5") {
+            let _ = doc.copy_ssh_md5();
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "ssh.copy", tok, "copied");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "pwd.audit") {
+        doc.tab = Tab::SshPwd;
+        let trimmed = args.trim();
+        if trimmed.is_empty() {
+            doc.status = format!(
+                "Password audited (redacted): {} chars, {}.{} bits [{}]",
+                doc.pwd_audit.length,
+                doc.pwd_audit.effective_entropy_tenths / 10,
+                doc.pwd_audit.effective_entropy_tenths % 10,
+                doc.pwd_audit.tier.label()
+            );
+            doc.sem_log.log_secret(
+                now_ms(),
+                LogActor::Agent,
+                NID_PWD_INPUT,
+                "pwd.audit",
+                "Password Input",
+            );
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(trimmed, "weak") {
+            doc.load_password_preset(0);
+        } else if verb_eq(trimmed, "fair") || verb_eq(trimmed, "moderate") {
+            doc.load_password_preset(1);
+        } else if verb_eq(trimmed, "strong") {
+            doc.load_password_preset(2);
+        } else if verb_eq(trimmed, "gen") {
+            doc.generate_strong_password();
+        } else if verb_eq(trimmed, "clear") {
+            doc.clear_password();
+        } else {
+            let val = parse_kv_arg(args, "password").unwrap_or(trimmed);
+            doc.set_password_input(val);
+        }
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "wipe") {
+        doc.wipe_all_secrets();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "export") {
+        let (tok, _) = parse_command_line(args);
+        let res = if verb_eq(tok, "md") || verb_eq(tok, "markdown") {
+            doc.export_markdown_to_fs(fs)
+        } else if verb_eq(tok, "pdf") {
+            doc.export_pdf_to_fs(fs)
+        } else if verb_eq(tok, "json") {
+            doc.export_json_to_fs(fs)
+        } else {
+            doc.sem_log
+                .log_error(now_ms(), NID_APP_CTL, "export", tok, "unknown format");
+            return SemanticOutcome::Unsupported;
+        };
+        return match res {
+            Ok(_) => SemanticOutcome::Ok,
+            Err(e) => {
+                doc.status = format!("Export failed: {e}");
+                SemanticOutcome::Unsupported
+            }
+        };
+    }
+
+    if verb_eq(verb, "reset") {
+        doc.reset_all_demos();
+        return SemanticOutcome::Ok;
+    }
+
+    doc.sem_log
+        .log_error(now_ms(), NID_APP_CTL, verb, "certlab", "unknown command");
+    SemanticOutcome::Unsupported
+}
+
+/// Dispatch an incoming Semantic Control v3 `OP_SEMANTIC_ACT` directly against `CertLabDoc`
+/// and `FsBackend`, handling ALL 8 `SemanticAction` variants + `SetValue` fallback on `NID_APP_CTL`.
 pub fn handle_semantic_act(
     doc: &mut CertLabDoc,
     fs: &mut dyn FsBackend,
@@ -743,16 +1563,46 @@ pub fn handle_semantic_act(
     let is_click = matches!(action, SemanticAction::Invoke | SemanticAction::Select);
 
     match node_id {
+        // Reserved Root Command/Action Controller
+        NID_APP_CTL => match action {
+            SemanticAction::Command(cmd) | SemanticAction::SetValue(cmd) => {
+                execute_command(doc, fs, cmd)
+            }
+            SemanticAction::Focus => {
+                doc.focus = FocusField::None;
+                SemanticOutcome::Ok
+            }
+            SemanticAction::Scroll(dir) | SemanticAction::Adjust(dir) => match doc.tab {
+                Tab::X509 => {
+                    if doc.scroll_cert_arg(dir) {
+                        SemanticOutcome::Ok
+                    } else {
+                        SemanticOutcome::Unsupported
+                    }
+                }
+                Tab::Jwt => {
+                    if doc.scroll_jwt_arg(dir) {
+                        SemanticOutcome::Ok
+                    } else {
+                        SemanticOutcome::Unsupported
+                    }
+                }
+                Tab::SshPwd => SemanticOutcome::Unsupported,
+            },
+            SemanticAction::Invoke => execute_command(doc, fs, "status"),
+            _ => SemanticOutcome::Unsupported,
+        },
+
         // Top bar
-        NID_TAB_X509 if is_click => {
+        NID_TAB_X509 if is_click || matches!(action, SemanticAction::Focus) => {
             doc.select_tab(Tab::X509);
             SemanticOutcome::Ok
         }
-        NID_TAB_JWT if is_click => {
+        NID_TAB_JWT if is_click || matches!(action, SemanticAction::Focus) => {
             doc.select_tab(Tab::Jwt);
             SemanticOutcome::Ok
         }
-        NID_TAB_SSH_PWD if is_click => {
+        NID_TAB_SSH_PWD if is_click || matches!(action, SemanticAction::Focus) => {
             doc.select_tab(Tab::SshPwd);
             SemanticOutcome::Ok
         }
@@ -834,18 +1684,69 @@ pub fn handle_semantic_act(
         }
 
         // Tab 1: X.509
-        NID_CERT_VIEW_FIELDS if is_click => {
-            doc.set_cert_view(CertSubView::Fields);
-            SemanticOutcome::Ok
-        }
-        NID_CERT_VIEW_DER if is_click => {
-            doc.set_cert_view(CertSubView::Asn1Der);
-            SemanticOutcome::Ok
-        }
-        NID_CERT_VIEW_PEM if is_click => {
-            doc.set_cert_view(CertSubView::PemArmor);
-            SemanticOutcome::Ok
-        }
+        NID_CERT_BANNER => match action {
+            SemanticAction::Scroll(dir) | SemanticAction::Adjust(dir) => {
+                if doc.scroll_cert_arg(dir) {
+                    SemanticOutcome::Ok
+                } else {
+                    SemanticOutcome::Unsupported
+                }
+            }
+            SemanticAction::Focus => {
+                doc.tab = Tab::X509;
+                doc.focus = FocusField::None;
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_CERT_VIEW_FIELDS => match action {
+            SemanticAction::Invoke | SemanticAction::Select => {
+                doc.set_cert_view(CertSubView::Fields);
+                SemanticOutcome::Ok
+            }
+            SemanticAction::Toggle => {
+                let next = match doc.cert_view {
+                    CertSubView::Fields => CertSubView::Asn1Der,
+                    CertSubView::Asn1Der => CertSubView::PemArmor,
+                    CertSubView::PemArmor => CertSubView::Fields,
+                };
+                doc.set_cert_view(next);
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_CERT_VIEW_DER => match action {
+            SemanticAction::Invoke | SemanticAction::Select => {
+                doc.set_cert_view(CertSubView::Asn1Der);
+                SemanticOutcome::Ok
+            }
+            SemanticAction::Toggle => {
+                let next = if doc.cert_view == CertSubView::Asn1Der {
+                    CertSubView::Fields
+                } else {
+                    CertSubView::Asn1Der
+                };
+                doc.set_cert_view(next);
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_CERT_VIEW_PEM => match action {
+            SemanticAction::Invoke | SemanticAction::Select => {
+                doc.set_cert_view(CertSubView::PemArmor);
+                SemanticOutcome::Ok
+            }
+            SemanticAction::Toggle => {
+                let next = if doc.cert_view == CertSubView::PemArmor {
+                    CertSubView::Fields
+                } else {
+                    CertSubView::PemArmor
+                };
+                doc.set_cert_view(next);
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
         NID_CERT_VERIFY_CHAIN if is_click => {
             doc.verify_cert_chain();
             SemanticOutcome::Ok
@@ -924,14 +1825,38 @@ pub fn handle_semantic_act(
             doc.clear_jwt_secret();
             SemanticOutcome::Ok
         }
-        NID_JWT_VIEW_DECODED if is_click => {
-            doc.set_jwt_view(JwtSubView::Decoded);
-            SemanticOutcome::Ok
-        }
-        NID_JWT_VIEW_AUDIT if is_click => {
-            doc.set_jwt_view(JwtSubView::SecurityAudit);
-            SemanticOutcome::Ok
-        }
+        NID_JWT_VIEW_DECODED => match action {
+            SemanticAction::Invoke | SemanticAction::Select => {
+                doc.set_jwt_view(JwtSubView::Decoded);
+                SemanticOutcome::Ok
+            }
+            SemanticAction::Toggle => {
+                let next = if doc.jwt_view == JwtSubView::Decoded {
+                    JwtSubView::SecurityAudit
+                } else {
+                    JwtSubView::Decoded
+                };
+                doc.set_jwt_view(next);
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_JWT_VIEW_AUDIT => match action {
+            SemanticAction::Invoke | SemanticAction::Select => {
+                doc.set_jwt_view(JwtSubView::SecurityAudit);
+                SemanticOutcome::Ok
+            }
+            SemanticAction::Toggle => {
+                let next = if doc.jwt_view == JwtSubView::SecurityAudit {
+                    JwtSubView::Decoded
+                } else {
+                    JwtSubView::SecurityAudit
+                };
+                doc.set_jwt_view(next);
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
         NID_JWT_SIGN if is_click => {
             doc.resign_current_jwt();
             SemanticOutcome::Ok
@@ -944,6 +1869,21 @@ pub fn handle_semantic_act(
             doc.scroll_jwt(3);
             SemanticOutcome::Ok
         }
+        NID_JWT_JSON_SCROLL => match action {
+            SemanticAction::Scroll(dir) | SemanticAction::Adjust(dir) => {
+                if doc.scroll_jwt_arg(dir) {
+                    SemanticOutcome::Ok
+                } else {
+                    SemanticOutcome::Unsupported
+                }
+            }
+            SemanticAction::Focus => {
+                doc.tab = Tab::Jwt;
+                doc.focus = FocusField::None;
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
         NID_JWT_COPY_CLAIMS if is_click => {
             let _ = doc.copy_jwt_claims();
             SemanticOutcome::Ok
@@ -1021,6 +1961,13 @@ pub fn handle_semantic_act(
                 doc.pwd_audit.effective_entropy_tenths % 10,
                 doc.pwd_audit.tier.label()
             );
+            doc.sem_log.log_secret(
+                now_ms(),
+                LogActor::Agent,
+                NID_PWD_INPUT,
+                "pwd.audit",
+                "Password Input",
+            );
             SemanticOutcome::Ok
         }
         NID_PWD_CLEAR | NID_PWD_WIPE if is_click => {
@@ -1047,6 +1994,17 @@ pub fn handle_semantic_act(
             doc.load_password_preset(2);
             SemanticOutcome::Ok
         }
+
+        NID_CERT_DETAIL
+        | NID_JWT_BANNER
+        | NID_JWT_DETAIL
+        | NID_JWT_HDR_LIST
+        | NID_JWT_CLAIMS_LIST
+        | NID_SSH_LIST
+        | NID_PWD_LIST
+        | NID_PWD_METER
+        | NID_PWD_SHIELD
+        | NID_STATUS => SemanticOutcome::Unsupported,
 
         _ => SemanticOutcome::NotFound,
     }

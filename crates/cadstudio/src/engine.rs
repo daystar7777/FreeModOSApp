@@ -5,7 +5,24 @@
 use alloc::{format, string::String, vec, vec::Vec};
 use core::f64::consts::PI;
 
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use studio_io::FsBackend;
+
+/// Cross-target timestamp in milliseconds (pure integer).
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 
 use crate::cad::{
     apply_ortho, distance_mm, entity_area_mm2, entity_bbox, entity_length_mm, find_osnap,
@@ -250,8 +267,11 @@ pub struct CadDoc {
     /// Target DXF path in `/home`.
     pub file_path: String,
     pub home_files: Vec<String>,
+    pub layer_scroll: usize,
+    pub file_scroll: usize,
     pub dirty: bool,
     pub status: String,
+    pub sem_log: SemanticLogger,
 
     undo_stack: Vec<UndoSnapshot>,
     redo_stack: Vec<UndoSnapshot>,
@@ -282,12 +302,28 @@ impl CadDoc {
             text_input: String::from("NOTE: TOL +/-0.1mm"),
             file_path: String::from("/home/drawing.dxf"),
             home_files: Vec::new(),
+            layer_scroll: 0,
+            file_scroll: 0,
             dirty: false,
             status: String::from("Ready — Mechanical Bracket & Floor Plan loaded (mm)"),
+            sem_log: SemanticLogger::new("cadstudio"),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
         doc.load_showcase_drawing();
+        doc.sem_log.record(
+            now_ms(),
+            app_semantic::NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "cadstudio",
+            &format!("layers={} entities={}", doc.layers.len(), doc.entities.len()),
+        );
         doc
     }
 
@@ -653,6 +689,16 @@ impl CadDoc {
         self.status = format!("Zoom {}% ({:.2} px/mm)", self.camera.zoom_percent(), self.camera.px_per_mm);
     }
 
+    pub fn set_zoom_percent(&mut self, pct: i32) {
+        let clamped = pct.clamp(15, 2200);
+        self.camera.px_per_mm = ((clamped as f64) / 100.0 * 1.80).clamp(0.25, 40.0);
+        self.status = format!(
+            "Zoom {}% ({:.2} px/mm)",
+            self.camera.zoom_percent(),
+            self.camera.px_per_mm
+        );
+    }
+
     pub fn zoom_fit(&mut self, vp_w: i32, vp_h: i32) {
         let mut bb = BBox::EMPTY;
         for ent in &self.entities {
@@ -743,19 +789,126 @@ impl CadDoc {
     }
 
     pub fn add_layer(&mut self) {
+        self.add_layer_named(None);
+    }
+
+    pub fn add_layer_named(&mut self, custom_name: Option<&str>) -> bool {
         if self.layers.len() >= 8 {
             self.status = String::from("Maximum 8 CAD layers reached");
-            return;
+            self.sem_log.log_error(
+                now_ms(),
+                crate::semantic::NID_ADD_LAYER,
+                "layer.add",
+                "layers",
+                "maximum 8 CAD layers reached",
+            );
+            return false;
         }
         self.push_undo();
         let n = self.layers.len();
         let aci_cycle = [5u8, 6, 30, 8, 9, 4, 3, 2];
         let aci = aci_cycle[n % aci_cycle.len()];
-        let name = format!("LAYER_{}", n);
+        let name = match custom_name {
+            Some(s) if !s.trim().is_empty() => String::from(s.trim()),
+            _ => format!("LAYER_{}", n),
+        };
         self.layers.push(CadLayer::new(&name, aci, LineType::Continuous, 0.25));
         self.active_layer = self.layers.len() - 1;
         self.dirty = true;
         self.status = format!("Added layer '{}' (ACI {})", name, aci);
+        true
+    }
+
+    pub fn resolve_layer_index(&self, spec: &str) -> Option<usize> {
+        let s = spec.trim();
+        if s.is_empty() {
+            return None;
+        }
+        if let Ok(idx) = s.parse::<usize>() {
+            return (idx < self.layers.len()).then_some(idx);
+        }
+        self.layers.iter().position(|l| l.name.eq_ignore_ascii_case(s))
+    }
+
+    pub fn scroll_layers(&mut self, delta: i32) {
+        let max_scroll = self.layers.len().saturating_sub(crate::layout::MAX_VISIBLE_LAYERS);
+        if delta < 0 {
+            self.layer_scroll = self.layer_scroll.saturating_sub(delta.unsigned_abs() as usize);
+        } else {
+            self.layer_scroll = (self.layer_scroll + delta as usize).min(max_scroll);
+        }
+    }
+
+    pub fn scroll_files(&mut self, delta: i32) {
+        let max_scroll = self.home_files.len().saturating_sub(crate::layout::MAX_VISIBLE_FILES);
+        if delta < 0 {
+            self.file_scroll = self.file_scroll.saturating_sub(delta.unsigned_abs() as usize);
+        } else {
+            self.file_scroll = (self.file_scroll + delta as usize).min(max_scroll);
+        }
+    }
+
+    /// Programmatically insert a CAD entity (used by Semantic Control v3 commands).
+    pub fn add_entity_checked(
+        &mut self,
+        layer_override: Option<&str>,
+        kind: EntityKind,
+    ) -> Result<u32, &'static str> {
+        let target_layer = match layer_override {
+            Some(name) if !name.trim().is_empty() => {
+                let Some(idx) = self.resolve_layer_index(name) else {
+                    return Err("unknown layer");
+                };
+                if self.layers[idx].locked {
+                    let lname = self.layers[idx].name.clone();
+                    self.status = format!("Cannot add entity: layer '{lname}' is LOCKED");
+                    self.sem_log.log_error(
+                        now_ms(),
+                        crate::semantic::NID_VIEWPORT,
+                        "entity.add",
+                        &lname,
+                        "layer is locked",
+                    );
+                    return Err("layer locked");
+                }
+                self.layers[idx].name.clone()
+            }
+            _ => {
+                if self.active_layer_locked() {
+                    let lname = String::from(self.active_layer_name());
+                    self.status = format!("Cannot add entity: layer '{lname}' is LOCKED");
+                    self.sem_log.log_error(
+                        now_ms(),
+                        crate::semantic::NID_VIEWPORT,
+                        "entity.add",
+                        &lname,
+                        "layer is locked",
+                    );
+                    return Err("layer locked");
+                }
+                String::from(self.active_layer_name())
+            }
+        };
+        let tname = kind.type_name();
+        self.push_undo();
+        let id = self.push_raw(&target_layer, kind);
+        self.selected = Some(id);
+        self.dirty = true;
+        self.status = format!("Added {tname} #{id} on layer '{target_layer}'");
+        Ok(id)
+    }
+
+    pub fn select_entity_by_id(&mut self, id: u32) -> bool {
+        if let Some(ent) = self.entities.iter().find(|e| e.id == id).cloned() {
+            self.selected = Some(id);
+            if let EntityKind::Text { content, .. } = &ent.kind {
+                self.text_input = content.clone();
+            }
+            self.status = format!("Selected {} #{} [{}]", ent.kind.type_name(), ent.id, ent.layer);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn layer_entity_count(&self, layer_name: &str) -> usize {
@@ -888,7 +1041,15 @@ impl CadDoc {
             return false;
         };
         if is_layer_locked(&self.layers, &self.entities[idx].layer) {
-            self.status = format!("Cannot delete: layer '{}' is LOCKED", self.entities[idx].layer);
+            let lname = self.entities[idx].layer.clone();
+            self.status = format!("Cannot delete: layer '{}' is LOCKED", lname);
+            self.sem_log.log_error(
+                now_ms(),
+                crate::semantic::NID_DEL,
+                "entity.delete",
+                &lname,
+                "layer is locked",
+            );
             return false;
         }
         self.push_undo();
@@ -1297,20 +1458,61 @@ impl CadDoc {
             let _ = fs.ensure_dir_tree(&dir);
         }
         let dxf = self.serialize_dxf();
-        fs.write_file(&path, dxf.as_bytes())?;
-        self.file_path = path.clone();
-        self.dirty = false;
-        self.refresh_home_files(fs);
-        self.status = format!("Saved DXF ({} B) -> {}", dxf.len(), path);
-        Ok(path)
+        match fs.write_file(&path, dxf.as_bytes()) {
+            Ok(()) => {
+                self.file_path = path.clone();
+                self.dirty = false;
+                self.refresh_home_files(fs);
+                self.status = format!("Saved DXF ({} B) -> {}", dxf.len(), path);
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "dxf.save",
+                    &path,
+                    &format!("{} B", dxf.len()),
+                );
+                Ok(path)
+            }
+            Err(e) => {
+                self.sem_log
+                    .log_error(now_ms(), crate::semantic::NID_SAVE_DXF, "dxf.save", &path, &e);
+                Err(e)
+            }
+        }
     }
 
     pub fn load_dxf_from_fs(&mut self, fs: &dyn FsBackend, path: &str) -> Result<(), String> {
-        let raw = fs.read_file(path, 4 * 1024 * 1024)?;
-        let text = core::str::from_utf8(&raw).map_err(|_| String::from("DXF is not valid UTF-8/ASCII"))?;
+        let raw = match fs.read_file(path, 4 * 1024 * 1024) {
+            Ok(r) => r,
+            Err(e) => {
+                self.sem_log
+                    .log_error(now_ms(), crate::semantic::NID_LOAD_DXF, "dxf.load", path, &e);
+                return Err(e);
+            }
+        };
+        let text = match core::str::from_utf8(&raw) {
+            Ok(t) => t,
+            Err(_) => {
+                let msg = String::from("DXF is not valid UTF-8/ASCII");
+                self.sem_log
+                    .log_error(now_ms(), crate::semantic::NID_LOAD_DXF, "dxf.load", path, &msg);
+                return Err(msg);
+            }
+        };
         let fname = path.rsplit('/').next().unwrap_or(path);
-        self.load_dxf_str(text, fname).map_err(String::from)?;
+        if let Err(e) = self.load_dxf_str(text, fname) {
+            self.sem_log
+                .log_error(now_ms(), crate::semantic::NID_LOAD_DXF, "dxf.load", path, e);
+            return Err(String::from(e));
+        }
         self.file_path = String::from(path);
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "dxf.load",
+            path,
+            &format!("{} ents", self.entities.len()),
+        );
         Ok(())
     }
 
@@ -1320,9 +1522,29 @@ impl CadDoc {
             let _ = fs.ensure_dir_tree(&dir);
         }
         let svg = self.serialize_svg();
-        fs.write_file(&path, svg.as_bytes())?;
-        self.status = format!("Exported SVG 1.1 ({} B) -> {}", svg.len(), path);
-        Ok(path)
+        match fs.write_file(&path, svg.as_bytes()) {
+            Ok(()) => {
+                self.status = format!("Exported SVG 1.1 ({} B) -> {}", svg.len(), path);
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "svg.export",
+                    &path,
+                    &format!("{} B", svg.len()),
+                );
+                Ok(path)
+            }
+            Err(e) => {
+                self.sem_log.log_error(
+                    now_ms(),
+                    crate::semantic::NID_EXPORT_SVG,
+                    "svg.export",
+                    &path,
+                    &e,
+                );
+                Err(e)
+            }
+        }
     }
 
     pub fn export_pdf_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<String, String> {
@@ -1331,9 +1553,29 @@ impl CadDoc {
             let _ = fs.ensure_dir_tree(&dir);
         }
         let pdf = self.serialize_pdf();
-        fs.write_file(&path, &pdf)?;
-        self.status = format!("Exported Scale PDF 1.4 ({} B) -> {}", pdf.len(), path);
-        Ok(path)
+        match fs.write_file(&path, &pdf) {
+            Ok(()) => {
+                self.status = format!("Exported Scale PDF 1.4 ({} B) -> {}", pdf.len(), path);
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "pdf.export",
+                    &path,
+                    &format!("{} B", pdf.len()),
+                );
+                Ok(path)
+            }
+            Err(e) => {
+                self.sem_log.log_error(
+                    now_ms(),
+                    crate::semantic::NID_EXPORT_PDF,
+                    "pdf.export",
+                    &path,
+                    &e,
+                );
+                Err(e)
+            }
+        }
     }
 
     pub fn refresh_home_files(&mut self, fs: &dyn FsBackend) {
@@ -1348,6 +1590,10 @@ impl CadDoc {
                     self.home_files.push(format!("/home/{}", f.name));
                 }
             }
+        }
+        let max_scroll = self.home_files.len().saturating_sub(crate::layout::MAX_VISIBLE_FILES);
+        if self.file_scroll > max_scroll {
+            self.file_scroll = max_scroll;
         }
     }
 }

@@ -34,11 +34,11 @@ BUILD_FMP = ROOT / "tools" / "build_fmp.py"
 SLOT_PREFIX = b"UPGET_DEFAULT_ID:"
 SLOT_LEN = 64
 DEFAULT_SLOT = b"UPGET_DEFAULT_ID:upget" + b"\x00" * (SLOT_LEN - len(b"UPGET_DEFAULT_ID:upget"))
-UPGET_VERSION = "0.3.2"
-PKG_VERSION = "0.1.1"
+UPGET_VERSION = "0.4.0"
+PKG_VERSION = "0.2.0"
 RECIPE_VERSION_OVERRIDES = {
-    "up-aside": "0.3.1",
-    "up-egolite": "0.3.1",
+    "up-aside": "0.4.0",
+    "up-egolite": "0.4.0",
 }
 
 sys.path.insert(0, str(SDK / "tools"))
@@ -586,8 +586,9 @@ def main() -> int:
     if not INTEROP_CATALOG.is_file():
         raise SystemExit(f"Missing interop catalog JSON (run cargo test first): {INTEROP_CATALOG}")
     catalog = json.loads(INTEROP_CATALOG.read_text(encoding="utf-8"))
-    recipes: list[dict] = catalog["recipes"]
-    assert len(recipes) == 25, f"Expected 25 recipes, got {len(recipes)}"
+    manifest_ids = {a["id"] for a in json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))["apps"]}
+    recipes: list[dict] = [r for r in catalog["recipes"] if r["id"] in manifest_ids]
+    assert len(recipes) == 25, f"Expected 25 manifest up-* recipes, got {len(recipes)}"
 
     print("\n==> Packaging hybrid-signed .fmp packages...")
     built_metas: list[dict] = []

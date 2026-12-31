@@ -7,6 +7,7 @@ pub const WIN_Y: i32 = 55;
 pub const WIDTH: u32 = 840;
 pub const HEIGHT: u32 = 560;
 pub const TITLEBAR_H: i32 = 32;
+pub const APP_CTL_RECT: Rect = Rect::from_xywh(1, 0, (WIDTH as i32) - 2, TITLEBAR_H);
 
 pub const SIDEBAR_W: i32 = 218;
 pub const STATUSBAR_H: i32 = 26;

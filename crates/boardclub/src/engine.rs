@@ -2,6 +2,7 @@
 //! Connect 4, AI turns, hints, undo, history scroll, LLM board commands, and SGF/JSON I/O.
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use studio_io::FsBackend;
 
 use crate::checkers::{CheckersGame, CHK_COLS};
@@ -35,6 +36,7 @@ pub struct BoardClubDoc {
     pub command_input: String,
     pub focus: FocusField,
     pub status: String,
+    pub sem_log: SemanticLogger,
 }
 
 impl BoardClubDoc {
@@ -44,6 +46,20 @@ impl BoardClubDoc {
         let othello = OthelloGame::new();
         let checkers = CheckersGame::new();
         let connect4 = Connect4Game::new();
+        let mut sem_log = SemanticLogger::new("boardclub");
+        sem_log.record(
+            0,
+            0,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            false,
+            "app.start",
+            "boardclub",
+            "Go 9x9 showcase ready",
+        );
         let mut doc = Self {
             active_game: GameKind::Go,
             difficulty: Difficulty::Normal,
@@ -61,6 +77,7 @@ impl BoardClubDoc {
             command_input: String::new(),
             focus: FocusField::None,
             status: String::from("Go 9x9 tactical mid-game ready - Black to play (Click or 'play F5')"),
+            sem_log,
         };
         doc.scroll_history_to_end();
         doc
@@ -68,18 +85,49 @@ impl BoardClubDoc {
 
     pub fn load_stats(&mut self, fs: &dyn FsBackend) {
         self.stats = load_stats_from_fs(fs);
+        self.sem_log.log_file(
+            0,
+            LogActor::App,
+            "stats.load",
+            crate::persist::STATS_PATH,
+            &self.stats_summary_line(),
+        );
     }
 
     pub fn save_stats(&mut self, fs: &mut dyn FsBackend) {
         match save_stats_to_fs(fs, &self.stats) {
-            Ok(()) => self.status = String::from("Club stats saved to /home/.appdata/boardclub/stats.json"),
-            Err(e) => self.status = format!("Stats save failed: {e}"),
+            Ok(()) => {
+                self.status = String::from("Club stats saved to /home/.appdata/boardclub/stats.json");
+                self.sem_log.log_file(
+                    0,
+                    LogActor::App,
+                    "stats.save",
+                    crate::persist::STATS_PATH,
+                    &self.stats_summary_line(),
+                );
+            }
+            Err(e) => {
+                self.sem_log
+                    .log_error(0, 0, "stats.save", crate::persist::STATS_PATH, &e);
+                self.status = format!("Stats save failed: {e}");
+            }
         }
     }
 
     pub fn reset_stats(&mut self, fs: &mut dyn FsBackend) {
         self.stats.reset_all();
-        let _ = save_stats_to_fs(fs, &self.stats);
+        if let Err(e) = save_stats_to_fs(fs, &self.stats) {
+            self.sem_log
+                .log_error(0, 0, "stats.reset", crate::persist::STATS_PATH, &e);
+        } else {
+            self.sem_log.log_file(
+                0,
+                LogActor::App,
+                "stats.reset",
+                crate::persist::STATS_PATH,
+                "reset to 0-0-0",
+            );
+        }
         self.status = String::from("Club win/loss/draw stats reset");
     }
 
@@ -192,6 +240,17 @@ impl BoardClubDoc {
 
     pub fn history_last(&mut self) {
         self.scroll_history_to_end();
+    }
+
+    pub fn max_history_scroll(&self) -> usize {
+        self.active_history()
+            .len()
+            .saturating_sub(VISIBLE_HISTORY_ROWS)
+    }
+
+    pub fn set_history_scroll(&mut self, pos: usize) {
+        let max_s = self.max_history_scroll();
+        self.history_scroll = pos.min(max_s);
     }
 
     pub fn visible_history_slice(&self) -> &[MoveEntry] {
@@ -666,15 +725,40 @@ impl BoardClubDoc {
 
     pub fn export_sgf_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<(), String> {
         let sgf = export_go_sgf(&self.go, self.difficulty);
-        fs.write_file(SGF_PATH, sgf.as_bytes())?;
+        if let Err(e) = fs.write_file(SGF_PATH, sgf.as_bytes()) {
+            self.sem_log.log_error(0, 0, "sgf.export", SGF_PATH, &e);
+            return Err(e);
+        }
+        let detail = format!("{} moves ({}B)", self.go.raw_moves.len(), sgf.len());
+        self.sem_log
+            .log_file(0, LogActor::App, "sgf.export", SGF_PATH, &detail);
         self.status = format!("Exported Go SGF ({} moves) -> {SGF_PATH}", self.go.raw_moves.len());
         Ok(())
     }
 
     pub fn import_sgf_from_fs(&mut self, fs: &dyn FsBackend) -> Result<(), String> {
-        let bytes = fs.read_file(SGF_PATH, 65_536)?;
-        let text = core::str::from_utf8(&bytes).map_err(|_| String::from("Invalid UTF-8 SGF"))?;
-        let loaded = import_go_sgf(text)?;
+        let bytes = match fs.read_file(SGF_PATH, 65_536) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(0, 0, "sgf.import", SGF_PATH, &e);
+                return Err(e);
+            }
+        };
+        let text = match core::str::from_utf8(&bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                let err = String::from("Invalid UTF-8 SGF");
+                self.sem_log.log_error(0, 0, "sgf.import", SGF_PATH, &err);
+                return Err(err);
+            }
+        };
+        let loaded = match import_go_sgf(text) {
+            Ok(g) => g,
+            Err(e) => {
+                self.sem_log.log_error(0, 0, "sgf.import", SGF_PATH, &e);
+                return Err(e);
+            }
+        };
         let mv_cnt = loaded.raw_moves.len();
         self.go = loaded;
         self.active_game = GameKind::Go;
@@ -682,6 +766,9 @@ impl BoardClubDoc {
         self.hint = None;
         self.selected_col_filter = None;
         self.scroll_history_to_end();
+        let detail = format!("{mv_cnt} moves");
+        self.sem_log
+            .log_file(0, LogActor::App, "sgf.import", SGF_PATH, &detail);
         self.status = format!("Imported Go SGF ({mv_cnt} moves) <- {SGF_PATH}");
         Ok(())
     }
@@ -695,15 +782,44 @@ impl BoardClubDoc {
             &self.checkers,
             &self.connect4,
         );
-        fs.write_file(BOARD_JSON_PATH, json.as_bytes())?;
+        if let Err(e) = fs.write_file(BOARD_JSON_PATH, json.as_bytes()) {
+            self.sem_log
+                .log_error(0, 0, "board.save", BOARD_JSON_PATH, &e);
+            return Err(e);
+        }
+        let detail = format!("{}B", json.len());
+        self.sem_log
+            .log_file(0, LogActor::App, "board.save", BOARD_JSON_PATH, &detail);
         self.status = format!("Saved all 4 boards -> {BOARD_JSON_PATH}");
         Ok(())
     }
 
     pub fn load_board_json_from_fs(&mut self, fs: &dyn FsBackend) -> Result<(), String> {
-        let bytes = fs.read_file(BOARD_JSON_PATH, 131_072)?;
-        let text = core::str::from_utf8(&bytes).map_err(|_| String::from("Invalid UTF-8 JSON"))?;
-        let payload = deserialize_board_json(text)?;
+        let bytes = match fs.read_file(BOARD_JSON_PATH, 131_072) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log
+                    .log_error(0, 0, "board.load", BOARD_JSON_PATH, &e);
+                return Err(e);
+            }
+        };
+        let text = match core::str::from_utf8(&bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                let err = String::from("Invalid UTF-8 JSON");
+                self.sem_log
+                    .log_error(0, 0, "board.load", BOARD_JSON_PATH, &err);
+                return Err(err);
+            }
+        };
+        let payload = match deserialize_board_json(text) {
+            Ok(p) => p,
+            Err(e) => {
+                self.sem_log
+                    .log_error(0, 0, "board.load", BOARD_JSON_PATH, &e);
+                return Err(e);
+            }
+        };
         self.active_game = payload.active_game;
         self.difficulty = payload.difficulty;
         self.go = payload.go;
@@ -719,6 +835,13 @@ impl BoardClubDoc {
         self.hint = None;
         self.selected_col_filter = None;
         self.scroll_history_to_end();
+        self.sem_log.log_file(
+            0,
+            LogActor::App,
+            "board.load",
+            BOARD_JSON_PATH,
+            self.active_game.tab_label(),
+        );
         self.status = format!("Loaded boardclub state <- {BOARD_JSON_PATH}");
         Ok(())
     }

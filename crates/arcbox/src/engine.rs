@@ -3,6 +3,7 @@
 //! Compiles on BOTH host (`cargo test`) and bare-metal FreeModOS (`x86_64-unknown-none`).
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 
 use crate::archive::{
     build_demo_fmp, build_demo_tar, build_demo_zip, crc32, detect_and_parse, entry_type_label,
@@ -33,15 +34,15 @@ pub trait FsBackend {
     fn mkdir(&mut self, path: &str) -> Result<(), String>;
 }
 
-/// Pure in-memory filesystem backend for deterministic host unit tests.
-#[cfg(test)]
+/// Pure in-memory filesystem backend for deterministic host tests & schema export.
+#[cfg(not(target_os = "none"))]
 #[derive(Debug, Default, Clone)]
 pub struct MemoryFs {
     pub dirs: Vec<String>,
     pub files: Vec<(String, Vec<u8>)>,
 }
 
-#[cfg(test)]
+#[cfg(not(target_os = "none"))]
 impl MemoryFs {
     pub fn new() -> Self {
         let mut fs = Self::default();
@@ -50,6 +51,7 @@ impl MemoryFs {
         fs
     }
 
+    #[cfg(test)]
     pub fn insert_file(&mut self, path: &str, bytes: &[u8]) {
         if let Some(parent) = parent_dir(path) {
             let _ = self.ensure_dir_tree(&parent);
@@ -61,6 +63,7 @@ impl MemoryFs {
         }
     }
 
+    #[cfg(test)]
     fn ensure_dir_tree(&mut self, dir: &str) -> Result<(), String> {
         let mut cur = String::new();
         for seg in dir.split('/').filter(|s| !s.is_empty()) {
@@ -74,7 +77,7 @@ impl MemoryFs {
     }
 }
 
-#[cfg(test)]
+#[cfg(not(target_os = "none"))]
 impl FsBackend for MemoryFs {
     fn list_dir(&self, path: &str) -> Result<Vec<DiskFile>, String> {
         let norm = path.trim_end_matches('/');
@@ -213,6 +216,9 @@ pub struct ArcBoxEngine {
     pub status: String,
     pub status_kind: StatusKind,
     pub logs: Vec<String>,
+    pub sem_log: SemanticLogger,
+    #[cfg(not(target_os = "none"))]
+    pub log_tick: u64,
     pub new_zip_seq: u32,
     pub new_tar_seq: u32,
 }
@@ -220,6 +226,24 @@ pub struct ArcBoxEngine {
 impl ArcBoxEngine {
     pub fn new() -> Self {
         let demo = build_demo_zip(None);
+        let mut sem_log = SemanticLogger::new("arcbox");
+        #[cfg(target_os = "none")]
+        let start_ms = userlib::syscall::clock_ns() / 1_000_000;
+        #[cfg(not(target_os = "none"))]
+        let start_ms = 1u64;
+        sem_log.record(
+            start_ms,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "arcbox",
+            "source=demo_zip",
+        );
         let mut engine = Self {
             source: SourceKind::DemoZip,
             archive: demo,
@@ -238,12 +262,116 @@ impl ArcBoxEngine {
             status: String::from("ArcBox ready"),
             status_kind: StatusKind::Info,
             logs: Vec::new(),
+            sem_log,
+            #[cfg(not(target_os = "none"))]
+            log_tick: start_ms,
             new_zip_seq: 1,
             new_tar_seq: 1,
         };
         engine.rebuild_filter();
         engine.evaluate_integrity_quiet();
         engine
+    }
+
+    pub fn now_ms(&mut self) -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            userlib::syscall::clock_ns() / 1_000_000
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            self.log_tick = self.log_tick.saturating_add(10);
+            self.log_tick
+        }
+    }
+
+    pub fn select_entry_by_spec(&mut self, spec: &str, visible_rows: usize) -> bool {
+        let s = spec.trim();
+        if s.is_empty() {
+            return false;
+        }
+        if let Ok(idx) = s.parse::<usize>() {
+            if idx < self.filtered_indices.len() {
+                self.selected_row = idx;
+                self.preview_scroll = 0;
+                self.ensure_row_visible(visible_rows);
+                return true;
+            }
+            return false;
+        }
+        let lower = s.to_ascii_lowercase();
+        let found = self
+            .filtered_indices
+            .iter()
+            .position(|&ei| self.archive.entries[ei].name.eq_ignore_ascii_case(s))
+            .or_else(|| {
+                self.filtered_indices
+                    .iter()
+                    .position(|&ei| self.archive.entries[ei].name.to_ascii_lowercase().contains(&lower))
+            });
+        if let Some(pos) = found {
+            self.selected_row = pos;
+            self.preview_scroll = 0;
+            self.ensure_row_visible(visible_rows);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn open_archive_by_path<F: FsBackend>(&mut self, fs: &F, path: &str) -> bool {
+        let clean = path.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        let name = clean.rsplit('/').next().unwrap_or(clean);
+        let ts = self.now_ms();
+        match fs.read_file(clean, MAX_READ_ARCHIVE_BYTES) {
+            Ok(bytes) => match detect_and_parse(name, Some(String::from(clean)), &bytes) {
+                Ok(parsed) => {
+                    let count = parsed.entries.len();
+                    let fmt_tag = parsed.format.tag();
+                    self.archive = parsed;
+                    self.selected_disk_idx = self
+                        .active_disk_list()
+                        .iter()
+                        .position(|a| a.path == clean);
+                    self.filter.clear();
+                    self.selected_row = 0;
+                    self.scroll_row = 0;
+                    self.rebuild_filter();
+                    self.evaluate_integrity_quiet();
+                    self.push_log(format!("Opened {clean} ({fmt_tag}, {count} entries)"));
+                    self.sem_log.log_file(
+                        ts,
+                        LogActor::Agent,
+                        "archive.open",
+                        clean,
+                        &format!("{fmt_tag} {count} entries"),
+                    );
+                    self.set_status(
+                        format!("Opened {name} ({count} entries, {})", self.integrity_summary),
+                        StatusKind::Success,
+                    );
+                    true
+                }
+                Err(e) => {
+                    self.push_log(format!("Parse error on {clean}: {}", e.message));
+                    self.sem_log.log_error(ts, NID_APP_CTL, "archive.open", clean, &e.message);
+                    self.set_status(
+                        format!("Failed to parse {name}: {}", e.message),
+                        StatusKind::Error,
+                    );
+                    false
+                }
+            },
+            Err(e) => {
+                self.push_log(format!("Read error on {clean}: {e}"));
+                self.sem_log.log_error(ts, NID_APP_CTL, "archive.open", clean, &e);
+                self.set_status(format!("Cannot read {name}: {e}"), StatusKind::Error);
+                false
+            }
+        }
     }
 
     pub fn init<F: FsBackend>(&mut self, fs: &F) {
@@ -578,6 +706,7 @@ impl ArcBoxEngine {
         let Some(item) = self.active_disk_list().get(idx).cloned() else {
             return false;
         };
+        let ts = self.now_ms();
         match fs.read_file(&item.path, MAX_READ_ARCHIVE_BYTES) {
             Ok(bytes) => match detect_and_parse(&item.name, Some(item.path.clone()), &bytes) {
                 Ok(parsed) => {
@@ -588,12 +717,19 @@ impl ArcBoxEngine {
                     self.scroll_row = 0;
                     self.rebuild_filter();
                     self.evaluate_integrity_quiet();
+                    let detail = format!(
+                        "{} {} entries",
+                        self.archive.format.tag(),
+                        self.archive.entries.len()
+                    );
                     self.push_log(format!(
                         "Opened {} ({}, {} entries)",
                         item.path,
                         self.archive.format.tag(),
                         self.archive.entries.len()
                     ));
+                    self.sem_log
+                        .log_file(ts, LogActor::App, "archive.open", &item.path, &detail);
                     self.set_status(
                         format!(
                             "Opened {} ({} entries, {})",
@@ -607,6 +743,8 @@ impl ArcBoxEngine {
                 }
                 Err(e) => {
                     self.push_log(format!("Parse error on {}: {}", item.path, e.message));
+                    self.sem_log
+                        .log_error(ts, 0, "archive.open", &item.path, &e.message);
                     self.set_status(
                         format!("Failed to parse {}: {}", item.name, e.message),
                         StatusKind::Error,
@@ -616,6 +754,7 @@ impl ArcBoxEngine {
             },
             Err(e) => {
                 self.push_log(format!("Read error on {}: {e}", item.path));
+                self.sem_log.log_error(ts, 0, "archive.open", &item.path, &e);
                 self.set_status(format!("Cannot read {}: {e}", item.name), StatusKind::Error);
                 false
             }
@@ -649,6 +788,7 @@ impl ArcBoxEngine {
             self.scroll_row = 0;
             self.rebuild_filter();
             self.evaluate_integrity_quiet();
+            let ts = self.now_ms();
             if saved_ok {
                 self.source = SourceKind::HomeFiles;
                 self.scan_disk_sources(fs);
@@ -656,22 +796,27 @@ impl ArcBoxEngine {
                     .home_archives
                     .iter()
                     .position(|a| a.path == disk_path);
-                self.push_log(format!(
-                    "Created {} ({})",
-                    disk_path,
-                    format_bytes(raw_zip.len() as u64)
-                ));
+                let sz = format_bytes(raw_zip.len() as u64);
+                self.push_log(format!("Created {} ({sz})", disk_path));
+                self.sem_log.log_file(
+                    ts,
+                    LogActor::App,
+                    "zip.create",
+                    &disk_path,
+                    &format!("{sz} {} entries", self.archive.entries.len()),
+                );
                 self.set_status(
                     format!(
-                        "Created {} ({}, {} entries)",
+                        "Created {} ({sz}, {} entries)",
                         disk_path,
-                        format_bytes(raw_zip.len() as u64),
                         self.archive.entries.len()
                     ),
                     StatusKind::Success,
                 );
             } else {
                 self.push_log(format!("Created in-memory ZIP {filename}"));
+                self.sem_log
+                    .log_error(ts, 0, "zip.create", &disk_path, "disk read-only");
                 self.set_status(
                     format!("Created in-memory {} (disk read-only)", filename),
                     StatusKind::Warning,
@@ -764,21 +909,21 @@ impl ArcBoxEngine {
                 } else {
                     "built-in sample.txt"
                 };
-                self.push_log(format!(
-                    "Added {origin} ({}) -> {}",
-                    format_bytes(sample_bytes.len() as u64),
-                    self.archive.name
-                ));
+                let ts = self.now_ms();
+                let sz = format_bytes(sample_bytes.len() as u64);
+                let aname = self.archive.name.clone();
+                self.push_log(format!("Added {origin} ({sz}) -> {aname}"));
+                self.sem_log
+                    .log_file(ts, LogActor::App, "archive.add", origin, &format!("{sz} -> {aname}"));
                 self.set_status(
-                    format!(
-                        "Added {origin} ({}) to {}",
-                        format_bytes(sample_bytes.len() as u64),
-                        self.archive.name
-                    ),
+                    format!("Added {origin} ({sz}) to {aname}"),
                     StatusKind::Success,
                 );
             }
             Err(e) => {
+                let ts = self.now_ms();
+                self.sem_log
+                    .log_error(ts, 0, "archive.add", "sample.txt", &e.message);
                 self.set_status(format!("Add sample.txt failed: {}", e.message), StatusKind::Error);
             }
         }
@@ -791,10 +936,13 @@ impl ArcBoxEngine {
             return;
         };
 
+        let ts = self.now_ms();
         let safe_rel = match sanitize_extract_path(&entry.name) {
             Ok(p) => p,
             Err(e) => {
                 self.push_log(format!("BLOCKED extraction of '{}': {}", entry.name, e.message));
+                self.sem_log
+                    .log_error(ts, 0, "extract.block", &entry.name, &e.message);
                 self.set_status(
                     format!("Blocked unsafe path '{}': {}", entry.name, e.message),
                     StatusKind::Error,
@@ -811,9 +959,12 @@ impl ArcBoxEngine {
             match ensure_dirs(fs, &dst) {
                 Ok(()) => {
                     self.push_log(format!("Extracted directory -> {dst}"));
+                    self.sem_log
+                        .log_file(ts, LogActor::App, "archive.extract", &dst, "dir");
                     self.set_status(format!("Created directory {dst}"), StatusKind::Success);
                 }
                 Err(e) => {
+                    self.sem_log.log_error(ts, 0, "archive.extract", &dst, &e);
                     self.set_status(format!("Extract failed: {e}"), StatusKind::Error);
                 }
             }
@@ -822,6 +973,7 @@ impl ArcBoxEngine {
 
         if let Some(parent) = parent_dir(&dst) {
             if let Err(e) = ensure_dirs(fs, &parent) {
+                self.sem_log.log_error(ts, 0, "archive.extract", &parent, &e);
                 self.set_status(format!("Extract mkdir failed: {e}"), StatusKind::Error);
                 return;
             }
@@ -829,22 +981,18 @@ impl ArcBoxEngine {
 
         match fs.write_file(&dst, &entry.data) {
             Ok(()) => {
-                self.push_log(format!(
-                    "Extracted {} ({}) -> {dst}",
-                    entry.name,
-                    format_bytes(entry.data.len() as u64)
-                ));
+                let sz = format_bytes(entry.data.len() as u64);
+                self.push_log(format!("Extracted {} ({sz}) -> {dst}", entry.name));
+                self.sem_log
+                    .log_file(ts, LogActor::App, "archive.extract", &dst, &sz);
                 self.set_status(
-                    format!(
-                        "Extracted {} ({}) -> {dst}",
-                        entry.name,
-                        format_bytes(entry.data.len() as u64)
-                    ),
+                    format!("Extracted {} ({sz}) -> {dst}", entry.name),
                     StatusKind::Success,
                 );
             }
             Err(e) => {
                 self.push_log(format!("Extract failed for {dst}: {e}"));
+                self.sem_log.log_error(ts, 0, "archive.extract", &dst, &e);
                 self.set_status(format!("Extract failed: {e}"), StatusKind::Error);
             }
         }
@@ -901,12 +1049,20 @@ impl ArcBoxEngine {
             }
         }
 
+        let ts = self.now_ms();
+        let sz = format_bytes(extracted_bytes);
         self.push_log(format!(
-            "Extract All -> {base}: {extracted_files} files ({}), {blocked} blocked, {errors} errors",
-            format_bytes(extracted_bytes)
+            "Extract All -> {base}: {extracted_files} files ({sz}), {blocked} blocked, {errors} errors"
         ));
 
         if blocked > 0 || errors > 0 {
+            self.sem_log.log_error(
+                ts,
+                0,
+                "archive.extract_all",
+                &base,
+                &format!("{extracted_files} ok, {blocked} blocked, {errors} err"),
+            );
             self.set_status(
                 format!(
                     "Extracted {extracted_files} files to {base} ({blocked} unsafe blocked, {errors} err)"
@@ -914,11 +1070,15 @@ impl ArcBoxEngine {
                 StatusKind::Warning,
             );
         } else {
+            self.sem_log.log_file(
+                ts,
+                LogActor::App,
+                "archive.extract_all",
+                &base,
+                &format!("{extracted_files} files {sz}"),
+            );
             self.set_status(
-                format!(
-                    "Extracted {extracted_files} files ({}) to {base}",
-                    format_bytes(extracted_bytes)
-                ),
+                format!("Extracted {extracted_files} files ({sz}) to {base}"),
                 StatusKind::Success,
             );
         }
@@ -989,14 +1149,22 @@ impl ArcBoxEngine {
         let algo = self.archive.format.integrity_algo();
         let pkg_hash = sha256_short(&self.archive.archive_sha256);
 
+        let ts = self.now_ms();
+        let aname = self.archive.name.clone();
         self.push_log(format!(
-            "Verify {}: {algo} {ok_count}/{total} OK, {corrupt_count} corrupt, {unsafe_count} unsafe (archive sha256:{pkg_hash})",
-            self.archive.name
+            "Verify {aname}: {algo} {ok_count}/{total} OK, {corrupt_count} corrupt, {unsafe_count} unsafe (archive sha256:{pkg_hash})"
         ));
 
         if total == 0 {
             self.set_status("Nothing to verify (archive is empty)", StatusKind::Warning);
         } else if corrupt_count > 0 {
+            self.sem_log.log_error(
+                ts,
+                0,
+                "archive.verify",
+                &aname,
+                &format!("{corrupt_count}/{total} failed {algo}"),
+            );
             self.set_status(
                 format!(
                     "Integrity FAILED: {corrupt_count}/{total} entries failed {algo} check!"
@@ -1004,6 +1172,13 @@ impl ArcBoxEngine {
                 StatusKind::Error,
             );
         } else if unsafe_count > 0 {
+            self.sem_log.log_error(
+                ts,
+                0,
+                "archive.verify",
+                &aname,
+                &format!("{unsafe_count} unsafe paths"),
+            );
             self.set_status(
                 format!(
                     "{algo} passed ({ok_count}/{total}), but {unsafe_count} unsafe paths blocked"
@@ -1011,6 +1186,12 @@ impl ArcBoxEngine {
                 StatusKind::Warning,
             );
         } else {
+            self.sem_log.log_state(
+                ts,
+                "archive.verify",
+                &aname,
+                &format!("{algo} {ok_count}/{total} OK"),
+            );
             self.set_status(
                 format!(
                     "Verified {ok_count}/{total} entries ({algo} OK, archive sha256:{pkg_hash})"
@@ -1060,6 +1241,7 @@ impl ArcBoxEngine {
                 self.scroll_row = 0;
                 self.rebuild_filter();
                 self.evaluate_integrity_quiet();
+                let ts = self.now_ms();
                 if saved_ok {
                     self.source = SourceKind::HomeFiles;
                     self.scan_disk_sources(fs);
@@ -1067,23 +1249,31 @@ impl ArcBoxEngine {
                         .home_archives
                         .iter()
                         .position(|a| a.path == disk_path);
+                    let sz = format_bytes(raw_tar.len() as u64);
                     self.push_log(format!(
-                        "Created USTAR TAR {} ({}, {} files)",
+                        "Created USTAR TAR {} ({sz}, {} files)",
                         disk_path,
-                        format_bytes(raw_tar.len() as u64),
                         self.archive.entries.len()
                     ));
+                    self.sem_log.log_file(
+                        ts,
+                        LogActor::App,
+                        "tar.create",
+                        &disk_path,
+                        &format!("{sz} {} files", self.archive.entries.len()),
+                    );
                     self.set_status(
                         format!(
-                            "Created {} ({}, {} files, USTAR OK)",
+                            "Created {} ({sz}, {} files, USTAR OK)",
                             disk_path,
-                            format_bytes(raw_tar.len() as u64),
                             self.archive.entries.len()
                         ),
                         StatusKind::Success,
                     );
                 } else {
                     self.push_log(format!("Created in-memory USTAR TAR {filename}"));
+                    self.sem_log
+                        .log_error(ts, 0, "tar.create", &disk_path, "disk read-only");
                     self.set_status(
                         format!("Created in-memory {} (disk read-only)", filename),
                         StatusKind::Warning,
@@ -1091,6 +1281,9 @@ impl ArcBoxEngine {
                 }
             }
             Err(e) => {
+                let ts = self.now_ms();
+                self.sem_log
+                    .log_error(ts, 0, "tar.create", &disk_path, &e.message);
                 self.set_status(format!("Create TAR failed: {}", e.message), StatusKind::Error);
             }
         }
@@ -1099,11 +1292,19 @@ impl ArcBoxEngine {
     pub fn action_refresh_home<F: FsBackend>(&mut self, fs: &F) {
         self.filter_focused = false;
         self.scan_disk_sources(fs);
+        let ts = self.now_ms();
+        let detail = format!(
+            "{} /home, {} /home/repo",
+            self.home_archives.len(),
+            self.repo_archives.len()
+        );
         self.push_log(format!(
             "Refreshed disk scan: {} archive(s) in /home, {} .fmp in /home/repo",
             self.home_archives.len(),
             self.repo_archives.len()
         ));
+        self.sem_log
+            .log_file(ts, LogActor::App, "home.scan", HOME_DIR, &detail);
         self.set_status(
             format!(
                 "Scanned /home: {} archives | /home/repo: {} .fmp packages",

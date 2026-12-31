@@ -1,20 +1,29 @@
-//! OS-Native Semantic UI tree builder and `OP_SEMANTIC_ACT` router for CardDeck FSRS.
+//! OS-Native Semantic UI v3 tree builder, declarative command schema, and `OP_SEMANTIC_ACT`
+//! router for CardDeck FSRS.
 //!
 //! Compiles on BOTH host (`cargo test`) and bare-metal FreeModOS (`target_os = "none"`),
-//! guaranteeing that every visible control, deck, flashcard, FSRS metric, and status
-//! readout is exposed with exact window-local rects and supports direct zero-coordinate
-//! semantic actions (`Invoke`, `SetValue`, `Toggle`, `Select`, `Focus`).
+//! exposing `NID_APP_CTL` (`id=1`), `Role::ScrollArea` deck/card containers with `parent_id`
+//! links, `Role::Slider` target-retention control, all 8 `SemanticAction` variants, and a
+//! complete `COMMANDS` schema covering decks, FSRS reviews, browsing, stats, and CSV I/O.
 #![cfg_attr(not(target_os = "none"), allow(dead_code))]
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use app_semantic::{Role, SemanticAction, SemanticOutcome, SemanticTree, ST_VISIBLE};
+use app_semantic::{
+    parse_adjust_delta, parse_command_line, parse_kv_arg, verb_eq, CommandSpec, LogActor, Role,
+    SemanticAction, SemanticOutcome, SemanticTree, CAP_INVOKE, CAP_TOGGLE, ST_ENABLED,
+    ST_INTERACTIVE, ST_SELECTED, ST_VISIBLE,
+};
 
-use crate::engine::{format_count, format_days, format_tenths, AppState, CardState, FocusField, Rating};
+pub use app_semantic::NID_APP_CTL;
+
+use crate::engine::{
+    format_count, format_days, format_tenths, now_ms, AppState, CardState, FocusField, Rating,
+};
 use crate::layout::*;
 
-// --- Stable Semantic Node IDs ---
+// --- Stable Semantic Node IDs (NID_APP_CTL = 1 is reserved) ---
 // 10..19: Navigation tabs
 pub const NODE_TAB_STUDY: u32 = 10;
 pub const NODE_TAB_BROWSE: u32 = 11;
@@ -48,11 +57,12 @@ pub const NODE_BTN_BROWSE_DELETE: u32 = 44;
 pub const NODE_BTN_EDITOR_SAVE: u32 = 45;
 pub const NODE_BTN_EDITOR_CANCEL: u32 = 46;
 
-// 47..50: Stats view buttons
+// 47..50, 57: Stats view buttons & slider
 pub const NODE_BTN_RETENTION_85: u32 = 47;
 pub const NODE_BTN_RETENTION_90: u32 = 48;
 pub const NODE_BTN_RETENTION_95: u32 = 49;
 pub const NODE_BTN_STATS_ADVANCE_DAY: u32 = 50;
+pub const NODE_SLIDER_RETENTION: u32 = 57;
 
 // 51..56: CSV view buttons
 pub const NODE_BTN_CSV_EXPORT: u32 = 51;
@@ -70,12 +80,12 @@ pub const NODE_INPUT_EDITOR_BACK: u32 = 63;
 pub const NODE_INPUT_EDITOR_HINT: u32 = 64;
 pub const NODE_INPUT_CSV_PATH: u32 = 65;
 
-// 80..89: Sidebar deck list & visible deck rows (81..=85)
+// 80..89: Sidebar deck scrollarea & visible deck rows (81..=85, parent=NODE_DECK_LIST)
 pub const NODE_DECK_LIST: u32 = 80;
 pub const NODE_DECK_ITEM_BASE: u32 = 81;
 pub const NODE_DECK_ITEM_MAX: u32 = 85;
 
-// 99..110: Browse card list & visible card rows (100..=106)
+// 99..110: Browse card scrollarea & visible card rows (100..=106, parent=NODE_BROWSE_LIST)
 pub const NODE_BROWSE_LIST: u32 = 99;
 pub const NODE_BROWSE_ROW_BASE: u32 = 100;
 pub const NODE_BROWSE_ROW_MAX: u32 = 106;
@@ -102,6 +112,170 @@ pub const NODE_OUT_MATURITY: u32 = 137;
 pub const NODE_OUT_CURVE: u32 = 138;
 pub const NODE_OUT_CSV_PREVIEW: u32 = 139;
 
+/// Complete declarative Semantic Control v3 command surface for CardDeck FSRS.
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        verb: "tab",
+        args: "<study|browse|stats|csv>",
+        summary: "Switch active workspace tab",
+    },
+    CommandSpec {
+        verb: "deck.select",
+        args: "<idx|name>",
+        summary: "Select active flashcard deck",
+    },
+    CommandSpec {
+        verb: "deck.new",
+        args: "<NAME>",
+        summary: "Create a new flashcard deck",
+    },
+    CommandSpec {
+        verb: "deck.scroll",
+        args: "<up|down|top|bottom|+N|-N>",
+        summary: "Scroll sidebar decks list",
+    },
+    CommandSpec {
+        verb: "deck.cram",
+        args: "",
+        summary: "Pull upcoming cards into cram queue",
+    },
+    CommandSpec {
+        verb: "deck.reset",
+        args: "",
+        summary: "Reset FSRS progress for active deck",
+    },
+    CommandSpec {
+        verb: "study.flip",
+        args: "[show|hide]",
+        summary: "Flip active flashcard question/answer",
+    },
+    CommandSpec {
+        verb: "study.hint",
+        args: "[on|off|toggle]",
+        summary: "Toggle active flashcard hint",
+    },
+    CommandSpec {
+        verb: "study.skip",
+        args: "",
+        summary: "Skip card to end of today's queue",
+    },
+    CommandSpec {
+        verb: "study.rate",
+        args: "<again|hard|good|easy|1..4>",
+        summary: "Rate active card via FSRS-5",
+    },
+    CommandSpec {
+        verb: "undo",
+        args: "",
+        summary: "Undo last FSRS review",
+    },
+    CommandSpec {
+        verb: "day.advance",
+        args: "[N]",
+        summary: "Advance study clock by +1 or +N days",
+    },
+    CommandSpec {
+        verb: "retention",
+        args: "<85|90|95|+5|-5|inc|dec|min|max>",
+        summary: "Set or adjust FSRS target retention",
+    },
+    CommandSpec {
+        verb: "browse.search",
+        args: "<QUERY>",
+        summary: "Filter cards in active deck",
+    },
+    CommandSpec {
+        verb: "browse.clear",
+        args: "",
+        summary: "Clear browse search filter",
+    },
+    CommandSpec {
+        verb: "browse.select",
+        args: "<row|id=<N>>",
+        summary: "Select card in Browse list",
+    },
+    CommandSpec {
+        verb: "browse.scroll",
+        args: "<up|down|page_up|page_down|top|bottom|+N|-N>",
+        summary: "Scroll Browse card list",
+    },
+    CommandSpec {
+        verb: "card.add",
+        args: "front=<Q> back=<A> [hint=<H>]",
+        summary: "Add flashcard to active deck",
+    },
+    CommandSpec {
+        verb: "card.edit",
+        args: "[front=<Q>] [back=<A>] [hint=<H>]",
+        summary: "Edit selected flashcard fields",
+    },
+    CommandSpec {
+        verb: "card.reset",
+        args: "",
+        summary: "Reset selected card FSRS state",
+    },
+    CommandSpec {
+        verb: "card.delete",
+        args: "",
+        summary: "Delete selected card from deck",
+    },
+    CommandSpec {
+        verb: "csv.path",
+        args: "<PATH>",
+        summary: "Set CSV import/export file path",
+    },
+    CommandSpec {
+        verb: "csv.export",
+        args: "",
+        summary: "Export active deck to CSV file",
+    },
+    CommandSpec {
+        verb: "csv.import",
+        args: "",
+        summary: "Import CSV file into active deck",
+    },
+    CommandSpec {
+        verb: "csv.demo",
+        args: "",
+        summary: "Import 4 built-in demo CSV cards",
+    },
+    CommandSpec {
+        verb: "csv.copy",
+        args: "",
+        summary: "Copy active deck CSV to clipboard",
+    },
+    CommandSpec {
+        verb: "csv.paste",
+        args: "",
+        summary: "Paste CSV from clipboard into deck",
+    },
+    CommandSpec {
+        verb: "save",
+        args: "",
+        summary: "Save all decks and FSRS state",
+    },
+    CommandSpec {
+        verb: "stats",
+        args: "",
+        summary: "Report retention, maturity, and forecast",
+    },
+    CommandSpec {
+        verb: "help",
+        args: "",
+        summary: "List available commands in status",
+    },
+    CommandSpec {
+        verb: "schema",
+        args: "",
+        summary: "Report Semantic v3 schema summary",
+    },
+    CommandSpec {
+        verb: "status",
+        args: "",
+        summary: "Refresh full CardDeck study status",
+    },
+];
+
 /// Optional host/OS side-effect requested after a pure state semantic action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SemanticEffect {
@@ -123,9 +297,33 @@ fn tab_node_id(tab: Tab) -> u32 {
     }
 }
 
-/// Build the complete, deterministic OS-native Semantic UI tree for the current state.
+/// Format compact Semantic Control v3 JSON schema (`<= 8 KiB`) for CardDeck FSRS.
+pub fn schema_json(state: &AppState) -> String {
+    let tree = build_semantic_tree(state);
+    app_semantic::format_schema_json("carddeck", env!("CARGO_PKG_VERSION"), COMMANDS, &tree)
+}
+
+/// Build the complete, deterministic OS-native Semantic UI v3 tree for the current state.
 pub fn build_semantic_tree(state: &AppState) -> SemanticTree {
     let mut tree = SemanticTree::new();
+
+    // 0. Reserved Root Command/Action Controller (NID_APP_CTL = 1)
+    let active_deck_name = state
+        .active_deck()
+        .map(|d| d.name.as_str())
+        .unwrap_or("None");
+    let total_due = state.total_due_all_decks();
+    let total_cards = state.total_cards_all_decks();
+    let ctl_summary = format!(
+        "{} | {} | Day {} | {} due / {} | R={}%",
+        state.tab.label(),
+        active_deck_name,
+        state.current_day,
+        total_due,
+        total_cards,
+        state.desired_retention_pct
+    );
+    tree.app_control(app_control_rect(), "CardDeck FSRS Control", &ctl_summary);
 
     // 1. Top bar navigation tabs
     for tab in Tab::ALL {
@@ -139,8 +337,6 @@ pub fn build_semantic_tree(state: &AppState) -> SemanticTree {
     }
 
     // 2. Top bar readouts & global buttons
-    let total_due = state.total_due_all_decks();
-    let total_cards = state.total_cards_all_decks();
     tree.label_val(
         NODE_OUT_DAY_DUE,
         day_pill_rect(),
@@ -166,13 +362,18 @@ pub fn build_semantic_tree(state: &AppState) -> SemanticTree {
         false,
     );
 
-    // 3. Left sidebar: New Deck + visible deck rows + FSRS telemetry
-    tree.button(
+    // 3. Left sidebar: New Deck + scrollable deck rows + FSRS telemetry
+    let mut new_deck_st = ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_INVOKE | CAP_TOGGLE;
+    if state.adding_deck {
+        new_deck_st |= ST_SELECTED;
+    }
+    tree.push(
         NODE_BTN_NEW_DECK_TOGGLE,
+        Role::Button,
+        new_deck_st,
         new_deck_btn_rect(),
         if state.adding_deck { "Close New Deck" } else { "New Deck" },
-        true,
-        state.adding_deck,
+        "",
     );
     if state.adding_deck {
         tree.textbox(
@@ -192,11 +393,7 @@ pub fn build_semantic_tree(state: &AppState) -> SemanticTree {
     }
 
     let area = deck_list_area(state.adding_deck);
-    let active_deck_name = state
-        .active_deck()
-        .map(|d| d.name.as_str())
-        .unwrap_or("None");
-    tree.list(
+    tree.scrollarea(
         NODE_DECK_LIST,
         area,
         "Decks",
@@ -230,8 +427,9 @@ pub fn build_semantic_tree(state: &AppState) -> SemanticTree {
             "{} due ({} new, {} lrn, {} rev) / {} total",
             counts.due_total, counts.new_due, counts.learn_due, counts.review_due, counts.total
         );
-        tree.list_item(
+        tree.list_item_in(
             NODE_DECK_ITEM_BASE + vis as u32,
+            NODE_DECK_LIST,
             r,
             &lbl,
             &val,
@@ -341,19 +539,28 @@ fn build_study_nodes(tree: &mut SemanticTree, state: &AppState) {
                     &card.hint,
                 );
             }
-            tree.button(
+            let mut hint_st = ST_VISIBLE | ST_INTERACTIVE | CAP_INVOKE | CAP_TOGGLE;
+            if !card.hint.is_empty() {
+                hint_st |= ST_ENABLED;
+            }
+            if state.showing_hint {
+                hint_st |= ST_SELECTED;
+            }
+            tree.push(
                 NODE_BTN_HINT,
+                Role::Button,
+                hint_st,
                 study_hint_btn_rect(),
                 if state.showing_hint { "Hide Hint" } else { "Show Hint" },
-                !card.hint.is_empty(),
-                state.showing_hint,
+                "",
             );
-            tree.button(
+            tree.push(
                 NODE_BTN_SHOW_ANSWER,
+                Role::Button,
+                ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_INVOKE | CAP_TOGGLE,
                 study_show_answer_rect(),
                 "Show Answer",
-                true,
-                false,
+                "",
             );
             tree.button(
                 NODE_BTN_SKIP,
@@ -363,12 +570,13 @@ fn build_study_nodes(tree: &mut SemanticTree, state: &AppState) {
                 false,
             );
         } else {
-            tree.button(
+            tree.push(
                 NODE_BTN_HIDE_ANSWER,
+                Role::Button,
+                ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_INVOKE | CAP_TOGGLE,
                 study_question_flipped_rect(),
                 "Hide Answer",
-                true,
-                false,
+                "",
             );
             tree.label_val(
                 NODE_OUT_QUESTION,
@@ -500,7 +708,7 @@ fn build_browse_nodes(tree: &mut SemanticTree, state: &AppState) {
             state.search_query.trim()
         )
     };
-    tree.list(NODE_BROWSE_LIST, browse_list_rect(), "Deck Cards", &list_val);
+    tree.scrollarea(NODE_BROWSE_LIST, browse_list_rect(), "Deck Cards", &list_val);
 
     if let Some(deck) = state.active_deck() {
         for vis in 0..BROWSE_VISIBLE_ROWS {
@@ -532,8 +740,9 @@ fn build_browse_nodes(tree: &mut SemanticTree, state: &AppState) {
                 format_tenths(card.difficulty),
                 due_txt
             );
-            tree.list_item(
+            tree.list_item_in(
                 NODE_BROWSE_ROW_BASE + vis as u32,
+                NODE_BROWSE_LIST,
                 browse_row_rect(vis),
                 &lbl,
                 &val,
@@ -660,6 +869,15 @@ fn build_stats_nodes(tree: &mut SemanticTree, state: &AppState) {
         stats_kpi_rect(3),
         "Study Day",
         &format!("Day {} ({} due now)", state.current_day, state.total_due_all_decks()),
+    );
+
+    tree.slider(
+        NODE_SLIDER_RETENTION,
+        stats_retention_slider_rect(),
+        "Desired Retention",
+        &format!("{}%", state.desired_retention_pct),
+        true,
+        false,
     );
 
     let ret_btns = [
@@ -792,13 +1010,525 @@ fn build_csv_nodes(tree: &mut SemanticTree, state: &AppState) {
     );
 }
 
+fn unquote(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2 {
+        let b = t.as_bytes();
+        if (b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'') {
+            return &t[1..t.len() - 1];
+        }
+    }
+    t
+}
+
+fn handle_deck_scroll(state: &mut AppState, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let max_vis = if state.adding_deck { 4 } else { 5 };
+    let max_scroll = state.decks.len().saturating_sub(max_vis);
+    if verb_eq(s, "up") {
+        state.scroll_decks(-1);
+    } else if verb_eq(s, "down") {
+        state.scroll_decks(1);
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        state.scroll_decks(-(max_vis as i32));
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        state.scroll_decks(max_vis as i32);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        state.deck_scroll = 0;
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        state.deck_scroll = max_scroll;
+    } else if let Some(v) = parse_adjust_delta(s, state.deck_scroll as i32, 1, 0, max_scroll as i32) {
+        state.deck_scroll = v.max(0) as usize;
+    } else {
+        return SemanticOutcome::Unsupported;
+    }
+    state.status_msg = format!("Decks scroll {}/{}", state.deck_scroll, max_scroll);
+    SemanticOutcome::Ok
+}
+
+fn handle_browse_scroll(state: &mut AppState, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let total = state.filtered_card_indices().len();
+    let max_scroll = total.saturating_sub(BROWSE_VISIBLE_ROWS);
+    if verb_eq(s, "up") {
+        state.scroll_browse(-1);
+    } else if verb_eq(s, "down") {
+        state.scroll_browse(1);
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        state.scroll_browse(-(BROWSE_VISIBLE_ROWS as i32));
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        state.scroll_browse(BROWSE_VISIBLE_ROWS as i32);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        state.browse_scroll = 0;
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        state.browse_scroll = max_scroll;
+    } else if let Some(v) =
+        parse_adjust_delta(s, state.browse_scroll as i32, 1, 0, max_scroll as i32)
+    {
+        state.browse_scroll = v.max(0) as usize;
+    } else {
+        return SemanticOutcome::Unsupported;
+    }
+    state.status_msg = format!("Browse scroll {}/{}", state.browse_scroll, max_scroll);
+    SemanticOutcome::Ok
+}
+
+fn handle_retention_adjust(state: &mut AppState, raw: &str) -> (SemanticOutcome, SemanticEffect) {
+    let clean = raw.trim().strip_suffix('%').unwrap_or(raw.trim()).trim();
+    let Some(next) = parse_adjust_delta(clean, state.desired_retention_pct as i32, 5, 85, 95) else {
+        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    };
+    let snapped = if next <= 87 {
+        85
+    } else if next >= 93 {
+        95
+    } else {
+        90
+    };
+    state.set_retention_pct(snapped);
+    (SemanticOutcome::Ok, SemanticEffect::PersistIfDirty)
+}
+
+fn parse_rating_arg(raw: &str) -> Option<Rating> {
+    let s = raw.trim();
+    if verb_eq(s, "again") || s == "1" {
+        Some(Rating::Again)
+    } else if verb_eq(s, "hard") || s == "2" {
+        Some(Rating::Hard)
+    } else if verb_eq(s, "good") || s == "3" {
+        Some(Rating::Good)
+    } else if verb_eq(s, "easy") || s == "4" {
+        Some(Rating::Easy)
+    } else {
+        None
+    }
+}
+
+/// Execute a Semantic Control v3 command string against CardDeck FSRS state.
+pub fn execute_command(
+    state: &mut AppState,
+    raw: &str,
+) -> (SemanticOutcome, SemanticEffect) {
+    let (verb, args) = parse_command_line(raw);
+    if verb.is_empty() {
+        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    }
+    let ts = now_ms();
+
+    if verb_eq(verb, "tab") {
+        let a = args.trim();
+        let tab = if verb_eq(a, "study") {
+            Tab::Study
+        } else if verb_eq(a, "browse") {
+            Tab::Browse
+        } else if verb_eq(a, "stats") {
+            Tab::Stats
+        } else if verb_eq(a, "csv") {
+            Tab::Csv
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        state.set_tab(tab);
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "tab", tab.label(), a);
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "deck.select") {
+        let Some(idx) = state.resolve_deck_index(unquote(args)) else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        state.select_deck(idx);
+        let dname = state.decks[idx].name.clone();
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "deck.select", &dname, &format!("idx={idx}"));
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "deck.new") {
+        let name = unquote(args);
+        if name.is_empty() {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        state.new_deck_buf = String::from(name);
+        if state.create_new_deck() {
+            state.sem_log.log_cmd(ts, LogActor::Agent, 0, "deck.new", name, "created");
+            return (SemanticOutcome::Ok, SemanticEffect::PersistIfDirty);
+        }
+        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "deck.scroll") {
+        let out = handle_deck_scroll(state, args);
+        if out == SemanticOutcome::Ok {
+            state.sem_log.log_cmd(ts, LogActor::Agent, 0, "deck.scroll", "decks", args.trim());
+        }
+        return (out, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "deck.cram") {
+        state.cram_active_deck();
+        let st = state.status_msg.clone();
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "deck.cram", "deck", &st);
+        return (SemanticOutcome::Ok, SemanticEffect::PersistIfDirty);
+    }
+
+    if verb_eq(verb, "deck.reset") {
+        state.reset_active_deck();
+        let st = state.status_msg.clone();
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "deck.reset", "deck", &st);
+        return (SemanticOutcome::Ok, SemanticEffect::PersistIfDirty);
+    }
+
+    if verb_eq(verb, "study.flip") {
+        if state.current_study_card_index().is_none() {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "toggle") {
+            state.flip_card();
+        } else if verb_eq(a, "show") || verb_eq(a, "answer") {
+            if !state.showing_answer {
+                state.flip_card();
+            }
+        } else if verb_eq(a, "hide") || verb_eq(a, "question") {
+            if state.showing_answer {
+                state.flip_card();
+            }
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        state.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "study.flip",
+            "card",
+            if state.showing_answer { "answer" } else { "question" },
+        );
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "study.hint") {
+        let Some(card) = state.current_study_card() else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        if card.hint.is_empty() {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "toggle") {
+            state.toggle_hint();
+        } else if verb_eq(a, "on") || verb_eq(a, "show") {
+            state.showing_hint = true;
+            state.status_msg = String::from("Showing card hint");
+        } else if verb_eq(a, "off") || verb_eq(a, "hide") {
+            state.showing_hint = false;
+            state.status_msg = String::from("Hint hidden");
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        state.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "study.hint",
+            "card",
+            if state.showing_hint { "on" } else { "off" },
+        );
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "study.skip") {
+        if state.current_study_card_index().is_none() {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        state.skip_current_card();
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "study.skip", "queue", "skipped");
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "study.rate") {
+        let Some(rating) = parse_rating_arg(args) else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        if state.rate_current(rating) {
+            let st = state.status_msg.clone();
+            state.sem_log.log_cmd(ts, LogActor::Agent, 0, "study.rate", rating.label(), &st);
+            return (SemanticOutcome::Ok, SemanticEffect::PersistIfDirty);
+        }
+        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "undo") {
+        if state.undo_last_review() {
+            let st = state.status_msg.clone();
+            state.sem_log.log_cmd(ts, LogActor::Agent, 0, "undo", "review", &st);
+            return (SemanticOutcome::Ok, SemanticEffect::PersistIfDirty);
+        }
+        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "day.advance") {
+        let a = args.trim();
+        let steps: u32 = if a.is_empty() {
+            1
+        } else {
+            let clean = a.strip_prefix('+').unwrap_or(a);
+            match clean.parse::<u32>() {
+                Ok(n) if (1..=365).contains(&n) => n,
+                _ => return (SemanticOutcome::Unsupported, SemanticEffect::None),
+            }
+        };
+        for _ in 0..steps {
+            state.advance_day();
+        }
+        state.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "day.advance",
+            "clock",
+            &format!("day={}", state.current_day),
+        );
+        return (SemanticOutcome::Ok, SemanticEffect::PersistIfDirty);
+    }
+
+    if verb_eq(verb, "retention") {
+        let (out, eff) = handle_retention_adjust(state, args);
+        if out == SemanticOutcome::Ok {
+            state.sem_log.log_cmd(
+                ts,
+                LogActor::Agent,
+                0,
+                "retention",
+                "fsrs",
+                &format!("{}%", state.desired_retention_pct),
+            );
+        }
+        return (out, eff);
+    }
+
+    if verb_eq(verb, "browse.search") {
+        let q = unquote(args);
+        state.tab = Tab::Browse;
+        state.set_field_value(FocusField::BrowseSearch, q);
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "browse.search", "search", q);
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "browse.clear") {
+        state.clear_search();
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "browse.clear", "search", "cleared");
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "browse.select") {
+        let a = args.trim();
+        let filtered = state.filtered_card_indices();
+        let target_row = if let Some(id_str) = parse_kv_arg(a, "id") {
+            let Ok(cid) = id_str.parse::<u32>() else {
+                return (SemanticOutcome::Unsupported, SemanticEffect::None);
+            };
+            state.active_deck().and_then(|d| {
+                filtered
+                    .iter()
+                    .position(|&ci| d.cards.get(ci).is_some_and(|c| c.id == cid))
+            })
+        } else {
+            a.parse::<usize>()
+                .ok()
+                .filter(|&row| row < filtered.len())
+        };
+        let Some(row) = target_row else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        state.tab = Tab::Browse;
+        state.browse_selected = row;
+        state.clamp_browse_scroll(filtered.len());
+        state.editor.active = false;
+        state.focus = FocusField::None;
+        state.status_msg = format!("Selected browse row {row}");
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "browse.select", "card", a);
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "browse.scroll") {
+        let out = handle_browse_scroll(state, args);
+        if out == SemanticOutcome::Ok {
+            state.sem_log.log_cmd(ts, LogActor::Agent, 0, "browse.scroll", "browse", args.trim());
+        }
+        return (out, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "card.add") {
+        let (Some(front), Some(back)) = (parse_kv_arg(args, "front"), parse_kv_arg(args, "back")) else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        let hint = parse_kv_arg(args, "hint").unwrap_or("");
+        if let Some(id) = state.add_card_direct(front, back, hint) {
+            state.sem_log.log_cmd(ts, LogActor::Agent, 0, "card.add", &format!("#{id}"), front);
+            return (SemanticOutcome::Ok, SemanticEffect::PersistIfDirty);
+        }
+        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "card.edit") {
+        let front = parse_kv_arg(args, "front");
+        let back = parse_kv_arg(args, "back");
+        let hint = parse_kv_arg(args, "hint");
+        if front.is_none() && back.is_none() && hint.is_none() {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        if state.edit_selected_card_direct(front, back, hint) {
+            let st = state.status_msg.clone();
+            state.sem_log.log_cmd(ts, LogActor::Agent, 0, "card.edit", "selected", &st);
+            return (SemanticOutcome::Ok, SemanticEffect::PersistIfDirty);
+        }
+        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "card.reset") {
+        if state.reset_selected_browse_card() {
+            state.sem_log.log_cmd(ts, LogActor::Agent, 0, "card.reset", "selected", "reset");
+            return (SemanticOutcome::Ok, SemanticEffect::PersistIfDirty);
+        }
+        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "card.delete") {
+        if state.delete_selected_browse_card() {
+            state.sem_log.log_cmd(ts, LogActor::Agent, 0, "card.delete", "selected", "deleted");
+            return (SemanticOutcome::Ok, SemanticEffect::PersistIfDirty);
+        }
+        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "csv.path") {
+        let p = unquote(args);
+        if p.is_empty() {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        state.set_field_value(FocusField::CsvPath, p);
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "csv.path", p, "set");
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "csv.export") {
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "csv.export", &state.csv_path.clone(), "queued");
+        return (SemanticOutcome::Ok, SemanticEffect::CsvExportFile);
+    }
+
+    if verb_eq(verb, "csv.import") {
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "csv.import", &state.csv_path.clone(), "queued");
+        return (SemanticOutcome::Ok, SemanticEffect::CsvImportFile);
+    }
+
+    if verb_eq(verb, "csv.demo") {
+        let n = state.import_demo_csv();
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "csv.demo", "demo", &format!("{n} cards"));
+        let eff = if n > 0 {
+            SemanticEffect::PersistIfDirty
+        } else {
+            SemanticEffect::None
+        };
+        return (SemanticOutcome::Ok, eff);
+    }
+
+    if verb_eq(verb, "csv.copy") {
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "csv.copy", "clipboard", "queued");
+        return (SemanticOutcome::Ok, SemanticEffect::CsvCopyClip);
+    }
+
+    if verb_eq(verb, "csv.paste") {
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "csv.paste", "clipboard", "queued");
+        return (SemanticOutcome::Ok, SemanticEffect::CsvPasteClip);
+    }
+
+    if verb_eq(verb, "save") {
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "save", "state", "queued");
+        return (SemanticOutcome::Ok, SemanticEffect::PersistExplicit);
+    }
+
+    if verb_eq(verb, "stats") {
+        let (n, l, y, m) = state.maturity_breakdown();
+        let bins = state.forecast_7_days();
+        let msg = format!(
+            "Day {} | R={}% (target {}%) | New:{} Lrn:{} Yng:{} Mat:{} | Due7d:{:?}",
+            state.current_day,
+            state.overall_retention_rate_pct(),
+            state.desired_retention_pct,
+            n,
+            l,
+            y,
+            m,
+            bins
+        );
+        state.status_msg = msg.clone();
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "stats", "fsrs", &msg);
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "help") {
+        state.status_msg = String::from(
+            "Cmds: tab deck.* study.* undo day.advance retention browse.* card.* csv.* save stats",
+        );
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "help", "commands", &format!("{}", COMMANDS.len()));
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "schema") {
+        let js = schema_json(state);
+        state.status_msg = format!("Schema v3: {} cmds, {} bytes", COMMANDS.len(), js.len());
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "schema", "v3", &format!("{}B", js.len()));
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "status") {
+        let dname = state
+            .active_deck()
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| String::from("None"));
+        let msg = format!(
+            "Tab:{} | Deck:{} | Day {} | {} due / {} total | Reviewed today:{} | R={}%",
+            state.tab.label(),
+            dname,
+            state.current_day,
+            state.total_due_all_decks(),
+            state.total_cards_all_decks(),
+            state.reviewed_today,
+            state.desired_retention_pct
+        );
+        state.status_msg = msg.clone();
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "status", &dname, &msg);
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    (SemanticOutcome::Unsupported, SemanticEffect::None)
+}
+
 /// Pure host-testable semantic action handler returning both outcome and optional OS I/O effect.
 pub fn handle_semantic_act_with_effect(
     state: &mut AppState,
     node_id: u32,
     action: SemanticAction<'_>,
 ) -> (SemanticOutcome, SemanticEffect) {
-    // 1. Navigation tabs (always visible)
+    // 0. Reserved Root Command/Action Controller (NID_APP_CTL = 1)
+    if node_id == NID_APP_CTL {
+        return match action {
+            SemanticAction::Command(cmd) | SemanticAction::SetValue(cmd) => {
+                execute_command(state, cmd)
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
+            _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
+        };
+    }
+
+    // 1. Navigation tabs & global controls (always visible)
     match node_id {
         NODE_TAB_STUDY | NODE_TAB_BROWSE | NODE_TAB_STATS | NODE_TAB_CSV => {
             let tab = match node_id {
@@ -825,6 +1555,7 @@ pub fn handle_semantic_act_with_effect(
                         (SemanticOutcome::Ok, SemanticEffect::PersistIfDirty)
                     }
                 }
+                SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                 _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
             };
         }
@@ -834,6 +1565,7 @@ pub fn handle_semantic_act_with_effect(
                     state.start_add_card();
                     (SemanticOutcome::Ok, SemanticEffect::None)
                 }
+                SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                 _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
             };
         }
@@ -843,6 +1575,7 @@ pub fn handle_semantic_act_with_effect(
                     state.toggle_adding_deck();
                     (SemanticOutcome::Ok, SemanticEffect::None)
                 }
+                SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                 _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
             };
         }
@@ -876,6 +1609,14 @@ pub fn handle_semantic_act_with_effect(
                     };
                     (SemanticOutcome::Ok, eff)
                 }
+                SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
+                _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
+            };
+        }
+        NODE_DECK_LIST => {
+            return match action {
+                SemanticAction::Scroll(arg) => (handle_deck_scroll(state, arg), SemanticEffect::None),
+                SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                 _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
             };
         }
@@ -884,6 +1625,9 @@ pub fn handle_semantic_act_with_effect(
 
     // 2. Sidebar deck items (always visible within scrolled slice)
     if (NODE_DECK_ITEM_BASE..=NODE_DECK_ITEM_MAX).contains(&node_id) {
+        if let SemanticAction::Scroll(arg) = action {
+            return (handle_deck_scroll(state, arg), SemanticEffect::None);
+        }
         let vis = (node_id - NODE_DECK_ITEM_BASE) as usize;
         let max_vis = if state.adding_deck { 4 } else { 5 };
         let deck_idx = state.deck_scroll + vis;
@@ -913,6 +1657,7 @@ pub fn handle_semantic_act_with_effect(
                                 state.flip_card();
                                 (SemanticOutcome::Ok, SemanticEffect::None)
                             }
+                            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                         };
                     }
@@ -929,6 +1674,7 @@ pub fn handle_semantic_act_with_effect(
                                     (SemanticOutcome::Ok, SemanticEffect::None)
                                 }
                             }
+                            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                         };
                     }
@@ -938,6 +1684,7 @@ pub fn handle_semantic_act_with_effect(
                                 state.skip_current_card();
                                 (SemanticOutcome::Ok, SemanticEffect::None)
                             }
+                            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                         };
                     }
@@ -952,6 +1699,7 @@ pub fn handle_semantic_act_with_effect(
                                 state.flip_card();
                                 (SemanticOutcome::Ok, SemanticEffect::None)
                             }
+                            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                         };
                     }
@@ -970,6 +1718,7 @@ pub fn handle_semantic_act_with_effect(
                                 state.rate_current(rating);
                                 (SemanticOutcome::Ok, SemanticEffect::PersistIfDirty)
                             }
+                            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                         };
                     }
@@ -983,6 +1732,7 @@ pub fn handle_semantic_act_with_effect(
                                 state.advance_day();
                                 (SemanticOutcome::Ok, SemanticEffect::PersistIfDirty)
                             }
+                            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                         };
                     }
@@ -992,6 +1742,7 @@ pub fn handle_semantic_act_with_effect(
                                 state.cram_active_deck();
                                 (SemanticOutcome::Ok, SemanticEffect::PersistIfDirty)
                             }
+                            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                         };
                     }
@@ -1001,6 +1752,7 @@ pub fn handle_semantic_act_with_effect(
                                 state.reset_active_deck();
                                 (SemanticOutcome::Ok, SemanticEffect::PersistIfDirty)
                             }
+                            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                         };
                     }
@@ -1009,7 +1761,19 @@ pub fn handle_semantic_act_with_effect(
             }
         }
         Tab::Browse => {
+            if node_id == NODE_BROWSE_LIST {
+                return match action {
+                    SemanticAction::Scroll(arg) => {
+                        (handle_browse_scroll(state, arg), SemanticEffect::None)
+                    }
+                    SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
+                    _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
+                };
+            }
             if (NODE_BROWSE_ROW_BASE..=NODE_BROWSE_ROW_MAX).contains(&node_id) {
+                if let SemanticAction::Scroll(arg) = action {
+                    return (handle_browse_scroll(state, arg), SemanticEffect::None);
+                }
                 let vis = (node_id - NODE_BROWSE_ROW_BASE) as usize;
                 let row_pos = state.browse_scroll + vis;
                 let filtered = state.filtered_card_indices();
@@ -1052,6 +1816,7 @@ pub fn handle_semantic_act_with_effect(
                             state.start_add_card();
                             (SemanticOutcome::Ok, SemanticEffect::None)
                         }
+                        SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                         _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                     };
                 }
@@ -1066,6 +1831,7 @@ pub fn handle_semantic_act_with_effect(
                                 (SemanticOutcome::Ok, SemanticEffect::None)
                             }
                         }
+                        SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                         _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                     };
                 }
@@ -1080,6 +1846,7 @@ pub fn handle_semantic_act_with_effect(
                                 (SemanticOutcome::Ok, SemanticEffect::PersistIfDirty)
                             }
                         }
+                        SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                         _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                     };
                 }
@@ -1094,6 +1861,7 @@ pub fn handle_semantic_act_with_effect(
                                 (SemanticOutcome::Ok, SemanticEffect::PersistIfDirty)
                             }
                         }
+                        SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                         _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                     };
                 }
@@ -1132,6 +1900,7 @@ pub fn handle_semantic_act_with_effect(
                             };
                             (SemanticOutcome::Ok, eff)
                         }
+                        SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                         _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                     };
                 }
@@ -1146,6 +1915,7 @@ pub fn handle_semantic_act_with_effect(
                             state.status_msg = "Cancelled card editing".into();
                             (SemanticOutcome::Ok, SemanticEffect::None)
                         }
+                        SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                         _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                     };
                 }
@@ -1153,6 +1923,15 @@ pub fn handle_semantic_act_with_effect(
             }
         }
         Tab::Stats => match node_id {
+            NODE_SLIDER_RETENTION => {
+                return match action {
+                    SemanticAction::Adjust(arg) | SemanticAction::SetValue(arg) => {
+                        handle_retention_adjust(state, arg)
+                    }
+                    SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
+                    _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
+                };
+            }
             NODE_BTN_RETENTION_85 | NODE_BTN_RETENTION_90 | NODE_BTN_RETENTION_95 => {
                 let pct = match node_id {
                     NODE_BTN_RETENTION_85 => 85,
@@ -1164,6 +1943,8 @@ pub fn handle_semantic_act_with_effect(
                         state.set_retention_pct(pct);
                         (SemanticOutcome::Ok, SemanticEffect::PersistIfDirty)
                     }
+                    SemanticAction::Adjust(arg) => handle_retention_adjust(state, arg),
+                    SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                     _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                 };
             }
@@ -1173,6 +1954,7 @@ pub fn handle_semantic_act_with_effect(
                         state.advance_day();
                         (SemanticOutcome::Ok, SemanticEffect::PersistIfDirty)
                     }
+                    SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                     _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                 };
             }
@@ -1195,12 +1977,14 @@ pub fn handle_semantic_act_with_effect(
             NODE_BTN_CSV_EXPORT => {
                 return match action {
                     SemanticAction::Invoke => (SemanticOutcome::Ok, SemanticEffect::CsvExportFile),
+                    SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                     _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                 };
             }
             NODE_BTN_CSV_IMPORT => {
                 return match action {
                     SemanticAction::Invoke => (SemanticOutcome::Ok, SemanticEffect::CsvImportFile),
+                    SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                     _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                 };
             }
@@ -1215,24 +1999,28 @@ pub fn handle_semantic_act_with_effect(
                         };
                         (SemanticOutcome::Ok, eff)
                     }
+                    SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                     _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                 };
             }
             NODE_BTN_CSV_SAVE => {
                 return match action {
                     SemanticAction::Invoke => (SemanticOutcome::Ok, SemanticEffect::PersistExplicit),
+                    SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                     _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                 };
             }
             NODE_BTN_CSV_COPY => {
                 return match action {
                     SemanticAction::Invoke => (SemanticOutcome::Ok, SemanticEffect::CsvCopyClip),
+                    SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                     _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                 };
             }
             NODE_BTN_CSV_PASTE => {
                 return match action {
                     SemanticAction::Invoke => (SemanticOutcome::Ok, SemanticEffect::CsvPasteClip),
+                    SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
                     _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                 };
             }
@@ -1262,11 +2050,14 @@ pub fn handle_semantic_act(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use app_semantic::ST_INTERACTIVE;
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, SemanticLogger,
+        CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE, SCHEMA_JSON_MAX,
+    };
 
     fn assert_tree_clean(state: &AppState) -> SemanticTree {
         let tree = build_semantic_tree(state);
-        tree.assert_valid(WIN_W as i32, WIN_H as i32);
+        tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         // Also verify every interactive node has a unique non-empty label
         let mut labels: Vec<String> = Vec::new();
         for n in tree.nodes() {
@@ -1335,6 +2126,7 @@ mod tests {
         let t_stats = assert_tree_clean(&app);
         assert!(t_stats.find(NODE_OUT_FORECAST).is_some());
         assert!(t_stats.find(NODE_BTN_RETENTION_95).is_some());
+        assert_eq!(t_stats.find(NODE_SLIDER_RETENTION).unwrap().role, Role::Slider);
 
         // 8. CSV view
         app.set_tab(Tab::Csv);
@@ -1516,5 +2308,200 @@ mod tests {
             assert!(app.undo_last_review());
             assert!(app.active_deck().unwrap().cards.iter().any(|c| c.id == rated_id));
         }
+    }
+
+    #[test]
+    fn semantic_v3_commands_set_value_fallback_scroll_and_slider() {
+        let mut app = AppState::new_default();
+        let tree = assert_tree_clean(&app);
+        let ctl = tree.find(NID_APP_CTL).expect("NID_APP_CTL present");
+        assert_eq!(ctl.role, Role::Command);
+        assert_ne!(ctl.states & CAP_COMMAND, 0);
+        assert_ne!(ctl.states & CAP_SET_VALUE, 0);
+        assert_eq!(tree.find(NODE_DECK_LIST).unwrap().role, Role::ScrollArea);
+        assert_ne!(tree.find(NODE_DECK_LIST).unwrap().states & CAP_SCROLL, 0);
+        assert_eq!(
+            tree.find(NODE_DECK_ITEM_BASE).unwrap().parent_id,
+            NODE_DECK_LIST
+        );
+
+        // SetValue fallback on NID_APP_CTL maps to Command
+        assert_eq!(
+            handle_semantic_act(
+                &mut app,
+                NID_APP_CTL,
+                SemanticAction::SetValue("deck.new \"Systems V3\"")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(app.active_deck().unwrap().name, "Systems V3");
+
+        // Exercise full command surface
+        for cmd in [
+            "card.add front=\"What is CR3?\" back=\"Page table root register\" hint=\"x86_64\"",
+            "card.add front=\"What is FSRS?\" back=\"Spaced repetition scheduler\" hint=\"memory\"",
+            "tab study",
+            "study.hint on",
+            "study.flip show",
+            "study.rate good",
+            "undo",
+            "study.skip",
+            "study.flip show",
+            "study.rate easy",
+            "day.advance 2",
+            "deck.cram",
+            "deck.reset",
+            "retention 95",
+            "retention dec",
+            "tab browse",
+            "browse.search CR3",
+            "browse.clear",
+            "browse.select 0",
+            "browse.scroll top",
+            "card.edit hint=\"paging\"",
+            "card.reset",
+            "card.delete",
+            "deck.select 0",
+            "deck.scroll bottom",
+            "deck.scroll top",
+            "tab csv",
+            "csv.path /home/.appdata/carddeck/v3.csv",
+            "csv.demo",
+            "stats",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut app, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "Command failed: {cmd}"
+            );
+        }
+
+        // Verify side-effect commands
+        assert_eq!(
+            handle_semantic_act_with_effect(&mut app, NID_APP_CTL, SemanticAction::Command("csv.export")),
+            (SemanticOutcome::Ok, SemanticEffect::CsvExportFile)
+        );
+        assert_eq!(
+            handle_semantic_act_with_effect(&mut app, NID_APP_CTL, SemanticAction::Command("csv.import")),
+            (SemanticOutcome::Ok, SemanticEffect::CsvImportFile)
+        );
+        assert_eq!(
+            handle_semantic_act_with_effect(&mut app, NID_APP_CTL, SemanticAction::Command("csv.copy")),
+            (SemanticOutcome::Ok, SemanticEffect::CsvCopyClip)
+        );
+        assert_eq!(
+            handle_semantic_act_with_effect(&mut app, NID_APP_CTL, SemanticAction::Command("csv.paste")),
+            (SemanticOutcome::Ok, SemanticEffect::CsvPasteClip)
+        );
+        assert_eq!(
+            handle_semantic_act_with_effect(&mut app, NID_APP_CTL, SemanticAction::Command("save")),
+            (SemanticOutcome::Ok, SemanticEffect::PersistExplicit)
+        );
+
+        // ScrollArea actions on Deck List and Browse List
+        assert_eq!(
+            handle_semantic_act(&mut app, NODE_DECK_LIST, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        app.set_tab(Tab::Browse);
+        let t_browse = assert_tree_clean(&app);
+        assert_eq!(t_browse.find(NODE_BROWSE_LIST).unwrap().role, Role::ScrollArea);
+        assert_eq!(
+            t_browse.find(NODE_BROWSE_ROW_BASE).unwrap().parent_id,
+            NODE_BROWSE_LIST
+        );
+        assert_eq!(
+            handle_semantic_act(&mut app, NODE_BROWSE_LIST, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+
+        // Slider Adjust + SetValue on Stats tab
+        app.set_tab(Tab::Stats);
+        let t_stats = assert_tree_clean(&app);
+        let sl = t_stats.find(NODE_SLIDER_RETENTION).unwrap();
+        assert_eq!(sl.role, Role::Slider);
+        assert_ne!(sl.states & CAP_ADJUST, 0);
+        assert_eq!(
+            handle_semantic_act(&mut app, NODE_SLIDER_RETENTION, SemanticAction::Adjust("max")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(app.desired_retention_pct, 95);
+        assert_eq!(
+            handle_semantic_act(&mut app, NODE_SLIDER_RETENTION, SemanticAction::Adjust("dec")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(app.desired_retention_pct, 90);
+        assert_eq!(
+            handle_semantic_act(&mut app, NODE_SLIDER_RETENTION, SemanticAction::SetValue("85")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(app.desired_retention_pct, 85);
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "unknown", "tab nope", "study.rate ultra", "day.advance 0", "retention bogus"] {
+            assert_eq!(
+                handle_semantic_act(&mut app, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "Expected Unsupported for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn semantic_logger_bounded_redacted_and_dispatch_logged() {
+        let mut app = AppState::new_default();
+        assert!(
+            app.sem_log.entries().iter().any(|e| e.verb == "app.start"),
+            "app.start lifecycle event must be logged on init"
+        );
+
+        let tree = build_semantic_tree(&app);
+        let mut logger = SemanticLogger::new("carddeck");
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            55,
+            Some(SemanticAction::SetValue("study.flip show")),
+            &mut logger,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut app, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert!(app.showing_answer);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().target, "CardDeck FSRS Control");
+
+        assert_logger_bounded_and_redacted(&mut app.sem_log);
+        assert_logger_bounded_and_redacted(&mut logger);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_synced_with_disk() {
+        let app = AppState::new_default();
+        let generated = schema_json(&app);
+        assert!(
+            generated.len() <= SCHEMA_JSON_MAX,
+            "carddeck schema exceeded 8 KiB: {} bytes",
+            generated.len()
+        );
+        assert!(generated.contains("\"app_id\":\"carddeck\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                generated.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, generated,
+            "checked-in semantic.schema.json must match semantic::schema_json(&AppState::new_default())"
+        );
     }
 }

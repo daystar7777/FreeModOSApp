@@ -15,6 +15,7 @@ pub const WIN_W: i32 = 880;
 pub const WIN_H: i32 = 580;
 
 pub const TITLEBAR_H: i32 = 32;
+pub const APP_CTL_RECT: Rect = Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H);
 pub const TOPBAR_RECT: Rect = Rect::from_xywh(0, TITLEBAR_H, WIN_W, 38);
 pub const STAGE_RECT: Rect = Rect::from_xywh(10, 74, 540, 478);
 pub const STATUS_RECT: Rect = Rect::from_xywh(0, 556, WIN_W, 24);
@@ -64,6 +65,7 @@ pub const HIST_FIRST_RECT: Rect = Rect::from_xywh(758, 296, 24, 20);
 pub const HIST_PREV_RECT: Rect = Rect::from_xywh(785, 296, 24, 20);
 pub const HIST_NEXT_RECT: Rect = Rect::from_xywh(812, 296, 24, 20);
 pub const HIST_LAST_RECT: Rect = Rect::from_xywh(839, 296, 24, 20);
+pub const HIST_LIST_RECT: Rect = Rect::from_xywh(564, 318, 300, 80);
 
 pub const CARD_IO_RECT: Rect = Rect::from_xywh(558, 406, 312, 92);
 pub const CMD_INPUT_RECT: Rect = Rect::from_xywh(566, 412, 236, 24);

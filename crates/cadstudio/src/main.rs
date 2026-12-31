@@ -317,9 +317,9 @@ mod tests {
         let mut doc = CadDoc::new();
         let mut fs = MemoryFs::new();
 
-        // Tab 0 (Layers & CAD): verify invariants and >= 38 interactive controls
+        // Tab 0 (Layers & CAD): verify v3 invariants and >= 38 interactive controls
         let tree0 = build_semantic_tree(&doc);
-        tree0.assert_valid(WIN_W, WIN_H);
+        tree0.assert_valid_v3(WIN_W, WIN_H);
         let interactive_count = tree0
             .nodes()
             .iter()
@@ -330,10 +330,10 @@ mod tests {
             "expected >= 38 interactive semantic controls, got {interactive_count}"
         );
 
-        // Tab 1 (Files): verify invariants
+        // Tab 1 (Files): verify v3 invariants
         assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_TAB_FILES, SemanticAction::Select), SemanticOutcome::Ok);
         assert_eq!(doc.inspector_tab, InspectorTab::Files);
-        build_semantic_tree(&doc).assert_valid(WIN_W, WIN_H);
+        build_semantic_tree(&doc).assert_valid_v3(WIN_W, WIN_H);
 
         // Switch back to Layers & CAD and exercise tools, drafting aids, layers, zoom, undo/redo, and file I/O
         assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_TAB_LAYERS, SemanticAction::Select), SemanticOutcome::Ok);
@@ -394,8 +394,241 @@ mod tests {
         assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_LOAD_DXF, SemanticAction::Invoke), SemanticOutcome::Ok);
         assert_eq!(doc.entities.len(), saved_cnt);
 
-        // Re-validate tree with 6 layers
-        build_semantic_tree(&doc).assert_valid(WIN_W, WIN_H);
+        // Re-validate v3 tree with 6 layers
+        build_semantic_tree(&doc).assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_v3_commands_canvas_slider_scroll_and_set_value_fallback() {
+        use crate::semantic::{
+            NID_APP_CTL, NID_FILES_LIST, NID_GRID_STEP, NID_LAYERS_LIST, NID_VIEWPORT,
+        };
+        use app_semantic::{Role, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE};
+
+        let mut doc = CadDoc::new();
+        let mut fs = MemoryFs::new();
+        let tree = build_semantic_tree(&doc);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+
+        let ctl = tree.find(NID_APP_CTL).expect("NID_APP_CTL present");
+        assert_eq!(ctl.role, Role::Command);
+        assert_ne!(ctl.states & CAP_COMMAND, 0);
+        assert_ne!(ctl.states & CAP_SET_VALUE, 0);
+
+        let vp = tree.find(NID_VIEWPORT).expect("CAD canvas present");
+        assert_eq!(vp.role, Role::Canvas);
+        assert_ne!(vp.states & CAP_COMMAND, 0);
+        assert_ne!(vp.states & CAP_SCROLL, 0);
+        assert_ne!(vp.states & CAP_ADJUST, 0);
+
+        let gs = tree.find(NID_GRID_STEP).expect("Grid step slider present");
+        assert_eq!(gs.role, Role::Slider);
+        assert_ne!(gs.states & CAP_ADJUST, 0);
+
+        assert_eq!(tree.find(NID_LAYERS_LIST).unwrap().role, Role::ScrollArea);
+        assert_eq!(tree.find(NID_LAYER_ROW_BASE).unwrap().parent_id, NID_LAYERS_LIST);
+
+        // SetValue fallback on NID_APP_CTL maps to Command
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::SetValue("doc.new")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.entities.len(), 0);
+
+        // Draft every CAD primitive via NID_APP_CTL and NID_VIEWPORT Command
+        for cmd in [
+            "tool line",
+            "draw.line x1=10 y1=10 x2=90 y2=10",
+            "draw.circle cx=50 cy=50 r=20",
+            "draw.arc cx=50 cy=50 r=30 start=0 end=90",
+            "draw.rect x=100 y=20 w=40 h=30",
+            "draw.polyline pts=\"0,0;30,0;30,20\" closed=true",
+            "draw.dim x1=10 y1=10 x2=90 y2=10 offset=12 label=\"80mm\"",
+            "draw.text x=20 y=80 h=4 text=\"FLANGE A\"",
+            "draw.quick",
+            "entity.move dx=5 dy=-5",
+            "text.set \"REV B\"",
+            "measure.add x=0 y=0",
+            "measure.add x=30 y=0",
+            "measure.add x=30 y=40",
+            "measure.clear",
+            "draft.finish open",
+            "layer.add name=HYDRAULICS",
+            "layer.select HYDRAULICS",
+            "layer.vis HYDRAULICS off",
+            "layer.vis HYDRAULICS on",
+            "layer.lock HYDRAULICS on",
+            "layer.lock HYDRAULICS off",
+            "osnap off",
+            "osnap end off",
+            "osnap mid off",
+            "osnap cen off",
+            "osnap on",
+            "ortho on",
+            "grid off",
+            "grid step 5",
+            "grid on",
+            "zoom =150",
+            "zoom fit",
+            "pan dx=10 dy=-5",
+            "undo",
+            "redo",
+            "file.path /home/v3_test.dxf",
+            "dxf.save",
+            "export.svg",
+            "export.pdf",
+            "tab files",
+            "files.refresh",
+            "dxf.load path=/home/v3_test.dxf",
+            "tab layers",
+            "doc.showcase",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "Command failed: {cmd}"
+            );
+        }
+
+        // Direct Canvas Command, Scroll, Adjust, Focus
+        let before_n = doc.entities.len();
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_VIEWPORT,
+                SemanticAction::Command("draw.circle cx=10 cy=10 r=5")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.entities.len(), before_n + 1);
+        let sel_id = doc.selected.unwrap();
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command(&format!("entity.select {sel_id}"))
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("entity.delete")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.entities.len(), before_n);
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_VIEWPORT, SemanticAction::Scroll("right")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_VIEWPORT, SemanticAction::Adjust("+25")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_GRID_STEP, SemanticAction::Adjust("dec")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_LAYERS_LIST, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_TAB_FILES, SemanticAction::Select),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_FILES_LIST, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "unknown", "tool laser", "draw.circle cx=10", "zoom nope", "layer.select nope"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "Expected Unsupported for {bad}"
+            );
+        }
+
+        build_semantic_tree(&doc).assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_logger_bounded_redacted_and_dispatch_logged() {
+        use crate::semantic::NID_APP_CTL;
+        use app_semantic::{
+            assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, SemanticLogger,
+        };
+
+        let mut doc = CadDoc::new();
+        let mut fs = MemoryFs::new();
+        assert!(
+            doc.sem_log.entries().iter().any(|e| e.verb == "app.start"),
+            "app.start lifecycle event must be logged on init"
+        );
+
+        let tree = build_semantic_tree(&doc);
+        let mut logger = SemanticLogger::new("cadstudio");
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            19,
+            Some(SemanticAction::SetValue("draw.circle cx=25 cy=25 r=8")),
+            &mut logger,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().target, "CADStudio Pro Control");
+
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+        assert_logger_bounded_and_redacted(&mut logger);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_synced_with_disk() {
+        use crate::semantic::{schema_json, COMMANDS};
+        use app_semantic::SCHEMA_JSON_MAX;
+
+        let doc = CadDoc::new();
+        let generated = schema_json(&doc);
+        assert!(
+            generated.len() <= SCHEMA_JSON_MAX,
+            "cadstudio schema exceeded 8 KiB: {} bytes",
+            generated.len()
+        );
+        assert!(generated.contains("\"app_id\":\"cadstudio\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                generated.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, generated,
+            "checked-in semantic.schema.json must match semantic::schema_json(&CadDoc::new())"
+        );
     }
 
     #[test]

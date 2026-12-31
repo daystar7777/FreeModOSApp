@@ -7,6 +7,7 @@
 #![deny(clippy::float_arithmetic)]
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -20,7 +21,7 @@ use winproto::{
     VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP, WS_VISIBLE,
 };
 
-use crate::engine::{CertLabDoc, CertSubView, FocusField, JwtSubView, Tab};
+use crate::engine::{now_ms, CertLabDoc, CertSubView, FocusField, JwtSubView, Tab};
 use crate::jwt::JwtSigStatus;
 use crate::layout::{
     self, UiTarget, CERT_VISIBLE_ROWS, SIDEBAR_RECT, STATUS_RECT, TOPBAR_RECT, WIN_H, WIN_W,
@@ -145,16 +146,46 @@ impl App {
         tree.commit_if_changed(client, win, &mut self.semantic_hash);
     }
 
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            semantic::NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "certlab",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
     fn copy_to_clipboard(&self, text: &str) {
         let _ = clipboard::fs_set(clipboard::CF_UTF8, text.as_bytes());
     }
 
     fn handle_click(&mut self, target: UiTarget) {
+        let ts = now_ms();
         match target {
-            UiTarget::TabX509 => self.doc.select_tab(Tab::X509),
-            UiTarget::TabJwt => self.doc.select_tab(Tab::Jwt),
-            UiTarget::TabSshPwd => self.doc.select_tab(Tab::SshPwd),
-            UiTarget::ResetDemo => self.doc.reset_all_demos(),
+            UiTarget::TabX509 => {
+                self.doc.select_tab(Tab::X509);
+                self.doc.sem_log.log_human(ts, semantic::NID_TAB_X509, "tab.select", "X.509", "switch");
+            }
+            UiTarget::TabJwt => {
+                self.doc.select_tab(Tab::Jwt);
+                self.doc.sem_log.log_human(ts, semantic::NID_TAB_JWT, "tab.select", "JWT", "switch");
+            }
+            UiTarget::TabSshPwd => {
+                self.doc.select_tab(Tab::SshPwd);
+                self.doc.sem_log.log_human(ts, semantic::NID_TAB_SSH_PWD, "tab.select", "SSH & Pwd", "switch");
+            }
+            UiTarget::ResetDemo => {
+                self.doc.reset_all_demos();
+                self.doc.sem_log.log_human(ts, semantic::NID_RESET_DEMO, "reset", "certlab", "demos reset");
+            }
             UiTarget::ExportMd | UiTarget::CertExportMd => {
                 if let Err(e) = self.doc.export_markdown_to_fs(&mut self.fs) {
                     self.doc.status = format!("MD export failed: {e}");
@@ -172,10 +203,14 @@ impl App {
             }
 
             // Left Vault
-            UiTarget::CertPreset(i) => self.doc.select_cert_preset(i),
+            UiTarget::CertPreset(i) => {
+                self.doc.select_cert_preset(i);
+                self.doc.sem_log.log_human(ts, semantic::NID_CERT_PRESET_BASE + i as u32, "cert.preset", "x509", &format!("idx={i}"));
+            }
             UiTarget::CertPathInput => {
                 self.doc.focus = FocusField::CertPath;
                 self.doc.status = String::from("Editing certificate path — press Enter to load");
+                self.doc.sem_log.log_human(ts, semantic::NID_CERT_PATH, "focus", "Cert Path", "editing");
             }
             UiTarget::LoadCertFile => {
                 if let Err(e) = self.doc.load_cert_from_fs(&self.fs) {
@@ -187,21 +222,48 @@ impl App {
                     self.doc.status = format!("Scan failed: {e}");
                 }
             }
-            UiTarget::JwtPreset(i) => self.doc.select_jwt_preset(i),
-            UiTarget::SshPreset(i) => self.doc.select_ssh_preset(i),
-            UiTarget::GenDemoSsh | UiTarget::SshGenBtn => self.doc.generate_next_demo_ssh(),
+            UiTarget::JwtPreset(i) => {
+                self.doc.select_jwt_preset(i);
+                self.doc.sem_log.log_human(ts, semantic::NID_JWT_PRESET_BASE + i as u32, "jwt.preset", "jwt", &format!("idx={i}"));
+            }
+            UiTarget::SshPreset(i) => {
+                self.doc.select_ssh_preset(i);
+                self.doc.sem_log.log_human(ts, semantic::NID_SSH_PRESET_BASE + i as u32, "ssh.preset", "ssh", &format!("idx={i}"));
+            }
+            UiTarget::GenDemoSsh | UiTarget::SshGenBtn => {
+                self.doc.generate_next_demo_ssh();
+                self.doc.sem_log.log_human(ts, semantic::NID_SSH_GEN, "ssh.gen", "ed25519", "generated");
+            }
             UiTarget::PwdPreset(i) => self.doc.load_password_preset(i),
             UiTarget::LoadDemoSecret | UiTarget::JwtDemoKeyBtn => self.doc.load_demo_jwt_secret(),
             UiTarget::WipeSecrets => self.doc.wipe_all_secrets(),
 
             // Tab 1: X.509
-            UiTarget::CertViewFields => self.doc.set_cert_view(CertSubView::Fields),
-            UiTarget::CertViewDer => self.doc.set_cert_view(CertSubView::Asn1Der),
-            UiTarget::CertViewPem => self.doc.set_cert_view(CertSubView::PemArmor),
-            UiTarget::CertVerifyChain => self.doc.verify_cert_chain(),
+            UiTarget::CertScrollArea => {
+                self.doc.focus = FocusField::None;
+                self.doc.sem_log.log_human(ts, semantic::NID_CERT_BANNER, "focus", "X.509 View", "active");
+            }
+            UiTarget::CertViewFields => {
+                self.doc.set_cert_view(CertSubView::Fields);
+                self.doc.sem_log.log_human(ts, semantic::NID_CERT_VIEW_FIELDS, "cert.view", "fields", "selected");
+            }
+            UiTarget::CertViewDer => {
+                self.doc.set_cert_view(CertSubView::Asn1Der);
+                self.doc.sem_log.log_human(ts, semantic::NID_CERT_VIEW_DER, "cert.view", "der", "selected");
+            }
+            UiTarget::CertViewPem => {
+                self.doc.set_cert_view(CertSubView::PemArmor);
+                self.doc.sem_log.log_human(ts, semantic::NID_CERT_VIEW_PEM, "cert.view", "pem", "selected");
+            }
+            UiTarget::CertVerifyChain => {
+                self.doc.verify_cert_chain();
+                let detail = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_CERT_VERIFY_CHAIN, "cert.verify", "x509", &detail);
+            }
             UiTarget::CertCopySha256 => {
                 if let Some(fp) = self.doc.copy_cert_sha256() {
                     self.copy_to_clipboard(&fp);
+                    self.doc.sem_log.log_human(ts, semantic::NID_CERT_COPY_SHA256, "cert.sha256", "clipboard", "copied");
                 }
             }
             UiTarget::CertSavePem => {
@@ -209,54 +271,146 @@ impl App {
                     self.doc.status = format!("Save PEM failed: {e}");
                 }
             }
-            UiTarget::CertRow(r) => self.doc.select_cert_row(r),
-            UiTarget::CertScrollUp => self.doc.scroll_cert(-4),
-            UiTarget::CertScrollDown => self.doc.scroll_cert(4),
-            UiTarget::CertCheckExpiry => self.doc.check_cert_expiry(),
-            UiTarget::CertPrev => self.doc.prev_cert_preset(),
-            UiTarget::CertNext => self.doc.next_cert_preset(),
+            UiTarget::CertRow(r) => {
+                self.doc.select_cert_row(r);
+                self.doc.sem_log.log_human(ts, semantic::NID_CERT_ROW_BASE + r as u32, "cert.row", "x509", &format!("row={r}"));
+            }
+            UiTarget::CertScrollUp => {
+                self.doc.scroll_cert(-4);
+                self.doc.sem_log.log_human(ts, semantic::NID_CERT_SCROLL_UP, "scroll", "x509", "up");
+            }
+            UiTarget::CertScrollDown => {
+                self.doc.scroll_cert(4);
+                self.doc.sem_log.log_human(ts, semantic::NID_CERT_SCROLL_DOWN, "scroll", "x509", "down");
+            }
+            UiTarget::CertCheckExpiry => {
+                self.doc.check_cert_expiry();
+                let detail = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_CERT_CHECK_EXPIRY, "cert.expiry", "x509", &detail);
+            }
+            UiTarget::CertPrev => {
+                self.doc.prev_cert_preset();
+                self.doc.sem_log.log_human(ts, semantic::NID_CERT_PREV, "cert.prev", "x509", "prev");
+            }
+            UiTarget::CertNext => {
+                self.doc.next_cert_preset();
+                self.doc.sem_log.log_human(ts, semantic::NID_CERT_NEXT, "cert.next", "x509", "next");
+            }
 
             // Tab 2: JWT
             UiTarget::JwtTokenInput => {
                 self.doc.focus = FocusField::JwtToken;
                 self.doc.status = String::from("Editing JWT token — Ctrl+V to paste, Enter to decode");
+                self.doc.sem_log.log_human(ts, semantic::NID_JWT_TOKEN, "focus", "JWT Token", "editing");
             }
-            UiTarget::JwtDecodeBtn | UiTarget::JwtVerifyBtn => self.doc.decode_jwt(),
-            UiTarget::JwtTamperBtn => self.doc.tamper_jwt_signature(),
+            UiTarget::JwtDecodeBtn | UiTarget::JwtVerifyBtn => {
+                self.doc.decode_jwt();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_JWT_DECODE,
+                    "jwt.verify",
+                    "jwt",
+                    self.doc.jwt_report.sig_status.badge(),
+                );
+            }
+            UiTarget::JwtTamperBtn => {
+                self.doc.tamper_jwt_signature();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_JWT_TAMPER,
+                    "jwt.tamper",
+                    "jwt",
+                    self.doc.jwt_report.sig_status.badge(),
+                );
+            }
             UiTarget::JwtSecretInput => {
                 self.doc.focus = FocusField::JwtSecret;
                 self.doc.status = String::from("Editing HMAC secret (masked, zero-leak) — Enter to verify");
+                self.doc.sem_log.log_secret(ts, LogActor::Human, semantic::NID_JWT_SECRET, "focus", "JWT HMAC Secret");
             }
             UiTarget::JwtClearKeyBtn => self.doc.clear_jwt_secret(),
-            UiTarget::JwtViewDecoded => self.doc.set_jwt_view(JwtSubView::Decoded),
-            UiTarget::JwtViewAudit => self.doc.set_jwt_view(JwtSubView::SecurityAudit),
-            UiTarget::JwtSignBtn => self.doc.resign_current_jwt(),
-            UiTarget::JwtScrollUp => self.doc.scroll_jwt(-3),
-            UiTarget::JwtScrollDown => self.doc.scroll_jwt(3),
+            UiTarget::JwtViewDecoded => {
+                self.doc.set_jwt_view(JwtSubView::Decoded);
+                self.doc.sem_log.log_human(ts, semantic::NID_JWT_VIEW_DECODED, "jwt.view", "decoded", "selected");
+            }
+            UiTarget::JwtViewAudit => {
+                self.doc.set_jwt_view(JwtSubView::SecurityAudit);
+                self.doc.sem_log.log_human(ts, semantic::NID_JWT_VIEW_AUDIT, "jwt.view", "audit", "selected");
+            }
+            UiTarget::JwtSignBtn => {
+                self.doc.resign_current_jwt();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_JWT_SIGN,
+                    "jwt.sign",
+                    "jwt",
+                    self.doc.jwt_report.sig_status.badge(),
+                );
+            }
+            UiTarget::JwtScrollUp => {
+                self.doc.scroll_jwt(-3);
+                self.doc.sem_log.log_human(ts, semantic::NID_JWT_SCROLL_UP, "scroll", "jwt", "up");
+            }
+            UiTarget::JwtScrollDown => {
+                self.doc.scroll_jwt(3);
+                self.doc.sem_log.log_human(ts, semantic::NID_JWT_SCROLL_DOWN, "scroll", "jwt", "down");
+            }
+            UiTarget::JwtJsonScroll => {
+                self.doc.focus = FocusField::None;
+                self.doc.sem_log.log_human(ts, semantic::NID_JWT_JSON_SCROLL, "focus", "JWT JSON", "active");
+            }
             UiTarget::JwtCopyClaims => {
                 let text = self.doc.copy_jwt_claims();
                 self.copy_to_clipboard(&text);
+                self.doc.sem_log.log_human(ts, semantic::NID_JWT_COPY_CLAIMS, "jwt.copy", "clipboard", "copied");
             }
-            UiTarget::JwtHeaderRow(i) => self.doc.select_jwt_row(i),
-            UiTarget::JwtClaimRow(i) => self.doc.select_jwt_row(4 + i),
+            UiTarget::JwtHeaderRow(i) => {
+                self.doc.select_jwt_row(i);
+                self.doc.sem_log.log_human(ts, semantic::NID_JWT_HEADER_ROW_BASE + i as u32, "jwt.row", "header", &format!("row={i}"));
+            }
+            UiTarget::JwtClaimRow(i) => {
+                self.doc.select_jwt_row(4 + i);
+                self.doc.sem_log.log_human(ts, semantic::NID_JWT_CLAIM_ROW_BASE + i as u32, "jwt.row", "claim", &format!("row={i}"));
+            }
 
             // Tab 3: SSH & Password
             UiTarget::SshKeyInput => {
                 self.doc.focus = FocusField::SshKey;
                 self.doc.status = String::from("Editing OpenSSH public key — Ctrl+V to paste, Enter to parse");
+                self.doc.sem_log.log_human(ts, semantic::NID_SSH_KEY_INPUT, "focus", "SSH Key", "editing");
             }
-            UiTarget::SshParseBtn => self.doc.parse_ssh(),
-            UiTarget::SshRow(i) => self.doc.select_ssh_row(i),
-            UiTarget::SshLoadEd25519 => self.doc.select_ssh_preset(0),
-            UiTarget::SshLoadRsa2048 => self.doc.select_ssh_preset(1),
+            UiTarget::SshParseBtn => {
+                self.doc.parse_ssh();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_SSH_PARSE,
+                    "ssh.parse",
+                    "ssh",
+                    if self.doc.ssh_parsed.is_ok() { "ok" } else { "error" },
+                );
+            }
+            UiTarget::SshRow(i) => {
+                self.doc.select_ssh_row(i);
+                self.doc.sem_log.log_human(ts, semantic::NID_SSH_ROW_BASE + i as u32, "ssh.row", "ssh", &format!("row={i}"));
+            }
+            UiTarget::SshLoadEd25519 => {
+                self.doc.select_ssh_preset(0);
+                self.doc.sem_log.log_human(ts, semantic::NID_SSH_LOAD_ED25519, "ssh.preset", "ed25519", "loaded");
+            }
+            UiTarget::SshLoadRsa2048 => {
+                self.doc.select_ssh_preset(1);
+                self.doc.sem_log.log_human(ts, semantic::NID_SSH_LOAD_RSA2048, "ssh.preset", "rsa2048", "loaded");
+            }
             UiTarget::SshCopySha256 => {
                 if let Some(fp) = self.doc.copy_ssh_sha256() {
                     self.copy_to_clipboard(&fp);
+                    self.doc.sem_log.log_human(ts, semantic::NID_SSH_COPY_SHA256, "ssh.sha256", "clipboard", "copied");
                 }
             }
             UiTarget::SshCopyMd5 => {
                 if let Some(fp) = self.doc.copy_ssh_md5() {
                     self.copy_to_clipboard(&fp);
+                    self.doc.sem_log.log_human(ts, semantic::NID_SSH_COPY_MD5, "ssh.md5", "clipboard", "copied");
                 }
             }
             UiTarget::SshSavePub => {
@@ -267,6 +421,7 @@ impl App {
             UiTarget::PwdInput => {
                 self.doc.focus = FocusField::PwdInput;
                 self.doc.status = String::from("Editing password input (masked, zero-leak)");
+                self.doc.sem_log.log_secret(ts, LogActor::Human, semantic::NID_PWD_INPUT, "focus", "Password Input");
             }
             UiTarget::PwdAuditBtn => {
                 self.doc.status = format!(
@@ -276,10 +431,14 @@ impl App {
                     self.doc.pwd_audit.effective_entropy_tenths % 10,
                     self.doc.pwd_audit.tier.label()
                 );
+                self.doc.sem_log.log_secret(ts, LogActor::Human, semantic::NID_PWD_AUDIT, "pwd.audit", "Password Input");
             }
             UiTarget::PwdClearBtn | UiTarget::PwdWipeBtn => self.doc.clear_password(),
             UiTarget::PwdGenStrongBtn => self.doc.generate_strong_password(),
-            UiTarget::PwdCheckRow(i) => self.doc.select_pwd_check(i),
+            UiTarget::PwdCheckRow(i) => {
+                self.doc.select_pwd_check(i);
+                self.doc.sem_log.log_human(ts, semantic::NID_PWD_CHECK_BASE + i as u32, "pwd.check", "policy", &format!("idx={i}"));
+            }
             UiTarget::PwdSampleWeak => self.doc.load_password_preset(0),
             UiTarget::PwdSampleFair => self.doc.load_password_preset(1),
             UiTarget::PwdSampleStrong => self.doc.load_password_preset(2),
@@ -446,29 +605,36 @@ impl App {
         }
 
         if let Some(b) = vk_to_ascii(vk, mods) {
+            let ts = now_ms();
             match b.to_ascii_lowercase() {
                 b'1' => {
                     self.doc.select_tab(Tab::X509);
+                    self.doc.sem_log.log_human(ts, semantic::NID_TAB_X509, "key.1", "X.509", "switch");
                     return true;
                 }
                 b'2' => {
                     self.doc.select_tab(Tab::Jwt);
+                    self.doc.sem_log.log_human(ts, semantic::NID_TAB_JWT, "key.2", "JWT", "switch");
                     return true;
                 }
                 b'3' => {
                     self.doc.select_tab(Tab::SshPwd);
+                    self.doc.sem_log.log_human(ts, semantic::NID_TAB_SSH_PWD, "key.3", "SSH & Pwd", "switch");
                     return true;
                 }
                 b'[' => {
                     self.doc.prev_cert_preset();
+                    self.doc.sem_log.log_human(ts, semantic::NID_CERT_PREV, "key.[", "x509", "prev preset");
                     return true;
                 }
                 b']' => {
                     self.doc.next_cert_preset();
+                    self.doc.sem_log.log_human(ts, semantic::NID_CERT_NEXT, "key.]", "x509", "next preset");
                     return true;
                 }
                 b'r' => {
                     self.doc.reset_all_demos();
+                    self.doc.sem_log.log_human(ts, semantic::NID_RESET_DEMO, "key.r", "certlab", "reset");
                     return true;
                 }
                 _ => {}
@@ -2121,6 +2287,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed state guarantees minimal bare-metal 64 KiB user stack usage
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -2135,6 +2302,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -2147,6 +2315,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -2156,10 +2325,26 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                 }
                 UiEvent::SemanticAct(act) => {
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let arg_len = (act.arg_len as usize).min(act.arg.len());
+                    let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
+                    let tree_snap = semantic::build_semantic_tree_for_dispatch(
+                        &app.doc,
+                        act.node_id,
+                        arg_str,
+                    );
+                    let act_id = act.act_id;
+                    let ts = now_ms();
+                    let mut log_for_dispatch = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("certlab"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log_for_dispatch,
+                        ts,
+                        Some(&tree_snap),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -2170,6 +2355,23 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let inner_logs = core::mem::replace(&mut app.doc.sem_log, log_for_dispatch);
+                    for e in inner_logs.entries() {
+                        app.doc.sem_log.record(
+                            e.ts_ms,
+                            e.node_id,
+                            if e.act_id != 0 { e.act_id } else { act_id },
+                            e.kind,
+                            e.level,
+                            e.actor,
+                            e.sensitive,
+                            e.no_coalesce,
+                            &e.verb,
+                            &e.target,
+                            &e.detail,
+                        );
+                    }
+                    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
                     if mutated {
                         redraw = true;
                         user_interaction = true;
@@ -2179,6 +2381,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -2217,10 +2420,30 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                     POINTER_KIND_WHEEL => {
                         if WORKSPACE_RECT.contains_point(p.x, p.y) {
+                            let ts = now_ms();
                             let delta = if p.wheel > 0 { -2 } else { 2 };
+                            let dir = if p.wheel > 0 { "up" } else { "down" };
                             match app.doc.tab {
-                                Tab::X509 => app.doc.scroll_cert(delta),
-                                Tab::Jwt => app.doc.scroll_jwt(delta),
+                                Tab::X509 => {
+                                    app.doc.scroll_cert(delta);
+                                    app.doc.sem_log.log_human(
+                                        ts,
+                                        semantic::NID_CERT_BANNER,
+                                        "wheel.scroll",
+                                        "X.509 View",
+                                        dir,
+                                    );
+                                }
+                                Tab::Jwt => {
+                                    app.doc.scroll_jwt(delta);
+                                    app.doc.sem_log.log_human(
+                                        ts,
+                                        semantic::NID_JWT_JSON_SCROLL,
+                                        "wheel.scroll",
+                                        "JWT JSON",
+                                        dir,
+                                    );
+                                }
                                 Tab::SshPwd => {}
                             }
                             redraw = true;
@@ -2241,6 +2464,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             last_win_pos = (win.x, win.y);
         }
 
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {
             return 0;

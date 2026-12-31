@@ -1,13 +1,19 @@
-//! OS-Native Semantic UI tree builder & zero-coordinate action dispatcher for UpGet.
+//! OS-Native Semantic Control v3 tree builder, command schema, and `OP_SEMANTIC_ACT` router for UpGet.
 
 #![deny(clippy::float_arithmetic)]
 
 use alloc::format;
 use alloc::string::String;
-use app_semantic::{SemanticAction, SemanticOutcome, SemanticTree};
+use app_semantic::{
+    format_schema_json, parse_adjust_delta, parse_command_line, parse_kv_arg, verb_eq,
+    CommandSpec, SemanticAction, SemanticLogger, SemanticOutcome, SemanticTree,
+};
+pub use app_semantic::NID_APP_CTL;
 use gui_core::Rect;
 
-use crate::catalog::{category_count, Category, PackageKind, RunnerKind, TierFilter, RECIPES};
+use crate::catalog::{
+    category_count, find_recipe, Category, PackageKind, RunnerKind, TierFilter, RECIPES,
+};
 use crate::engine::{FocusField, UpgetState, DOWNLOADS_DIR, UPSTREAM_ROOT, VISIBLE_LIST_ROWS};
 use crate::layout;
 
@@ -53,6 +59,110 @@ pub const NID_COPY_URL: u32 = 411;
 pub const RUNTIME_IDS: [&str; 3] = ["up-runtime-node", "up-runtime-python", "up-runtime-mesa"];
 pub const RUNTIME_LABELS: [&str; 3] = ["Node.js Runtime", "Python+uv Runtime", "Mesa+DXVK Runtime"];
 
+/// Complete declarative Semantic Control v3 command catalog exposed on `NID_APP_CTL` (`id=1`).
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        verb: "category",
+        args: "<all|llm|dev|creator|browsers|runtimes>",
+        summary: "Switch active recipe category tab",
+    },
+    CommandSpec {
+        verb: "tier",
+        args: "<all|verified|ready|experimental>",
+        summary: "Filter recipes by compatibility tier",
+    },
+    CommandSpec {
+        verb: "search",
+        args: "[query]",
+        summary: "Filter upstream catalog by keyword (empty clears)",
+    },
+    CommandSpec {
+        verb: "select",
+        args: "<id|index|next|prev|first|last>",
+        summary: "Select an upstream recipe",
+    },
+    CommandSpec {
+        verb: "runtime",
+        args: "<node|python|mesa>",
+        summary: "Jump directly to official runtime recipe",
+    },
+    CommandSpec {
+        verb: "scroll",
+        args: "<up|down|page_up|page_down|top|bottom|+N|-N>",
+        summary: "Scroll recipe catalog list",
+    },
+    CommandSpec {
+        verb: "consent",
+        args: "<on|off|toggle>",
+        summary: "Set or toggle official vendor download consent",
+    },
+    CommandSpec {
+        verb: "local_path",
+        args: "<path|reset>",
+        summary: "Set local installer path or reset Downloads default",
+    },
+    CommandSpec {
+        verb: "install",
+        args: "[id] [consent=yes]",
+        summary: "Download and install recipe from official vendor HTTPS",
+    },
+    CommandSpec {
+        verb: "install_local",
+        args: "[path=FILE] [id=ID] [consent=yes]",
+        summary: "Install recipe from local installer file",
+    },
+    CommandSpec {
+        verb: "install_dep",
+        args: "",
+        summary: "Install missing required runtime dependency",
+    },
+    CommandSpec {
+        verb: "launch",
+        args: "[id]",
+        summary: "Launch installed upstream app or runtime",
+    },
+    CommandSpec {
+        verb: "verify",
+        args: "[id]",
+        summary: "Verify installed files and manifest",
+    },
+    CommandSpec {
+        verb: "remove",
+        args: "[id]",
+        summary: "Remove installed upstream app from disk",
+    },
+    CommandSpec {
+        verb: "refresh",
+        args: "",
+        summary: "Rescan /home/apps-upstream installed state",
+    },
+    CommandSpec {
+        verb: "copy_url",
+        args: "",
+        summary: "Copy selected recipe official vendor URL",
+    },
+    CommandSpec {
+        verb: "clear_log",
+        args: "",
+        summary: "Clear activity log view",
+    },
+    CommandSpec {
+        verb: "help",
+        args: "",
+        summary: "List available UpGet commands in status",
+    },
+    CommandSpec {
+        verb: "schema",
+        args: "",
+        summary: "Report Semantic Control v3 schema metrics",
+    },
+    CommandSpec {
+        verb: "status",
+        args: "",
+        summary: "Refresh catalog, selection, and install status",
+    },
+];
+
 /// Side effect returned by `handle_semantic_act` for the OS runtime (`ops.rs` / `ui.rs`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SemanticEffect {
@@ -67,8 +177,50 @@ pub enum SemanticEffect {
     CopyUrl { url: String },
 }
 
+/// Format compact Semantic Control v3 JSON schema (`<= 8 KiB`) for UpGet.
+pub fn schema_json(state: &UpgetState) -> String {
+    let tree = build_semantic_tree(state);
+    format_schema_json("upget", env!("CARGO_PKG_VERSION"), COMMANDS, &tree)
+}
+
+/// Merge entries emitted into a temporary `SemanticLogger` back into `dst`.
+pub fn merge_semantic_log(dst: &mut SemanticLogger, src: &SemanticLogger) {
+    for e in src.entries() {
+        for _ in 0..e.repeat_count.max(1) {
+            dst.record(
+                e.ts_ms,
+                e.node_id,
+                e.act_id,
+                e.kind,
+                e.level,
+                e.actor,
+                e.sensitive,
+                e.no_coalesce,
+                &e.verb,
+                &e.target,
+                &e.detail,
+            );
+        }
+    }
+}
+
 pub fn build_semantic_tree(state: &UpgetState) -> SemanticTree {
     let mut tree = SemanticTree::new();
+    let r = state.selected_recipe();
+    let installed = state.is_installed_idx(state.selected_idx);
+    let consent = state.consent_checked();
+
+    // 0. Reserved root Command/Action Controller (`NID_APP_CTL = 1`, Role::Command, CAP_COMMAND | CAP_SET_VALUE)
+    let ctl_summary = format!(
+        "cat={} tier={} sel={} inst={}/{} {}",
+        state.category.label(),
+        state.tier_filter.label(),
+        r.id,
+        state.installed_count(),
+        RECIPES.len(),
+        if state.busy { "BUSY" } else { "READY" },
+    );
+    tree.app_control(layout::APP_CTL_RECT, "UpGet Control", &ctl_summary);
 
     // 1. Category tabs (6 interactive)
     for (i, &cat) in Category::ALL_TABS.iter().enumerate() {
@@ -84,9 +236,9 @@ pub fn build_semantic_tree(state: &UpgetState) -> SemanticTree {
 
     // 2. Quick Runtime Jump buttons (3 interactive)
     for i in 0..3 {
-        let installed = state.is_installed_id(RUNTIME_IDS[i]);
-        let selected = state.selected_recipe().id == RUNTIME_IDS[i];
-        let lbl = if installed {
+        let rt_installed = state.is_installed_id(RUNTIME_IDS[i]);
+        let selected = r.id == RUNTIME_IDS[i];
+        let lbl = if rt_installed {
             format!("{} [Installed]", RUNTIME_LABELS[i])
         } else {
             String::from(RUNTIME_LABELS[i])
@@ -101,8 +253,20 @@ pub fn build_semantic_tree(state: &UpgetState) -> SemanticTree {
     }
 
     // 3. Top utility buttons (2 interactive)
-    tree.button(NID_REFRESH, layout::BTN_REFRESH, "Refresh Installed Status", !state.busy, false);
-    tree.button(NID_CLEAR_LOG, layout::BTN_CLEAR_LOG, "Clear Activity Log", true, false);
+    tree.button(
+        NID_REFRESH,
+        layout::BTN_REFRESH,
+        "Refresh Installed Status",
+        !state.busy,
+        false,
+    );
+    tree.button(
+        NID_CLEAR_LOG,
+        layout::BTN_CLEAR_LOG,
+        "Clear Activity Log",
+        true,
+        false,
+    );
 
     // 4. Search & Tier filters (6 interactive)
     tree.textbox(
@@ -129,25 +293,42 @@ pub fn build_semantic_tree(state: &UpgetState) -> SemanticTree {
         );
     }
 
-    // 5. Scrollable Recipe List + up to 9 visible list items (1 list + up to 9 interactive)
+    // 5. Scrollable Recipe List (ScrollArea + CAP_SCROLL) + up to 9 visible list_item_in children
     let vis = state.filtered_indices();
-    let list_val = format!("{} matching of {} recipes", vis.len(), RECIPES.len());
-    tree.list(NID_LIST_CONTAINER, layout::LIST_AREA, "Upstream App Recipes", &list_val);
+    let list_val = format!(
+        "{} matching of {} recipes (scroll {})",
+        vis.len(),
+        RECIPES.len(),
+        state.list_scroll
+    );
+    tree.scrollarea(
+        NID_LIST_CONTAINER,
+        layout::LIST_AREA,
+        "Upstream App Recipes",
+        &list_val,
+    );
 
     let start = state.list_scroll.min(vis.len());
     let end = (start + VISIBLE_LIST_ROWS).min(vis.len());
     for (row, &idx) in vis[start..end].iter().enumerate() {
-        let r = &RECIPES[idx];
+        let rec = &RECIPES[idx];
         let st = if state.is_installed_idx(idx) {
             "Installed"
         } else {
             "Not Installed"
         };
-        let val = format!("{} | {} | {} | v{}", r.id, r.tier.short_badge(), st, r.version);
-        tree.list_item(
+        let val = format!(
+            "{} | {} | {} | v{}",
+            rec.id,
+            rec.tier.short_badge(),
+            st,
+            rec.version
+        );
+        tree.list_item_in(
             NID_LIST_ROW_BASE + row as u32,
+            NID_LIST_CONTAINER,
             layout::list_row_rect(row),
-            r.title,
+            rec.title,
             &val,
             idx == state.selected_idx,
         );
@@ -156,16 +337,36 @@ pub fn build_semantic_tree(state: &UpgetState) -> SemanticTree {
     // 6. List pagination buttons (4 interactive)
     let can_up = state.list_scroll > 0;
     let can_down = state.list_scroll + VISIBLE_LIST_ROWS < vis.len();
-    tree.button(NID_LIST_FIRST, layout::BTN_LIST_FIRST, "First Page", can_up, false);
-    tree.button(NID_LIST_PREV, layout::BTN_LIST_PREV, "Previous Page", can_up, false);
-    tree.button(NID_LIST_NEXT, layout::BTN_LIST_NEXT, "Next Page", can_down, false);
-    tree.button(NID_LIST_LAST, layout::BTN_LIST_LAST, "Last Page", can_down, false);
+    tree.button(
+        NID_LIST_FIRST,
+        layout::BTN_LIST_FIRST,
+        "First Page",
+        can_up,
+        false,
+    );
+    tree.button(
+        NID_LIST_PREV,
+        layout::BTN_LIST_PREV,
+        "Previous Page",
+        can_up,
+        false,
+    );
+    tree.button(
+        NID_LIST_NEXT,
+        layout::BTN_LIST_NEXT,
+        "Next Page",
+        can_down,
+        false,
+    );
+    tree.button(
+        NID_LIST_LAST,
+        layout::BTN_LIST_LAST,
+        "Last Page",
+        can_down,
+        false,
+    );
 
     // 7. Right Pane Detail & Installer Info Nodes (non-interactive semantic telemetry)
-    let r = state.selected_recipe();
-    let installed = state.is_installed_idx(state.selected_idx);
-    let consent = state.consent_checked();
-
     tree.heading(
         NID_DETAIL_HEADING,
         Rect::from_xywh(364, 80, 396, 22),
@@ -175,7 +376,10 @@ pub fn build_semantic_tree(state: &UpgetState) -> SemanticTree {
         NID_DETAIL_PUBLISHER,
         Rect::from_xywh(364, 104, 514, 18),
         "Publisher & License",
-        &format!("{} | {} | v{} (~{} MiB)", r.publisher, r.license, r.version, r.size_hint_mb),
+        &format!(
+            "{} | {} | v{} (~{} MiB)",
+            r.publisher, r.license, r.version, r.size_hint_mb
+        ),
     );
     tree.label_val(
         NID_DETAIL_POLICY,
@@ -216,8 +420,20 @@ pub fn build_semantic_tree(state: &UpgetState) -> SemanticTree {
     );
 
     // 8. Right Pane Interactive Controls (12 interactive)
-    tree.button(NID_RECIPE_PREV, layout::BTN_RECIPE_PREV, "Previous Recipe", true, false);
-    tree.button(NID_RECIPE_NEXT, layout::BTN_RECIPE_NEXT, "Next Recipe", true, false);
+    tree.button(
+        NID_RECIPE_PREV,
+        layout::BTN_RECIPE_PREV,
+        "Previous Recipe",
+        true,
+        false,
+    );
+    tree.button(
+        NID_RECIPE_NEXT,
+        layout::BTN_RECIPE_NEXT,
+        "Next Recipe",
+        true,
+        false,
+    );
 
     let missing_dep = state.missing_dependency();
     let dep_btn_label = match missing_dep {
@@ -264,8 +480,7 @@ pub fn build_semantic_tree(state: &UpgetState) -> SemanticTree {
     } else {
         "Download & Install from Official Source"
     };
-    let can_official = !state.busy
-        && (r.pkg_kind == PackageKind::LocalOrPortal || consent);
+    let can_official = !state.busy && (r.pkg_kind == PackageKind::LocalOrPortal || consent);
     tree.button(
         NID_INSTALL_OFFICIAL,
         layout::BTN_INSTALL_OFFICIAL,
@@ -349,47 +564,205 @@ pub fn build_semantic_tree(state: &UpgetState) -> SemanticTree {
     tree
 }
 
-pub fn handle_semantic_act(
-    state: &mut UpgetState,
-    node_id: u32,
-    action: SemanticAction<'_>,
-) -> (SemanticOutcome, SemanticEffect) {
-    // Category tabs
-    if (NID_CAT_BASE..NID_CAT_BASE + Category::ALL_TABS.len() as u32).contains(&node_id) {
-        if matches!(action, SemanticAction::Invoke | SemanticAction::Select) {
-            let idx = (node_id - NID_CAT_BASE) as usize;
-            state.set_category(Category::ALL_TABS[idx]);
-            return (SemanticOutcome::Ok, SemanticEffect::None);
+fn unquote_arg(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2 {
+        let b = t.as_bytes();
+        if (b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'') {
+            return &t[1..t.len() - 1];
         }
+    }
+    t
+}
+
+fn parse_bool_str(s: &str) -> Option<bool> {
+    let t = s.trim();
+    if t.eq_ignore_ascii_case("1")
+        || t.eq_ignore_ascii_case("true")
+        || t.eq_ignore_ascii_case("yes")
+        || t.eq_ignore_ascii_case("on")
+    {
+        Some(true)
+    } else if t.eq_ignore_ascii_case("0")
+        || t.eq_ignore_ascii_case("false")
+        || t.eq_ignore_ascii_case("no")
+        || t.eq_ignore_ascii_case("off")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn parse_category(arg: &str) -> Option<Category> {
+    let t = arg.trim();
+    if let Ok(n) = t.parse::<usize>() {
+        return Category::ALL_TABS.get(n).copied();
+    }
+    if verb_eq(t, "all") {
+        Some(Category::All)
+    } else if verb_eq(t, "llm") || verb_eq(t, "ai") || verb_eq(t, "llm/ai") || verb_eq(t, "llmai") {
+        Some(Category::LlmAi)
+    } else if verb_eq(t, "dev")
+        || verb_eq(t, "dev3d")
+        || verb_eq(t, "tools")
+        || verb_eq(t, "dev/tools")
+    {
+        Some(Category::Dev3d)
+    } else if verb_eq(t, "creator") || verb_eq(t, "media") {
+        Some(Category::Creator)
+    } else if verb_eq(t, "browsers") || verb_eq(t, "browser") || verb_eq(t, "internet") {
+        Some(Category::Browsers)
+    } else if verb_eq(t, "runtimes") || verb_eq(t, "runtime") {
+        Some(Category::Runtimes)
+    } else {
+        None
+    }
+}
+
+fn parse_tier(arg: &str) -> Option<TierFilter> {
+    let t = arg.trim();
+    if let Ok(n) = t.parse::<usize>() {
+        return TierFilter::ALL_FILTERS.get(n).copied();
+    }
+    if verb_eq(t, "all") {
+        Some(TierFilter::All)
+    } else if verb_eq(t, "verified") {
+        Some(TierFilter::Verified)
+    } else if verb_eq(t, "ready")
+        || verb_eq(t, "runtime_ready")
+        || verb_eq(t, "runtime-ready")
+        || verb_eq(t, "runtime")
+    {
+        Some(TierFilter::RuntimeReady)
+    } else if verb_eq(t, "exp") || verb_eq(t, "experimental") {
+        Some(TierFilter::Experimental)
+    } else {
+        None
+    }
+}
+
+fn handle_list_scroll(state: &mut UpgetState, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let vis_len = state.filtered_indices().len();
+    let max_scroll = vis_len.saturating_sub(VISIBLE_LIST_ROWS);
+    if verb_eq(s, "up") {
+        state.scroll_list(-2);
+    } else if verb_eq(s, "down") {
+        state.scroll_list(2);
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        state.scroll_list(-(VISIBLE_LIST_ROWS as isize));
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        state.scroll_list(VISIBLE_LIST_ROWS as isize);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        state.list_scroll = 0;
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        state.list_scroll = max_scroll;
+    } else if let Some(next) =
+        parse_adjust_delta(s, state.list_scroll as i32, 2, 0, max_scroll as i32)
+    {
+        state.list_scroll = next.max(0) as usize;
+    } else {
+        return SemanticOutcome::Unsupported;
+    }
+    state.status_line = format!("Catalog scroll {}/{}", state.list_scroll, max_scroll);
+    SemanticOutcome::Ok
+}
+
+fn handle_list_adjust(state: &mut UpgetState, raw: &str) -> SemanticOutcome {
+    let vis = state.filtered_indices();
+    if vis.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let cur_pos = vis
+        .iter()
+        .position(|&i| i == state.selected_idx)
+        .unwrap_or(0);
+    let max_pos = (vis.len() - 1) as i32;
+    let Some(next) = parse_adjust_delta(raw, cur_pos as i32, 1, 0, max_pos) else {
+        return SemanticOutcome::Unsupported;
+    };
+    state.select_by_index(vis[next as usize]);
+    SemanticOutcome::Ok
+}
+
+/// First non-`key=value` positional token in `args` (if any).
+fn first_positional_token(args: &str) -> Option<&str> {
+    for tok in args.split_whitespace() {
+        if !tok.contains('=') {
+            return Some(unquote_arg(tok));
+        }
+    }
+    None
+}
+
+/// Execute a Semantic Control v3 command string against `UpgetState`.
+pub fn execute_command(state: &mut UpgetState, raw: &str) -> (SemanticOutcome, SemanticEffect) {
+    let (verb, rest) = parse_command_line(raw);
+    if verb.is_empty() {
         return (SemanticOutcome::Unsupported, SemanticEffect::None);
     }
 
-    // Runtime quick-jump pills
-    if (NID_RUNTIME_JUMP_BASE..NID_RUNTIME_JUMP_BASE + 3).contains(&node_id) {
-        if matches!(action, SemanticAction::Invoke | SemanticAction::Select) {
-            let idx = (node_id - NID_RUNTIME_JUMP_BASE) as usize;
-            state.select_by_id(RUNTIME_IDS[idx]);
-            return (SemanticOutcome::Ok, SemanticEffect::None);
-        }
-        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    if verb_eq(verb, "category") || verb_eq(verb, "tab") {
+        let Some(cat) = parse_category(rest) else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        state.set_category(cat);
+        return (SemanticOutcome::Ok, SemanticEffect::None);
     }
 
-    // Tier filter pills
-    if (NID_TIER_BASE..NID_TIER_BASE + 4).contains(&node_id) {
-        if matches!(action, SemanticAction::Invoke | SemanticAction::Select) {
-            let idx = (node_id - NID_TIER_BASE) as usize;
-            state.set_tier_filter(TierFilter::ALL_FILTERS[idx]);
-            return (SemanticOutcome::Ok, SemanticEffect::None);
-        }
-        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    if verb_eq(verb, "tier") {
+        let Some(tf) = parse_tier(rest) else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        state.set_tier_filter(tf);
+        return (SemanticOutcome::Ok, SemanticEffect::None);
     }
 
-    // List rows
-    if (NID_LIST_ROW_BASE..NID_LIST_ROW_BASE + VISIBLE_LIST_ROWS as u32).contains(&node_id) {
-        if matches!(action, SemanticAction::Invoke | SemanticAction::Select | SemanticAction::Focus) {
-            let row = (node_id - NID_LIST_ROW_BASE) as usize;
+    if verb_eq(verb, "search") {
+        let q = parse_kv_arg(rest, "q").unwrap_or_else(|| unquote_arg(rest));
+        state.set_search(q);
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "select") {
+        let arg = parse_kv_arg(rest, "id").unwrap_or_else(|| unquote_arg(rest));
+        if arg.is_empty() {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        if verb_eq(arg, "next") {
+            state.step_selection(1);
+            return (SemanticOutcome::Ok, SemanticEffect::None);
+        }
+        if verb_eq(arg, "prev") {
+            state.step_selection(-1);
+            return (SemanticOutcome::Ok, SemanticEffect::None);
+        }
+        if verb_eq(arg, "first") {
             let vis = state.filtered_indices();
-            if let Some(&idx) = vis.get(state.list_scroll + row) {
+            if let Some(&first) = vis.first() {
+                state.select_by_index(first);
+                return (SemanticOutcome::Ok, SemanticEffect::None);
+            }
+            return (SemanticOutcome::NotFound, SemanticEffect::None);
+        }
+        if verb_eq(arg, "last") {
+            let vis = state.filtered_indices();
+            if let Some(&last) = vis.last() {
+                state.select_by_index(last);
+                return (SemanticOutcome::Ok, SemanticEffect::None);
+            }
+            return (SemanticOutcome::NotFound, SemanticEffect::None);
+        }
+        if state.select_by_id(arg) {
+            return (SemanticOutcome::Ok, SemanticEffect::None);
+        }
+        if let Ok(pos) = arg.parse::<usize>() {
+            let vis = state.filtered_indices();
+            if let Some(&idx) = vis.get(pos) {
                 state.select_by_index(idx);
                 return (SemanticOutcome::Ok, SemanticEffect::None);
             }
@@ -398,9 +771,291 @@ pub fn handle_semantic_act(
         return (SemanticOutcome::Unsupported, SemanticEffect::None);
     }
 
+    if verb_eq(verb, "runtime") {
+        let arg = rest.trim();
+        let target_id = if verb_eq(arg, "node") || verb_eq(arg, "nodejs") || verb_eq(arg, "0") {
+            Some(RUNTIME_IDS[0])
+        } else if verb_eq(arg, "python") || verb_eq(arg, "py") || verb_eq(arg, "uv") || verb_eq(arg, "1") {
+            Some(RUNTIME_IDS[1])
+        } else if verb_eq(arg, "mesa") || verb_eq(arg, "dxvk") || verb_eq(arg, "2") {
+            Some(RUNTIME_IDS[2])
+        } else {
+            None
+        };
+        let Some(id) = target_id else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        state.select_by_id(id);
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "scroll") {
+        return (handle_list_scroll(state, rest), SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "consent") {
+        let arg = rest.trim();
+        if arg.is_empty() || verb_eq(arg, "toggle") {
+            state.toggle_consent();
+            return (SemanticOutcome::Ok, SemanticEffect::None);
+        }
+        let Some(on) = parse_bool_str(arg) else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        state.set_consent(on);
+        let r = state.selected_recipe();
+        state.status_line = if on {
+            format!("Consent granted for {} ({})", r.title, r.license)
+        } else {
+            format!("Consent cleared for {}", r.title)
+        };
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "local_path") {
+        let arg = parse_kv_arg(rest, "path").unwrap_or_else(|| unquote_arg(rest));
+        if arg.is_empty() {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        if verb_eq(arg, "reset") {
+            let r = state.selected_recipe();
+            state.local_path = format!("{DOWNLOADS_DIR}/{}", r.local_hint);
+            state.status_line = format!("Local path reset to {}", state.local_path);
+        } else {
+            state.local_path = String::from(arg);
+            state.status_line = format!("Local path set to {}", state.local_path);
+        }
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "install") {
+        if let Some(id_arg) = parse_kv_arg(rest, "id").or_else(|| first_positional_token(rest)) {
+            if !state.select_by_id(id_arg) {
+                return (SemanticOutcome::Unsupported, SemanticEffect::None);
+            }
+        }
+        if let Some(c_arg) = parse_kv_arg(rest, "consent") {
+            let Some(on) = parse_bool_str(c_arg) else {
+                return (SemanticOutcome::Unsupported, SemanticEffect::None);
+            };
+            state.set_consent(on);
+        }
+        return handle_semantic_act(state, NID_INSTALL_OFFICIAL, SemanticAction::Invoke);
+    }
+
+    if verb_eq(verb, "install_local") {
+        if let Some(id_arg) = parse_kv_arg(rest, "id") {
+            if !state.select_by_id(id_arg) {
+                return (SemanticOutcome::Unsupported, SemanticEffect::None);
+            }
+        }
+        if let Some(path_arg) = parse_kv_arg(rest, "path").or_else(|| first_positional_token(rest)) {
+            if !path_arg.is_empty() {
+                state.local_path = String::from(path_arg);
+            }
+        }
+        if let Some(c_arg) = parse_kv_arg(rest, "consent") {
+            let Some(on) = parse_bool_str(c_arg) else {
+                return (SemanticOutcome::Unsupported, SemanticEffect::None);
+            };
+            state.set_consent(on);
+        }
+        return handle_semantic_act(state, NID_INSTALL_LOCAL, SemanticAction::Invoke);
+    }
+
+    if verb_eq(verb, "install_dep") {
+        return handle_semantic_act(state, NID_INSTALL_DEP, SemanticAction::Invoke);
+    }
+
+    if verb_eq(verb, "launch") {
+        let id = if let Some(id_arg) = parse_kv_arg(rest, "id").or_else(|| first_positional_token(rest)) {
+            if find_recipe(id_arg).is_none() {
+                return (SemanticOutcome::Unsupported, SemanticEffect::None);
+            }
+            state.select_by_id(id_arg);
+            String::from(id_arg)
+        } else {
+            String::from(state.selected_recipe().id)
+        };
+        return (SemanticOutcome::Ok, SemanticEffect::Launch { id });
+    }
+
+    if verb_eq(verb, "verify") {
+        let id = if let Some(id_arg) = parse_kv_arg(rest, "id").or_else(|| first_positional_token(rest)) {
+            if find_recipe(id_arg).is_none() {
+                return (SemanticOutcome::Unsupported, SemanticEffect::None);
+            }
+            state.select_by_id(id_arg);
+            String::from(id_arg)
+        } else {
+            String::from(state.selected_recipe().id)
+        };
+        return (SemanticOutcome::Ok, SemanticEffect::Verify { id });
+    }
+
+    if verb_eq(verb, "remove") {
+        let id = if let Some(id_arg) = parse_kv_arg(rest, "id").or_else(|| first_positional_token(rest)) {
+            if find_recipe(id_arg).is_none() {
+                return (SemanticOutcome::Unsupported, SemanticEffect::None);
+            }
+            state.select_by_id(id_arg);
+            String::from(id_arg)
+        } else {
+            String::from(state.selected_recipe().id)
+        };
+        return (SemanticOutcome::Ok, SemanticEffect::Remove { id });
+    }
+
+    if verb_eq(verb, "refresh") {
+        return (SemanticOutcome::Ok, SemanticEffect::RefreshInstalled);
+    }
+
+    if verb_eq(verb, "copy_url") {
+        return (
+            SemanticOutcome::Ok,
+            SemanticEffect::CopyUrl {
+                url: String::from(state.selected_recipe().url),
+            },
+        );
+    }
+
+    if verb_eq(verb, "clear_log") {
+        state.clear_logs();
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "help") {
+        state.status_line = format!(
+            "Commands ({}): category, tier, search, select, runtime, scroll, consent, local_path, install, install_local, install_dep, launch, verify, remove, refresh, copy_url, clear_log, help, schema, status",
+            COMMANDS.len()
+        );
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "schema") {
+        let tree = build_semantic_tree(state);
+        let js = schema_json(state);
+        state.status_line = format!(
+            "Schema v3: {} cmds, {} nodes ({}B)",
+            COMMANDS.len(),
+            tree.len(),
+            js.len()
+        );
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "status") {
+        let r = state.selected_recipe();
+        let inst = if state.is_installed_idx(state.selected_idx) {
+            "installed"
+        } else {
+            "available"
+        };
+        state.status_line = format!(
+            "UpGet {} | cat={} tier={} | sel={} v{} ({}) | consent={} | installed={}/{}",
+            env!("CARGO_PKG_VERSION"),
+            state.category.label(),
+            state.tier_filter.label(),
+            r.id,
+            r.version,
+            inst,
+            if state.consent_checked() { "yes" } else { "no" },
+            state.installed_count(),
+            RECIPES.len()
+        );
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    (SemanticOutcome::Unsupported, SemanticEffect::None)
+}
+
+pub fn handle_semantic_act(
+    state: &mut UpgetState,
+    node_id: u32,
+    action: SemanticAction<'_>,
+) -> (SemanticOutcome, SemanticEffect) {
+    // Reserved root Command/Action Controller (`NID_APP_CTL = 1`)
+    if node_id == NID_APP_CTL {
+        return match action {
+            SemanticAction::Command(raw) | SemanticAction::SetValue(raw) => {
+                execute_command(state, raw)
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
+            _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
+        };
+    }
+
+    // Category tabs
+    if (NID_CAT_BASE..NID_CAT_BASE + Category::ALL_TABS.len() as u32).contains(&node_id) {
+        return match action {
+            SemanticAction::Invoke | SemanticAction::Select => {
+                let idx = (node_id - NID_CAT_BASE) as usize;
+                state.set_category(Category::ALL_TABS[idx]);
+                (SemanticOutcome::Ok, SemanticEffect::None)
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
+            _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
+        };
+    }
+
+    // Runtime quick-jump pills
+    if (NID_RUNTIME_JUMP_BASE..NID_RUNTIME_JUMP_BASE + 3).contains(&node_id) {
+        return match action {
+            SemanticAction::Invoke | SemanticAction::Select => {
+                let idx = (node_id - NID_RUNTIME_JUMP_BASE) as usize;
+                state.select_by_id(RUNTIME_IDS[idx]);
+                (SemanticOutcome::Ok, SemanticEffect::None)
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
+            _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
+        };
+    }
+
+    // Tier filter pills
+    if (NID_TIER_BASE..NID_TIER_BASE + 4).contains(&node_id) {
+        return match action {
+            SemanticAction::Invoke | SemanticAction::Select => {
+                let idx = (node_id - NID_TIER_BASE) as usize;
+                state.set_tier_filter(TierFilter::ALL_FILTERS[idx]);
+                (SemanticOutcome::Ok, SemanticEffect::None)
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
+            _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
+        };
+    }
+
+    // Scrollable Recipe List Container
+    if node_id == NID_LIST_CONTAINER {
+        return match action {
+            SemanticAction::Scroll(arg) => (handle_list_scroll(state, arg), SemanticEffect::None),
+            SemanticAction::Adjust(arg) => (handle_list_adjust(state, arg), SemanticEffect::None),
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
+            _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
+        };
+    }
+
+    // List rows
+    if (NID_LIST_ROW_BASE..NID_LIST_ROW_BASE + VISIBLE_LIST_ROWS as u32).contains(&node_id) {
+        return match action {
+            SemanticAction::Invoke | SemanticAction::Select | SemanticAction::Focus => {
+                let row = (node_id - NID_LIST_ROW_BASE) as usize;
+                let vis = state.filtered_indices();
+                if let Some(&idx) = vis.get(state.list_scroll + row) {
+                    state.select_by_index(idx);
+                    (SemanticOutcome::Ok, SemanticEffect::None)
+                } else {
+                    (SemanticOutcome::NotFound, SemanticEffect::None)
+                }
+            }
+            SemanticAction::Scroll(arg) => (handle_list_scroll(state, arg), SemanticEffect::None),
+            _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
+        };
+    }
+
     match node_id {
         NID_REFRESH => match action {
             SemanticAction::Invoke => (SemanticOutcome::Ok, SemanticEffect::RefreshInstalled),
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },
         NID_CLEAR_LOG => match action {
@@ -408,6 +1063,7 @@ pub fn handle_semantic_act(
                 state.clear_logs();
                 (SemanticOutcome::Ok, SemanticEffect::None)
             }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },
         NID_SEARCH_INPUT => match action {
@@ -427,6 +1083,7 @@ pub fn handle_semantic_act(
                 state.set_search("");
                 (SemanticOutcome::Ok, SemanticEffect::None)
             }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },
         NID_LIST_FIRST => match action {
@@ -434,6 +1091,7 @@ pub fn handle_semantic_act(
                 state.list_scroll = 0;
                 (SemanticOutcome::Ok, SemanticEffect::None)
             }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },
         NID_LIST_PREV => match action {
@@ -441,6 +1099,7 @@ pub fn handle_semantic_act(
                 state.scroll_list(-(VISIBLE_LIST_ROWS as isize));
                 (SemanticOutcome::Ok, SemanticEffect::None)
             }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },
         NID_LIST_NEXT => match action {
@@ -448,6 +1107,7 @@ pub fn handle_semantic_act(
                 state.scroll_list(VISIBLE_LIST_ROWS as isize);
                 (SemanticOutcome::Ok, SemanticEffect::None)
             }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },
         NID_LIST_LAST => match action {
@@ -456,6 +1116,7 @@ pub fn handle_semantic_act(
                 state.list_scroll = len.saturating_sub(VISIBLE_LIST_ROWS);
                 (SemanticOutcome::Ok, SemanticEffect::None)
             }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },
         NID_RECIPE_PREV => match action {
@@ -463,6 +1124,7 @@ pub fn handle_semantic_act(
                 state.step_selection(-1);
                 (SemanticOutcome::Ok, SemanticEffect::None)
             }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },
         NID_RECIPE_NEXT => match action {
@@ -470,6 +1132,7 @@ pub fn handle_semantic_act(
                 state.step_selection(1);
                 (SemanticOutcome::Ok, SemanticEffect::None)
             }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },
         NID_INSTALL_DEP => match action {
@@ -486,6 +1149,7 @@ pub fn handle_semantic_act(
                     (SemanticOutcome::Ok, SemanticEffect::None)
                 }
             }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },
         NID_LOCAL_PATH => match action {
@@ -507,6 +1171,7 @@ pub fn handle_semantic_act(
                 state.status_line = format!("Local path reset to {}", state.local_path);
                 (SemanticOutcome::Ok, SemanticEffect::None)
             }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },
         NID_CONSENT_CHECKBOX => match action {
@@ -515,10 +1180,14 @@ pub fn handle_semantic_act(
                 (SemanticOutcome::Ok, SemanticEffect::None)
             }
             SemanticAction::SetValue(v) => {
-                let on = matches!(v.trim(), "1" | "true" | "yes" | "on");
-                state.set_consent(on);
-                (SemanticOutcome::Ok, SemanticEffect::None)
+                if let Some(on) = parse_bool_str(v) {
+                    state.set_consent(on);
+                    (SemanticOutcome::Ok, SemanticEffect::None)
+                } else {
+                    (SemanticOutcome::Unsupported, SemanticEffect::None)
+                }
             }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },
         NID_INSTALL_OFFICIAL => match action {
@@ -548,6 +1217,7 @@ pub fn handle_semantic_act(
                     )
                 }
             }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },
         NID_INSTALL_LOCAL => match action {
@@ -568,6 +1238,7 @@ pub fn handle_semantic_act(
                     )
                 }
             }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },
         NID_LAUNCH => match action {
@@ -577,6 +1248,7 @@ pub fn handle_semantic_act(
                     id: String::from(state.selected_recipe().id),
                 },
             ),
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },
         NID_VERIFY => match action {
@@ -586,6 +1258,7 @@ pub fn handle_semantic_act(
                     id: String::from(state.selected_recipe().id),
                 },
             ),
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },
         NID_REMOVE => match action {
@@ -595,6 +1268,7 @@ pub fn handle_semantic_act(
                     id: String::from(state.selected_recipe().id),
                 },
             ),
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },
         NID_COPY_URL => match action {
@@ -604,6 +1278,7 @@ pub fn handle_semantic_act(
                     url: String::from(state.selected_recipe().url),
                 },
             ),
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         },
         _ => (SemanticOutcome::NotFound, SemanticEffect::None),

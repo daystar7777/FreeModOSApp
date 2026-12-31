@@ -13,6 +13,9 @@ pub const WIN_W: i32 = 900;
 pub const WIN_H: i32 = 600;
 
 pub const TITLEBAR_H: i32 = 32;
+/// Reserved root `NID_APP_CTL` (`id=1`) semantic command controller rect in the titlebar band
+/// (strictly in-bounds, disjoint from close/minimize buttons and `TOOLBAR_RECT`).
+pub const APP_CTL_RECT: Rect = Rect::from_xywh(10, 4, 800, 24);
 pub const TOOLBAR_RECT: Rect = Rect::from_xywh(0, TITLEBAR_H, WIN_W, 36);
 pub const TOOL_RAIL_RECT: Rect = Rect::from_xywh(0, 68, 94, 338);
 pub const VIEWPORT_RECT: Rect = Rect::from_xywh(94, 68, 594, 338);
@@ -115,6 +118,7 @@ pub fn swatch_rect(idx: usize) -> Rect {
     Rect::from_xywh(6 + col * 43, 212 + row * 22, 39, 18)
 }
 
+pub fn stroke_width_slider_rect() -> Rect { Rect::from_xywh(6, 300, 82, 18) }
 pub fn stroke_down_rect() -> Rect { Rect::from_xywh(6, 320, 39, 24) }
 pub fn stroke_up_rect() -> Rect { Rect::from_xywh(49, 320, 39, 24) }
 pub fn star_mode_rect() -> Rect { Rect::from_xywh(6, 350, 82, 24) }
@@ -147,6 +151,9 @@ pub fn dup_frame_rect() -> Rect { Rect::from_xywh(288, 411, 68, 24) }
 pub fn del_frame_rect() -> Rect { Rect::from_xywh(360, 411, 68, 24) }
 pub fn timeline_prev_page_rect() -> Rect { Rect::from_xywh(780, 411, 54, 24) }
 pub fn timeline_next_page_rect() -> Rect { Rect::from_xywh(838, 411, 54, 24) }
+
+pub fn layers_list_rect() -> Rect { Rect::from_xywh(6, 440, 132, 18) }
+pub fn timeline_frames_rect() -> Rect { Rect::from_xywh(144, 440, 748, 18) }
 
 pub fn layer_row_top(layer: usize) -> i32 {
     462 + (layer as i32) * 36

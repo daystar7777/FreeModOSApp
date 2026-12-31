@@ -15,8 +15,8 @@ mod render;
 
 #[cfg(target_os = "none")]
 mod app {
-    use alloc::vec::Vec;
-    use app_semantic::{SemanticAction, SemanticOutcome};
+    use alloc::{format, vec::Vec};
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticAction, SemanticLogger, SemanticOutcome};
     use gui_core::Font8x16;
     use uitk::{vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use userlib::syscall;
@@ -27,19 +27,33 @@ mod app {
     };
 
     use crate::engine::{
-        ArcadeState, Dir2048, GameTab, GomokuOutcome, HighScores, HitTarget, Layout, WIN_H, WIN_W,
-        WIN_X, WIN_Y,
+        ArcadeState, Dir2048, GameTab, GomokuGame, GomokuOutcome, HighScores, HitTarget, Layout,
+        WIN_H, WIN_W, WIN_X, WIN_Y,
     };
     use crate::render::{self, PointerState};
-    use crate::semantic::{build_semantic_tree, handle_semantic_act_with_clock};
+    use crate::semantic::{
+        build_semantic_tree, handle_semantic_act_with_clock, handle_semantic_act_with_meta,
+        NID_APP_CTL, NODE_2048_BOARD, NODE_BTN_2048_DOWN, NODE_BTN_2048_LEFT, NODE_BTN_2048_RIGHT,
+        NODE_BTN_2048_UP, NODE_BTN_G_2P, NODE_BTN_G_AI, NODE_BTN_G_EASY, NODE_BTN_G_HARD,
+        NODE_BTN_G_HINT, NODE_BTN_G_NORM, NODE_BTN_G_UNDO, NODE_BTN_HEADER_ACT1, NODE_BTN_NEW_GAME,
+        NODE_BTN_T_HARD, NODE_BTN_T_HOLD, NODE_BTN_T_LEFT, NODE_BTN_T_RIGHT, NODE_BTN_T_ROTATE,
+        NODE_BTN_T_SOFT, NODE_GOMOKU_BOARD, NODE_TAB_2048, NODE_TAB_GOMOKU, NODE_TAB_TETRIS,
+        NODE_TETRIS_BOARD,
+    };
 
     const APPDATA_ROOT: &[u8] = b"/home/.appdata";
     const APP_DIR: &[u8] = b"/home/.appdata/arcadepack";
     const SCORES_PATH: &[u8] = b"/home/.appdata/arcadepack/scores.txt";
+    const SCORES_PATH_STR: &str = "/home/.appdata/arcadepack/scores.txt";
 
-    fn load_scores() -> HighScores {
+    #[inline]
+    fn now_ms() -> u64 {
+        syscall::clock_ns() / 1_000_000
+    }
+
+    fn load_scores() -> (HighScores, bool) {
         let Ok(fd) = syscall::open(SCORES_PATH, abi::O_RDONLY) else {
-            return HighScores::default();
+            return (HighScores::default(), false);
         };
         let mut raw = Vec::new();
         let mut chunk = [0u8; 512];
@@ -57,8 +71,8 @@ mod app {
         }
         let _ = syscall::close(fd);
         match core::str::from_utf8(&raw) {
-            Ok(text) if !text.trim().is_empty() => HighScores::parse(text),
-            _ => HighScores::default(),
+            Ok(text) if !text.trim().is_empty() => (HighScores::parse(text), true),
+            _ => (HighScores::default(), false),
         }
     }
 
@@ -77,15 +91,99 @@ mod app {
         ok
     }
 
-    fn flush_scores(state: &mut ArcadeState) {
+    fn flush_scores(state: &mut ArcadeState, actor: LogActor) {
         if state.scores_dirty {
-            state.saved_ok = save_scores(&state.scores);
+            let ts = now_ms();
+            let ok = save_scores(&state.scores);
+            state.saved_ok = ok;
             state.scores_dirty = false;
+            if ok {
+                state.sem_log.log_file(
+                    ts,
+                    actor,
+                    "scores.save",
+                    SCORES_PATH_STR,
+                    &format!(
+                        "T:{} 2048:{} G:{}-{}",
+                        state.scores.tetris_top[0],
+                        state.scores.g2048_top[0],
+                        state.scores.gomoku_wins,
+                        state.scores.gomoku_losses
+                    ),
+                );
+            } else {
+                state.sem_log.log_error(
+                    ts,
+                    NID_APP_CTL,
+                    "scores.save",
+                    SCORES_PATH_STR,
+                    "write failed",
+                );
+            }
+        }
+    }
+
+    fn log_exit(state: &mut ArcadeState, client: &mut GuiClient, wid: u32, reason: &str) {
+        state.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "arcadepack",
+            reason,
+        );
+        let _ = state.sem_log.flush_to_os(client, wid);
+    }
+
+    fn log_human_hit(state: &mut ArcadeState, target: HitTarget) {
+        let ts = now_ms();
+        match target {
+            HitTarget::TabTetris => state.sem_log.log_human(ts, NODE_TAB_TETRIS, "game", "tetris", "tab"),
+            HitTarget::Tab2048 => state.sem_log.log_human(ts, NODE_TAB_2048, "game", "2048", "tab"),
+            HitTarget::TabGomoku => state.sem_log.log_human(ts, NODE_TAB_GOMOKU, "game", "gomoku", "tab"),
+            HitTarget::HeaderAction1 => state.sem_log.log_human(ts, NODE_BTN_HEADER_ACT1, "header.act1", state.tab.slug(), "click"),
+            HitTarget::HeaderNewGame => state.sem_log.log_human(ts, NODE_BTN_NEW_GAME, "new", state.tab.slug(), "click"),
+            HitTarget::TetrisLeft => state.sem_log.log_human(ts, NODE_BTN_T_LEFT, "tetris.move", "left", "click"),
+            HitTarget::TetrisRotate => state.sem_log.log_human(ts, NODE_BTN_T_ROTATE, "tetris.rotate", "cw", "click"),
+            HitTarget::TetrisRight => state.sem_log.log_human(ts, NODE_BTN_T_RIGHT, "tetris.move", "right", "click"),
+            HitTarget::TetrisSoftDrop => state.sem_log.log_human(ts, NODE_BTN_T_SOFT, "tetris.soft", "drop", "click"),
+            HitTarget::TetrisHardDrop => state.sem_log.log_human(ts, NODE_BTN_T_HARD, "tetris.drop", "hard", &format!("score={}", state.tetris.score)),
+            HitTarget::TetrisHold => state.sem_log.log_human(ts, NODE_BTN_T_HOLD, "tetris.hold", "piece", "click"),
+            HitTarget::Move2048(dir) => {
+                let (nid, d) = match dir {
+                    Dir2048::Up => (NODE_BTN_2048_UP, "up"),
+                    Dir2048::Left => (NODE_BTN_2048_LEFT, "left"),
+                    Dir2048::Down => (NODE_BTN_2048_DOWN, "down"),
+                    Dir2048::Right => (NODE_BTN_2048_RIGHT, "right"),
+                };
+                state.sem_log.log_human(ts, nid, "2048.move", d, &format!("score={}", state.g2048.score));
+            }
+            HitTarget::GomokuModeAi => state.sem_log.log_human(ts, NODE_BTN_G_AI, "gomoku.mode", "ai", "click"),
+            HitTarget::GomokuMode2P => state.sem_log.log_human(ts, NODE_BTN_G_2P, "gomoku.mode", "2p", "click"),
+            HitTarget::GomokuDiff(d) => {
+                let nid = match d {
+                    crate::engine::AiDifficulty::Easy => NODE_BTN_G_EASY,
+                    crate::engine::AiDifficulty::Normal => NODE_BTN_G_NORM,
+                    crate::engine::AiDifficulty::Hard => NODE_BTN_G_HARD,
+                };
+                state.sem_log.log_human(ts, nid, "gomoku.diff", d.label(), "click");
+            }
+            HitTarget::GomokuHint => state.sem_log.log_human(ts, NODE_BTN_G_HINT, "gomoku.hint", "board", "click"),
+            HitTarget::GomokuUndo => state.sem_log.log_human(ts, NODE_BTN_G_UNDO, "gomoku.undo", "board", "click"),
+            HitTarget::GomokuCell(r, c) => {
+                let coord = GomokuGame::coord_label(r, c);
+                state.sem_log.log_human(ts, NODE_GOMOKU_BOARD, "gomoku.play", &coord, "click");
+            }
         }
     }
 
     fn handle_key(state: &mut ArcadeState, vk: u16, mods: u32, repeat: bool) -> (bool, bool) {
-        // Returns (changed, reset_tetris_clock)
+        let ts = now_ms();
         let ascii = vk_to_ascii(vk, mods & !MOD_CTRL).map(|b| b.to_ascii_lowercase());
 
         if mods & MOD_CTRL != 0 {
@@ -94,8 +192,9 @@ mod app {
             }
             return match ascii {
                 Some(b's') => {
-                    state.saved_ok = save_scores(&state.scores);
-                    state.scores_dirty = false;
+                    state.scores_dirty = true;
+                    flush_scores(state, LogActor::Human);
+                    state.status_dyn = None;
                     state.status_override = Some(if state.saved_ok {
                         "High Scores Saved"
                     } else {
@@ -105,11 +204,24 @@ mod app {
                 }
                 Some(b'n') => {
                     let changed = state.new_game();
+                    state.sem_log.log_human(ts, NODE_BTN_NEW_GAME, "shortcut", "Ctrl+N", state.tab.slug());
                     (changed, state.tab == GameTab::Tetris)
                 }
                 Some(b'z') => match state.tab {
-                    GameTab::Game2048 => (state.apply_hit(HitTarget::HeaderAction1), false),
-                    GameTab::Gomoku => (state.apply_hit(HitTarget::GomokuUndo), false),
+                    GameTab::Game2048 => {
+                        let c = state.apply_hit(HitTarget::HeaderAction1);
+                        if c {
+                            state.sem_log.log_human(ts, NODE_BTN_HEADER_ACT1, "shortcut", "Ctrl+Z", "2048 undo");
+                        }
+                        (c, false)
+                    }
+                    GameTab::Gomoku => {
+                        let c = state.apply_hit(HitTarget::GomokuUndo);
+                        if c {
+                            state.sem_log.log_human(ts, NODE_BTN_G_UNDO, "shortcut", "Ctrl+Z", "gomoku undo");
+                        }
+                        (c, false)
+                    }
                     GameTab::Tetris => (false, false),
                 },
                 _ => (false, false),
@@ -119,9 +231,27 @@ mod app {
         // Global game switching (ignore auto-repeat)
         if !repeat && (mods & MOD_ALT != 0 || matches!(vk, 0x31 | 0x32 | 0x33)) {
             match vk {
-                0x31 => return (state.switch_tab(GameTab::Tetris), true),
-                0x32 => return (state.switch_tab(GameTab::Game2048), false),
-                0x33 => return (state.switch_tab(GameTab::Gomoku), false),
+                0x31 => {
+                    let c = state.switch_tab(GameTab::Tetris);
+                    if c {
+                        state.sem_log.log_human(ts, NODE_TAB_TETRIS, "game", "tetris", "key");
+                    }
+                    return (c, true);
+                }
+                0x32 => {
+                    let c = state.switch_tab(GameTab::Game2048);
+                    if c {
+                        state.sem_log.log_human(ts, NODE_TAB_2048, "game", "2048", "key");
+                    }
+                    return (c, false);
+                }
+                0x33 => {
+                    let c = state.switch_tab(GameTab::Gomoku);
+                    if c {
+                        state.sem_log.log_human(ts, NODE_TAB_GOMOKU, "game", "gomoku", "key");
+                    }
+                    return (c, false);
+                }
                 _ => {}
             }
         }
@@ -132,37 +262,79 @@ mod app {
                 state.tab.next()
             };
             let changed = state.switch_tab(next);
+            if changed {
+                state.sem_log.log_human(ts, NID_APP_CTL, "game", next.slug(), "Tab");
+            }
             return (changed, next == GameTab::Tetris);
         }
 
-        // If a non-board control has explicit keyboard/semantic focus, Enter activates it.
         if !repeat && vk == VK_RETURN && state.focused_node != ArcadeState::default_board_node(state.tab) {
             let (out, rclk) =
                 handle_semantic_act_with_clock(state, state.focused_node, SemanticAction::Invoke);
             if out == SemanticOutcome::Ok {
+                state.sem_log.log_human(ts, state.focused_node, "key.invoke", state.tab.slug(), "Enter");
                 return (true, rclk);
             }
         }
 
         if !repeat && ascii == Some(b'n') {
             let changed = state.new_game();
+            state.sem_log.log_human(ts, NODE_BTN_NEW_GAME, "new", state.tab.slug(), "key N");
             return (changed, state.tab == GameTab::Tetris);
         }
 
         match state.tab {
             GameTab::Tetris => match (vk, ascii) {
-                (VK_LEFT, _) | (_, Some(b'a')) => (state.apply_hit(HitTarget::TetrisLeft), false),
-                (VK_RIGHT, _) | (_, Some(b'd')) => (state.apply_hit(HitTarget::TetrisRight), false),
-                (VK_DOWN, _) | (_, Some(b's')) => (state.apply_hit(HitTarget::TetrisSoftDrop), true),
+                (VK_LEFT, _) | (_, Some(b'a')) => {
+                    let c = state.apply_hit(HitTarget::TetrisLeft);
+                    if c {
+                        state.sem_log.log_human(ts, NODE_TETRIS_BOARD, "tetris.move", "left", "key");
+                    }
+                    (c, false)
+                }
+                (VK_RIGHT, _) | (_, Some(b'd')) => {
+                    let c = state.apply_hit(HitTarget::TetrisRight);
+                    if c {
+                        state.sem_log.log_human(ts, NODE_TETRIS_BOARD, "tetris.move", "right", "key");
+                    }
+                    (c, false)
+                }
+                (VK_DOWN, _) | (_, Some(b's')) => {
+                    let c = state.apply_hit(HitTarget::TetrisSoftDrop);
+                    if c {
+                        state.sem_log.log_human(ts, NODE_TETRIS_BOARD, "tetris.soft", "down", "key");
+                    }
+                    (c, true)
+                }
                 (VK_UP, _) | (_, Some(b'w')) | (_, Some(b'x')) | (_, Some(b'r')) if !repeat => {
-                    (state.apply_hit(HitTarget::TetrisRotate), false)
+                    let c = state.apply_hit(HitTarget::TetrisRotate);
+                    if c {
+                        state.sem_log.log_human(ts, NODE_TETRIS_BOARD, "tetris.rotate", "cw", "key");
+                    }
+                    (c, false)
                 }
                 (_, Some(b'z')) if !repeat => {
-                    state.status_override = None;
-                    (state.tetris.rotate(false), false)
+                    state.clear_status_overrides();
+                    let c = state.tetris.rotate(false);
+                    if c {
+                        state.sem_log.log_human(ts, NODE_TETRIS_BOARD, "tetris.rotate", "ccw", "key");
+                    }
+                    (c, false)
                 }
-                (VK_SPACE, _) if !repeat => (state.apply_hit(HitTarget::TetrisHardDrop), true),
-                (_, Some(b'c')) if !repeat => (state.apply_hit(HitTarget::TetrisHold), false),
+                (VK_SPACE, _) if !repeat => {
+                    let c = state.apply_hit(HitTarget::TetrisHardDrop);
+                    if c {
+                        state.sem_log.log_human(ts, NODE_TETRIS_BOARD, "tetris.drop", "hard", &format!("score={}", state.tetris.score));
+                    }
+                    (c, true)
+                }
+                (_, Some(b'c')) if !repeat => {
+                    let c = state.apply_hit(HitTarget::TetrisHold);
+                    if c {
+                        state.sem_log.log_human(ts, NODE_TETRIS_BOARD, "tetris.hold", "piece", "key");
+                    }
+                    (c, false)
+                }
                 (VK_RETURN, _) if !repeat => {
                     if state.tetris.game_over {
                         (state.new_game(), true)
@@ -174,25 +346,49 @@ mod app {
                 }
                 (VK_ESCAPE, _) | (_, Some(b'p')) if !repeat => {
                     state.focused_node = ArcadeState::default_board_node(GameTab::Tetris);
-                    (state.apply_hit(HitTarget::HeaderAction1), true)
+                    let c = state.apply_hit(HitTarget::HeaderAction1);
+                    if c {
+                        state.sem_log.log_human(ts, NODE_BTN_HEADER_ACT1, "pause", "tetris", if state.tetris.paused { "paused" } else { "resumed" });
+                    }
+                    (c, true)
                 }
                 _ => (false, false),
             },
             GameTab::Game2048 => match (vk, ascii) {
                 (VK_LEFT, _) | (_, Some(b'a')) => {
-                    (state.apply_hit(HitTarget::Move2048(Dir2048::Left)), false)
+                    let c = state.apply_hit(HitTarget::Move2048(Dir2048::Left));
+                    if c {
+                        state.sem_log.log_human(ts, NODE_2048_BOARD, "2048.move", "left", &format!("score={}", state.g2048.score));
+                    }
+                    (c, false)
                 }
                 (VK_RIGHT, _) | (_, Some(b'd')) => {
-                    (state.apply_hit(HitTarget::Move2048(Dir2048::Right)), false)
+                    let c = state.apply_hit(HitTarget::Move2048(Dir2048::Right));
+                    if c {
+                        state.sem_log.log_human(ts, NODE_2048_BOARD, "2048.move", "right", &format!("score={}", state.g2048.score));
+                    }
+                    (c, false)
                 }
                 (VK_UP, _) | (_, Some(b'w')) => {
-                    (state.apply_hit(HitTarget::Move2048(Dir2048::Up)), false)
+                    let c = state.apply_hit(HitTarget::Move2048(Dir2048::Up));
+                    if c {
+                        state.sem_log.log_human(ts, NODE_2048_BOARD, "2048.move", "up", &format!("score={}", state.g2048.score));
+                    }
+                    (c, false)
                 }
                 (VK_DOWN, _) | (_, Some(b's')) => {
-                    (state.apply_hit(HitTarget::Move2048(Dir2048::Down)), false)
+                    let c = state.apply_hit(HitTarget::Move2048(Dir2048::Down));
+                    if c {
+                        state.sem_log.log_human(ts, NODE_2048_BOARD, "2048.move", "down", &format!("score={}", state.g2048.score));
+                    }
+                    (c, false)
                 }
                 (VK_BACK, _) | (_, Some(b'u')) | (_, Some(b'z')) => {
-                    (state.apply_hit(HitTarget::HeaderAction1), false)
+                    let c = state.apply_hit(HitTarget::HeaderAction1);
+                    if c {
+                        state.sem_log.log_human(ts, NODE_BTN_HEADER_ACT1, "2048.undo", "board", "key");
+                    }
+                    (c, false)
                 }
                 (VK_RETURN, _) if !repeat && state.g2048.game_over => (state.new_game(), false),
                 (VK_ESCAPE, _) if !repeat => {
@@ -210,21 +406,25 @@ mod app {
                 (VK_LEFT, _) | (_, Some(b'a')) => {
                     state.gomoku.move_cursor(0, -1);
                     state.focused_node = ArcadeState::default_board_node(GameTab::Gomoku);
+                    state.sem_log.log_human(ts, NODE_GOMOKU_BOARD, "gomoku.cursor", "left", "key");
                     (true, false)
                 }
                 (VK_RIGHT, _) | (_, Some(b'd')) => {
                     state.gomoku.move_cursor(0, 1);
                     state.focused_node = ArcadeState::default_board_node(GameTab::Gomoku);
+                    state.sem_log.log_human(ts, NODE_GOMOKU_BOARD, "gomoku.cursor", "right", "key");
                     (true, false)
                 }
                 (VK_UP, _) | (_, Some(b'w')) => {
                     state.gomoku.move_cursor(-1, 0);
                     state.focused_node = ArcadeState::default_board_node(GameTab::Gomoku);
+                    state.sem_log.log_human(ts, NODE_GOMOKU_BOARD, "gomoku.cursor", "up", "key");
                     (true, false)
                 }
                 (VK_DOWN, _) | (_, Some(b's')) => {
                     state.gomoku.move_cursor(1, 0);
                     state.focused_node = ArcadeState::default_board_node(GameTab::Gomoku);
+                    state.sem_log.log_human(ts, NODE_GOMOKU_BOARD, "gomoku.cursor", "down", "key");
                     (true, false)
                 }
                 (VK_SPACE, _) | (VK_RETURN, _) => {
@@ -232,12 +432,27 @@ mod app {
                         (state.new_game(), false)
                     } else {
                         let (r, c) = state.gomoku.cursor;
-                        (state.apply_hit(HitTarget::GomokuCell(r, c)), false)
+                        let coord = GomokuGame::coord_label(r, c);
+                        let moved = state.apply_hit(HitTarget::GomokuCell(r, c));
+                        if moved {
+                            state.sem_log.log_human(ts, NODE_GOMOKU_BOARD, "gomoku.play", &coord, "key");
+                        }
+                        (moved, false)
                     }
                 }
-                (_, Some(b'h')) => (state.apply_hit(HitTarget::GomokuHint), false),
+                (_, Some(b'h')) => {
+                    let c = state.apply_hit(HitTarget::GomokuHint);
+                    if c {
+                        state.sem_log.log_human(ts, NODE_BTN_G_HINT, "gomoku.hint", "board", "key");
+                    }
+                    (c, false)
+                }
                 (VK_BACK, _) | (_, Some(b'u')) | (_, Some(b'z')) => {
-                    (state.apply_hit(HitTarget::GomokuUndo), false)
+                    let c = state.apply_hit(HitTarget::GomokuUndo);
+                    if c {
+                        state.sem_log.log_human(ts, NODE_BTN_G_UNDO, "gomoku.undo", "board", "key");
+                    }
+                    (c, false)
                 }
                 (VK_ESCAPE, _) if !repeat => {
                     if state.gomoku.clear_hint() {
@@ -299,8 +514,17 @@ mod app {
 
         let font = Font8x16::embedded();
         let seed = syscall::clock_ns() ^ ((syscall::getpid() as u64).rotate_left(29));
-        let scores = load_scores();
+        let (scores, loaded_disk) = load_scores();
         let mut state = ArcadeState::new(seed, scores);
+        if loaded_disk {
+            state.sem_log.log_file(
+                now_ms(),
+                LogActor::App,
+                "scores.load",
+                SCORES_PATH_STR,
+                "restored",
+            );
+        }
         let mut ptr = PointerState::default();
         let mut drag: Option<(i32, i32)> = None;
         let mut last_drop_ns = syscall::clock_ns();
@@ -309,6 +533,7 @@ mod app {
 
         draw(&mut client, &mut win, &font, &state, ptr);
         sync_semantic(&mut client, &win, &state, &mut semantic_hash);
+        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -319,30 +544,60 @@ mod app {
                 }
                 match ev {
                     UiEvent::Disconnected => {
-                        flush_scores(&mut state);
+                        flush_scores(&mut state, LogActor::App);
                         return 0;
                     }
                     UiEvent::CloseRequest(_) => {
-                        flush_scores(&mut state);
+                        flush_scores(&mut state, LogActor::Human);
+                        log_exit(&mut state, &mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
                     UiEvent::SemanticAct(act) => {
-                        let mut reset_clk = false;
-                        let handled = app_semantic::dispatch_semantic_act(
+                        let ts = now_ms();
+                        let pre_tree = build_semantic_tree(&state, win.active);
+                        let act_id = act.act_id;
+                        let mut meta = crate::semantic::SemanticActionMeta::default();
+                        let mut log_for_dispatch = core::mem::replace(
+                            &mut state.sem_log,
+                            SemanticLogger::new("arcadepack"),
+                        );
+                        let handled = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut log_for_dispatch,
+                            ts,
+                            Some(&pre_tree),
                             |nid, action| {
-                                let (outcome, rclk) =
-                                    handle_semantic_act_with_clock(&mut state, nid, action);
-                                reset_clk |= rclk;
+                                let (outcome, m) =
+                                    handle_semantic_act_with_meta(&mut state, nid, action);
+                                meta = m;
                                 outcome
                             },
                         );
+                        let inner_logs = core::mem::replace(&mut state.sem_log, log_for_dispatch);
+                        for e in inner_logs.entries() {
+                            state.sem_log.record(
+                                e.ts_ms,
+                                e.node_id,
+                                if e.act_id != 0 { e.act_id } else { act_id },
+                                e.kind,
+                                e.level,
+                                e.actor,
+                                e.sensitive,
+                                e.no_coalesce,
+                                &e.verb,
+                                &e.target,
+                                &e.detail,
+                            );
+                        }
                         if handled {
-                            if reset_clk {
+                            if meta.reset_tetris_clock {
                                 last_drop_ns = syscall::clock_ns();
+                            }
+                            if meta.save_scores_now {
+                                flush_scores(&mut state, LogActor::Agent);
                             }
                             redraw = true;
                         }
@@ -357,7 +612,8 @@ mod app {
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
-                            flush_scores(&mut state);
+                            flush_scores(&mut state, LogActor::Human);
+                            log_exit(&mut state, &mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -372,7 +628,8 @@ mod app {
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
-                                flush_scores(&mut state);
+                                flush_scores(&mut state, LogActor::Human);
+                                log_exit(&mut state, &mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -405,7 +662,10 @@ mod app {
                                 ptr.hover = now_hit;
                                 if now_hit == Some(target) {
                                     let prev_tab = state.tab;
-                                    let _ = state.apply_hit(target);
+                                    let changed = state.apply_hit(target);
+                                    if changed {
+                                        log_human_hit(&mut state, target);
+                                    }
                                     state.focused_node = ArcadeState::default_board_node(state.tab);
                                     if state.tab == GameTab::Tetris
                                         && (prev_tab != GameTab::Tetris
@@ -442,7 +702,7 @@ mod app {
                 }
             }
 
-            flush_scores(&mut state);
+            flush_scores(&mut state, LogActor::App);
 
             if redraw {
                 draw(&mut client, &mut win, &font, &state, ptr);
@@ -453,6 +713,7 @@ mod app {
                 last_win_pos = (win.x, win.y);
             }
 
+            let _ = state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() {
                 return 0;
@@ -477,4 +738,12 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let st = engine::ArcadeState::new(
+            semantic::SCHEMA_DEFAULT_SEED,
+            engine::HighScores::default(),
+        );
+        println!("{}", semantic::schema_json(&st, true));
+    }
+}

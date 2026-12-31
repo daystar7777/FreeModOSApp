@@ -7,7 +7,24 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use libm::{exp, pow, round};
+
+/// Cross-target timestamp in milliseconds (pure integer).
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 
 use crate::layout::{HitContext, Tab, BROWSE_VISIBLE_ROWS};
 
@@ -615,12 +632,29 @@ pub struct AppState {
     pub focus: FocusField,
     pub status_msg: String,
     pub dirty: bool,
+    pub sem_log: SemanticLogger,
 }
 
 impl AppState {
     pub fn new_default() -> Self {
         let mut next_id = 1u32;
         let decks = build_starter_decks(&mut next_id);
+        let deck_count = decks.len();
+        let card_count: usize = decks.iter().map(|d| d.cards.len()).sum();
+        let mut sem_log = SemanticLogger::new("carddeck");
+        sem_log.record(
+            now_ms(),
+            app_semantic::NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "carddeck",
+            &format!("decks={deck_count} cards={card_count} day=1"),
+        );
         Self {
             decks,
             selected_deck: 0,
@@ -646,6 +680,7 @@ impl AppState {
             focus: FocusField::None,
             status_msg: "Ready · Press Space or click Show Answer to begin FSRS review".to_string(),
             dirty: false,
+            sem_log,
         }
     }
 
@@ -968,6 +1003,13 @@ impl AppState {
         let name = self.new_deck_buf.trim().to_string();
         if name.is_empty() {
             self.status_msg = "Enter a deck name first".to_string();
+            self.sem_log.log_error(
+                now_ms(),
+                crate::semantic::NODE_BTN_NEW_DECK_CONFIRM,
+                "deck.new",
+                "name",
+                "empty deck name",
+            );
             return false;
         }
         let accent = (self.decks.len() % 5) as u8;
@@ -988,6 +1030,111 @@ impl AppState {
         self.showing_hint = false;
         self.dirty = true;
         self.status_msg = format!("Created deck \"{}\" · Use + Card or CSV Import to add cards", name);
+        true
+    }
+
+    pub fn scroll_decks(&mut self, delta: i32) {
+        let max_vis = if self.adding_deck { 4 } else { 5 };
+        let max_scroll = self.decks.len().saturating_sub(max_vis);
+        if delta < 0 {
+            self.deck_scroll = self.deck_scroll.saturating_sub(delta.unsigned_abs() as usize);
+        } else {
+            self.deck_scroll = (self.deck_scroll + delta as usize).min(max_scroll);
+        }
+    }
+
+    pub fn scroll_browse(&mut self, delta: i32) {
+        let total = self.filtered_card_indices().len();
+        let max_scroll = total.saturating_sub(BROWSE_VISIBLE_ROWS);
+        if delta < 0 {
+            self.browse_scroll = self.browse_scroll.saturating_sub(delta.unsigned_abs() as usize);
+        } else {
+            self.browse_scroll = (self.browse_scroll + delta as usize).min(max_scroll);
+        }
+    }
+
+    pub fn resolve_deck_index(&self, spec: &str) -> Option<usize> {
+        let s = spec.trim();
+        if s.is_empty() {
+            return None;
+        }
+        if let Ok(idx) = s.parse::<usize>() {
+            return (idx < self.decks.len()).then_some(idx);
+        }
+        let needle = s.to_ascii_lowercase();
+        self.decks
+            .iter()
+            .position(|d| d.name.to_ascii_lowercase().contains(&needle))
+    }
+
+    pub fn add_card_direct(&mut self, front: &str, back: &str, hint: &str) -> Option<u32> {
+        let f = front.trim();
+        let b = back.trim();
+        let h = hint.trim();
+        if f.is_empty() || b.is_empty() {
+            self.status_msg = "Both Front and Back text are required".to_string();
+            self.sem_log.log_error(
+                now_ms(),
+                crate::semantic::NODE_BTN_EDITOR_SAVE,
+                "card.add",
+                "card",
+                "missing front or back",
+            );
+            return None;
+        }
+        let id = self.next_card_id;
+        self.next_card_id = self.next_card_id.saturating_add(1);
+        let mut card = Card::new(id, f, b, h);
+        card.due_day = self.current_day;
+        if let Some(deck) = self.active_deck_mut() {
+            deck.cards.push(card);
+        } else {
+            return None;
+        }
+        let total = self.filtered_card_indices().len();
+        if total > 0 {
+            self.browse_selected = total - 1;
+            self.clamp_browse_scroll(total);
+        }
+        self.dirty = true;
+        self.status_msg = format!("Added card #{id} to active deck");
+        Some(id)
+    }
+
+    pub fn edit_selected_card_direct(
+        &mut self,
+        front: Option<&str>,
+        back: Option<&str>,
+        hint: Option<&str>,
+    ) -> bool {
+        let indices = self.filtered_card_indices();
+        let Some(&card_idx) = indices.get(self.browse_selected) else {
+            self.status_msg = "No card selected to edit".to_string();
+            return false;
+        };
+        let Some(card) = self.active_deck_mut().and_then(|d| d.cards.get_mut(card_idx)) else {
+            return false;
+        };
+        if let Some(f) = front {
+            let t = f.trim();
+            if t.is_empty() {
+                return false;
+            }
+            card.front = t.to_string();
+        }
+        if let Some(b) = back {
+            let t = b.trim();
+            if t.is_empty() {
+                return false;
+            }
+            card.back = t.to_string();
+        }
+        if let Some(h) = hint {
+            card.hint = h.trim().to_string();
+        }
+        let id = card.id;
+        self.dirty = true;
+        self.status_msg = format!("Updated card #{id}");
         true
     }
 
@@ -1049,6 +1196,13 @@ impl AppState {
         let hint = self.editor.hint.trim().to_string();
         if front.is_empty() || back.is_empty() {
             self.status_msg = "Both Front and Back text are required".to_string();
+            self.sem_log.log_error(
+                now_ms(),
+                crate::semantic::NODE_BTN_EDITOR_SAVE,
+                "card.save",
+                "editor",
+                "both front and back required",
+            );
             return false;
         }
         if let Some(edit_id) = self.editor.editing_card_id {
@@ -1290,6 +1444,13 @@ impl AppState {
             );
         } else {
             self.status_msg = "CSV import found 0 valid front,back rows".to_string();
+            self.sem_log.log_error(
+                now_ms(),
+                crate::semantic::NODE_BTN_CSV_IMPORT,
+                "csv.import",
+                "csv",
+                "0 valid front,back rows",
+            );
         }
         imported
     }

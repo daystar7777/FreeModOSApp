@@ -13,6 +13,7 @@ pub const WIN_W: i32 = 880;
 pub const WIN_H: i32 = 580;
 
 pub const TITLEBAR_H: i32 = 32;
+pub const APP_CONTROL_RECT: Rect = Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H);
 pub const TOOLBAR_RECT: Rect = Rect::from_xywh(0, TITLEBAR_H, WIN_W, 36);
 pub const PARTS_RAIL_RECT: Rect = Rect::from_xywh(0, 68, 108, CANVAS_H);
 pub const CANVAS_RECT: Rect = Rect::from_xywh(108, 68, CANVAS_W, CANVAS_H);

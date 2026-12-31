@@ -44,6 +44,7 @@ pub enum HitTarget {
 
 #[derive(Debug, Clone)]
 pub struct AppLayout {
+    pub app_ctl_rect: Rect,
     pub toolbar_bg: Rect,
     pub btn_new_zip: Rect,
     pub btn_add_sample: Rect,
@@ -85,6 +86,7 @@ pub struct AppLayout {
 
 impl AppLayout {
     pub fn compute() -> Self {
+        let app_ctl_rect = Rect::from_xywh(1, 0, (WIDTH as i32) - 2, TITLEBAR_H);
         let toolbar_bg = Rect::new(1, TITLEBAR_H, 819, 68);
         let ty0 = 37;
         let ty1 = 63;
@@ -142,6 +144,7 @@ impl AppLayout {
         let status_bar = Rect::new(1, 535, 819, 559);
 
         Self {
+            app_ctl_rect,
             toolbar_bg,
             btn_new_zip,
             btn_add_sample,

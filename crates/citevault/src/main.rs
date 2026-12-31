@@ -28,7 +28,11 @@ fn main() {}
 #[cfg(test)]
 mod tests {
     use alloc::collections::BTreeSet;
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use alloc::{format, string::String};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use gui_core::Rect;
     use studio_io::{FsBackend, MemoryFs};
 
@@ -49,15 +53,15 @@ mod tests {
     };
     use crate::ris::{parse_ris, serialize_ris};
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_ADD_ENTRY, NID_AUTO_CITEKEY,
-        NID_CLEAR_FILTERS, NID_CLEAR_NOTES, NID_CLEAR_SEARCH, NID_COL_BASE, NID_COPY_BIB,
-        NID_COPY_CITE, NID_COPY_LATEX, NID_COPY_RIS, NID_CYCLE_COL, NID_CYCLE_STATUS,
-        NID_CYCLE_TYPE, NID_DEL_ENTRY, NID_DUP_ENTRY, NID_EDIT_DOI, NID_EDIT_NOTES, NID_EDIT_TAGS,
-        NID_EDIT_TITLE, NID_EDIT_YEAR, NID_EXPORT_BIB, NID_EXPORT_MD, NID_EXPORT_PDF,
-        NID_EXPORT_RIS, NID_IMPORT_FILE, NID_PAPER_ROW_BASE, NID_PATH_INPUT, NID_REDO,
-        NID_RELOAD_DEMO, NID_SEARCH_INPUT, NID_SORT_BASE, NID_SOURCE_BIB, NID_SOURCE_RIS,
-        NID_STATUS_FILTER_BASE, NID_STYLE_BASE, NID_TAB_CITE, NID_TAB_EDIT, NID_TAB_NOTES,
-        NID_TAG_SLOT_BASE, NID_TOGGLE_STAR, NID_UNDO,
+        build_semantic_tree, handle_semantic_act, merge_semantic_log, schema_json, COMMANDS,
+        NID_ADD_ENTRY, NID_APP_CTL, NID_AUTO_CITEKEY, NID_CLEAR_FILTERS, NID_CLEAR_NOTES,
+        NID_CLEAR_SEARCH, NID_COL_BASE, NID_COPY_BIB, NID_COPY_CITE, NID_COPY_LATEX, NID_COPY_RIS,
+        NID_CYCLE_COL, NID_CYCLE_STATUS, NID_CYCLE_TYPE, NID_DEL_ENTRY, NID_DUP_ENTRY,
+        NID_EDIT_DOI, NID_EDIT_NOTES, NID_EDIT_TAGS, NID_EDIT_TITLE, NID_EDIT_YEAR, NID_EXPORT_BIB,
+        NID_EXPORT_MD, NID_EXPORT_PDF, NID_EXPORT_RIS, NID_IMPORT_FILE, NID_PAPER_LIST,
+        NID_PAPER_ROW_BASE, NID_PATH_INPUT, NID_REDO, NID_RELOAD_DEMO, NID_SEARCH_INPUT,
+        NID_SORT_BASE, NID_SOURCE_BIB, NID_SOURCE_RIS, NID_STATUS_FILTER_BASE, NID_STYLE_BASE,
+        NID_TAB_CITE, NID_TAB_EDIT, NID_TAB_NOTES, NID_TAG_SLOT_BASE, NID_TOGGLE_STAR, NID_UNDO,
     };
 
     fn rects_overlap(a: Rect, b: Rect) -> bool {
@@ -66,25 +70,31 @@ mod tests {
 
     fn assert_tree_strict_invariants(doc: &CiteDocument) -> (usize, usize) {
         let tree = build_semantic_tree(doc);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
         assert!(
             tree.len() <= app_semantic::MAX_NODES,
             "tree length {} exceeds MAX_NODES {}",
             tree.len(),
             app_semantic::MAX_NODES
         );
+        assert_eq!(tree.find(NID_APP_CTL).unwrap().label, "CiteVault Control");
+        assert_eq!(tree.find(NID_PAPER_LIST).unwrap().role, Role::ScrollArea);
         let mut ids = BTreeSet::new();
         let mut interactive = 0usize;
         let nodes = tree.nodes();
         for n in nodes {
             assert!(ids.insert(n.id), "duplicate id {}", n.id);
-            assert!(
-                n.rect.top >= TITLEBAR_H,
-                "node {} ('{}') overlaps titlebar: {:?}",
-                n.id,
-                n.label,
-                n.rect
-            );
+            if n.id == NID_APP_CTL {
+                assert_eq!(n.rect, layout::APP_CONTROL_RECT);
+            } else {
+                assert!(
+                    n.rect.top >= TITLEBAR_H,
+                    "node {} ('{}') overlaps titlebar: {:?}",
+                    n.id,
+                    n.label,
+                    n.rect
+                );
+            }
             if (n.states & ST_INTERACTIVE) != 0 {
                 interactive += 1;
             }
@@ -842,18 +852,18 @@ ER  -
     fn clipboard_copy_populates_pending_clipboard_and_reports_exact_semantic_counts() {
         let mut doc = CiteDocument::new();
         let (cite_total, cite_interactive) = assert_tree_strict_invariants(&doc);
-        assert_eq!(cite_total, 64);
-        assert_eq!(cite_interactive, 59);
+        assert_eq!(cite_total, 66);
+        assert_eq!(cite_interactive, 61);
 
         doc.inspector_tab = InspectorTab::Edit;
         let (edit_total, edit_interactive) = assert_tree_strict_invariants(&doc);
-        assert_eq!(edit_total, 67);
-        assert_eq!(edit_interactive, 65);
+        assert_eq!(edit_total, 69);
+        assert_eq!(edit_interactive, 67);
 
         doc.inspector_tab = InspectorTab::Notes;
         let (notes_total, notes_interactive) = assert_tree_strict_invariants(&doc);
-        assert_eq!(notes_total, 60);
-        assert_eq!(notes_interactive, 56);
+        assert_eq!(notes_total, 62);
+        assert_eq!(notes_interactive, 58);
 
         let copied_cite = doc.copy_formatted_citation().expect("copy citation");
         assert!(copied_cite.contains("Vaswani"));
@@ -862,5 +872,444 @@ ER  -
         let copied_tex = doc.copy_latex_cite().expect("copy latex");
         assert_eq!(copied_tex, "\\cite{vaswani2017attention}");
         assert_eq!(doc.pending_clipboard.as_deref(), Some("\\cite{vaswani2017attention}"));
+    }
+
+    fn validate_json(s: &str) -> Result<(), String> {
+        struct Parser<'a> {
+            b: &'a [u8],
+            i: usize,
+        }
+        impl<'a> Parser<'a> {
+            fn ws(&mut self) {
+                while self.i < self.b.len()
+                    && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t')
+                {
+                    self.i += 1;
+                }
+            }
+            fn peek(&self) -> Option<u8> {
+                self.b.get(self.i).copied()
+            }
+            fn value(&mut self) -> Result<(), String> {
+                self.ws();
+                match self.peek() {
+                    Some(b'{') => self.object(),
+                    Some(b'[') => self.array(),
+                    Some(b'"') => self.string(),
+                    Some(b'0'..=b'9' | b'-') => self.number(),
+                    Some(b't') if self.b[self.i..].starts_with(b"true") => {
+                        self.i += 4;
+                        Ok(())
+                    }
+                    Some(b'f') if self.b[self.i..].starts_with(b"false") => {
+                        self.i += 5;
+                        Ok(())
+                    }
+                    Some(b'n') if self.b[self.i..].starts_with(b"null") => {
+                        self.i += 4;
+                        Ok(())
+                    }
+                    other => Err(format!("unexpected {:?} at {}", other, self.i)),
+                }
+            }
+            fn object(&mut self) -> Result<(), String> {
+                self.i += 1;
+                self.ws();
+                if self.peek() == Some(b'}') {
+                    self.i += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.ws();
+                    self.string()?;
+                    self.ws();
+                    if self.peek() != Some(b':') {
+                        return Err(format!("expected ':' at {}", self.i));
+                    }
+                    self.i += 1;
+                    self.value()?;
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b'}') => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        other => return Err(format!("expected ',' or '}}' at {}: {:?}", self.i, other)),
+                    }
+                }
+            }
+            fn array(&mut self) -> Result<(), String> {
+                self.i += 1;
+                self.ws();
+                if self.peek() == Some(b']') {
+                    self.i += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.value()?;
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b']') => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        other => return Err(format!("expected ',' or ']' at {}: {:?}", self.i, other)),
+                    }
+                }
+            }
+            fn string(&mut self) -> Result<(), String> {
+                if self.peek() != Some(b'"') {
+                    return Err(format!("expected '\"' at {}", self.i));
+                }
+                self.i += 1;
+                while self.i < self.b.len() {
+                    match self.b[self.i] {
+                        b'"' => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        b'\\' => {
+                            self.i += 1;
+                            match self.peek() {
+                                Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
+                                    self.i += 1;
+                                }
+                                Some(b'u') => {
+                                    self.i += 1;
+                                    if self.i + 4 > self.b.len()
+                                        || !self.b[self.i..self.i + 4]
+                                            .iter()
+                                            .all(|c| c.is_ascii_hexdigit())
+                                    {
+                                        return Err(format!("bad \\u escape at {}", self.i));
+                                    }
+                                    self.i += 4;
+                                }
+                                other => return Err(format!("bad escape {:?} at {}", other, self.i)),
+                            }
+                        }
+                        c if c < 0x20 => return Err(format!("control byte {} at {}", c, self.i)),
+                        _ => self.i += 1,
+                    }
+                }
+                Err(String::from("unterminated string"))
+            }
+            fn number(&mut self) -> Result<(), String> {
+                if self.peek() == Some(b'-') {
+                    self.i += 1;
+                }
+                let start = self.i;
+                while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                    self.i += 1;
+                }
+                if self.i == start {
+                    return Err(format!("bad number at {}", self.i));
+                }
+                Ok(())
+            }
+        }
+        let mut p = Parser {
+            b: s.as_bytes(),
+            i: 0,
+        };
+        p.value()?;
+        p.ws();
+        if p.i != p.b.len() {
+            return Err(format!("trailing bytes at {}", p.i));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn semantic_v3_commands_set_value_fallback_scroll_and_adjust() {
+        let mut doc = CiteDocument::new();
+        let mut fs = MemoryFs::new();
+
+        // SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("style ieee")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.citation_style, CitationStyle::Ieee);
+
+        // Adjust on Style button & Year textbox & Paper List ScrollArea
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_STYLE_BASE, SemanticAction::Adjust("+2")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.citation_style, CitationStyle::Chicago);
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_PAPER_LIST, SemanticAction::Adjust("inc")),
+            SemanticOutcome::Ok
+        );
+        let after_inc = doc.selected_id;
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_PAPER_LIST, SemanticAction::Adjust("dec")),
+            SemanticOutcome::Ok
+        );
+        assert_ne!(doc.selected_id, after_inc);
+
+        // Add extra entries to exercise Scroll on NID_PAPER_LIST
+        for i in 0..4 {
+            assert_eq!(
+                handle_semantic_act(
+                    &mut doc,
+                    &mut fs,
+                    NID_APP_CTL,
+                    SemanticAction::Command(&format!("add title=\"Kernel Study {i}\" authors=\"Ada Lovelace\" year=2025"))
+                ),
+                SemanticOutcome::Ok
+            );
+        }
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_PAPER_LIST, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.list_scroll, 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_PAPER_LIST, SemanticAction::Scroll("bottom")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.list_scroll > 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("scroll top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.list_scroll, 0);
+
+        // Adjust year field directly
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_EDIT_YEAR, SemanticAction::Adjust("-3")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_entry().unwrap().year, 2022);
+
+        // Full command surface: search, collection, filter.*, sort, select, tab, source, edit,
+        // star, status.set, type.set, assign, citekey.auto, notes.clear, copy, duplicate, delete,
+        // undo, redo, path, export, import, import.bib, reload, help, schema, status
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("collection ai")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.collection, Collection::AiLlms);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("filter.status done")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.status_filter, Some(ReadStatus::Done));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("filter.tag transformers")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.tag_filter.as_deref(), Some("transformers"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("filter.clear")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("search vaswani")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.filtered_indices.len(), 1);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("search")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("sort author")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.sort_order, SortOrder::AuthorAsc);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("select vaswani2017attention")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_entry().unwrap().citekey, "vaswani2017attention");
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("tab edit")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.inspector_tab, InspectorTab::Edit);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("source ris")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.source_format, SourceFormat::Ris);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("edit notes \"Reviewed theorem 1\"")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_entry().unwrap().notes, "Reviewed theorem 1");
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("notes.clear")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.selected_entry().unwrap().notes.is_empty());
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("star off")),
+            SemanticOutcome::Ok
+        );
+        assert!(!doc.selected_entry().unwrap().starred);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("status.set reading")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_entry().unwrap().status, ReadStatus::Reading);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("type.set article")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_entry().unwrap().entry_type, EntryType::Article);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("assign security")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_entry().unwrap().collection, Collection::Security);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("citekey.auto")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("copy latex")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.last_copied.starts_with("\\cite{"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("duplicate")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("delete")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("undo")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("redo")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("path /home/v3_refs.bib")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export bib")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export ris")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export md")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export pdf")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("import /home/v3_refs.bib")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("import.bib @article{turing1950mind, author={Turing, Alan}, title={Computing Machinery and Intelligence}, journal={Mind}, year={1950}}")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.entries.iter().any(|e| e.citekey == "turing1950mind"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("reload")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.entries.len(), 8);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("help")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("Cmds:"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("schema")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("Schema v3"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("status")),
+            SemanticOutcome::Ok
+        );
+
+        for bad in ["", "unknown", "collection mars", "sort random", "tab bogus", "style vancouver", "source yaml", "export docx"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+
+        assert_tree_strict_invariants(&doc);
+    }
+
+    #[test]
+    fn semantic_logger_dispatch_bounded_and_redacted() {
+        let mut doc = CiteDocument::new();
+        let mut fs = MemoryFs::new();
+        let tree = build_semantic_tree(&doc);
+
+        let mut log = core::mem::replace(&mut doc.sem_log, SemanticLogger::new("citevault"));
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            15,
+            Some(SemanticAction::SetValue("style nature")),
+            &mut log,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        let domain = core::mem::replace(&mut doc.sem_log, log);
+        merge_semantic_log(&mut doc.sem_log, &domain);
+
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(doc.citation_style, CitationStyle::Nature);
+        assert!(doc.sem_log.entries().iter().any(|e| e.kind == LogKind::Cmd));
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_matches_checked_in_artifact() {
+        let doc = CiteDocument::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        validate_json(&json).expect("schema_json must produce strictly valid JSON");
+        assert!(json.contains("\"app_id\":\"citevault\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                json.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+
+        let disk = include_str!("../semantic.schema.json").trim();
+        validate_json(disk).expect("checked-in semantic.schema.json must be valid JSON");
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&CiteDocument::new())"
+        );
     }
 }

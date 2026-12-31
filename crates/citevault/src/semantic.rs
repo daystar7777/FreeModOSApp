@@ -1,17 +1,25 @@
-//! CiteVault — OS-Native Semantic UI tree builder (`<= 96` nodes, `35-80` interactive
-//! controls, strictly in-bounds & pairwise non-overlapping `Rect`s) and `OP_SEMANTIC_ACT` router.
+//! CiteVault — OS-Native Semantic Control v3 tree builder (`<= 96` nodes,
+//! strictly in-bounds & pairwise non-overlapping `Rect`s), command schema, and
+//! `OP_SEMANTIC_ACT` router.
 
 use alloc::{format, string::String};
-use app_semantic::{SemanticAction, SemanticOutcome, SemanticTree};
+use app_semantic::{
+    format_schema_json, parse_adjust_delta, parse_command_line, parse_kv_arg, verb_eq,
+    CommandSpec, LogActor, Role, SemanticAction, SemanticLogger, SemanticOutcome, SemanticTree,
+    CAP_ADJUST, CAP_SCROLL, CAP_SET_VALUE, ST_ENABLED, ST_FOCUSED, ST_INTERACTIVE, ST_VISIBLE,
+};
 use studio_io::FsBackend;
+
+pub use app_semantic::NID_APP_CTL;
 
 use crate::engine::CiteDocument;
 use crate::layout::{self, POPULAR_TAG_SLOTS, STATUS_RECT};
 use crate::model::{
-    CitationStyle, Collection, FocusField, InspectorTab, ReadStatus, SortOrder, SourceFormat,
+    CitationStyle, Collection, EntryType, FocusField, InspectorTab, ReadStatus, SortOrder,
+    SourceFormat,
 };
 
-// Stable unique non-zero semantic node IDs
+// Stable unique non-zero semantic node IDs (NID_APP_CTL = 1 is reserved)
 pub const NID_PATH_INPUT: u32 = 10;
 pub const NID_IMPORT_FILE: u32 = 11;
 pub const NID_EXPORT_BIB: u32 = 12;
@@ -38,6 +46,7 @@ pub const NID_CLEAR_SEARCH: u32 = 43;
 pub const NID_SORT_BASE: u32 = 44; // 44..=46 (Year Desc, Author A-Z, Title A-Z)
 pub const NID_SCROLL_UP: u32 = 47;
 pub const NID_SCROLL_DOWN: u32 = 48;
+pub const NID_PAPER_LIST: u32 = 49; // ScrollArea parent for visible paper rows
 pub const NID_PAPER_ROW_BASE: u32 = 50; // 50..=57 (up to 8 visible paper rows)
 
 pub const NID_TAB_CITE: u32 = 60;
@@ -81,11 +90,230 @@ pub const NID_RIS_PREVIEW: u32 = 99;
 
 pub const NID_STATUS: u32 = 120;
 
+/// Complete declarative Semantic Control v3 command surface for CiteVault.
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        verb: "search",
+        args: "[query]",
+        summary: "Search author, title, year, DOI, tag",
+    },
+    CommandSpec {
+        verb: "collection",
+        args: "<all|ai|os|security|starred>",
+        summary: "Filter by collection",
+    },
+    CommandSpec {
+        verb: "filter.status",
+        args: "<all|unread|reading|done>",
+        summary: "Filter by reading status",
+    },
+    CommandSpec {
+        verb: "filter.tag",
+        args: "<tag|clear>",
+        summary: "Filter by tag or clear",
+    },
+    CommandSpec {
+        verb: "filter.clear",
+        args: "",
+        summary: "Reset all filters",
+    },
+    CommandSpec {
+        verb: "sort",
+        args: "<year|author|title>",
+        summary: "Sort paper list",
+    },
+    CommandSpec {
+        verb: "scroll",
+        args: "<up|down|top|bottom|+N|-N>",
+        summary: "Scroll paper list",
+    },
+    CommandSpec {
+        verb: "select",
+        args: "<citekey|id|row|next|prev>",
+        summary: "Select reference",
+    },
+    CommandSpec {
+        verb: "tab",
+        args: "<cite|edit|notes>",
+        summary: "Switch inspector tab",
+    },
+    CommandSpec {
+        verb: "style",
+        args: "<apa|ieee|mla|chicago|nature>",
+        summary: "Set citation style",
+    },
+    CommandSpec {
+        verb: "source",
+        args: "<bib|ris>",
+        summary: "Switch BibTeX/RIS view",
+    },
+    CommandSpec {
+        verb: "add",
+        args: "[title=<T> authors=<A> year=<N> type=<T>]",
+        summary: "Add new reference",
+    },
+    CommandSpec {
+        verb: "duplicate",
+        args: "",
+        summary: "Duplicate selected entry",
+    },
+    CommandSpec {
+        verb: "delete",
+        args: "",
+        summary: "Delete selected entry",
+    },
+    CommandSpec {
+        verb: "edit",
+        args: "<field> <value>",
+        summary: "Edit entry field",
+    },
+    CommandSpec {
+        verb: "star",
+        args: "[on|off|toggle]",
+        summary: "Star/unstar paper",
+    },
+    CommandSpec {
+        verb: "status.set",
+        args: "<unread|reading|done|next>",
+        summary: "Set reading status",
+    },
+    CommandSpec {
+        verb: "type.set",
+        args: "<article|inproceedings|book|misc|next>",
+        summary: "Set entry type",
+    },
+    CommandSpec {
+        verb: "assign",
+        args: "<ai|os|security|next>",
+        summary: "Assign collection",
+    },
+    CommandSpec {
+        verb: "citekey.auto",
+        args: "",
+        summary: "Auto-generate citekey",
+    },
+    CommandSpec {
+        verb: "notes.clear",
+        args: "",
+        summary: "Clear reading notes",
+    },
+    CommandSpec {
+        verb: "copy",
+        args: "<cite|latex|bib|ris>",
+        summary: "Copy cite, LaTeX, BibTeX, RIS",
+    },
+    CommandSpec {
+        verb: "undo",
+        args: "",
+        summary: "Undo last edit",
+    },
+    CommandSpec {
+        verb: "redo",
+        args: "",
+        summary: "Redo undone edit",
+    },
+    CommandSpec {
+        verb: "path",
+        args: "<filepath>",
+        summary: "Set .bib/.ris file path",
+    },
+    CommandSpec {
+        verb: "import",
+        args: "[filepath]",
+        summary: "Import .bib or .ris file",
+    },
+    CommandSpec {
+        verb: "import.bib",
+        args: "<raw BibTeX>",
+        summary: "Import inline BibTeX",
+    },
+    CommandSpec {
+        verb: "export",
+        args: "<bib|ris|md|pdf>",
+        summary: "Export BibTeX, RIS, MD, PDF",
+    },
+    CommandSpec {
+        verb: "reload",
+        args: "",
+        summary: "Reload showcase library",
+    },
+    CommandSpec {
+        verb: "help",
+        args: "",
+        summary: "List CiteVault commands",
+    },
+    CommandSpec {
+        verb: "schema",
+        args: "",
+        summary: "Report Semantic v3 schema",
+    },
+    CommandSpec {
+        verb: "status",
+        args: "",
+        summary: "Refresh library status",
+    },
+];
+
+#[cfg(target_os = "none")]
+#[inline]
+fn now_ms() -> u64 {
+    userlib::syscall::clock_ns() / 1_000_000
+}
+
+#[cfg(not(target_os = "none"))]
+#[inline]
+fn now_ms() -> u64 {
+    0
+}
+
+/// Merge entries emitted into a temporary `SemanticLogger` back into `dst`
+/// (used when bridging `dispatch_semantic_act_logged` with `CiteDocument.sem_log`).
+pub fn merge_semantic_log(dst: &mut SemanticLogger, src: &SemanticLogger) {
+    for e in src.entries() {
+        for _ in 0..e.repeat_count.max(1) {
+            dst.record(
+                e.ts_ms,
+                e.node_id,
+                e.act_id,
+                e.kind,
+                e.level,
+                e.actor,
+                e.sensitive,
+                e.no_coalesce,
+                &e.verb,
+                &e.target,
+                &e.detail,
+            );
+        }
+    }
+}
+
+/// Format compact Semantic Control v3 JSON schema (`<= 8 KiB`) for CiteVault.
+pub fn schema_json(doc: &CiteDocument) -> String {
+    let tree = build_semantic_tree(doc);
+    format_schema_json("citevault", env!("CARGO_PKG_VERSION"), COMMANDS, &tree)
+}
+
 /// Build the deterministic, bounded (`<= 96` nodes, strictly in-bounds and
-/// pairwise non-overlapping) OS-Native Semantic Tree for CiteVault.
+/// pairwise non-overlapping) OS-Native Semantic Control v3 tree for CiteVault.
 pub fn build_semantic_tree(doc: &CiteDocument) -> SemanticTree {
     let mut tree = SemanticTree::new();
     let has_sel = doc.selected_entry().is_some();
+
+    // 0. Root Command/Action Controller (NID_APP_CTL = 1)
+    let sel_key = doc
+        .selected_entry()
+        .map(|e| e.citekey.as_str())
+        .unwrap_or("none");
+    let ctl_summary = format!(
+        "{}/{} refs | {} | @{} | {}",
+        doc.filtered_indices.len(),
+        doc.entries.len(),
+        doc.citation_style.short_label(),
+        sel_key,
+        doc.status
+    );
+    tree.app_control(layout::APP_CONTROL_RECT, "CiteVault Control", &ctl_summary);
 
     // 1. Top Toolbar (14 interactive controls)
     tree.textbox(
@@ -314,6 +542,25 @@ pub fn build_semantic_tree(doc: &CiteDocument) -> SemanticTree {
     );
 
     let rows = doc.visible_rows_count();
+    let list_val = if doc.filtered_indices.is_empty() {
+        String::from("0 matching papers")
+    } else {
+        format!(
+            "{} papers (rows {}-{})",
+            doc.filtered_indices.len(),
+            doc.list_scroll + 1,
+            doc.list_scroll + rows
+        )
+    };
+    tree.push(
+        NID_PAPER_LIST,
+        Role::ScrollArea,
+        ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_SCROLL | CAP_ADJUST,
+        layout::paper_list_header_rect(),
+        "References List",
+        &list_val,
+    );
+
     for row in 0..rows {
         if let Some(entry) = doc.visible_entry_at(row) {
             let lbl = format!("{} ({})", entry.display_title(), entry.year);
@@ -324,8 +571,9 @@ pub fn build_semantic_tree(doc: &CiteDocument) -> SemanticTree {
                 entry.status.label(),
                 entry.citekey
             );
-            tree.list_item(
+            tree.list_item_in(
                 NID_PAPER_ROW_BASE + row as u32,
+                NID_PAPER_LIST,
                 layout::paper_row_rect(row),
                 &lbl,
                 &val,
@@ -468,7 +716,11 @@ pub fn build_semantic_tree(doc: &CiteDocument) -> SemanticTree {
                     e.title.as_str(),
                     e.authors.as_str(),
                     e.venue.as_str(),
-                    if e.year > 0 { format!("{}", e.year) } else { String::new() },
+                    if e.year > 0 {
+                        format!("{}", e.year)
+                    } else {
+                        String::new()
+                    },
                     e.volume.as_str(),
                     e.pages.as_str(),
                     e.doi.as_str(),
@@ -506,13 +758,20 @@ pub fn build_semantic_tree(doc: &CiteDocument) -> SemanticTree {
                 ve,
                 doc.focus == FocusField::EditVenue,
             );
-            tree.textbox(
-                NID_EDIT_YEAR,
-                layout::edit_year_rect(),
-                "Edit Year",
-                &yr,
-                doc.focus == FocusField::EditYear,
-            );
+            {
+                let mut st = ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_SET_VALUE | CAP_ADJUST;
+                if doc.focus == FocusField::EditYear {
+                    st |= ST_FOCUSED;
+                }
+                tree.push(
+                    NID_EDIT_YEAR,
+                    Role::Textbox,
+                    st,
+                    layout::edit_year_rect(),
+                    "Edit Year",
+                    &yr,
+                );
+            }
             tree.textbox(
                 NID_EDIT_VOLUME,
                 layout::edit_volume_rect(),
@@ -625,14 +884,691 @@ pub fn build_semantic_tree(doc: &CiteDocument) -> SemanticTree {
     tree
 }
 
-/// Handle an incoming OS-Native Semantic Action (`OP_SEMANTIC_ACT`), mutating
-/// visible app state and returning `SemanticOutcome::Ok` on success.
+fn unquote_if_wrapped(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2 {
+        let b = t.as_bytes();
+        if (b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'') {
+            return &t[1..t.len() - 1];
+        }
+    }
+    t
+}
+
+fn handle_list_scroll(doc: &mut CiteDocument, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let max_scroll = doc.filtered_indices.len().saturating_sub(layout::VISIBLE_PAPER_ROWS);
+    if verb_eq(s, "up") {
+        doc.scroll_list(-1);
+    } else if verb_eq(s, "down") {
+        doc.scroll_list(1);
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        doc.scroll_list(-(layout::VISIBLE_PAPER_ROWS as i32));
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        doc.scroll_list(layout::VISIBLE_PAPER_ROWS as i32);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        doc.list_scroll = 0;
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        doc.list_scroll = max_scroll;
+    } else if let Some(v) = parse_adjust_delta(s, doc.list_scroll as i32, 1, 0, max_scroll as i32) {
+        doc.list_scroll = v.max(0) as usize;
+    } else {
+        return SemanticOutcome::Unsupported;
+    }
+    doc.status = format!("List scroll {}/{}", doc.list_scroll, max_scroll);
+    SemanticOutcome::Ok
+}
+
+fn handle_list_adjust(doc: &mut CiteDocument, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() || doc.filtered_indices.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let cur = doc
+        .selected_id
+        .and_then(|sid| {
+            doc.filtered_indices
+                .iter()
+                .position(|&idx| doc.entries[idx].id == sid)
+        })
+        .unwrap_or(0) as i32;
+    let max_idx = (doc.filtered_indices.len() - 1) as i32;
+    let Some(next) = parse_adjust_delta(s, cur, 1, 0, max_idx) else {
+        return SemanticOutcome::Unsupported;
+    };
+    let next_id = doc.entries[doc.filtered_indices[next as usize]].id;
+    doc.selected_id = Some(next_id);
+    doc.ensure_selected_visible();
+    if let Some(e) = doc.selected_entry() {
+        doc.status = format!("Selected @{}", e.citekey);
+    }
+    SemanticOutcome::Ok
+}
+
+fn handle_year_adjust(doc: &mut CiteDocument, raw: &str) -> SemanticOutcome {
+    let Some(cur) = doc.selected_entry().map(|e| e.year as i32) else {
+        return SemanticOutcome::NotFound;
+    };
+    let base = if cur == 0 { 2025 } else { cur };
+    let Some(next) = parse_adjust_delta(raw.trim(), base, 1, 1900, 2100) else {
+        return SemanticOutcome::Unsupported;
+    };
+    let s = format!("{next}");
+    if doc.update_selected_field(FocusField::EditYear, &s) {
+        SemanticOutcome::Ok
+    } else {
+        SemanticOutcome::NotFound
+    }
+}
+
+fn parse_collection_arg(arg: &str) -> Option<Collection> {
+    let s = arg.trim();
+    if verb_eq(s, "all") {
+        Some(Collection::All)
+    } else if verb_eq(s, "ai") || verb_eq(s, "ai_llms") || verb_eq(s, "llms") || verb_eq(s, "ml") {
+        Some(Collection::AiLlms)
+    } else if verb_eq(s, "os") || verb_eq(s, "systems") || verb_eq(s, "os_systems") {
+        Some(Collection::OsSystems)
+    } else if verb_eq(s, "security") || verb_eq(s, "sec") {
+        Some(Collection::Security)
+    } else if verb_eq(s, "starred") || verb_eq(s, "star") {
+        Some(Collection::Starred)
+    } else {
+        None
+    }
+}
+
+fn parse_style_arg(arg: &str) -> Option<CitationStyle> {
+    let s = arg.trim();
+    if let Ok(idx) = s.parse::<usize>() {
+        return (idx < CitationStyle::ALL.len()).then(|| CitationStyle::from_index(idx));
+    }
+    if verb_eq(s, "apa") || verb_eq(s, "apa7") {
+        Some(CitationStyle::Apa7)
+    } else if verb_eq(s, "ieee") {
+        Some(CitationStyle::Ieee)
+    } else if verb_eq(s, "mla") || verb_eq(s, "mla9") {
+        Some(CitationStyle::Mla9)
+    } else if verb_eq(s, "chicago") {
+        Some(CitationStyle::Chicago)
+    } else if verb_eq(s, "nature") {
+        Some(CitationStyle::Nature)
+    } else {
+        None
+    }
+}
+
+fn parse_field_name(name: &str) -> Option<FocusField> {
+    if verb_eq(name, "citekey") || verb_eq(name, "key") {
+        Some(FocusField::EditCitekey)
+    } else if verb_eq(name, "title") {
+        Some(FocusField::EditTitle)
+    } else if verb_eq(name, "authors") || verb_eq(name, "author") {
+        Some(FocusField::EditAuthors)
+    } else if verb_eq(name, "venue") || verb_eq(name, "journal") || verb_eq(name, "booktitle") {
+        Some(FocusField::EditVenue)
+    } else if verb_eq(name, "year") {
+        Some(FocusField::EditYear)
+    } else if verb_eq(name, "volume") || verb_eq(name, "vol") {
+        Some(FocusField::EditVolume)
+    } else if verb_eq(name, "pages") {
+        Some(FocusField::EditPages)
+    } else if verb_eq(name, "doi") {
+        Some(FocusField::EditDoi)
+    } else if verb_eq(name, "url") {
+        Some(FocusField::EditUrl)
+    } else if verb_eq(name, "tags") || verb_eq(name, "keywords") {
+        Some(FocusField::EditTags)
+    } else if verb_eq(name, "abstract") {
+        Some(FocusField::EditAbstract)
+    } else if verb_eq(name, "notes") || verb_eq(name, "note") {
+        Some(FocusField::EditNotes)
+    } else {
+        None
+    }
+}
+
+/// Execute a Semantic Control v3 command string against CiteVault state.
+pub fn execute_command<F: FsBackend>(
+    doc: &mut CiteDocument,
+    fs: &mut F,
+    raw: &str,
+) -> SemanticOutcome {
+    let (verb, args) = parse_command_line(raw);
+    if verb.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+
+    if verb_eq(verb, "search") {
+        let q = unquote_if_wrapped(args);
+        doc.set_search_query(q);
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "search", q, &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "collection") || verb_eq(verb, "col") {
+        let Some(col) = parse_collection_arg(args) else {
+            return SemanticOutcome::Unsupported;
+        };
+        doc.set_collection(col);
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "collection", col.label(), &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "filter.status") {
+        let a = args.trim();
+        let filt = if verb_eq(a, "all") || verb_eq(a, "clear") {
+            None
+        } else if verb_eq(a, "unread") {
+            Some(ReadStatus::Unread)
+        } else if verb_eq(a, "reading") {
+            Some(ReadStatus::Reading)
+        } else if verb_eq(a, "done") || verb_eq(a, "read") {
+            Some(ReadStatus::Done)
+        } else {
+            return SemanticOutcome::Unsupported;
+        };
+        doc.set_status_filter(filt);
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "filter.status", a, &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "filter.tag") || verb_eq(verb, "tag") {
+        let a = unquote_if_wrapped(args).trim_start_matches('#');
+        if a.is_empty() || verb_eq(a, "clear") || verb_eq(a, "none") {
+            doc.tag_filter = None;
+            doc.list_scroll = 0;
+            doc.recompute();
+            doc.ensure_selected_visible();
+            doc.status = String::from("Cleared tag filter");
+        } else {
+            doc.tag_filter = Some(String::from(a));
+            doc.list_scroll = 0;
+            doc.recompute();
+            doc.ensure_selected_visible();
+            doc.status = format!("Filtered by tag #{a} ({} papers)", doc.filtered_indices.len());
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "filter.tag", a, &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "filter.clear") {
+        doc.clear_all_filters();
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "filter.clear", "library", &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "sort") {
+        let a = args.trim();
+        let ord = if verb_eq(a, "year") || verb_eq(a, "year_desc") {
+            SortOrder::YearDesc
+        } else if verb_eq(a, "author") || verb_eq(a, "author_asc") {
+            SortOrder::AuthorAsc
+        } else if verb_eq(a, "title") || verb_eq(a, "title_asc") {
+            SortOrder::TitleAsc
+        } else {
+            return SemanticOutcome::Unsupported;
+        };
+        doc.set_sort_order(ord);
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "sort", ord.label(), &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "scroll") {
+        let out = handle_list_scroll(doc, args);
+        if out == SemanticOutcome::Ok {
+            doc.sem_log
+                .log_cmd(now_ms(), LogActor::Agent, 0, "scroll", args.trim(), &doc.status);
+        }
+        return out;
+    }
+
+    if verb_eq(verb, "select") {
+        let a = args.trim();
+        if verb_eq(a, "next") {
+            doc.move_selection(1);
+        } else if verb_eq(a, "prev") {
+            doc.move_selection(-1);
+        } else if let Some(row_str) = parse_kv_arg(a, "row") {
+            let Ok(row) = row_str.parse::<usize>() else {
+                return SemanticOutcome::Unsupported;
+            };
+            if !doc.select_visible_row(row) {
+                return SemanticOutcome::Unsupported;
+            }
+        } else {
+            let clean = a.trim_start_matches('@').trim_start_matches('#');
+            if let Ok(id) = clean.parse::<u32>() {
+                if doc.entries.iter().any(|e| e.id == id) {
+                    doc.selected_id = Some(id);
+                    doc.ensure_selected_visible();
+                    if let Some(e) = doc.selected_entry() {
+                        doc.status = format!("Selected @{}", e.citekey);
+                    }
+                } else {
+                    return SemanticOutcome::Unsupported;
+                }
+            } else if let Some(e) = doc
+                .entries
+                .iter()
+                .find(|e| e.citekey.eq_ignore_ascii_case(clean))
+            {
+                let id = e.id;
+                let key = e.citekey.clone();
+                doc.selected_id = Some(id);
+                doc.ensure_selected_visible();
+                doc.status = format!("Selected @{key}");
+            } else {
+                return SemanticOutcome::Unsupported;
+            }
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "select", a, &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "tab") {
+        let a = args.trim();
+        if verb_eq(a, "cite") || verb_eq(a, "citation") || verb_eq(a, "bibtex") {
+            doc.inspector_tab = InspectorTab::Citation;
+            doc.focus = FocusField::None;
+            doc.status = String::from("Inspector: Citation Preview & BibTeX Source");
+        } else if verb_eq(a, "edit") {
+            doc.inspector_tab = InspectorTab::Edit;
+            doc.focus = FocusField::None;
+            doc.status = String::from("Inspector: Edit Entry Fields");
+        } else if verb_eq(a, "notes") || verb_eq(a, "ris") {
+            doc.inspector_tab = InspectorTab::Notes;
+            doc.focus = FocusField::None;
+            doc.status = String::from("Inspector: Reading Notes & RIS");
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "tab", a, &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "style") {
+        let Some(st) = parse_style_arg(args) else {
+            return SemanticOutcome::Unsupported;
+        };
+        doc.set_citation_style(st);
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "style", st.full_label(), &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "source") {
+        let a = args.trim();
+        if verb_eq(a, "bib") || verb_eq(a, "bibtex") {
+            doc.source_format = SourceFormat::BibTex;
+            doc.status = String::from("Source inspector: BibTeX (.bib)");
+        } else if verb_eq(a, "ris") {
+            doc.source_format = SourceFormat::Ris;
+            doc.status = String::from("Source inspector: RIS (.ris)");
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "source", a, &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "add") {
+        doc.add_new_entry();
+        if let Some(t) = parse_kv_arg(args, "title") {
+            doc.update_selected_field(FocusField::EditTitle, t);
+        }
+        if let Some(a) = parse_kv_arg(args, "authors").or_else(|| parse_kv_arg(args, "author")) {
+            doc.update_selected_field(FocusField::EditAuthors, a);
+        }
+        if let Some(v) = parse_kv_arg(args, "venue").or_else(|| parse_kv_arg(args, "journal")) {
+            doc.update_selected_field(FocusField::EditVenue, v);
+        }
+        if let Some(y) = parse_kv_arg(args, "year") {
+            doc.update_selected_field(FocusField::EditYear, y);
+        }
+        if let Some(d) = parse_kv_arg(args, "doi") {
+            doc.update_selected_field(FocusField::EditDoi, d);
+        }
+        if let Some(tg) = parse_kv_arg(args, "tags") {
+            doc.update_selected_field(FocusField::EditTags, tg);
+        }
+        if let Some(ty) = parse_kv_arg(args, "type") {
+            if let Some(e) = doc.selected_entry_mut() {
+                e.entry_type = EntryType::from_bib_type(ty);
+            }
+        }
+        if let Some(ck) = parse_kv_arg(args, "citekey").or_else(|| parse_kv_arg(args, "key")) {
+            doc.update_selected_field(FocusField::EditCitekey, ck);
+        } else if parse_kv_arg(args, "title").is_some() || parse_kv_arg(args, "authors").is_some() {
+            doc.auto_citekey_selected();
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "add", "entry", &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "duplicate") || verb_eq(verb, "dup") {
+        if !doc.duplicate_selected() {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "duplicate", "entry", &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "delete") || verb_eq(verb, "del") {
+        if !doc.delete_selected() {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "delete", "entry", &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "edit") {
+        let (field_tok, val_raw) = parse_command_line(args);
+        let Some(field) = parse_field_name(field_tok) else {
+            return SemanticOutcome::Unsupported;
+        };
+        let val = unquote_if_wrapped(val_raw);
+        if !doc.update_selected_field(field, val) {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "edit", field_tok, &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "star") {
+        if doc.selected_entry().is_none() {
+            return SemanticOutcome::Unsupported;
+        }
+        let a = args.trim();
+        let cur = doc.selected_entry().unwrap().starred;
+        if a.is_empty() || verb_eq(a, "toggle") {
+            doc.toggle_star_selected();
+        } else if verb_eq(a, "on") || a == "1" || verb_eq(a, "true") {
+            if !cur {
+                doc.toggle_star_selected();
+            }
+        } else if verb_eq(a, "off") || a == "0" || verb_eq(a, "false") {
+            if cur {
+                doc.toggle_star_selected();
+            }
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "star", a, &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "status.set") {
+        if doc.selected_entry().is_none() {
+            return SemanticOutcome::Unsupported;
+        }
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "next") {
+            doc.cycle_status_selected();
+        } else {
+            let target = if verb_eq(a, "unread") {
+                ReadStatus::Unread
+            } else if verb_eq(a, "reading") {
+                ReadStatus::Reading
+            } else if verb_eq(a, "done") || verb_eq(a, "read") {
+                ReadStatus::Done
+            } else {
+                return SemanticOutcome::Unsupported;
+            };
+            while doc.selected_entry().is_some_and(|e| e.status != target) {
+                doc.cycle_status_selected();
+            }
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "status.set", a, &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "type.set") {
+        if doc.selected_entry().is_none() {
+            return SemanticOutcome::Unsupported;
+        }
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "next") {
+            doc.cycle_type_selected();
+        } else {
+            let target = if verb_eq(a, "article") {
+                EntryType::Article
+            } else if verb_eq(a, "inproceedings") || verb_eq(a, "inproc") || verb_eq(a, "conf") {
+                EntryType::InProceedings
+            } else if verb_eq(a, "book") {
+                EntryType::Book
+            } else if verb_eq(a, "misc") {
+                EntryType::Misc
+            } else {
+                return SemanticOutcome::Unsupported;
+            };
+            while doc.selected_entry().is_some_and(|e| e.entry_type != target) {
+                doc.cycle_type_selected();
+            }
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "type.set", a, &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "assign") {
+        if doc.selected_entry().is_none() {
+            return SemanticOutcome::Unsupported;
+        }
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "next") {
+            doc.cycle_collection_selected();
+        } else {
+            let target = match parse_collection_arg(a) {
+                Some(Collection::AiLlms) => Collection::AiLlms,
+                Some(Collection::OsSystems) => Collection::OsSystems,
+                Some(Collection::Security) => Collection::Security,
+                _ => return SemanticOutcome::Unsupported,
+            };
+            while doc.selected_entry().is_some_and(|e| e.collection != target) {
+                doc.cycle_collection_selected();
+            }
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "assign", a, &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "citekey.auto") {
+        if !doc.auto_citekey_selected() {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "citekey.auto", "entry", &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "notes.clear") {
+        if !doc.clear_notes_selected() {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "notes.clear", "entry", &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "copy") {
+        let a = args.trim();
+        let ok = if a.is_empty() || verb_eq(a, "cite") || verb_eq(a, "citation") {
+            doc.copy_formatted_citation().is_some()
+        } else if verb_eq(a, "latex") || verb_eq(a, "tex") {
+            doc.copy_latex_cite().is_some()
+        } else if verb_eq(a, "bib") || verb_eq(a, "bibtex") {
+            doc.copy_bibtex_entry().is_some()
+        } else if verb_eq(a, "ris") {
+            doc.copy_ris_entry().is_some()
+        } else {
+            return SemanticOutcome::Unsupported;
+        };
+        if !ok {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "copy", a, &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "undo") {
+        doc.undo();
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "undo", "library", &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "redo") {
+        doc.redo();
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "redo", "library", &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "path") {
+        let p = parse_kv_arg(args, "path").unwrap_or(args).trim();
+        if p.is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.file_path = String::from(p);
+        doc.status = format!("Path set to {}", doc.file_path);
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "path", p, &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "import") {
+        let p = parse_kv_arg(args, "path").unwrap_or(args).trim();
+        if !p.is_empty() {
+            doc.file_path = String::from(p);
+        }
+        if let Err(e) = doc.import_from_fs(fs) {
+            doc.status = format!("Import failed: {e}");
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "import", &doc.file_path, &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "import.bib") {
+        if args.trim().is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        let n = doc.import_inline_bibtex(args);
+        if n == 0 {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "import.bib", "inline", &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "export") {
+        let fmt = args.trim();
+        let res = if verb_eq(fmt, "bib") || verb_eq(fmt, "bibtex") {
+            doc.export_bibtex_to_fs(fs).map(|_| ())
+        } else if verb_eq(fmt, "ris") {
+            doc.export_ris_to_fs(fs).map(|_| ())
+        } else if verb_eq(fmt, "md") || verb_eq(fmt, "markdown") {
+            doc.export_markdown_to_fs(fs).map(|_| ())
+        } else if verb_eq(fmt, "pdf") {
+            doc.export_pdf_to_fs(fs).map(|_| ())
+        } else {
+            return SemanticOutcome::Unsupported;
+        };
+        if let Err(e) = res {
+            doc.status = format!("Export failed: {e}");
+        }
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "export", fmt, &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "reload") {
+        doc.reload_showcase();
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "reload", "showcase", &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "help") {
+        doc.status = String::from(
+            "Cmds: search collection filter.* sort scroll select tab style source add edit star copy undo redo import export reload",
+        );
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "help", "citevault", "listed commands");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "schema") {
+        let js = schema_json(doc);
+        doc.status = format!("Schema v3: {} cmds, {} bytes", COMMANDS.len(), js.len());
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "schema", "citevault", &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "status") {
+        let sel = doc
+            .selected_entry()
+            .map(|e| e.citekey.as_str())
+            .unwrap_or("none");
+        doc.status = format!(
+            "{}/{} refs | col:{} | style:{} | sel:@{} | starred:{}",
+            doc.filtered_indices.len(),
+            doc.entries.len(),
+            doc.collection.short_label(),
+            doc.citation_style.short_label(),
+            sel,
+            doc.starred_count()
+        );
+        doc.sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, "status", "citevault", &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    SemanticOutcome::Unsupported
+}
+
+/// Handle an incoming OS-Native Semantic Action (`Invoke`, `SetValue`, `Toggle`,
+/// `Select`, `Focus`, `Scroll`, `Adjust`, `Command`), mutating visible app state.
 pub fn handle_semantic_act<F: FsBackend>(
     doc: &mut CiteDocument,
     fs: &mut F,
     node_id: u32,
     action: SemanticAction<'_>,
 ) -> SemanticOutcome {
+    // 0. Root App Controller (NID_APP_CTL = 1)
+    if node_id == NID_APP_CTL {
+        return match action {
+            SemanticAction::Command(cmd) | SemanticAction::SetValue(cmd) => {
+                execute_command(doc, fs, cmd)
+            }
+            SemanticAction::Focus => SemanticOutcome::Ok,
+            _ => SemanticOutcome::Unsupported,
+        };
+    }
+
     match node_id {
         NID_PATH_INPUT => match action {
             SemanticAction::Focus => {
@@ -647,100 +1583,153 @@ pub fn handle_semantic_act<F: FsBackend>(
             }
             _ => SemanticOutcome::Unsupported,
         },
-        NID_IMPORT_FILE => {
-            if let Err(e) = doc.import_from_fs(fs) {
-                doc.status = format!("Import failed: {e}");
+        NID_IMPORT_FILE => match action {
+            SemanticAction::Invoke => {
+                if let Err(e) = doc.import_from_fs(fs) {
+                    doc.status = format!("Import failed: {e}");
+                }
+                SemanticOutcome::Ok
             }
-            SemanticOutcome::Ok
-        }
-        NID_EXPORT_BIB => {
-            if let Err(e) = doc.export_bibtex_to_fs(fs) {
-                doc.status = format!("BibTeX export failed: {e}");
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_EXPORT_BIB => match action {
+            SemanticAction::Invoke => {
+                if let Err(e) = doc.export_bibtex_to_fs(fs) {
+                    doc.status = format!("BibTeX export failed: {e}");
+                }
+                SemanticOutcome::Ok
             }
-            SemanticOutcome::Ok
-        }
-        NID_EXPORT_RIS => {
-            if let Err(e) = doc.export_ris_to_fs(fs) {
-                doc.status = format!("RIS export failed: {e}");
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_EXPORT_RIS => match action {
+            SemanticAction::Invoke => {
+                if let Err(e) = doc.export_ris_to_fs(fs) {
+                    doc.status = format!("RIS export failed: {e}");
+                }
+                SemanticOutcome::Ok
             }
-            SemanticOutcome::Ok
-        }
-        NID_EXPORT_MD => {
-            if let Err(e) = doc.export_markdown_to_fs(fs) {
-                doc.status = format!("Markdown export failed: {e}");
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_EXPORT_MD => match action {
+            SemanticAction::Invoke => {
+                if let Err(e) = doc.export_markdown_to_fs(fs) {
+                    doc.status = format!("Markdown export failed: {e}");
+                }
+                SemanticOutcome::Ok
             }
-            SemanticOutcome::Ok
-        }
-        NID_EXPORT_PDF => {
-            if let Err(e) = doc.export_pdf_to_fs(fs) {
-                doc.status = format!("PDF export failed: {e}");
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_EXPORT_PDF => match action {
+            SemanticAction::Invoke => {
+                if let Err(e) = doc.export_pdf_to_fs(fs) {
+                    doc.status = format!("PDF export failed: {e}");
+                }
+                SemanticOutcome::Ok
             }
-            SemanticOutcome::Ok
-        }
-        NID_ADD_ENTRY => {
-            doc.add_new_entry();
-            SemanticOutcome::Ok
-        }
-        NID_DUP_ENTRY => {
-            doc.duplicate_selected();
-            SemanticOutcome::Ok
-        }
-        NID_DEL_ENTRY => {
-            doc.delete_selected();
-            SemanticOutcome::Ok
-        }
-        NID_UNDO => {
-            doc.undo();
-            SemanticOutcome::Ok
-        }
-        NID_REDO => {
-            doc.redo();
-            SemanticOutcome::Ok
-        }
-        NID_COPY_CITE => {
-            doc.copy_formatted_citation();
-            SemanticOutcome::Ok
-        }
-        NID_COPY_LATEX => {
-            doc.copy_latex_cite();
-            SemanticOutcome::Ok
-        }
-        NID_RELOAD_DEMO => {
-            doc.reload_showcase();
-            SemanticOutcome::Ok
-        }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_ADD_ENTRY => match action {
+            SemanticAction::Invoke => {
+                doc.add_new_entry();
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_DUP_ENTRY => match action {
+            SemanticAction::Invoke => {
+                doc.duplicate_selected();
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_DEL_ENTRY => match action {
+            SemanticAction::Invoke => {
+                doc.delete_selected();
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_UNDO => match action {
+            SemanticAction::Invoke => {
+                doc.undo();
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_REDO => match action {
+            SemanticAction::Invoke => {
+                doc.redo();
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_COPY_CITE => match action {
+            SemanticAction::Invoke => {
+                doc.copy_formatted_citation();
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_COPY_LATEX => match action {
+            SemanticAction::Invoke => {
+                doc.copy_latex_cite();
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_RELOAD_DEMO => match action {
+            SemanticAction::Invoke => {
+                doc.reload_showcase();
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
 
         // Sidebar Collections
-        n if (NID_COL_BASE..NID_COL_BASE + 5).contains(&n) => {
-            let idx = (n - NID_COL_BASE) as usize;
-            doc.set_collection(Collection::SIDEBAR[idx]);
-            SemanticOutcome::Ok
-        }
+        n if (NID_COL_BASE..NID_COL_BASE + 5).contains(&n) => match action {
+            SemanticAction::Invoke | SemanticAction::Select => {
+                let idx = (n - NID_COL_BASE) as usize;
+                doc.set_collection(Collection::SIDEBAR[idx]);
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
         // Status Filter
-        n if (NID_STATUS_FILTER_BASE..NID_STATUS_FILTER_BASE + 4).contains(&n) => {
-            let idx = (n - NID_STATUS_FILTER_BASE) as usize;
-            let filt = match idx {
-                1 => Some(ReadStatus::Unread),
-                2 => Some(ReadStatus::Reading),
-                3 => Some(ReadStatus::Done),
-                _ => None,
-            };
-            doc.set_status_filter(filt);
-            SemanticOutcome::Ok
-        }
+        n if (NID_STATUS_FILTER_BASE..NID_STATUS_FILTER_BASE + 4).contains(&n) => match action {
+            SemanticAction::Invoke | SemanticAction::Select => {
+                let idx = (n - NID_STATUS_FILTER_BASE) as usize;
+                let filt = match idx {
+                    1 => Some(ReadStatus::Unread),
+                    2 => Some(ReadStatus::Reading),
+                    3 => Some(ReadStatus::Done),
+                    _ => None,
+                };
+                doc.set_status_filter(filt);
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
         // Popular Tag Filters
         n if (NID_TAG_SLOT_BASE..NID_TAG_SLOT_BASE + POPULAR_TAG_SLOTS as u32).contains(&n) => {
-            let idx = (n - NID_TAG_SLOT_BASE) as usize;
-            if doc.toggle_tag_slot(idx) {
-                SemanticOutcome::Ok
-            } else {
-                SemanticOutcome::NotFound
+            match action {
+                SemanticAction::Toggle | SemanticAction::Invoke | SemanticAction::Select => {
+                    let idx = (n - NID_TAG_SLOT_BASE) as usize;
+                    if doc.toggle_tag_slot(idx) {
+                        SemanticOutcome::Ok
+                    } else {
+                        SemanticOutcome::NotFound
+                    }
+                }
+                _ => SemanticOutcome::Unsupported,
             }
         }
-        NID_CLEAR_FILTERS => {
-            doc.clear_all_filters();
-            SemanticOutcome::Ok
-        }
+        NID_CLEAR_FILTERS => match action {
+            SemanticAction::Invoke => {
+                doc.clear_all_filters();
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
 
         // Search & Sort
         NID_SEARCH_INPUT => match action {
@@ -755,118 +1744,209 @@ pub fn handle_semantic_act<F: FsBackend>(
             }
             _ => SemanticOutcome::Unsupported,
         },
-        NID_CLEAR_SEARCH => {
-            doc.set_search_query("");
-            SemanticOutcome::Ok
-        }
-        n if (NID_SORT_BASE..NID_SORT_BASE + 3).contains(&n) => {
-            let idx = (n - NID_SORT_BASE) as usize;
-            doc.set_sort_order(SortOrder::ALL[idx]);
-            SemanticOutcome::Ok
-        }
-        NID_SCROLL_UP => {
-            doc.scroll_list(-2);
-            SemanticOutcome::Ok
-        }
-        NID_SCROLL_DOWN => {
-            doc.scroll_list(2);
-            SemanticOutcome::Ok
-        }
+        NID_CLEAR_SEARCH => match action {
+            SemanticAction::Invoke => {
+                doc.set_search_query("");
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        n if (NID_SORT_BASE..NID_SORT_BASE + 3).contains(&n) => match action {
+            SemanticAction::Invoke | SemanticAction::Select => {
+                let idx = (n - NID_SORT_BASE) as usize;
+                doc.set_sort_order(SortOrder::ALL[idx]);
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_SCROLL_UP => match action {
+            SemanticAction::Invoke => {
+                doc.scroll_list(-2);
+                SemanticOutcome::Ok
+            }
+            SemanticAction::Scroll(arg) => handle_list_scroll(doc, arg),
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_SCROLL_DOWN => match action {
+            SemanticAction::Invoke => {
+                doc.scroll_list(2);
+                SemanticOutcome::Ok
+            }
+            SemanticAction::Scroll(arg) => handle_list_scroll(doc, arg),
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_PAPER_LIST => match action {
+            SemanticAction::Scroll(arg) => handle_list_scroll(doc, arg),
+            SemanticAction::Adjust(arg) => handle_list_adjust(doc, arg),
+            SemanticAction::Focus => {
+                doc.focus = FocusField::None;
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
         n if (NID_PAPER_ROW_BASE..NID_PAPER_ROW_BASE + layout::VISIBLE_PAPER_ROWS as u32)
             .contains(&n) =>
         {
+            if let SemanticAction::Scroll(arg) = action {
+                return handle_list_scroll(doc, arg);
+            }
             let row = (n - NID_PAPER_ROW_BASE) as usize;
-            if doc.select_visible_row(row) {
-                SemanticOutcome::Ok
-            } else {
-                SemanticOutcome::NotFound
+            match action {
+                SemanticAction::Select | SemanticAction::Invoke | SemanticAction::Focus => {
+                    if doc.select_visible_row(row) {
+                        SemanticOutcome::Ok
+                    } else {
+                        SemanticOutcome::NotFound
+                    }
+                }
+                _ => SemanticOutcome::Unsupported,
             }
         }
 
         // Inspector Shared Header
-        NID_TAB_CITE => {
-            doc.inspector_tab = InspectorTab::Citation;
-            doc.focus = FocusField::None;
-            doc.status = String::from("Inspector: Citation Preview & BibTeX Source");
-            SemanticOutcome::Ok
-        }
-        NID_TAB_EDIT => {
-            doc.inspector_tab = InspectorTab::Edit;
-            doc.focus = FocusField::None;
-            doc.status = String::from("Inspector: Edit Entry Fields");
-            SemanticOutcome::Ok
-        }
-        NID_TAB_NOTES => {
-            doc.inspector_tab = InspectorTab::Notes;
-            doc.focus = FocusField::None;
-            doc.status = String::from("Inspector: Reading Notes & RIS");
-            SemanticOutcome::Ok
-        }
-        NID_TOGGLE_STAR => {
-            doc.toggle_star_selected();
-            SemanticOutcome::Ok
-        }
-        NID_CYCLE_STATUS => {
-            doc.cycle_status_selected();
-            SemanticOutcome::Ok
-        }
-        NID_CYCLE_TYPE => {
-            doc.cycle_type_selected();
-            SemanticOutcome::Ok
-        }
-        NID_CYCLE_COL => {
-            doc.cycle_collection_selected();
-            SemanticOutcome::Ok
-        }
+        NID_TAB_CITE => match action {
+            SemanticAction::Invoke | SemanticAction::Select | SemanticAction::Focus => {
+                doc.inspector_tab = InspectorTab::Citation;
+                doc.focus = FocusField::None;
+                doc.status = String::from("Inspector: Citation Preview & BibTeX Source");
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_TAB_EDIT => match action {
+            SemanticAction::Invoke | SemanticAction::Select | SemanticAction::Focus => {
+                doc.inspector_tab = InspectorTab::Edit;
+                doc.focus = FocusField::None;
+                doc.status = String::from("Inspector: Edit Entry Fields");
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_TAB_NOTES => match action {
+            SemanticAction::Invoke | SemanticAction::Select | SemanticAction::Focus => {
+                doc.inspector_tab = InspectorTab::Notes;
+                doc.focus = FocusField::None;
+                doc.status = String::from("Inspector: Reading Notes & RIS");
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_TOGGLE_STAR => match action {
+            SemanticAction::Toggle | SemanticAction::Invoke => {
+                doc.toggle_star_selected();
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_CYCLE_STATUS => match action {
+            SemanticAction::Invoke | SemanticAction::Toggle => {
+                doc.cycle_status_selected();
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_CYCLE_TYPE => match action {
+            SemanticAction::Invoke | SemanticAction::Toggle => {
+                doc.cycle_type_selected();
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_CYCLE_COL => match action {
+            SemanticAction::Invoke | SemanticAction::Toggle => {
+                doc.cycle_collection_selected();
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
 
         // Citation Tab
-        n if (NID_STYLE_BASE..NID_STYLE_BASE + 5).contains(&n) => {
-            let idx = (n - NID_STYLE_BASE) as usize;
-            doc.set_citation_style(CitationStyle::from_index(idx));
-            SemanticOutcome::Ok
-        }
-        NID_SOURCE_BIB => {
-            doc.source_format = SourceFormat::BibTex;
-            doc.status = String::from("Source inspector: BibTeX (.bib)");
-            SemanticOutcome::Ok
-        }
-        NID_SOURCE_RIS => {
-            doc.source_format = SourceFormat::Ris;
-            doc.status = String::from("Source inspector: RIS (.ris)");
-            SemanticOutcome::Ok
-        }
+        n if (NID_STYLE_BASE..NID_STYLE_BASE + 5).contains(&n) => match action {
+            SemanticAction::Invoke | SemanticAction::Select => {
+                let idx = (n - NID_STYLE_BASE) as usize;
+                doc.set_citation_style(CitationStyle::from_index(idx));
+                SemanticOutcome::Ok
+            }
+            SemanticAction::Adjust(arg) => {
+                let cur = CitationStyle::ALL
+                    .iter()
+                    .position(|&s| s == doc.citation_style)
+                    .unwrap_or(0) as i32;
+                let Some(next) = parse_adjust_delta(arg, cur, 1, 0, 4) else {
+                    return SemanticOutcome::Unsupported;
+                };
+                doc.set_citation_style(CitationStyle::from_index(next as usize));
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_SOURCE_BIB => match action {
+            SemanticAction::Invoke | SemanticAction::Select => {
+                doc.source_format = SourceFormat::BibTex;
+                doc.status = String::from("Source inspector: BibTeX (.bib)");
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_SOURCE_RIS => match action {
+            SemanticAction::Invoke | SemanticAction::Select => {
+                doc.source_format = SourceFormat::Ris;
+                doc.status = String::from("Source inspector: RIS (.ris)");
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
 
         // Edit Tab Fields
         NID_EDIT_CITEKEY => handle_edit_field_act(doc, FocusField::EditCitekey, action),
         NID_EDIT_TITLE => handle_edit_field_act(doc, FocusField::EditTitle, action),
         NID_EDIT_AUTHORS => handle_edit_field_act(doc, FocusField::EditAuthors, action),
         NID_EDIT_VENUE => handle_edit_field_act(doc, FocusField::EditVenue, action),
-        NID_EDIT_YEAR => handle_edit_field_act(doc, FocusField::EditYear, action),
+        NID_EDIT_YEAR => match action {
+            SemanticAction::Adjust(arg) => handle_year_adjust(doc, arg),
+            other => handle_edit_field_act(doc, FocusField::EditYear, other),
+        },
         NID_EDIT_VOLUME => handle_edit_field_act(doc, FocusField::EditVolume, action),
         NID_EDIT_PAGES => handle_edit_field_act(doc, FocusField::EditPages, action),
         NID_EDIT_DOI => handle_edit_field_act(doc, FocusField::EditDoi, action),
         NID_EDIT_URL => handle_edit_field_act(doc, FocusField::EditUrl, action),
         NID_EDIT_TAGS => handle_edit_field_act(doc, FocusField::EditTags, action),
         NID_EDIT_ABSTRACT => handle_edit_field_act(doc, FocusField::EditAbstract, action),
-        NID_AUTO_CITEKEY => {
-            doc.auto_citekey_selected();
-            SemanticOutcome::Ok
-        }
-        NID_COPY_BIB | NID_COPY_BIB_NOTES => {
-            doc.copy_bibtex_entry();
-            SemanticOutcome::Ok
-        }
+        NID_AUTO_CITEKEY => match action {
+            SemanticAction::Invoke => {
+                doc.auto_citekey_selected();
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_COPY_BIB | NID_COPY_BIB_NOTES => match action {
+            SemanticAction::Invoke => {
+                doc.copy_bibtex_entry();
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
 
         // Notes Tab
         NID_EDIT_NOTES => handle_edit_field_act(doc, FocusField::EditNotes, action),
-        NID_CLEAR_NOTES => {
-            doc.clear_notes_selected();
-            SemanticOutcome::Ok
-        }
-        NID_COPY_RIS => {
-            doc.copy_ris_entry();
-            SemanticOutcome::Ok
-        }
+        NID_CLEAR_NOTES => match action {
+            SemanticAction::Invoke => {
+                doc.clear_notes_selected();
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NID_COPY_RIS => match action {
+            SemanticAction::Invoke => {
+                doc.copy_ris_entry();
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+
+        // Non-interactive readouts
+        NID_LIBRARY_STATS | NID_SELECTED_META | NID_CITATION_PREVIEW | NID_SOURCE_PREVIEW
+        | NID_ABSTRACT_BOX | NID_RIS_PREVIEW | NID_STATUS => SemanticOutcome::Unsupported,
 
         _ => SemanticOutcome::NotFound,
     }

@@ -4,6 +4,7 @@
 //! 64 KiB stack safety, zero text overflow via `uitk::fonts::text_width`.
 
 use alloc::{boxed::Box, format, string::String};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -251,10 +252,34 @@ pub struct App {
 }
 
 impl App {
+    #[inline]
+    fn now_ms() -> u64 {
+        syscall::clock_ns() / 1_000_000
+    }
+
     pub fn new() -> Self {
         let now = syscall::clock_ns();
+        let mut doc = CircuitDocument::new();
+        doc.sem_log.record(
+            now / 1_000_000,
+            semantic::NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "circuitsim",
+            &format!(
+                "preset={} parts={} wires={}",
+                doc.preset.code(),
+                doc.components.len(),
+                doc.wires.len()
+            ),
+        );
         Self {
-            doc: CircuitDocument::new(),
+            doc,
             fs: NativeFs::new(),
             font: Font8x16::embedded(),
             hover: None,
@@ -262,6 +287,71 @@ impl App {
             next_tick_ns: now.saturating_add(CLOCK_TICK_NS),
             pulse_phase: 0,
             semantic_hash: 0,
+        }
+    }
+
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            Self::now_ms(),
+            semantic::NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "circuitsim",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
+    fn target_log_info(target: UiTarget) -> (u32, &'static str, &'static str) {
+        match target {
+            UiTarget::Preset(i) => (semantic::NID_PRESET_BASE + i as u32, "preset", "toolbar"),
+            UiTarget::RunPause => (semantic::NID_RUN_PAUSE, "run_pause", "sim"),
+            UiTarget::StepClock => (semantic::NID_STEP_CLOCK, "step_clock", "sim"),
+            UiTarget::ResetPreset => (semantic::NID_RESET_PRESET, "reset", "preset"),
+            UiTarget::WireMode => (semantic::NID_WIRE_MODE, "wire_mode", "tool"),
+            UiTarget::RotateComp => (semantic::NID_ROTATE_COMP, "rotate", "comp"),
+            UiTarget::DeleteComp => (semantic::NID_DELETE_COMP, "delete", "comp"),
+            UiTarget::Undo => (semantic::NID_UNDO, "undo", "schematic"),
+            UiTarget::Redo => (semantic::NID_REDO, "redo", "schematic"),
+            UiTarget::ExportCir => (semantic::NID_EXPORT_CIR, "export", "cir"),
+            UiTarget::ExportSvg => (semantic::NID_EXPORT_SVG, "export", "svg"),
+            UiTarget::ExportPng => (semantic::NID_EXPORT_PNG, "export", "png"),
+            UiTarget::ExportPdf => (semantic::NID_EXPORT_PDF, "export", "pdf"),
+            UiTarget::SaveProj => (semantic::NID_SAVE_PROJ, "save", "project"),
+            UiTarget::LoadProj => (semantic::NID_LOAD_PROJ, "load", "project"),
+            UiTarget::Part(i) => (semantic::NID_PART_BASE + i as u32, "part", "palette"),
+            UiTarget::SelectMode => (semantic::NID_SELECT_MODE, "tool", "select"),
+            UiTarget::PlaceMode => (semantic::NID_PLACE_MODE, "tool", "place"),
+            UiTarget::AddPartQuick => (semantic::NID_ADD_PART_QUICK, "place", "quick"),
+            UiTarget::ToggleGrid => (semantic::NID_TOGGLE_GRID, "toggle", "grid"),
+            UiTarget::ToggleProbes => (semantic::NID_TOGGLE_PROBES, "toggle", "probes"),
+            UiTarget::QuickInput(i) => (semantic::NID_QUICK_INPUT_BASE + i as u32, "toggle", "input"),
+            UiTarget::ScopeTick => (semantic::NID_SCOPE_TICK, "scope", "tick"),
+            UiTarget::ScopeClear => (semantic::NID_SCOPE_CLEAR, "scope", "clear"),
+            UiTarget::ScopeCycle => (semantic::NID_SCOPE_CYCLE, "scope", "cycle"),
+            UiTarget::PrevComp => (semantic::NID_PREV_COMP, "select", "prev_comp"),
+            UiTarget::NextComp => (semantic::NID_NEXT_COMP, "select", "next_comp"),
+            UiTarget::ToggleCompState => (semantic::NID_TOGGLE_COMP, "toggle", "comp"),
+            UiTarget::ParamDec => (semantic::NID_PARAM_DEC, "adjust", "param_dec"),
+            UiTarget::ParamNominal => (semantic::NID_PARAM_NOMINAL, "adjust", "param_nominal"),
+            UiTarget::ParamInc => (semantic::NID_PARAM_INC, "adjust", "param_inc"),
+            UiTarget::NudgeLeft => (semantic::NID_NUDGE_LEFT, "move", "left"),
+            UiTarget::NudgeRight => (semantic::NID_NUDGE_RIGHT, "move", "right"),
+            UiTarget::NudgeUp => (semantic::NID_NUDGE_UP, "move", "up"),
+            UiTarget::NudgeDown => (semantic::NID_NUDGE_DOWN, "move", "down"),
+            UiTarget::WireNext => (semantic::NID_WIRE_NEXT, "wire", "next"),
+            UiTarget::PrevWire => (semantic::NID_PREV_WIRE, "select", "prev_wire"),
+            UiTarget::NextWire => (semantic::NID_NEXT_WIRE, "select", "next_wire"),
+            UiTarget::DeleteWire => (semantic::NID_DEL_WIRE, "delete", "wire"),
+            UiTarget::PathInput => (semantic::NID_PATH_INPUT, "focus", "path"),
+            UiTarget::NewBlank => (semantic::NID_NEW_BLANK, "clear", "board"),
+            UiTarget::ExportAll => (semantic::NID_EXPORT_ALL, "export", "all"),
+            UiTarget::Canvas => (semantic::NID_CANVAS, "click", "canvas"),
         }
     }
 
@@ -416,6 +506,10 @@ impl App {
             }
             UiTarget::Canvas => {}
         }
+        let (nid, verb, tgt) = Self::target_log_info(target);
+        self.doc
+            .sem_log
+            .log_human(Self::now_ms(), nid, verb, tgt, &self.doc.status);
     }
 
     fn handle_key(&mut self, vk: u16, modifiers: u32) -> bool {
@@ -424,15 +518,36 @@ impl App {
         if self.doc.focus == FocusField::PathInput {
             if vk == VK_ESCAPE || vk == VK_RETURN {
                 self.doc.focus = FocusField::None;
+                self.doc.sem_log.log_human(
+                    Self::now_ms(),
+                    semantic::NID_PATH_INPUT,
+                    "edit_done",
+                    "path",
+                    &self.doc.file_path,
+                );
                 return true;
             }
             if vk == VK_BACK {
                 self.doc.file_path.pop();
+                self.doc.sem_log.log_human(
+                    Self::now_ms(),
+                    semantic::NID_PATH_INPUT,
+                    "edit",
+                    "path",
+                    &self.doc.file_path,
+                );
                 return true;
             }
             if let Some(ch) = vk_to_ascii(vk, modifiers) {
                 if ch.is_ascii_graphic() && self.doc.file_path.len() < 72 {
                     self.doc.file_path.push(ch as char);
+                    self.doc.sem_log.log_human(
+                        Self::now_ms(),
+                        semantic::NID_PATH_INPUT,
+                        "edit",
+                        "path",
+                        &self.doc.file_path,
+                    );
                     return true;
                 }
             }
@@ -442,12 +557,39 @@ impl App {
         if ctrl {
             if let Some(ch) = vk_to_ascii(vk, 0) {
                 match ch.to_ascii_lowercase() {
-                    b'z' => return self.doc.undo(),
-                    b'y' => return self.doc.redo(),
+                    b'z' => {
+                        let ok = self.doc.undo();
+                        self.doc.sem_log.log_human(
+                            Self::now_ms(),
+                            semantic::NID_UNDO,
+                            "shortcut",
+                            "ctrl+z",
+                            &self.doc.status,
+                        );
+                        return ok;
+                    }
+                    b'y' => {
+                        let ok = self.doc.redo();
+                        self.doc.sem_log.log_human(
+                            Self::now_ms(),
+                            semantic::NID_REDO,
+                            "shortcut",
+                            "ctrl+y",
+                            &self.doc.status,
+                        );
+                        return ok;
+                    }
                     b's' => {
                         if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
                             self.doc.status = format!("Save failed: {e}");
                         }
+                        self.doc.sem_log.log_human(
+                            Self::now_ms(),
+                            semantic::NID_SAVE_PROJ,
+                            "shortcut",
+                            "ctrl+s",
+                            &self.doc.status,
+                        );
                         return true;
                     }
                     _ => {}
@@ -459,10 +601,24 @@ impl App {
             VK_SPACE => {
                 self.doc.toggle_running();
                 self.next_tick_ns = syscall::clock_ns().saturating_add(CLOCK_TICK_NS);
+                self.doc.sem_log.log_human(
+                    Self::now_ms(),
+                    semantic::NID_RUN_PAUSE,
+                    "shortcut",
+                    "space",
+                    &self.doc.status,
+                );
                 return true;
             }
             VK_DELETE | VK_BACK => {
                 self.doc.delete_selected_comp();
+                self.doc.sem_log.log_human(
+                    Self::now_ms(),
+                    semantic::NID_DELETE_COMP,
+                    "shortcut",
+                    "del",
+                    &self.doc.status,
+                );
                 return true;
             }
             VK_ESCAPE => {
@@ -470,37 +626,72 @@ impl App {
                 self.doc.pending_wire = None;
                 self.doc.focus = FocusField::None;
                 self.doc.status = String::from("Select mode");
+                self.doc.sem_log.log_human(
+                    Self::now_ms(),
+                    semantic::NID_SELECT_MODE,
+                    "shortcut",
+                    "esc",
+                    &self.doc.status,
+                );
                 return true;
             }
             VK_LEFT => {
                 self.doc.nudge_selected(-16, 0);
+                self.doc.sem_log.log_human(
+                    Self::now_ms(),
+                    semantic::NID_NUDGE_LEFT,
+                    "key_move",
+                    "left",
+                    &self.doc.status,
+                );
                 return true;
             }
             VK_RIGHT => {
                 self.doc.nudge_selected(16, 0);
+                self.doc.sem_log.log_human(
+                    Self::now_ms(),
+                    semantic::NID_NUDGE_RIGHT,
+                    "key_move",
+                    "right",
+                    &self.doc.status,
+                );
                 return true;
             }
             VK_UP => {
                 self.doc.nudge_selected(0, -16);
+                self.doc.sem_log.log_human(
+                    Self::now_ms(),
+                    semantic::NID_NUDGE_UP,
+                    "key_move",
+                    "up",
+                    &self.doc.status,
+                );
                 return true;
             }
             VK_DOWN => {
                 self.doc.nudge_selected(0, 16);
+                self.doc.sem_log.log_human(
+                    Self::now_ms(),
+                    semantic::NID_NUDGE_DOWN,
+                    "key_move",
+                    "down",
+                    &self.doc.status,
+                );
                 return true;
             }
             _ => {}
         }
 
         if let Some(ch) = vk_to_ascii(vk, modifiers) {
-            match ch.to_ascii_lowercase() {
-                b'1' => { self.doc.load_preset(PresetKind::HalfAdder); return true; }
-                b'2' => { self.doc.load_preset(PresetKind::FullAdder); return true; }
-                b'3' => { self.doc.load_preset(PresetKind::SrNandLatch); return true; }
-                b'4' => { self.doc.load_preset(PresetKind::LedDivider); return true; }
+            let handled = match ch.to_ascii_lowercase() {
+                b'1' => { self.doc.load_preset(PresetKind::HalfAdder); true }
+                b'2' => { self.doc.load_preset(PresetKind::FullAdder); true }
+                b'3' => { self.doc.load_preset(PresetKind::SrNandLatch); true }
+                b'4' => { self.doc.load_preset(PresetKind::LedDivider); true }
                 b't' => {
                     self.doc.step_clock();
                     self.pulse_phase = (self.pulse_phase + 4) % 16;
-                    return true;
+                    true
                 }
                 b'w' => {
                     self.doc.tool = if self.doc.tool == ToolMode::Wire {
@@ -509,17 +700,28 @@ impl App {
                         ToolMode::Wire
                     };
                     self.doc.pending_wire = None;
-                    return true;
+                    true
                 }
-                b'r' => { self.doc.rotate_selected(); return true; }
-                b'g' => { self.doc.show_grid = !self.doc.show_grid; return true; }
-                b'v' => { self.doc.show_probes = !self.doc.show_probes; return true; }
-                b'a' => { self.doc.toggle_quick_input(0); return true; }
-                b'b' => { self.doc.toggle_quick_input(1); return true; }
-                b'c' => { self.doc.cycle_test_vector(); return true; }
-                b'+' | b'=' => { self.doc.adjust_selected_param(1); return true; }
-                b'-' | b'_' => { self.doc.adjust_selected_param(-1); return true; }
-                _ => {}
+                b'r' => { self.doc.rotate_selected(); true }
+                b'g' => { self.doc.show_grid = !self.doc.show_grid; true }
+                b'v' => { self.doc.show_probes = !self.doc.show_probes; true }
+                b'a' => { self.doc.toggle_quick_input(0); true }
+                b'b' => { self.doc.toggle_quick_input(1); true }
+                b'c' => { self.doc.cycle_test_vector(); true }
+                b'+' | b'=' => { self.doc.adjust_selected_param(1); true }
+                b'-' | b'_' => { self.doc.adjust_selected_param(-1); true }
+                _ => false,
+            };
+            if handled {
+                let kstr = format!("{}", ch as char);
+                self.doc.sem_log.log_human(
+                    Self::now_ms(),
+                    semantic::NID_APP_CTL,
+                    "shortcut",
+                    &kstr,
+                    &self.doc.status,
+                );
+                return true;
             }
         }
         false
@@ -1525,6 +1727,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed `App` ensures safe 64 KiB bare-metal user stack usage
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1539,6 +1742,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1552,6 +1756,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1561,10 +1766,18 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                 }
                 UiEvent::SemanticAct(act) => {
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let mut log = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("circuitsim"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log,
+                        App::now_ms(),
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -1575,6 +1788,9 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let domain_log = core::mem::replace(&mut app.doc.sem_log, log);
+                    semantic::merge_semantic_log(&mut app.doc.sem_log, &domain_log);
+                    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
                     if mutated {
                         redraw = true;
                         user_interaction = true;
@@ -1584,6 +1800,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1595,6 +1812,13 @@ pub fn run_main(_args: &[u8]) -> i32 {
                                 Some(UiTarget::Canvas) => {
                                     let (cx, cy) = layout::window_to_canvas(p.x, p.y);
                                     app.doc.begin_canvas_press(cx, cy);
+                                    app.doc.sem_log.log_human(
+                                        App::now_ms(),
+                                        semantic::NID_CANVAS,
+                                        "canvas_press",
+                                        "schematic",
+                                        &app.doc.status,
+                                    );
                                     redraw = true;
                                     user_interaction = true;
                                 }
@@ -1634,6 +1858,13 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_UP => {
                         app.win_drag = None;
                         if app.doc.drag.is_some() && app.doc.finish_canvas_drag() {
+                            app.doc.sem_log.log_human(
+                                App::now_ms(),
+                                semantic::NID_CANVAS,
+                                "canvas_release",
+                                "schematic",
+                                &app.doc.status,
+                            );
                             redraw = true;
                             user_interaction = true;
                         }
@@ -1663,6 +1894,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             app.publish_semantic(&mut client, &win);
             last_win_pos = (win.x, win.y);
         }
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
 
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() {

@@ -22,12 +22,20 @@ mod x509;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::CertLabDoc::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use alloc::{format, string::String, vec::Vec};
-    use app_semantic::{Role, SemanticAction, SemanticOutcome, ST_INTERACTIVE, ST_SECRET};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticOutcome, NID_APP_CTL, SCHEMA_JSON_MAX, ST_INTERACTIVE, ST_SECRET,
+    };
     use studio_io::{zlib_decompress, FsBackend, MemoryFs};
 
     use crate::crypto::{
@@ -41,14 +49,18 @@ mod tests {
     use crate::jwt::{inspect_jwt, sign_hs256_jwt, JwtSigStatus, DEMO_HS256_SECRET};
     use crate::layout::{WIN_H, WIN_W};
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_CERT_CHECK_EXPIRY, NID_CERT_LOAD,
-        NID_CERT_NEXT, NID_CERT_PATH, NID_CERT_PRESET_BASE, NID_CERT_SAVE_PEM, NID_CERT_SCAN,
-        NID_CERT_VERIFY_CHAIN, NID_CERT_VIEW_DER, NID_CERT_VIEW_PEM, NID_EXPORT_JSON,
-        NID_EXPORT_MD, NID_EXPORT_PDF, NID_JWT_DECODE, NID_JWT_PRESET_BASE, NID_JWT_SECRET,
-        NID_JWT_SIGN, NID_JWT_TAMPER, NID_JWT_TOKEN, NID_PWD_CLEAR, NID_PWD_GEN_STRONG,
-        NID_PWD_INPUT, NID_PWD_SAMPLE_STRONG, NID_PWD_SAMPLE_WEAK, NID_SSH_GEN,
-        NID_SSH_KEY_INPUT, NID_SSH_LOAD_RSA2048, NID_SSH_SAVE_PUB, NID_TAB_JWT, NID_TAB_SSH_PWD,
-        NID_TAB_X509, NID_WIPE_SECRETS,
+        build_semantic_tree, build_semantic_tree_for_dispatch, handle_semantic_act, schema_json,
+        COMMANDS, NID_CERT_BANNER, NID_CERT_CHECK_EXPIRY, NID_CERT_LOAD, NID_CERT_NEXT,
+        NID_CERT_PATH, NID_CERT_PRESET_BASE, NID_CERT_ROW_BASE, NID_CERT_SAVE_PEM, NID_CERT_SCAN,
+        NID_CERT_VERIFY_CHAIN, NID_CERT_VIEW_DER, NID_CERT_VIEW_FIELDS, NID_CERT_VIEW_PEM,
+        NID_EXPORT_JSON, NID_EXPORT_MD, NID_EXPORT_PDF, NID_JWT_CLAIM_ROW_BASE, NID_JWT_CLAIMS_LIST,
+        NID_JWT_DECODE, NID_JWT_HDR_LIST, NID_JWT_HEADER_ROW_BASE, NID_JWT_JSON_SCROLL,
+        NID_JWT_PRESET_BASE, NID_JWT_SECRET, NID_JWT_SIGN, NID_JWT_TAMPER, NID_JWT_TOKEN,
+        NID_JWT_VIEW_AUDIT, NID_JWT_VIEW_DECODED, NID_PWD_CHECK_BASE, NID_PWD_CLEAR,
+        NID_PWD_GEN_STRONG, NID_PWD_INPUT, NID_PWD_LIST, NID_PWD_SAMPLE_STRONG,
+        NID_PWD_SAMPLE_WEAK, NID_SSH_GEN, NID_SSH_KEY_INPUT, NID_SSH_LIST, NID_SSH_LOAD_RSA2048,
+        NID_SSH_ROW_BASE, NID_SSH_SAVE_PUB, NID_TAB_JWT, NID_TAB_SSH_PWD, NID_TAB_X509,
+        NID_WIPE_SECRETS,
     };
     use crate::ssh_pwd::{
         audit_password, generate_demo_ed25519_pubkey, log2_x1000, parse_openssh_pubkey,
@@ -481,13 +493,13 @@ mod tests {
 
         // Verify structural, count, bounds, and pairwise non-overlap invariants across ALL 3 tabs
         for (tab, exp_total, exp_inter) in [
-            (Tab::X509, 49usize, 46usize),
-            (Tab::Jwt, 52usize, 49usize),
-            (Tab::SshPwd, 54usize, 51usize),
+            (Tab::X509, 50usize, 48usize),
+            (Tab::Jwt, 56usize, 51usize),
+            (Tab::SshPwd, 57usize, 52usize),
         ] {
             doc.select_tab(tab);
             let tree = build_semantic_tree(&doc);
-            tree.assert_valid(WIN_W, WIN_H);
+            tree.assert_valid_v3(WIN_W, WIN_H);
             assert_eq!(tree.len(), exp_total, "Tab {:?} total node count", tab);
             assert!(
                 tree.len() <= 96,
@@ -691,6 +703,9 @@ mod tests {
             doc.select_tab(tab);
             let tree = build_semantic_tree(&doc);
             for node in tree.nodes() {
+                if node.id == NID_APP_CTL {
+                    continue;
+                }
                 if (node.states & ST_INTERACTIVE) != 0 {
                     let cx = (node.rect.left + node.rect.right) / 2;
                     let cy = (node.rect.top + node.rect.bottom) / 2;
@@ -760,5 +775,343 @@ mod tests {
         assert!(parse_openssh_pubkey("ssh-ed25519").is_err());
         assert!(parse_openssh_pubkey("ssh-ed25519 !!!invalid!!!").is_err());
         assert!(parse_openssh_pubkey("ssh-ed25519 AAAA").is_err());
+    }
+
+    #[test]
+    fn semantic_v3_commands_all_8_actions_hierarchy_and_strict_redaction() {
+        let mut doc = CertLabDoc::new();
+        let mut fs = MemoryFs::new();
+
+        // Startup lifecycle event recorded
+        assert!(
+            doc.sem_log.entries().iter().any(|e| e.verb == "app.start"),
+            "app.start lifecycle event must be logged"
+        );
+
+        // Verify NID_APP_CTL + hierarchical parent_id containers on all 3 tabs
+        let t_x509 = build_semantic_tree(&doc);
+        t_x509.assert_valid_v3(WIN_W, WIN_H);
+        assert_eq!(t_x509.find(NID_APP_CTL).unwrap().label, "CertLab Control");
+        assert_eq!(t_x509.find(NID_CERT_BANNER).unwrap().role, Role::ScrollArea);
+        assert_eq!(t_x509.find(NID_CERT_ROW_BASE).unwrap().parent_id, NID_CERT_BANNER);
+
+        doc.select_tab(Tab::Jwt);
+        let t_jwt = build_semantic_tree(&doc);
+        t_jwt.assert_valid_v3(WIN_W, WIN_H);
+        assert_eq!(t_jwt.find(NID_JWT_JSON_SCROLL).unwrap().role, Role::ScrollArea);
+        assert_eq!(t_jwt.find(NID_JWT_HEADER_ROW_BASE).unwrap().parent_id, NID_JWT_HDR_LIST);
+        assert_eq!(t_jwt.find(NID_JWT_CLAIM_ROW_BASE).unwrap().parent_id, NID_JWT_CLAIMS_LIST);
+
+        doc.select_tab(Tab::SshPwd);
+        let t_ssh = build_semantic_tree(&doc);
+        t_ssh.assert_valid_v3(WIN_W, WIN_H);
+        assert_eq!(t_ssh.find(NID_SSH_ROW_BASE).unwrap().parent_id, NID_SSH_LIST);
+        assert_eq!(t_ssh.find(NID_PWD_CHECK_BASE).unwrap().parent_id, NID_PWD_LIST);
+
+        // Command & SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("help")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("Commands"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("schema")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("Schema v3"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("status")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("Shield=ON"));
+
+        // X.509 commands + Toggle + Scroll + Adjust + Focus
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("tab x509")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.tab, Tab::X509);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CERT_VIEW_FIELDS, SemanticAction::Toggle),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.cert_view, CertSubView::Asn1Der);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CERT_BANNER, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.cert_scroll > 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CERT_BANNER, SemanticAction::Adjust("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.cert_scroll, 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("cert.preset 1")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.cert_preset_idx, Some(1));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("cert.view pem")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.cert_view, CertSubView::PemArmor);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("cert.scroll down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("cert.verify")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("cert.expiry")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("cert.sha256")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("cert.row 2")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("cert.path /home/v3_test.pem")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("cert.save")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("cert.scan")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("cert.load")),
+            SemanticOutcome::Ok
+        );
+
+        // JWT commands + Toggle + Scroll + Adjust
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("tab jwt")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_JWT_VIEW_DECODED, SemanticAction::Toggle),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.jwt_view, JwtSubView::SecurityAudit);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_JWT_VIEW_AUDIT, SemanticAction::Toggle),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.jwt_view, JwtSubView::Decoded);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_JWT_JSON_SCROLL, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.jwt_scroll > 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_JWT_JSON_SCROLL, SemanticAction::Adjust("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.jwt_scroll, 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("jwt.preset 0")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("jwt.tamper")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.jwt_report.sig_status, JwtSigStatus::InvalidSignature);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("jwt.sign")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.jwt_report.sig_status, JwtSigStatus::ValidHs256);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("jwt.copy")),
+            SemanticOutcome::Ok
+        );
+
+        // SSH & Password commands + exports + wipe + reset
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("ssh.preset rsa")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("ssh.gen")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("ssh.copy sha256")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("ssh.copy md5")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("ssh.save")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("pwd.audit strong")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export md")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export pdf")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export json")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("wipe")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.jwt_secret_len(), 0);
+        assert_eq!(doc.pwd_input_len(), 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("reset")),
+            SemanticOutcome::Ok
+        );
+
+        // Private keys MUST be blocked and redacted (zero plaintext in status or logs)
+        let priv_key_canary = "-----BEGIN RSA PRIVATE KEY-----MIIEowIBAAK_CANARY_PRIV_777-----END RSA PRIVATE KEY-----";
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(priv_key_canary)),
+            SemanticOutcome::Unsupported
+        );
+        assert!(!doc.status.contains("CANARY_PRIV_777"));
+        for e in doc.sem_log.entries() {
+            assert!(!e.detail.contains("CANARY_PRIV_777") && !e.target.contains("CANARY_PRIV_777"));
+        }
+
+        // Malformed commands cleanly return Unsupported
+        for bad in ["", "bogus_cmd", "tab unknown", "cert.preset 99", "export xlsx", "cert.row 99"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn semantic_logger_dispatch_strict_secret_redaction_and_ring_bounds() {
+        let mut doc = CertLabDoc::new();
+        let mut fs = MemoryFs::new();
+        let mut logger = core::mem::replace(
+            &mut doc.sem_log,
+            app_semantic::SemanticLogger::new("certlab"),
+        );
+
+        let jwt_canary = "SUPER_SECRET_JWT_KEY_551234";
+        let pwd_canary = "ULTRA_SECRET_PWD_669876!@";
+        let priv_canary = "-----BEGIN OPENSSH PRIVATE KEY-----\nPRIVATE_BLOB_CANARY_3344";
+
+        // 1. Dispatch jwt.secret command via SetValue fallback using build_semantic_tree_for_dispatch
+        let cmd_jwt = format!("jwt.secret {jwt_canary}");
+        let t1 = build_semantic_tree_for_dispatch(&doc, NID_APP_CTL, &cmd_jwt);
+        assert_eq!(
+            dispatch_action_logged(
+                NID_APP_CTL,
+                10,
+                Some(SemanticAction::SetValue(&cmd_jwt)),
+                &mut logger,
+                100,
+                Some(&t1),
+                |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert!(logger.last().unwrap().sensitive);
+        assert_eq!(logger.last().unwrap().detail, "[REDACTED]");
+
+        // 2. Dispatch pwd.audit command with raw password
+        let cmd_pwd = format!("pwd.audit {pwd_canary}");
+        let t2 = build_semantic_tree_for_dispatch(&doc, NID_APP_CTL, &cmd_pwd);
+        assert_eq!(
+            dispatch_action_logged(
+                NID_APP_CTL,
+                11,
+                Some(SemanticAction::Command(&cmd_pwd)),
+                &mut logger,
+                200,
+                Some(&t2),
+                |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(logger.last().unwrap().sensitive);
+        assert_eq!(logger.last().unwrap().detail, "[REDACTED]");
+
+        // 3. Dispatch private key attempt to SSH key input -> blocked & redacted
+        doc.select_tab(Tab::SshPwd);
+        let t3 = build_semantic_tree_for_dispatch(&doc, NID_SSH_KEY_INPUT, priv_canary);
+        let _ = dispatch_action_logged(
+            NID_SSH_KEY_INPUT,
+            12,
+            Some(SemanticAction::SetValue(priv_canary)),
+            &mut logger,
+            300,
+            Some(&t3),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert!(logger.last().unwrap().sensitive);
+        assert_eq!(logger.last().unwrap().detail, "[REDACTED]");
+
+        // Verify zero plaintext leakage across BOTH logger and doc.sem_log
+        for log_slice in [logger.entries(), doc.sem_log.entries()] {
+            for e in log_slice {
+                for pat in [jwt_canary, pwd_canary, "PRIVATE_BLOB_CANARY_3344", "551234", "669876"] {
+                    assert!(
+                        !e.detail.contains(pat) && !e.target.contains(pat),
+                        "SECRET LEAK in CertLab semantic log: found '{}' in {:?}",
+                        pat,
+                        e
+                    );
+                }
+            }
+        }
+
+        assert_logger_bounded_and_redacted(&mut logger);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_synced_with_checked_in_artifact() {
+        let doc = CertLabDoc::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "certlab schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"certlab\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                json.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&CertLabDoc::new())"
+        );
     }
 }

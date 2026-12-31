@@ -5,6 +5,7 @@
 //! `uitk::fonts::text_width` zero-overflow measurement.
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut};
 use studio_io::NativeFs;
 use uitk::{
@@ -221,8 +222,30 @@ pub struct App {
 }
 
 impl App {
+    #[inline]
+    fn now_ms() -> u64 {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+
     pub fn new() -> Self {
-        let doc = CiteDocument::new();
+        let mut doc = CiteDocument::new();
+        doc.sem_log.record(
+            Self::now_ms(),
+            semantic::NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "citevault",
+            &format!(
+                "entries={} style={}",
+                doc.entries.len(),
+                doc.citation_style.short_label()
+            ),
+        );
         let mut app = Self {
             doc,
             fs: NativeFs::new(),
@@ -237,6 +260,87 @@ impl App {
         };
         app.sync_edit_buffers(true);
         app
+    }
+
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            Self::now_ms(),
+            semantic::NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "citevault",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
+    fn target_log_info(target: UiTarget) -> (u32, &'static str, &'static str) {
+        match target {
+            UiTarget::PathInput => (semantic::NID_PATH_INPUT, "focus", "path"),
+            UiTarget::ImportFile => (semantic::NID_IMPORT_FILE, "import", "file"),
+            UiTarget::ExportBib => (semantic::NID_EXPORT_BIB, "export", "bib"),
+            UiTarget::ExportRis => (semantic::NID_EXPORT_RIS, "export", "ris"),
+            UiTarget::ExportMd => (semantic::NID_EXPORT_MD, "export", "md"),
+            UiTarget::ExportPdf => (semantic::NID_EXPORT_PDF, "export", "pdf"),
+            UiTarget::AddEntry => (semantic::NID_ADD_ENTRY, "add", "entry"),
+            UiTarget::DupEntry => (semantic::NID_DUP_ENTRY, "duplicate", "entry"),
+            UiTarget::DelEntry => (semantic::NID_DEL_ENTRY, "delete", "entry"),
+            UiTarget::Undo => (semantic::NID_UNDO, "undo", "library"),
+            UiTarget::Redo => (semantic::NID_REDO, "redo", "library"),
+            UiTarget::CopyCite => (semantic::NID_COPY_CITE, "copy", "citation"),
+            UiTarget::CopyLatex => (semantic::NID_COPY_LATEX, "copy", "latex"),
+            UiTarget::ReloadDemo => (semantic::NID_RELOAD_DEMO, "reload", "showcase"),
+            UiTarget::Collection(i) => (semantic::NID_COL_BASE + i as u32, "collection", "filter"),
+            UiTarget::StatusFilter(i) => (
+                semantic::NID_STATUS_FILTER_BASE + i as u32,
+                "status_filter",
+                "filter",
+            ),
+            UiTarget::TagSlot(i) => (
+                semantic::NID_TAG_SLOT_BASE + i as u32,
+                "tag_filter",
+                "filter",
+            ),
+            UiTarget::ClearFilters => (semantic::NID_CLEAR_FILTERS, "clear_filters", "filter"),
+            UiTarget::SearchInput => (semantic::NID_SEARCH_INPUT, "focus", "search"),
+            UiTarget::ClearSearch => (semantic::NID_CLEAR_SEARCH, "clear", "search"),
+            UiTarget::SortOrder(i) => (semantic::NID_SORT_BASE + i as u32, "sort", "list"),
+            UiTarget::ScrollUp => (semantic::NID_SCROLL_UP, "scroll", "up"),
+            UiTarget::ScrollDown => (semantic::NID_SCROLL_DOWN, "scroll", "down"),
+            UiTarget::PaperRow(r) => (semantic::NID_PAPER_ROW_BASE + r as u32, "select", "paper"),
+            UiTarget::TabCite => (semantic::NID_TAB_CITE, "tab", "cite"),
+            UiTarget::TabEdit => (semantic::NID_TAB_EDIT, "tab", "edit"),
+            UiTarget::TabNotes => (semantic::NID_TAB_NOTES, "tab", "notes"),
+            UiTarget::ToggleStar => (semantic::NID_TOGGLE_STAR, "toggle", "star"),
+            UiTarget::CycleStatus => (semantic::NID_CYCLE_STATUS, "cycle", "status"),
+            UiTarget::CycleType => (semantic::NID_CYCLE_TYPE, "cycle", "type"),
+            UiTarget::CycleCollection => (semantic::NID_CYCLE_COL, "cycle", "collection"),
+            UiTarget::CitationStyle(i) => (semantic::NID_STYLE_BASE + i as u32, "style", "citation"),
+            UiTarget::SourceBib => (semantic::NID_SOURCE_BIB, "source", "bib"),
+            UiTarget::SourceRis => (semantic::NID_SOURCE_RIS, "source", "ris"),
+            UiTarget::EditCitekey => (semantic::NID_EDIT_CITEKEY, "focus", "citekey"),
+            UiTarget::EditTitle => (semantic::NID_EDIT_TITLE, "focus", "title"),
+            UiTarget::EditAuthors => (semantic::NID_EDIT_AUTHORS, "focus", "authors"),
+            UiTarget::EditVenue => (semantic::NID_EDIT_VENUE, "focus", "venue"),
+            UiTarget::EditYear => (semantic::NID_EDIT_YEAR, "focus", "year"),
+            UiTarget::EditVolume => (semantic::NID_EDIT_VOLUME, "focus", "volume"),
+            UiTarget::EditPages => (semantic::NID_EDIT_PAGES, "focus", "pages"),
+            UiTarget::EditDoi => (semantic::NID_EDIT_DOI, "focus", "doi"),
+            UiTarget::EditUrl => (semantic::NID_EDIT_URL, "focus", "url"),
+            UiTarget::EditTags => (semantic::NID_EDIT_TAGS, "focus", "tags"),
+            UiTarget::EditAbstract => (semantic::NID_EDIT_ABSTRACT, "focus", "abstract"),
+            UiTarget::AutoCitekey => (semantic::NID_AUTO_CITEKEY, "auto_citekey", "entry"),
+            UiTarget::CopyBib => (semantic::NID_COPY_BIB, "copy", "bibtex"),
+            UiTarget::EditNotes => (semantic::NID_EDIT_NOTES, "focus", "notes"),
+            UiTarget::ClearNotes => (semantic::NID_CLEAR_NOTES, "clear", "notes"),
+            UiTarget::CopyRis => (semantic::NID_COPY_RIS, "copy", "ris"),
+            UiTarget::CopyBibNotes => (semantic::NID_COPY_BIB_NOTES, "copy", "bibtex"),
+        }
     }
 
     fn sync_edit_buffers(&mut self, force: bool) {
@@ -587,6 +691,10 @@ impl App {
             }
             _ => {}
         }
+        let (nid, verb, tgt) = Self::target_log_info(target);
+        self.doc
+            .sem_log
+            .log_human(Self::now_ms(), nid, verb, tgt, &self.doc.status);
     }
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
@@ -2463,6 +2571,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed state guarantees safe bare-metal 64 KiB user stack usage
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -2477,6 +2586,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -2489,10 +2599,19 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
                     if app.handle_key(k.vk, k.modifiers, k.input) {
+                        let ts = App::now_ms();
+                        app.doc.sem_log.log_human(
+                            ts,
+                            semantic::NID_APP_CTL,
+                            "key",
+                            "keyboard",
+                            &app.doc.status,
+                        );
                         app.flush_clipboard(&mut client);
                         redraw = true;
                         publish_sem = true;
@@ -2500,10 +2619,18 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::SemanticAct(act) => {
                     app.flush_ime();
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let mut log = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("citevault"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log,
+                        App::now_ms(),
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -2514,6 +2641,9 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let domain_log = core::mem::replace(&mut app.doc.sem_log, log);
+                    semantic::merge_semantic_log(&mut app.doc.sem_log, &domain_log);
+                    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
                     if mutated {
                         app.sync_edit_buffers(true);
                         app.flush_clipboard(&mut client);
@@ -2525,6 +2655,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -2539,7 +2670,34 @@ pub fn run_main(_args: &[u8]) -> i32 {
                                 app.doc.popular_tags.len(),
                                 app.doc.inspector_tab,
                             ) {
+                                let is_focus_only = matches!(
+                                    target,
+                                    UiTarget::SearchInput
+                                        | UiTarget::PathInput
+                                        | UiTarget::EditCitekey
+                                        | UiTarget::EditTitle
+                                        | UiTarget::EditAuthors
+                                        | UiTarget::EditVenue
+                                        | UiTarget::EditYear
+                                        | UiTarget::EditVolume
+                                        | UiTarget::EditPages
+                                        | UiTarget::EditDoi
+                                        | UiTarget::EditUrl
+                                        | UiTarget::EditTags
+                                        | UiTarget::EditAbstract
+                                        | UiTarget::EditNotes
+                                );
                                 app.handle_ui_click(target);
+                                if is_focus_only {
+                                    let (nid, verb, tgt) = App::target_log_info(target);
+                                    app.doc.sem_log.log_human(
+                                        App::now_ms(),
+                                        nid,
+                                        verb,
+                                        tgt,
+                                        &app.doc.status,
+                                    );
+                                }
                                 app.flush_clipboard(&mut client);
                                 redraw = true;
                                 publish_sem = true;
@@ -2586,6 +2744,13 @@ pub fn run_main(_args: &[u8]) -> i32 {
                                 false
                             };
                             if changed {
+                                app.doc.sem_log.log_human(
+                                    App::now_ms(),
+                                    semantic::NID_PAPER_LIST,
+                                    "scroll",
+                                    "paper_list",
+                                    if p.wheel > 0 { "up" } else { "down" },
+                                );
                                 redraw = true;
                                 publish_sem = true;
                             }
@@ -2604,6 +2769,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             app.publish_semantic(&mut client, &win);
             last_win_pos = (win.x, win.y);
         }
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
 
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {

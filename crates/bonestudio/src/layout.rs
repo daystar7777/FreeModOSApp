@@ -12,6 +12,7 @@ pub const WIN_W: i32 = 900;
 pub const WIN_H: i32 = 600;
 
 pub const TITLEBAR_H: i32 = 32;
+pub const APP_CTL_RECT: Rect = Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H);
 pub const TOOLBAR_RECT: Rect = Rect::from_xywh(0, TITLEBAR_H, WIN_W, 36);
 pub const HIERARCHY_RECT: Rect = Rect::from_xywh(0, 68, 176, 342);
 pub const VIEWPORT_RECT: Rect = Rect::from_xywh(176, 68, 492, 342);
@@ -110,6 +111,10 @@ pub fn reset_rig_rect() -> Rect { Rect::from_xywh(822, 37, 72, 26) }
 pub fn bone_up_rect() -> Rect { Rect::from_xywh(122, 72, 22, 18) }
 pub fn bone_dn_rect() -> Rect { Rect::from_xywh(148, 72, 22, 18) }
 
+pub fn bone_list_rect() -> Rect {
+    Rect::from_xywh(4, 92, 168, (VISIBLE_BONE_ROWS as i32) * 26 + 2)
+}
+
 pub fn bone_row_rect(row: usize) -> Rect {
     Rect::from_xywh(6, 94 + (row as i32) * 26, 164, 24)
 }
@@ -136,6 +141,7 @@ pub fn prop_row_y(row: usize) -> i32 {
     114 + (row as i32) * 24
 }
 
+pub fn prop_slider_rect(row: usize) -> Rect { Rect::from_xywh(674, prop_row_y(row), 156, 22) }
 pub fn prop_dec_rect(row: usize) -> Rect { Rect::from_xywh(834, prop_row_y(row), 28, 22) }
 pub fn prop_inc_rect(row: usize) -> Rect { Rect::from_xywh(866, prop_row_y(row), 28, 22) }
 
@@ -149,6 +155,7 @@ pub fn ik_step_row_y(row: usize) -> i32 {
     312 + (row as i32) * 24
 }
 
+pub fn ik_slider_rect(row: usize) -> Rect { Rect::from_xywh(674, ik_step_row_y(row), 156, 22) }
 pub fn ik_x_dec_rect() -> Rect { Rect::from_xywh(834, ik_step_row_y(0), 28, 22) }
 pub fn ik_x_inc_rect() -> Rect { Rect::from_xywh(866, ik_step_row_y(0), 28, 22) }
 pub fn ik_y_dec_rect() -> Rect { Rect::from_xywh(834, ik_step_row_y(1), 28, 22) }
@@ -175,6 +182,10 @@ pub fn delete_key_rect() -> Rect { Rect::from_xywh(443, 414, 64, 26) }
 pub fn curve_linear_rect() -> Rect { Rect::from_xywh(516, 414, 56, 26) }
 pub fn curve_ease_rect() -> Rect { Rect::from_xywh(575, 414, 62, 26) }
 pub fn curve_stepped_rect() -> Rect { Rect::from_xywh(640, 414, 64, 26) }
+
+pub fn timeline_frames_rect() -> Rect {
+    Rect::from_xywh(130, 442, (CLIP_FRAMES as i32) * 47 + 2, 26)
+}
 
 pub fn frame_col_rect(col: u8) -> Rect {
     Rect::from_xywh(132 + (col as i32) * 47, 444, 45, 22)

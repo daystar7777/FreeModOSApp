@@ -16,6 +16,7 @@ pub const WIN_W: i32 = 880;
 pub const WIN_H: i32 = 580;
 
 pub const TITLEBAR_H: i32 = 32;
+pub const APP_CTL_RECT: Rect = Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H);
 pub const TOOLBAR_RECT: Rect = Rect::from_xywh(0, TITLEBAR_H, WIN_W, 36);
 pub const CANVAS_RECT: Rect = Rect::from_xywh(0, 68, CANVAS_WORLD_W, CANVAS_WORLD_H);
 pub const MERMAID_PANEL_RECT: Rect = Rect::from_xywh(0, 412, CANVAS_WORLD_W, 142);
@@ -117,10 +118,14 @@ pub fn apply_mmd_rect() -> Rect { Rect::from_xywh(330, 415, 82, 22) }
 pub fn sync_mmd_rect() -> Rect { Rect::from_xywh(416, 415, 74, 22) }
 pub fn demo_mmd_rect() -> Rect { Rect::from_xywh(494, 415, 72, 22) }
 pub fn reload_preset_rect() -> Rect { Rect::from_xywh(570, 415, 62, 22) }
+pub fn mermaid_scroll_hdr_rect() -> Rect { Rect::from_xywh(8, 415, 316, 22) }
 
 // ============================================================================
 // Right Inspector (`x = 648..872`, width `224`, `y = 68..554`, non-overlapping)
 // ============================================================================
+
+pub fn node_inspector_hdr_rect() -> Rect { Rect::from_xywh(648, 72, 224, 18) }
+pub fn edge_inspector_hdr_rect() -> Rect { Rect::from_xywh(648, 289, 224, 18) }
 
 pub fn prev_node_rect() -> Rect { Rect::from_xywh(648, 94, 54, 22) }
 pub fn next_node_rect() -> Rect { Rect::from_xywh(706, 94, 54, 22) }

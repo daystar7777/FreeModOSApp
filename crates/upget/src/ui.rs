@@ -7,6 +7,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 
 use gui_core::{Color, Font8x16, Rect, SurfaceMut};
 use uitk::{
@@ -26,16 +27,23 @@ use crate::catalog::{
 };
 use crate::engine::{
     format_bytes_human, format_meta_line_with, format_sidebar_subtitle, middle_ellipsis_with,
-    parse_default_recipe_slot, read_embedded_default_slot, tail_fit_with, truncate_ellipsis_with,
-    wrap_words_to_width_with, FocusField, UpgetState, DOWNLOADS_DIR, UPSTREAM_ROOT,
-    VISIBLE_LIST_ROWS,
+    now_ms, parse_default_recipe_slot, read_embedded_default_slot, tail_fit_with,
+    truncate_ellipsis_with, wrap_words_to_width_with, FocusField, UpgetState, DOWNLOADS_DIR,
+    UPSTREAM_ROOT, VISIBLE_LIST_ROWS,
 };
 use crate::layout::{self, HitTarget, WIN_H, WIN_W, WIN_X, WIN_Y};
 use crate::ops::{
     self, install_recipe_on_disk, launch_recipe_on_disk, read_local_recipe_json_id,
     remove_recipe_on_disk, scan_installed_state, verify_recipe_on_disk,
 };
-use crate::semantic::{self, SemanticEffect, RUNTIME_IDS};
+use crate::semantic::{
+    self, SemanticEffect, NID_APP_CTL, NID_CAT_BASE, NID_CLEAR_LOG, NID_CLEAR_SEARCH,
+    NID_CONSENT_CHECKBOX, NID_COPY_URL, NID_INSTALL_DEP, NID_INSTALL_LOCAL, NID_INSTALL_OFFICIAL,
+    NID_LAUNCH, NID_LIST_CONTAINER, NID_LIST_FIRST, NID_LIST_LAST, NID_LIST_NEXT, NID_LIST_PREV,
+    NID_LIST_ROW_BASE, NID_LOCAL_PATH, NID_RECIPE_NEXT, NID_RECIPE_PREV, NID_REFRESH, NID_REMOVE,
+    NID_RESET_LOCAL_HINT, NID_RUNTIME_JUMP_BASE, NID_SEARCH_INPUT, NID_TIER_BASE, NID_VERIFY,
+    RUNTIME_IDS,
+};
 
 #[inline]
 fn c(rgb: u32) -> Color {
@@ -1012,15 +1020,37 @@ impl GuiApp {
         );
     }
 
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.state.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "upget",
+            reason,
+        );
+        let _ = self.state.sem_log.flush_to_os(client, wid);
+    }
+
     fn run_install(
         &mut self,
         id: &str,
         local_override: Option<&str>,
+        actor: LogActor,
         client: &mut GuiClient,
         win: &mut ShmWindow,
     ) {
+        let ts = now_ms();
         let Some(recipe) = find_recipe(id) else {
             self.state.status_line = format!("Unknown recipe: {id}");
+            self.state
+                .sem_log
+                .log_error(ts, NID_INSTALL_OFFICIAL, "install", id, "unknown recipe");
             return;
         };
         let Some(idx) = ops::index_of_recipe(id) else {
@@ -1035,6 +1065,15 @@ impl GuiApp {
             recipe.id,
             local_override.unwrap_or(recipe.url)
         ));
+        if let Some(lp) = local_override {
+            self.state
+                .sem_log
+                .log_file(ts, actor, "install.local", lp, recipe.id);
+        } else {
+            self.state
+                .sem_log
+                .log_net(ts, "install.fetch", recipe.id, recipe.url);
+        }
         self.draw(client, win, false);
 
         let res = install_recipe_on_disk(recipe, local_override, true, |upd| {
@@ -1044,6 +1083,7 @@ impl GuiApp {
         });
 
         self.state.busy = false;
+        let done_ts = now_ms();
         match res {
             Ok(rec) => {
                 self.state.progress_pct = 100;
@@ -1066,6 +1106,11 @@ impl GuiApp {
                     rec.id,
                     &rec.sha256[..16.min(rec.sha256.len())]
                 ));
+                let dest = format!("{UPSTREAM_ROOT}/{}", rec.id);
+                let detail = format!("v{} {} files {}", rec.version, rec.files, format_bytes_human(rec.bytes));
+                self.state
+                    .sem_log
+                    .log_file(done_ts, actor, "install.ok", &dest, &detail);
                 self.state.mark_installed(idx, rec);
             }
             Err(e) => {
@@ -1073,11 +1118,26 @@ impl GuiApp {
                 self.state.progress_label = String::from("Install failed");
                 self.state.status_line = format!("Install failed: {e}");
                 self.state.push_log(format!("[err] {e}"));
+                let nid = if local_override.is_some() {
+                    NID_INSTALL_LOCAL
+                } else {
+                    NID_INSTALL_OFFICIAL
+                };
+                self.state
+                    .sem_log
+                    .log_error(done_ts, nid, "install.fail", recipe.id, &e);
             }
         }
     }
 
-    fn apply_effect(&mut self, eff: SemanticEffect, client: &mut GuiClient, win: &mut ShmWindow) {
+    fn apply_effect(
+        &mut self,
+        eff: SemanticEffect,
+        actor: LogActor,
+        client: &mut GuiClient,
+        win: &mut ShmWindow,
+    ) {
+        let ts = now_ms();
         match eff {
             SemanticEffect::None => {}
             SemanticEffect::RefreshInstalled => {
@@ -1085,15 +1145,22 @@ impl GuiApp {
                 let n = self.state.installed_count();
                 self.state.status_line = format!("Scanned {UPSTREAM_ROOT}: {n}/{RECIPE_COUNT} installed");
                 self.state.push_log(format!("[scan] Refreshed installed apps ({n}/{RECIPE_COUNT})"));
+                self.state.sem_log.log_file(
+                    ts,
+                    actor,
+                    "scan",
+                    UPSTREAM_ROOT,
+                    &format!("{n}/{RECIPE_COUNT} installed"),
+                );
             }
             SemanticEffect::InstallOfficial { id } => {
-                self.run_install(&id, None, client, win);
+                self.run_install(&id, None, actor, client, win);
             }
             SemanticEffect::InstallLocal { id, path } => {
-                self.run_install(&id, Some(&path), client, win);
+                self.run_install(&id, Some(&path), actor, client, win);
             }
             SemanticEffect::InstallDependency { dep_id } => {
-                self.run_install(&dep_id, None, client, win);
+                self.run_install(&dep_id, None, actor, client, win);
             }
             SemanticEffect::Launch { id } => {
                 if let Some(recipe) = find_recipe(&id) {
@@ -1101,10 +1168,16 @@ impl GuiApp {
                         Ok((msg, _)) => {
                             self.state.status_line = msg.clone();
                             self.state.push_log(format!("[ok] {msg}"));
+                            self.state
+                                .sem_log
+                                .log_file(ts, actor, "launch", recipe.id, &msg);
                         }
                         Err(e) => {
                             self.state.status_line = format!("Launch failed: {e}");
                             self.state.push_log(format!("[err] {e}"));
+                            self.state
+                                .sem_log
+                                .log_error(ts, NID_LAUNCH, "launch.fail", recipe.id, &e);
                         }
                     }
                 }
@@ -1115,10 +1188,16 @@ impl GuiApp {
                         Ok(msg) => {
                             self.state.status_line = msg.clone();
                             self.state.push_log(format!("[ok] Verify {msg}"));
+                            self.state
+                                .sem_log
+                                .log_file(ts, actor, "verify.ok", recipe.id, &msg);
                         }
                         Err(e) => {
                             self.state.status_line = format!("Verify failed: {e}");
                             self.state.push_log(format!("[err] Verify: {e}"));
+                            self.state
+                                .sem_log
+                                .log_error(ts, NID_VERIFY, "verify.fail", recipe.id, &e);
                         }
                     }
                 }
@@ -1132,10 +1211,21 @@ impl GuiApp {
                             }
                             self.state.status_line = format!("Removed {id} ({n} entries deleted)");
                             self.state.push_log(format!("[ok] Removed {UPSTREAM_ROOT}/{id} ({n} entries)"));
+                            let dest = format!("{UPSTREAM_ROOT}/{id}");
+                            self.state.sem_log.log_file(
+                                ts,
+                                actor,
+                                "remove.ok",
+                                &dest,
+                                &format!("{n} entries"),
+                            );
                         }
                         Err(e) => {
                             self.state.status_line = format!("Remove failed: {e}");
                             self.state.push_log(format!("[err] Remove: {e}"));
+                            self.state
+                                .sem_log
+                                .log_error(ts, NID_REMOVE, "remove.fail", recipe.id, &e);
                         }
                     }
                 }
@@ -1144,47 +1234,136 @@ impl GuiApp {
                 let _ = clipboard::fs_set(clipboard::CF_UTF8, url.as_bytes());
                 self.state.status_line = format!("Copied official URL to clipboard ({} B)", url.len());
                 self.state.push_log(format!("[clip] Copied {url}"));
+                self.state.sem_log.log_state(ts, "copy_url", "clipboard", &url);
             }
         }
     }
 
     fn handle_click(&mut self, target: HitTarget, client: &mut GuiClient, win: &mut ShmWindow) {
+        let ts = now_ms();
         if !matches!(target, HitTarget::SearchInput | HitTarget::LocalPathInput) {
             self.state.focus = FocusField::None;
         }
         match target {
-            HitTarget::CategoryTab(i) => self.state.set_category(Category::ALL_TABS[i]),
+            HitTarget::CategoryTab(i) => {
+                let cat = Category::ALL_TABS[i];
+                self.state.set_category(cat);
+                self.state.sem_log.log_human(
+                    ts,
+                    NID_CAT_BASE + i as u32,
+                    "tab",
+                    cat.label(),
+                    "select",
+                );
+            }
             HitTarget::RuntimeJump(i) => {
                 self.state.select_by_id(RUNTIME_IDS[i]);
+                self.state.sem_log.log_human(
+                    ts,
+                    NID_RUNTIME_JUMP_BASE + i as u32,
+                    "runtime.jump",
+                    RUNTIME_IDS[i],
+                    "select",
+                );
             }
-            HitTarget::Refresh => self.apply_effect(SemanticEffect::RefreshInstalled, client, win),
-            HitTarget::ClearLog => self.state.clear_logs(),
+            HitTarget::Refresh => {
+                self.state
+                    .sem_log
+                    .log_human(ts, NID_REFRESH, "refresh", "catalog", "click");
+                self.apply_effect(SemanticEffect::RefreshInstalled, LogActor::Human, client, win);
+            }
+            HitTarget::ClearLog => {
+                self.state.clear_logs();
+                self.state
+                    .sem_log
+                    .log_human(ts, NID_CLEAR_LOG, "clear_log", "Activity Log", "click");
+            }
             HitTarget::SearchInput => {
                 self.state.focus = FocusField::Search;
+                self.state
+                    .sem_log
+                    .log_human(ts, NID_SEARCH_INPUT, "focus", "Search", "click");
             }
-            HitTarget::ClearSearch => self.state.set_search(""),
-            HitTarget::TierFilter(i) => self.state.set_tier_filter(TierFilter::ALL_FILTERS[i]),
+            HitTarget::ClearSearch => {
+                self.state.set_search("");
+                self.state
+                    .sem_log
+                    .log_human(ts, NID_CLEAR_SEARCH, "search.clear", "Search", "click");
+            }
+            HitTarget::TierFilter(i) => {
+                let tf = TierFilter::ALL_FILTERS[i];
+                self.state.set_tier_filter(tf);
+                self.state.sem_log.log_human(
+                    ts,
+                    NID_TIER_BASE + i as u32,
+                    "tier",
+                    tf.label(),
+                    "select",
+                );
+            }
             HitTarget::ListRow(row) => {
                 let vis = self.state.filtered_indices();
                 if let Some(&idx) = vis.get(self.state.list_scroll + row) {
                     self.state.select_by_index(idx);
+                    let id = self.state.selected_recipe().id;
+                    self.state.sem_log.log_human(
+                        ts,
+                        NID_LIST_ROW_BASE + row as u32,
+                        "select",
+                        id,
+                        "row",
+                    );
                 }
             }
-            HitTarget::ListFirst => self.state.list_scroll = 0,
-            HitTarget::ListPrev => self.state.scroll_list(-(VISIBLE_LIST_ROWS as isize)),
-            HitTarget::ListNext => self.state.scroll_list(VISIBLE_LIST_ROWS as isize),
+            HitTarget::ListFirst => {
+                self.state.list_scroll = 0;
+                self.state
+                    .sem_log
+                    .log_human(ts, NID_LIST_FIRST, "scroll", "catalog", "first");
+            }
+            HitTarget::ListPrev => {
+                self.state.scroll_list(-(VISIBLE_LIST_ROWS as isize));
+                self.state
+                    .sem_log
+                    .log_human(ts, NID_LIST_PREV, "scroll", "catalog", "prev");
+            }
+            HitTarget::ListNext => {
+                self.state.scroll_list(VISIBLE_LIST_ROWS as isize);
+                self.state
+                    .sem_log
+                    .log_human(ts, NID_LIST_NEXT, "scroll", "catalog", "next");
+            }
             HitTarget::ListLast => {
                 let len = self.state.filtered_indices().len();
                 self.state.list_scroll = len.saturating_sub(VISIBLE_LIST_ROWS);
+                self.state
+                    .sem_log
+                    .log_human(ts, NID_LIST_LAST, "scroll", "catalog", "last");
             }
-            HitTarget::RecipePrev => self.state.step_selection(-1),
-            HitTarget::RecipeNext => self.state.step_selection(1),
+            HitTarget::RecipePrev => {
+                self.state.step_selection(-1);
+                let id = self.state.selected_recipe().id;
+                self.state
+                    .sem_log
+                    .log_human(ts, NID_RECIPE_PREV, "select.prev", id, "click");
+            }
+            HitTarget::RecipeNext => {
+                self.state.step_selection(1);
+                let id = self.state.selected_recipe().id;
+                self.state
+                    .sem_log
+                    .log_human(ts, NID_RECIPE_NEXT, "select.next", id, "click");
+            }
             HitTarget::InstallDep => {
                 if let Some(dep) = self.state.missing_dependency() {
+                    self.state
+                        .sem_log
+                        .log_human(ts, NID_INSTALL_DEP, "install_dep", dep, "click");
                     self.apply_effect(
                         SemanticEffect::InstallDependency {
                             dep_id: String::from(dep),
                         },
+                        LogActor::Human,
                         client,
                         win,
                     );
@@ -1192,13 +1371,31 @@ impl GuiApp {
             }
             HitTarget::LocalPathInput => {
                 self.state.focus = FocusField::LocalPath;
+                self.state
+                    .sem_log
+                    .log_human(ts, NID_LOCAL_PATH, "focus", "Local Path", "click");
             }
             HitTarget::ResetLocalHint => {
                 let r = self.state.selected_recipe();
                 self.state.local_path = format!("{DOWNLOADS_DIR}/{}", r.local_hint);
                 self.state.status_line = format!("Local path reset to {}", self.state.local_path);
+                let lp = self.state.local_path.clone();
+                self.state.sem_log.log_human(
+                    ts,
+                    NID_RESET_LOCAL_HINT,
+                    "local_path.reset",
+                    r.id,
+                    &lp,
+                );
             }
-            HitTarget::ConsentCheckbox => self.state.toggle_consent(),
+            HitTarget::ConsentCheckbox => {
+                self.state.toggle_consent();
+                let id = self.state.selected_recipe().id;
+                let on = if self.state.consent_checked() { "on" } else { "off" };
+                self.state
+                    .sem_log
+                    .log_human(ts, NID_CONSENT_CHECKBOX, "consent", id, on);
+            }
             HitTarget::InstallOfficial => {
                 let r = self.state.selected_recipe();
                 if r.pkg_kind == PackageKind::LocalOrPortal {
@@ -1210,39 +1407,86 @@ impl GuiApp {
                         "[portal] {} -> {} (free native MIT alternative: bonestudio)",
                         r.title, r.url
                     ));
+                    self.state
+                        .sem_log
+                        .log_human(ts, NID_INSTALL_OFFICIAL, "portal.guide", r.id, r.url);
                 } else if !self.state.consent_checked() {
                     self.state.status_line = String::from(
                         "Please check the License Consent box first.",
                     );
+                    self.state.sem_log.log_human(
+                        ts,
+                        NID_INSTALL_OFFICIAL,
+                        "install.blocked",
+                        r.id,
+                        "consent required",
+                    );
                 } else {
                     let id = String::from(r.id);
-                    self.apply_effect(SemanticEffect::InstallOfficial { id }, client, win);
+                    self.state
+                        .sem_log
+                        .log_human(ts, NID_INSTALL_OFFICIAL, "install", &id, "click");
+                    self.apply_effect(
+                        SemanticEffect::InstallOfficial { id },
+                        LogActor::Human,
+                        client,
+                        win,
+                    );
                 }
             }
             HitTarget::InstallLocal => {
                 if !self.state.consent_checked() {
                     self.state.status_line = String::from("Please check the License Consent box first.");
+                    let id = self.state.selected_recipe().id;
+                    self.state.sem_log.log_human(
+                        ts,
+                        NID_INSTALL_LOCAL,
+                        "install_local.blocked",
+                        id,
+                        "consent required",
+                    );
                 } else {
                     let id = String::from(self.state.selected_recipe().id);
                     let path = self.state.local_path.clone();
-                    self.apply_effect(SemanticEffect::InstallLocal { id, path }, client, win);
+                    self.state
+                        .sem_log
+                        .log_human(ts, NID_INSTALL_LOCAL, "install_local", &id, &path);
+                    self.apply_effect(
+                        SemanticEffect::InstallLocal { id, path },
+                        LogActor::Human,
+                        client,
+                        win,
+                    );
                 }
             }
             HitTarget::Launch => {
                 let id = String::from(self.state.selected_recipe().id);
-                self.apply_effect(SemanticEffect::Launch { id }, client, win);
+                self.state
+                    .sem_log
+                    .log_human(ts, NID_LAUNCH, "launch", &id, "click");
+                self.apply_effect(SemanticEffect::Launch { id }, LogActor::Human, client, win);
             }
             HitTarget::Verify => {
                 let id = String::from(self.state.selected_recipe().id);
-                self.apply_effect(SemanticEffect::Verify { id }, client, win);
+                self.state
+                    .sem_log
+                    .log_human(ts, NID_VERIFY, "verify", &id, "click");
+                self.apply_effect(SemanticEffect::Verify { id }, LogActor::Human, client, win);
             }
             HitTarget::Remove => {
                 let id = String::from(self.state.selected_recipe().id);
-                self.apply_effect(SemanticEffect::Remove { id }, client, win);
+                self.state
+                    .sem_log
+                    .log_human(ts, NID_REMOVE, "remove", &id, "click");
+                self.apply_effect(SemanticEffect::Remove { id }, LogActor::Human, client, win);
             }
             HitTarget::CopyUrl => {
                 let url = String::from(self.state.selected_recipe().url);
-                self.apply_effect(SemanticEffect::CopyUrl { url }, client, win);
+                let id = self.state.selected_recipe().id;
+                self.state
+                    .sem_log
+                    .log_human(ts, NID_COPY_URL, "copy_url", id, "click");
+                self.apply_effect(SemanticEffect::CopyUrl { url }, LogActor::Human, client, win);
             }
         }
     }
@@ -1256,6 +1500,7 @@ impl GuiApp {
         win: &mut ShmWindow,
     ) -> bool {
         let ctrl = (mods & MOD_CTRL) != 0;
+        let ts = now_ms();
 
         if self.state.focus != FocusField::None && !ctrl {
             match vk {
@@ -1264,6 +1509,29 @@ impl GuiApp {
                     return true;
                 }
                 VK_RETURN => {
+                    match self.state.focus {
+                        FocusField::Search => {
+                            let q = self.state.search.clone();
+                            self.state.sem_log.log_human(
+                                ts,
+                                NID_SEARCH_INPUT,
+                                "search.commit",
+                                "Search",
+                                &q,
+                            );
+                        }
+                        FocusField::LocalPath => {
+                            let lp = self.state.local_path.clone();
+                            self.state.sem_log.log_human(
+                                ts,
+                                NID_LOCAL_PATH,
+                                "local_path.commit",
+                                "Local Path",
+                                &lp,
+                            );
+                        }
+                        FocusField::None => {}
+                    }
                     self.state.focus = FocusField::None;
                     return true;
                 }
@@ -1316,10 +1584,21 @@ impl GuiApp {
                 match b.to_ascii_lowercase() {
                     b'f' => {
                         self.state.focus = FocusField::Search;
+                        self.state
+                            .sem_log
+                            .log_human(ts, NID_SEARCH_INPUT, "key.focus", "Search", "Ctrl+F");
                         return true;
                     }
                     b'r' => {
-                        self.apply_effect(SemanticEffect::RefreshInstalled, client, win);
+                        self.state
+                            .sem_log
+                            .log_human(ts, NID_REFRESH, "key.refresh", "catalog", "Ctrl+R");
+                        self.apply_effect(
+                            SemanticEffect::RefreshInstalled,
+                            LogActor::Human,
+                            client,
+                            win,
+                        );
                         return true;
                     }
                     _ => {}
@@ -1331,10 +1610,18 @@ impl GuiApp {
         match vk {
             VK_UP => {
                 self.state.step_selection(-1);
+                let id = self.state.selected_recipe().id;
+                self.state
+                    .sem_log
+                    .log_human(ts, NID_LIST_CONTAINER, "key.select", id, "Up");
                 true
             }
             VK_DOWN => {
                 self.state.step_selection(1);
+                let id = self.state.selected_recipe().id;
+                self.state
+                    .sem_log
+                    .log_human(ts, NID_LIST_CONTAINER, "key.select", id, "Down");
                 true
             }
             VK_HOME => {
@@ -1342,6 +1629,10 @@ impl GuiApp {
                 if let Some(&first) = self.state.filtered_indices().first() {
                     self.state.select_by_index(first);
                 }
+                let id = self.state.selected_recipe().id;
+                self.state
+                    .sem_log
+                    .log_human(ts, NID_LIST_CONTAINER, "key.select", id, "Home");
                 true
             }
             VK_END => {
@@ -1349,10 +1640,19 @@ impl GuiApp {
                 if let Some(&last) = vis.last() {
                     self.state.select_by_index(last);
                 }
+                let id = self.state.selected_recipe().id;
+                self.state
+                    .sem_log
+                    .log_human(ts, NID_LIST_CONTAINER, "key.select", id, "End");
                 true
             }
             VK_SPACE => {
                 self.state.toggle_consent();
+                let id = self.state.selected_recipe().id;
+                let on = if self.state.consent_checked() { "on" } else { "off" };
+                self.state
+                    .sem_log
+                    .log_human(ts, NID_CONSENT_CHECKBOX, "key.consent", id, on);
                 true
             }
             VK_RETURN => {
@@ -1420,6 +1720,7 @@ pub fn run_gui(cli_preselect: Option<String>) -> i32 {
     };
 
     app.draw(&mut client, &mut win, true);
+    let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_pos = (win.x, win.y);
 
     loop {
@@ -1434,6 +1735,7 @@ pub fn run_gui(cli_preselect: Option<String>) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1446,6 +1748,7 @@ pub fn run_gui(cli_preselect: Option<String>) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1455,11 +1758,20 @@ pub fn run_gui(cli_preselect: Option<String>) -> i32 {
                     }
                 }
                 UiEvent::SemanticAct(act) => {
+                    let ts_ms = now_ms();
+                    let tree = semantic::build_semantic_tree(&app.state);
+                    let mut log = core::mem::replace(
+                        &mut app.state.sem_log,
+                        SemanticLogger::new("upget"),
+                    );
                     let mut pending_effect = SemanticEffect::None;
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log,
+                        ts_ms,
+                        Some(&tree),
                         |nid, action| {
                             let (outcome, eff) =
                                 semantic::handle_semantic_act(&mut app.state, nid, action);
@@ -1467,18 +1779,27 @@ pub fn run_gui(cli_preselect: Option<String>) -> i32 {
                             outcome
                         },
                     );
+                    let domain_log = core::mem::replace(&mut app.state.sem_log, log);
+                    semantic::merge_semantic_log(&mut app.state.sem_log, &domain_log);
                     if mutated {
                         if pending_effect != SemanticEffect::None {
-                            app.apply_effect(pending_effect, &mut client, &mut win);
+                            app.apply_effect(
+                                pending_effect,
+                                LogActor::Agent,
+                                &mut client,
+                                &mut win,
+                            );
                         }
                         redraw = true;
                         sync_sem = true;
                     }
+                    let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
                 }
                 UiEvent::Pointer(p) => match p.kind {
                     POINTER_KIND_DOWN => {
                         if p.buttons & MK_LBUTTON != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_btn");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1524,6 +1845,13 @@ pub fn run_gui(cli_preselect: Option<String>) -> i32 {
                         if layout::LEFT_PANE.contains_point(p.x, p.y) {
                             let step = if p.wheel > 0 { -2 } else { 2 };
                             app.state.scroll_list(step);
+                            app.state.sem_log.log_human(
+                                now_ms(),
+                                NID_LIST_CONTAINER,
+                                "wheel.scroll",
+                                "Upstream App Recipes",
+                                &format!("offset={}", app.state.list_scroll),
+                            );
                             redraw = true;
                             sync_sem = true;
                         }
@@ -1536,6 +1864,7 @@ pub fn run_gui(cli_preselect: Option<String>) -> i32 {
 
         if redraw {
             app.draw(&mut client, &mut win, sync_sem);
+            let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
             last_pos = (win.x, win.y);
         } else if (win.x, win.y) != last_pos {
             app.sync_semantic(&mut client, &win);

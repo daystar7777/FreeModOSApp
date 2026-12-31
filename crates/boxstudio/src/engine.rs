@@ -3,8 +3,25 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::Rect;
 use studio_io::FsBackend;
+
+/// Cross-target timestamp in milliseconds (pure integer, zero float).
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 
 use crate::export::{
     export_audit_markdown, export_audit_pdf, export_profile_json, export_qemu_script,
@@ -266,9 +283,14 @@ pub enum HitTarget {
 pub mod layout {
     use super::*;
 
+    pub const APP_CONTROL_RECT: Rect = Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H);
     pub const HEADER_BAR: Rect = Rect::new(1, TITLEBAR_H, WIN_W - 1, 68);
     pub const SIDEBAR: Rect = Rect::new(1, 68, 238, 572);
     pub const STATUS_BAR: Rect = Rect::new(1, 572, WIN_W - 1, WIN_H - 1);
+    pub const PROFILE_LIST_RECT: Rect =
+        Rect::from_xywh(10, 122, 218, (VISIBLE_PROFILES as i32) * 44 - 4);
+    pub const INSPECT_FILES_LIST: Rect =
+        Rect::from_xywh(254, 156, 216, (VISIBLE_FILES as i32) * 33 - 4);
 
     pub const fn tab_rect(t: AppTab) -> Rect {
         match t {
@@ -472,6 +494,7 @@ pub struct BoxStudioState {
     pub status_msg: String,
     pub status_err: bool,
     pub next_custom_seq: u32,
+    pub sem_log: SemanticLogger,
 }
 
 impl BoxStudioState {
@@ -482,6 +505,20 @@ impl BoxStudioState {
             SampleKind::Qcow2.sample_path(),
             &sample_bytes,
             sample_bytes.len() as u64,
+        );
+        let mut sem_log = SemanticLogger::new("boxstudio");
+        sem_log.record(
+            now_ms(),
+            app_semantic::NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "boxstudio",
+            &format!("profiles={} tab=profiles", profiles.len()),
         );
         Self {
             tab: AppTab::Profiles,
@@ -503,6 +540,7 @@ impl BoxStudioState {
             ),
             status_err: false,
             next_custom_seq: 1,
+            sem_log,
         }
     }
 
@@ -567,6 +605,13 @@ impl BoxStudioState {
     pub fn delete_selected_profile(&mut self) -> bool {
         if self.profiles.len() <= 1 {
             self.set_status(String::from("Cannot delete the last remaining VM profile"), true);
+            self.sem_log.log_error(
+                now_ms(),
+                crate::semantic::ID_BTN_DELETE_PROFILE,
+                "profile.delete",
+                "last",
+                "cannot delete last remaining VM profile",
+            );
             return false;
         }
         let removed = self.profiles.remove(self.selected_profile);
@@ -578,6 +623,15 @@ impl BoxStudioState {
         }
         self.set_status(format!("Deleted profile: {}", removed.name), false);
         true
+    }
+
+    pub fn scroll_profiles(&mut self, delta: i32) {
+        let max_scroll = self.profiles.len().saturating_sub(VISIBLE_PROFILES);
+        if delta < 0 {
+            self.profile_scroll = self.profile_scroll.saturating_sub(delta.unsigned_abs() as usize);
+        } else {
+            self.profile_scroll = (self.profile_scroll + delta as usize).min(max_scroll);
+        }
     }
 
     pub fn adjust_vcpus(&mut self, delta: i32) {
@@ -759,6 +813,13 @@ impl BoxStudioState {
                 false,
             );
         }
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "dir.scan",
+            &base_norm,
+            &format!("{count} file(s)"),
+        );
         count
     }
 
@@ -771,10 +832,19 @@ impl BoxStudioState {
                 self.inspection = Some(report);
                 self.active_sample = None;
                 self.set_status(format!("Inspected {path}  •  {headline}"), false);
+                self.sem_log
+                    .log_file(now_ms(), LogActor::App, "img.inspect", path, &headline);
                 true
             }
             Err(e) => {
                 self.set_status(format!("Inspect failed for {path}: {e}"), true);
+                self.sem_log.log_error(
+                    now_ms(),
+                    crate::semantic::ID_PANEL_INSPECT_REPORT,
+                    "img.inspect",
+                    path,
+                    &e,
+                );
                 false
             }
         }
@@ -807,6 +877,13 @@ impl BoxStudioState {
                 String::from("No .box.json file selected — scan /home or export a profile first"),
                 true,
             );
+            self.sem_log.log_error(
+                now_ms(),
+                crate::semantic::ID_BTN_IMPORT_JSON,
+                "profile.import",
+                "none",
+                "no .box.json file selected",
+            );
             return false;
         };
         match fs.read_file(&path, 32_768) {
@@ -819,20 +896,48 @@ impl BoxStudioState {
                         self.select_profile(idx);
                         self.tab = AppTab::Profiles;
                         self.set_status(format!("Imported profile '{name}' from {path}"), false);
+                        self.sem_log.log_file(
+                            now_ms(),
+                            LogActor::App,
+                            "profile.import",
+                            &path,
+                            &name,
+                        );
                         true
                     }
                     Err(e) => {
                         self.set_status(format!("Invalid .box.json ({path}): {e}"), true);
+                        self.sem_log.log_error(
+                            now_ms(),
+                            crate::semantic::ID_BTN_IMPORT_JSON,
+                            "profile.import",
+                            &path,
+                            &e,
+                        );
                         false
                     }
                 },
                 Err(_) => {
                     self.set_status(format!("File {path} is binary, not UTF-8 JSON"), true);
+                    self.sem_log.log_error(
+                        now_ms(),
+                        crate::semantic::ID_BTN_IMPORT_JSON,
+                        "profile.import",
+                        &path,
+                        "not UTF-8 JSON",
+                    );
                     false
                 }
             },
             Err(e) => {
                 self.set_status(format!("Read error ({path}): {e}"), true);
+                self.sem_log.log_error(
+                    now_ms(),
+                    crate::semantic::ID_BTN_IMPORT_JSON,
+                    "profile.import",
+                    &path,
+                    &e,
+                );
                 false
             }
         }
@@ -866,10 +971,24 @@ impl BoxStudioState {
         match fs.write_file(&path, &bytes) {
             Ok(()) => {
                 self.set_status(format!("Exported {} ({} B)", path, bytes.len()), false);
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "file.export",
+                    &path,
+                    &format!("{} B", bytes.len()),
+                );
                 Ok(path)
             }
             Err(e) => {
                 self.set_status(format!("Export failed ({path}): {e}"), true);
+                self.sem_log.log_error(
+                    now_ms(),
+                    app_semantic::NID_APP_CTL,
+                    "file.export",
+                    &path,
+                    &e,
+                );
                 Err(e)
             }
         }

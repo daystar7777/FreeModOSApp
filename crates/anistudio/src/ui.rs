@@ -2,6 +2,7 @@
 //! animation viewport, multi-layer interactive timeline, timed playback loop, and input router.
 
 use alloc::{boxed::Box, format, string::String};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -13,18 +14,27 @@ use userlib::syscall;
 use winproto::{
     CLIENT_FLAG_NONE, CURSOR_ARROW, CURSOR_CROSS, CURSOR_HAND, CURSOR_IBEAM, CURSOR_SIZEALL,
     KEY_FLAG_DOWN, MK_LBUTTON, MOD_CTRL, POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP,
-    VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
-    WS_VISIBLE,
+    POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
+    VK_SPACE, VK_UP, WS_VISIBLE,
 };
 
-use crate::engine::{AniDocument, FocusField, Tool};
+use crate::engine::{now_ms, AniDocument, FocusField, Tool};
 use crate::layout::{
     self, UiTarget, INSPECTOR_RECT, STATUS_RECT, TIMELINE_RECT, TOOLBAR_RECT, TOOL_RAIL_RECT,
     VIEWPORT_RECT, WIN_H, WIN_W, WIN_X, WIN_Y,
 };
 use crate::model::{swatch_color, swatch_name, Pt, LAYER_COUNT, SWATCH_COUNT};
 use crate::raster::{rasterize_shape, render_stage, SurfaceCanvas};
-use crate::semantic;
+use crate::semantic::{
+    self, NID_ADD_BLANK_FRAME, NID_ADD_SHAPE, NID_APP_CTL, NID_AUTO_TWEEN, NID_BACK_SHAPE,
+    NID_CLEAR_CELL, NID_DEL_FRAME, NID_DEL_SHAPE, NID_DUP_FRAME, NID_DUP_SHAPE, NID_EXPORT_GIF,
+    NID_EXPORT_SHEET, NID_EXPORT_SVG, NID_FILL_TOGGLE, NID_FIRST_FRAME, NID_FPS_12, NID_FPS_24,
+    NID_FPS_6, NID_FRAME_CELL_BASE, NID_FRONT_SHAPE, NID_LAST_FRAME, NID_LAYER_SEL_BASE,
+    NID_LAYER_VIS_BASE, NID_LOAD, NID_LOOP, NID_NEW, NID_NEXT_FRAME, NID_ONION_SKIN,
+    NID_PATH_INPUT, NID_PLAY_PAUSE, NID_PREV_FRAME, NID_REDO, NID_RESET_DEMO, NID_SAVE, NID_STAGE,
+    NID_STAR_MODE, NID_STROKE_DOWN, NID_STROKE_UP, NID_SWATCH_BASE, NID_TIMELINE_NEXT_PAGE,
+    NID_TIMELINE_PREV_PAGE, NID_TIMELINE_SCROLL, NID_TOOL_BASE, NID_UNDO,
+};
 
 const VK_F6: u16 = 0x75;
 
@@ -71,104 +81,305 @@ impl App {
         self.next_frame_ns = now.saturating_add(interval);
     }
 
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "anistudio",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
     fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
         let tree = semantic::build_semantic_tree(&self.doc);
         tree.commit_if_changed(client, win, &mut self.semantic_hash);
     }
 
     fn handle_ui_click(&mut self, target: UiTarget) {
+        let ts = now_ms();
         match target {
-            UiTarget::NewProj => self.doc.new_blank_project(),
-            UiTarget::SaveProj => {
-                if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
+            UiTarget::NewProj => {
+                self.doc.new_blank_project();
+                self.doc.sem_log.log_human(ts, NID_NEW, "project.new", "project", "click");
+            }
+            UiTarget::SaveProj => match self.doc.save_project_to_fs(&mut self.fs) {
+                Ok(p) => self.doc.sem_log.log_file(ts, LogActor::Human, "project.save", &p, "ok"),
+                Err(e) => {
                     self.doc.status = format!("Save failed: {e}");
+                    let path = self.doc.file_path.clone();
+                    self.doc.sem_log.log_error(ts, NID_SAVE, "project.save", &path, &e);
                 }
-            }
-            UiTarget::LoadProj => {
-                if let Err(e) = self.doc.load_project_from_fs(&self.fs) {
+            },
+            UiTarget::LoadProj => match self.doc.load_project_from_fs(&self.fs) {
+                Ok(p) => self.doc.sem_log.log_file(ts, LogActor::Human, "project.load", &p, "ok"),
+                Err(e) => {
                     self.doc.status = format!("Load failed: {e}");
+                    let path = self.doc.file_path.clone();
+                    self.doc.sem_log.log_error(ts, NID_LOAD, "project.load", &path, &e);
                 }
-            }
-            UiTarget::ExportGif => {
-                if let Err(e) = self.doc.export_gif_to_fs(&mut self.fs) {
+            },
+            UiTarget::ExportGif => match self.doc.export_gif_to_fs(&mut self.fs) {
+                Ok(p) => self.doc.sem_log.log_file(ts, LogActor::Human, "export.gif", &p, "GIF89a"),
+                Err(e) => {
                     self.doc.status = format!("GIF export failed: {e}");
+                    self.doc.sem_log.log_error(ts, NID_EXPORT_GIF, "export.gif", "gif", &e);
                 }
-            }
-            UiTarget::ExportSvg => {
-                if let Err(e) = self.doc.export_svg_to_fs(&mut self.fs) {
+            },
+            UiTarget::ExportSvg => match self.doc.export_svg_to_fs(&mut self.fs) {
+                Ok(p) => self.doc.sem_log.log_file(ts, LogActor::Human, "export.svg", &p, "SMIL SVG"),
+                Err(e) => {
                     self.doc.status = format!("SVG export failed: {e}");
+                    self.doc.sem_log.log_error(ts, NID_EXPORT_SVG, "export.svg", "svg", &e);
                 }
-            }
-            UiTarget::ExportSheet => {
-                if let Err(e) = self.doc.export_spritesheet_to_fs(&mut self.fs) {
+            },
+            UiTarget::ExportSheet => match self.doc.export_spritesheet_to_fs(&mut self.fs) {
+                Ok(p) => self.doc.sem_log.log_file(ts, LogActor::Human, "export.sheet", &p, "PNG sheet"),
+                Err(e) => {
                     self.doc.status = format!("Spritesheet export failed: {e}");
+                    self.doc.sem_log.log_error(ts, NID_EXPORT_SHEET, "export.sheet", "sheet", &e);
+                }
+            },
+            UiTarget::Undo => {
+                if self.doc.undo() {
+                    self.doc.sem_log.log_human(ts, NID_UNDO, "undo", "stage", "click");
                 }
             }
-            UiTarget::Undo => { self.doc.undo(); }
-            UiTarget::Redo => { self.doc.redo(); }
-            UiTarget::DelShape => { self.doc.delete_selected(); }
-            UiTarget::OnionToggle => self.doc.toggle_onion_skin(),
-            UiTarget::AutoTween => { self.doc.auto_tween(); }
+            UiTarget::Redo => {
+                if self.doc.redo() {
+                    self.doc.sem_log.log_human(ts, NID_REDO, "redo", "stage", "click");
+                }
+            }
+            UiTarget::DelShape => {
+                if self.doc.delete_selected() {
+                    self.doc.sem_log.log_human(ts, NID_DEL_SHAPE, "shape.delete", "stage", "click");
+                }
+            }
+            UiTarget::OnionToggle => {
+                self.doc.toggle_onion_skin();
+                let on = if self.doc.onion_skin { "on" } else { "off" };
+                self.doc.sem_log.log_human(ts, NID_ONION_SKIN, "onion", "Onion Skin", on);
+            }
+            UiTarget::AutoTween => {
+                let n = self.doc.auto_tween();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_AUTO_TWEEN, "tween", "timeline", &format!("{n} frames"));
+            }
             UiTarget::Fps6 => {
                 self.doc.set_fps(6);
                 self.reset_playback_timer();
+                self.doc.sem_log.log_human(ts, NID_FPS_6, "fps", "playback", "6");
             }
             UiTarget::Fps12 => {
                 self.doc.set_fps(12);
                 self.reset_playback_timer();
+                self.doc.sem_log.log_human(ts, NID_FPS_12, "fps", "playback", "12");
             }
             UiTarget::Fps24 => {
                 self.doc.set_fps(24);
                 self.reset_playback_timer();
+                self.doc.sem_log.log_human(ts, NID_FPS_24, "fps", "playback", "24");
             }
-            UiTarget::LoopToggle => self.doc.toggle_loop(),
+            UiTarget::LoopToggle => {
+                self.doc.toggle_loop();
+                let on = if self.doc.loop_playback { "on" } else { "off" };
+                self.doc.sem_log.log_human(ts, NID_LOOP, "loop", "Loop Playback", on);
+            }
             UiTarget::PlayPause => {
                 self.doc.toggle_play();
                 if self.doc.playing {
                     self.reset_playback_timer();
                 }
+                let st = if self.doc.playing { "play" } else { "pause" };
+                self.doc.sem_log.log_human(ts, NID_PLAY_PAUSE, "play", "playback", st);
             }
             UiTarget::Tool(i) => {
                 self.doc.tool = Tool::from_index(i);
                 self.doc.focus = FocusField::None;
-                self.doc.status = format!("Tool: {}", self.doc.tool.name());
+                let nm = self.doc.tool.name();
+                self.doc.status = format!("Tool: {nm}");
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_TOOL_BASE + i as u32, "tool", nm, "select");
             }
-            UiTarget::FillToggle => self.doc.toggle_fill(),
-            UiTarget::Swatch(i) => self.doc.set_swatch(i),
-            UiTarget::StrokeDown => self.doc.adjust_stroke_width(-1.0),
-            UiTarget::StrokeUp => self.doc.adjust_stroke_width(1.0),
-            UiTarget::StarMode => self.doc.toggle_star_mode(),
-            UiTarget::AddShape => { self.doc.add_quick_shape(); }
-            UiTarget::DupShape => { self.doc.duplicate_selected(); }
-            UiTarget::FrontShape => { self.doc.bring_to_front(); }
-            UiTarget::BackShape => { self.doc.send_to_back(); }
+            UiTarget::FillToggle => {
+                self.doc.toggle_fill();
+                let on = if self.doc.fill_enabled { "on" } else { "off" };
+                self.doc.sem_log.log_human(ts, NID_FILL_TOGGLE, "fill", "Fill Shapes", on);
+            }
+            UiTarget::Swatch(i) => {
+                self.doc.set_swatch(i);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_SWATCH_BASE + i as u32,
+                    "color",
+                    swatch_name(i),
+                    &format!("idx={i}"),
+                );
+            }
+            UiTarget::StrokeDown => {
+                self.doc.adjust_stroke_width(-1.0);
+                let w = format!("{}px", self.doc.stroke_width as i32);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_STROKE_DOWN, "stroke.dec", "Stroke Width", &w);
+            }
+            UiTarget::StrokeUp => {
+                self.doc.adjust_stroke_width(1.0);
+                let w = format!("{}px", self.doc.stroke_width as i32);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_STROKE_UP, "stroke.inc", "Stroke Width", &w);
+            }
+            UiTarget::StarMode => {
+                self.doc.toggle_star_mode();
+                let mode = if self.doc.star_mode { "star" } else { "hex" };
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_STAR_MODE, "star_mode", "Star/Polygon", mode);
+            }
+            UiTarget::AddShape => {
+                let id = self.doc.add_quick_shape();
+                let tool = self.doc.tool.name();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_ADD_SHAPE, "draw.quick", tool, &format!("id={id}"));
+            }
+            UiTarget::DupShape => {
+                if self.doc.duplicate_selected() {
+                    self.doc.sem_log.log_human(ts, NID_DUP_SHAPE, "shape.dup", "stage", "click");
+                }
+            }
+            UiTarget::FrontShape => {
+                if self.doc.bring_to_front() {
+                    self.doc.sem_log.log_human(ts, NID_FRONT_SHAPE, "shape.front", "stage", "click");
+                }
+            }
+            UiTarget::BackShape => {
+                if self.doc.send_to_back() {
+                    self.doc.sem_log.log_human(ts, NID_BACK_SHAPE, "shape.back", "stage", "click");
+                }
+            }
             UiTarget::ResetDemo => {
                 self.doc.load_showcase_animation();
                 self.doc.playing = true;
                 self.reset_playback_timer();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_RESET_DEMO, "project.demo", "showcase", "12f");
             }
-            UiTarget::ClearCell => { self.doc.clear_active_cell(); }
+            UiTarget::ClearCell => {
+                if self.doc.clear_active_cell() {
+                    self.doc.sem_log.log_human(ts, NID_CLEAR_CELL, "cell.clear", "stage", "click");
+                }
+            }
             UiTarget::PathInput => {
                 self.doc.focus = FocusField::FilePath;
                 self.doc.status = String::from("Editing project path — press Enter to save");
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_PATH_INPUT, "focus", "Project Path", "click");
             }
-            UiTarget::FirstFrame => self.doc.first_frame(),
-            UiTarget::PrevFrame => self.doc.prev_frame(),
-            UiTarget::NextFrame => self.doc.next_frame(),
-            UiTarget::LastFrame => self.doc.last_frame(),
-            UiTarget::AddBlankFrame => { self.doc.insert_blank_frame(); }
-            UiTarget::DupFrame => { self.doc.duplicate_frame(); }
-            UiTarget::DelFrame => { self.doc.delete_frame(); }
-            UiTarget::TimelinePrevPage => self.doc.scroll_timeline(-4),
-            UiTarget::TimelineNextPage => self.doc.scroll_timeline(4),
-            UiTarget::LayerVis(li) => self.doc.toggle_layer_visible(li),
-            UiTarget::LayerSelect(li) => self.doc.select_layer(li),
+            UiTarget::FirstFrame => {
+                self.doc.first_frame();
+                self.doc.sem_log.log_human(ts, NID_FIRST_FRAME, "frame", "timeline", "first");
+            }
+            UiTarget::PrevFrame => {
+                self.doc.prev_frame();
+                let f = format!("F{}", self.doc.current_frame + 1);
+                self.doc.sem_log.log_human(ts, NID_PREV_FRAME, "frame.prev", "timeline", &f);
+            }
+            UiTarget::NextFrame => {
+                self.doc.next_frame();
+                let f = format!("F{}", self.doc.current_frame + 1);
+                self.doc.sem_log.log_human(ts, NID_NEXT_FRAME, "frame.next", "timeline", &f);
+            }
+            UiTarget::LastFrame => {
+                self.doc.last_frame();
+                self.doc.sem_log.log_human(ts, NID_LAST_FRAME, "frame", "timeline", "last");
+            }
+            UiTarget::AddBlankFrame => {
+                if self.doc.insert_blank_frame() {
+                    let f = format!("F{}/{}", self.doc.current_frame + 1, self.doc.frames.len());
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_ADD_BLANK_FRAME, "frame.add", "timeline", &f);
+                }
+            }
+            UiTarget::DupFrame => {
+                if self.doc.duplicate_frame() {
+                    let f = format!("F{}/{}", self.doc.current_frame + 1, self.doc.frames.len());
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_DUP_FRAME, "frame.dup", "timeline", &f);
+                }
+            }
+            UiTarget::DelFrame => {
+                if self.doc.delete_frame() {
+                    let f = format!("{} left", self.doc.frames.len());
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_DEL_FRAME, "frame.del", "timeline", &f);
+                }
+            }
+            UiTarget::TimelinePrevPage => {
+                self.doc.scroll_timeline(-4);
+                let sc = format!("scroll={}", self.doc.timeline_scroll);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_TIMELINE_PREV_PAGE, "timeline.scroll", "timeline", &sc);
+            }
+            UiTarget::TimelineNextPage => {
+                self.doc.scroll_timeline(4);
+                let sc = format!("scroll={}", self.doc.timeline_scroll);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_TIMELINE_NEXT_PAGE, "timeline.scroll", "timeline", &sc);
+            }
+            UiTarget::LayerVis(li) => {
+                self.doc.toggle_layer_visible(li);
+                let name = self.doc.layers[li].name.clone();
+                let vis = if self.doc.layers[li].visible { "on" } else { "off" };
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_LAYER_VIS_BASE + li as u32,
+                    "layer.vis",
+                    &name,
+                    vis,
+                );
+            }
+            UiTarget::LayerSelect(li) => {
+                self.doc.select_layer(li);
+                let name = self.doc.layers[li].name.clone();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_LAYER_SEL_BASE + li as u32,
+                    "layer.select",
+                    &name,
+                    "click",
+                );
+            }
             UiTarget::FrameCell(li, col) => {
                 if li < LAYER_COUNT {
                     self.doc.active_layer = li;
                 }
                 let fidx = self.doc.timeline_scroll + col;
                 self.doc.select_frame(fidx);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_FRAME_CELL_BASE + col as u32,
+                    "frame.select",
+                    "timeline",
+                    &format!("F{}", self.doc.current_frame + 1),
+                );
             }
             UiTarget::Stage => {}
         }
@@ -176,6 +387,7 @@ impl App {
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
         let ctrl = (mods & MOD_CTRL) != 0;
+        let ts = now_ms();
 
         // Project path text input mode
         if self.doc.focus == FocusField::FilePath && !ctrl {
@@ -185,8 +397,18 @@ impl App {
                     return true;
                 }
                 VK_RETURN => {
-                    if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
-                        self.doc.status = format!("Save failed: {e}");
+                    match self.doc.save_project_to_fs(&mut self.fs) {
+                        Ok(p) => self
+                            .doc
+                            .sem_log
+                            .log_file(ts, LogActor::Human, "project.save", &p, "enter"),
+                        Err(e) => {
+                            self.doc.status = format!("Save failed: {e}");
+                            let path = self.doc.file_path.clone();
+                            self.doc
+                                .sem_log
+                                .log_error(ts, NID_PATH_INPUT, "project.save", &path, &e);
+                        }
                     }
                     self.doc.focus = FocusField::None;
                     return true;
@@ -216,18 +438,63 @@ impl App {
         if ctrl {
             if let Some(b) = vk_to_ascii(vk, 0) {
                 match b.to_ascii_lowercase() {
-                    b'z' => return self.doc.undo(),
-                    b'y' => return self.doc.redo(),
-                    b'd' => return self.doc.duplicate_selected(),
+                    b'z' => {
+                        let ok = self.doc.undo();
+                        if ok {
+                            self.doc.sem_log.log_human(ts, NID_UNDO, "key.undo", "stage", "Ctrl+Z");
+                        }
+                        return ok;
+                    }
+                    b'y' => {
+                        let ok = self.doc.redo();
+                        if ok {
+                            self.doc.sem_log.log_human(ts, NID_REDO, "key.redo", "stage", "Ctrl+Y");
+                        }
+                        return ok;
+                    }
+                    b'd' => {
+                        let ok = self.doc.duplicate_selected();
+                        if ok {
+                            self.doc
+                                .sem_log
+                                .log_human(ts, NID_DUP_SHAPE, "key.dup", "stage", "Ctrl+D");
+                        }
+                        return ok;
+                    }
                     b's' => {
-                        if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
-                            self.doc.status = format!("Save failed: {e}");
+                        match self.doc.save_project_to_fs(&mut self.fs) {
+                            Ok(p) => self.doc.sem_log.log_file(
+                                ts,
+                                LogActor::Human,
+                                "project.save",
+                                &p,
+                                "Ctrl+S",
+                            ),
+                            Err(e) => {
+                                self.doc.status = format!("Save failed: {e}");
+                                let path = self.doc.file_path.clone();
+                                self.doc
+                                    .sem_log
+                                    .log_error(ts, NID_SAVE, "project.save", &path, &e);
+                            }
                         }
                         return true;
                     }
                     b'e' => {
-                        if let Err(e) = self.doc.export_gif_to_fs(&mut self.fs) {
-                            self.doc.status = format!("GIF export failed: {e}");
+                        match self.doc.export_gif_to_fs(&mut self.fs) {
+                            Ok(p) => self.doc.sem_log.log_file(
+                                ts,
+                                LogActor::Human,
+                                "export.gif",
+                                &p,
+                                "Ctrl+E",
+                            ),
+                            Err(e) => {
+                                self.doc.status = format!("GIF export failed: {e}");
+                                self.doc
+                                    .sem_log
+                                    .log_error(ts, NID_EXPORT_GIF, "export.gif", "gif", &e);
+                            }
                         }
                         return true;
                     }
@@ -244,19 +511,63 @@ impl App {
                 if self.doc.playing {
                     self.reset_playback_timer();
                 }
+                let st = if self.doc.playing { "play" } else { "pause" };
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_PLAY_PAUSE, "key.play", "playback", st);
                 return true;
             }
-            VK_F6 => return self.doc.duplicate_frame(),
-            VK_DELETE | VK_BACK => return self.doc.delete_selected(),
+            VK_F6 => {
+                let ok = self.doc.duplicate_frame();
+                if ok {
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_DUP_FRAME, "key.frame_dup", "timeline", "F6");
+                }
+                return ok;
+            }
+            VK_DELETE | VK_BACK => {
+                let ok = self.doc.delete_selected();
+                if ok {
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_DEL_SHAPE, "key.delete", "stage", "Del");
+                }
+                return ok;
+            }
             VK_ESCAPE => {
                 self.doc.selected = None;
                 self.doc.drag = None;
                 return true;
             }
-            VK_LEFT => return self.doc.nudge_selected(-4.0, 0.0),
-            VK_RIGHT => return self.doc.nudge_selected(4.0, 0.0),
-            VK_UP => return self.doc.nudge_selected(0.0, -4.0),
-            VK_DOWN => return self.doc.nudge_selected(0.0, 4.0),
+            VK_LEFT => {
+                let ok = self.doc.nudge_selected(-4.0, 0.0);
+                if ok {
+                    self.doc.sem_log.log_human(ts, NID_STAGE, "key.nudge", "stage", "dx=-4");
+                }
+                return ok;
+            }
+            VK_RIGHT => {
+                let ok = self.doc.nudge_selected(4.0, 0.0);
+                if ok {
+                    self.doc.sem_log.log_human(ts, NID_STAGE, "key.nudge", "stage", "dx=4");
+                }
+                return ok;
+            }
+            VK_UP => {
+                let ok = self.doc.nudge_selected(0.0, -4.0);
+                if ok {
+                    self.doc.sem_log.log_human(ts, NID_STAGE, "key.nudge", "stage", "dy=-4");
+                }
+                return ok;
+            }
+            VK_DOWN => {
+                let ok = self.doc.nudge_selected(0.0, 4.0);
+                if ok {
+                    self.doc.sem_log.log_human(ts, NID_STAGE, "key.nudge", "stage", "dy=4");
+                }
+                return ok;
+            }
             _ => {}
         }
 
@@ -264,49 +575,64 @@ impl App {
             match b.to_ascii_lowercase() {
                 b'o' => {
                     self.doc.toggle_onion_skin();
+                    let on = if self.doc.onion_skin { "on" } else { "off" };
+                    self.doc.sem_log.log_human(ts, NID_ONION_SKIN, "key.onion", "Onion Skin", on);
                     return true;
                 }
                 b'v' => {
                     self.doc.tool = Tool::Select;
                     self.doc.status = String::from("Tool: Select");
+                    self.doc.sem_log.log_human(ts, NID_TOOL_BASE, "key.tool", "Select", "V");
                     return true;
                 }
                 b'b' => {
                     self.doc.tool = Tool::Brush;
                     self.doc.status = String::from("Tool: Brush");
+                    self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 1, "key.tool", "Brush", "B");
                     return true;
                 }
                 b'l' => {
                     self.doc.tool = Tool::Line;
                     self.doc.status = String::from("Tool: Line");
+                    self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 2, "key.tool", "Line", "L");
                     return true;
                 }
                 b'r' => {
                     self.doc.tool = Tool::Rect;
                     self.doc.status = String::from("Tool: Rectangle");
+                    self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 3, "key.tool", "Rectangle", "R");
                     return true;
                 }
                 b'e' => {
                     self.doc.tool = Tool::Ellipse;
                     self.doc.status = String::from("Tool: Ellipse");
+                    self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 4, "key.tool", "Ellipse", "E");
                     return true;
                 }
                 b's' => {
                     self.doc.tool = Tool::StarPoly;
                     self.doc.status = String::from("Tool: Star/Polygon");
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_TOOL_BASE + 5, "key.tool", "Star/Polygon", "S");
                     return true;
                 }
                 b'x' => {
                     self.doc.tool = Tool::Eraser;
                     self.doc.status = String::from("Tool: Eraser");
+                    self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 6, "key.tool", "Eraser", "X");
                     return true;
                 }
                 b',' | b'[' => {
                     self.doc.prev_frame();
+                    let f = format!("F{}", self.doc.current_frame + 1);
+                    self.doc.sem_log.log_human(ts, NID_PREV_FRAME, "key.frame", "timeline", &f);
                     return true;
                 }
                 b'.' | b']' => {
                     self.doc.next_frame();
+                    let f = format!("F{}", self.doc.current_frame + 1);
+                    self.doc.sem_log.log_human(ts, NID_NEXT_FRAME, "key.frame", "timeline", &f);
                     return true;
                 }
                 _ => {}
@@ -968,6 +1294,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
 
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -982,6 +1309,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -995,6 +1323,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1005,15 +1334,27 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::SemanticAct(act) => {
                     let was_playing = app.doc.playing;
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let ts_ms = now_ms();
+                    let tree = semantic::build_semantic_tree(&app.doc);
+                    let mut log = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("anistudio"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log,
+                        ts_ms,
+                        Some(&tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(&mut app_ref.doc, &mut app_ref.fs, nid, action)
                         },
                     );
+                    let domain_log = core::mem::replace(&mut app.doc.sem_log, log);
+                    semantic::merge_semantic_log(&mut app.doc.sem_log, &domain_log);
+                    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
                     if mutated {
                         if app.doc.playing && !was_playing {
                             app.reset_playback_timer();
@@ -1026,6 +1367,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN => {
                         if p.buttons & MK_LBUTTON != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_btn");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1084,10 +1426,49 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_UP => {
                         app.win_drag = None;
                         if app.doc.drag.is_some() && app.doc.finish_stage_drag() {
+                            let tool = app.doc.tool.name();
+                            let detail = app.doc.status.clone();
+                            app.doc.sem_log.log_human(
+                                now_ms(),
+                                NID_STAGE,
+                                "stage.commit",
+                                tool,
+                                &detail,
+                            );
                             redraw = true;
                             user_interaction = true;
                         }
                         let _ = client.set_cursor(app.cursor_for_pos(p.x, p.y));
+                    }
+                    POINTER_KIND_WHEEL => {
+                        if TIMELINE_RECT.contains_point(p.x, p.y) {
+                            let step = if p.wheel > 0 { -2 } else { 2 };
+                            app.doc.scroll_timeline(step);
+                            app.doc.sem_log.log_human(
+                                now_ms(),
+                                NID_TIMELINE_SCROLL,
+                                "wheel.scroll",
+                                "Timeline Frames",
+                                &format!("scroll={}", app.doc.timeline_scroll),
+                            );
+                            redraw = true;
+                            user_interaction = true;
+                        } else if VIEWPORT_RECT.contains_point(p.x, p.y) {
+                            if p.wheel > 0 {
+                                app.doc.prev_frame();
+                            } else if p.wheel < 0 {
+                                app.doc.next_frame();
+                            }
+                            app.doc.sem_log.log_human(
+                                now_ms(),
+                                NID_STAGE,
+                                "wheel.frame",
+                                "Animation Stage",
+                                &format!("F{}", app.doc.current_frame + 1),
+                            );
+                            redraw = true;
+                            user_interaction = true;
+                        }
                     }
                     _ => {}
                 },
@@ -1109,6 +1490,9 @@ pub fn run_main(_args: &[u8]) -> i32 {
 
         if redraw {
             app.draw(&mut client, &mut win, user_interaction);
+            if user_interaction {
+                let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
+            }
             last_win_pos = (win.x, win.y);
         } else if (win.x, win.y) != last_win_pos {
             app.publish_semantic(&mut client, &win);

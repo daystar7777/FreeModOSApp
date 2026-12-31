@@ -2,6 +2,7 @@
 //! simulation loop, 24-level Undo/Redo history, and `FsBackend` export/save/load.
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{LogActor, SemanticLogger};
 use studio_io::FsBackend;
 
 use crate::export::{
@@ -22,6 +23,18 @@ pub const DEFAULT_SPICE_PATH: &str = "/home/circuit.cir";
 pub const DEFAULT_SVG_PATH: &str = "/home/circuit.svg";
 pub const DEFAULT_PNG_PATH: &str = "/home/circuit.png";
 pub const DEFAULT_PDF_PATH: &str = "/home/circuit_lab.pdf";
+
+#[cfg(target_os = "none")]
+#[inline]
+fn now_ms() -> u64 {
+    userlib::syscall::clock_ns() / 1_000_000
+}
+
+#[cfg(not(target_os = "none"))]
+#[inline]
+fn now_ms() -> u64 {
+    0
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DragState {
@@ -66,6 +79,7 @@ pub struct CircuitDocument {
     pub focus: FocusField,
     pub file_path: String,
     pub status: String,
+    pub sem_log: SemanticLogger,
 }
 
 impl CircuitDocument {
@@ -102,6 +116,7 @@ impl CircuitDocument {
             focus: FocusField::None,
             file_path: String::from(DEFAULT_PROJECT_PATH),
             status,
+            sem_log: SemanticLogger::new("circuitsim"),
         }
     }
 
@@ -828,8 +843,19 @@ impl CircuitDocument {
     pub fn export_spice_to_fs<F: FsBackend>(&mut self, fs: &mut F) -> Result<usize, String> {
         let cir = render_spice(&self.title, &self.components, &self.wires, &self.telemetry);
         let bytes = cir.as_bytes();
-        fs.write_file(DEFAULT_SPICE_PATH, bytes)?;
+        if let Err(e) = fs.write_file(DEFAULT_SPICE_PATH, bytes) {
+            self.sem_log
+                .log_error(now_ms(), 0, "export.cir", DEFAULT_SPICE_PATH, &e);
+            return Err(e);
+        }
         self.status = format!("Exported SPICE {} ({} B)", DEFAULT_SPICE_PATH, bytes.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.cir",
+            DEFAULT_SPICE_PATH,
+            &format!("{}B", bytes.len()),
+        );
         Ok(bytes.len())
     }
 
@@ -844,8 +870,19 @@ impl CircuitDocument {
             &self.telemetry,
         );
         let bytes = svg.as_bytes();
-        fs.write_file(DEFAULT_SVG_PATH, bytes)?;
+        if let Err(e) = fs.write_file(DEFAULT_SVG_PATH, bytes) {
+            self.sem_log
+                .log_error(now_ms(), 0, "export.svg", DEFAULT_SVG_PATH, &e);
+            return Err(e);
+        }
         self.status = format!("Exported SVG {} ({} B)", DEFAULT_SVG_PATH, bytes.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.svg",
+            DEFAULT_SVG_PATH,
+            &format!("{}B", bytes.len()),
+        );
         Ok(bytes.len())
     }
 
@@ -859,8 +896,19 @@ impl CircuitDocument {
             &self.scope,
             &self.telemetry,
         );
-        fs.write_file(DEFAULT_PNG_PATH, &png)?;
+        if let Err(e) = fs.write_file(DEFAULT_PNG_PATH, &png) {
+            self.sem_log
+                .log_error(now_ms(), 0, "export.png", DEFAULT_PNG_PATH, &e);
+            return Err(e);
+        }
         self.status = format!("Exported PNG {} ({} B)", DEFAULT_PNG_PATH, png.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.png",
+            DEFAULT_PNG_PATH,
+            &format!("{}B", png.len()),
+        );
         Ok(png.len())
     }
 
@@ -874,8 +922,19 @@ impl CircuitDocument {
             &self.scope,
             &self.telemetry,
         );
-        fs.write_file(DEFAULT_PDF_PATH, &pdf)?;
+        if let Err(e) = fs.write_file(DEFAULT_PDF_PATH, &pdf) {
+            self.sem_log
+                .log_error(now_ms(), 0, "export.pdf", DEFAULT_PDF_PATH, &e);
+            return Err(e);
+        }
         self.status = format!("Exported Lab PDF {} ({} B)", DEFAULT_PDF_PATH, pdf.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.pdf",
+            DEFAULT_PDF_PATH,
+            &format!("{}B", pdf.len()),
+        );
         Ok(pdf.len())
     }
 
@@ -904,8 +963,18 @@ impl CircuitDocument {
             wires: self.wires.clone(),
         };
         let json = serialize_project_json(&proj);
-        fs.write_file(&path, json.as_bytes())?;
+        if let Err(e) = fs.write_file(&path, json.as_bytes()) {
+            self.sem_log.log_error(now_ms(), 0, "proj.save", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Saved {} ({} B)", path, json.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "proj.save",
+            &path,
+            &format!("{}B {} parts", json.len(), self.components.len()),
+        );
         Ok(json.len())
     }
 
@@ -915,9 +984,28 @@ impl CircuitDocument {
         } else {
             self.file_path.clone()
         };
-        let raw = fs.read_file(&path, 1024 * 1024)?;
-        let text = core::str::from_utf8(&raw).map_err(|_| String::from("Invalid UTF-8"))?;
-        let proj = parse_project_json(text)?;
+        let raw = match fs.read_file(&path, 1024 * 1024) {
+            Ok(r) => r,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "proj.load", &path, &e);
+                return Err(e);
+            }
+        };
+        let text = match core::str::from_utf8(&raw) {
+            Ok(t) => t,
+            Err(_) => {
+                self.sem_log
+                    .log_error(now_ms(), 0, "proj.load", &path, "Invalid UTF-8");
+                return Err(String::from("Invalid UTF-8"));
+            }
+        };
+        let proj = match parse_project_json(text) {
+            Ok(p) => p,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "proj.load", &path, &e);
+                return Err(e);
+            }
+        };
         self.push_undo();
         self.preset = proj.preset;
         self.title = proj.title;
@@ -939,6 +1027,13 @@ impl CircuitDocument {
             path,
             self.components.len(),
             self.wires.len()
+        );
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "proj.load",
+            &path,
+            &format!("{} parts {} wires", self.components.len(), self.wires.len()),
         );
         Ok(())
     }

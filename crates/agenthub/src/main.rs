@@ -25,6 +25,7 @@ mod app {
     use alloc::boxed::Box;
     use alloc::format;
     use alloc::string::String;
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
     use gui_core::Font8x16;
     use studio_io::NativeFs;
     use uitk::{clipboard, key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
@@ -36,12 +37,28 @@ mod app {
     };
 
     use crate::engine::{
-        quick_prompt_text, AppTab, FocusField, Hit, HubState, Layout, WIN_H, WIN_W, WIN_X, WIN_Y,
+        now_ms, quick_prompt_text, AppTab, FocusField, Hit, HubState, Layout, APPDATA_WORKSPACE_PATH,
+        EXPORT_JSON_PATH, EXPORT_MD_PATH, EXPORT_PDF_PATH, WIN_H, WIN_W, WIN_X, WIN_Y,
     };
     use crate::model::{AgentFilter, ProviderKind, SendMode, SystemPreset};
     use crate::net;
     use crate::protocol::{build_redacted_wire_preview, extract_assistant_reply};
-    use crate::semantic::{self, SemanticSideEffect};
+    use crate::semantic::{
+        self, SemanticSideEffect, NID_APP_CTL, NODE_AGENT_FILTER_BASE, NODE_AGENT_ROW_BASE,
+        NODE_BTN_AGENTS_RESCAN, NODE_BTN_AGENT_COPY_CMD, NODE_BTN_AGENT_LAUNCH,
+        NODE_BTN_AGENT_NEXT, NODE_BTN_AGENT_PREV, NODE_BTN_CHAT_DOWN, NODE_BTN_CHAT_UP,
+        NODE_BTN_CLEAR_CHAT, NODE_BTN_CLEAR_KEY, NODE_BTN_EXPORT_JSON, NODE_BTN_EXPORT_MD,
+        NODE_BTN_EXPORT_PDF, NODE_BTN_MAXTOK_DEC, NODE_BTN_MAXTOK_INC, NODE_BTN_MCP_TOGGLE,
+        NODE_BTN_MODEL_NEXT, NODE_BTN_MODEL_PREV, NODE_BTN_MODE_TOGGLE, NODE_BTN_NEW_CHAT,
+        NODE_BTN_RAG_CLEAR, NODE_BTN_RAG_DOC_NEXT, NODE_BTN_RAG_DOC_PREV, NODE_BTN_RAG_INDEX,
+        NODE_BTN_RAG_RESET, NODE_BTN_RAG_SEARCH, NODE_BTN_RAG_USE_CHAT, NODE_BTN_RESET_PROV,
+        NODE_BTN_SAVE, NODE_BTN_SEND_LIVE, NODE_BTN_SEND_OFFLINE, NODE_BTN_TEMP_DEC,
+        NODE_BTN_TEMP_INC, NODE_BTN_TEST_ENDPOINT, NODE_BTN_TIMEOUT_DEC, NODE_BTN_TIMEOUT_INC,
+        NODE_CHAT_PROV_BASE, NODE_CHK_ATTACH_RAG, NODE_CHK_VERIFY_TLS, NODE_DOC_CHAT_TRANSCRIPT,
+        NODE_INPUT_CHAT_PROMPT, NODE_INPUT_PROV_API_KEY, NODE_INPUT_PROV_MODEL,
+        NODE_INPUT_PROV_URL, NODE_INPUT_RAG_QUERY, NODE_MCP_ROW_BASE, NODE_PRESET_BASE,
+        NODE_QUICK_PROMPT_BASE, NODE_RAG_DOC_BASE, NODE_RAG_HIT_BASE, NODE_TAB_CHAT,
+    };
     use crate::ui::{self, PointerUi};
 
     struct AgentHubApp {
@@ -106,22 +123,53 @@ mod app {
                 .or_else(clipboard::fs_get_text)
         }
 
-        fn run_live_send(&mut self) {
+        fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+            self.state.sem_log.record(
+                now_ms(),
+                NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::Human,
+                false,
+                true,
+                "app.exit",
+                "agenthub",
+                reason,
+            );
+            let _ = self.state.sem_log.flush_to_os(client, wid);
+        }
+
+        fn run_live_send(&mut self, actor: LogActor) {
+            let ts = now_ms();
             let (json_body, citations) = match self.state.prepare_live_request() {
                 Ok(v) => v,
                 Err(msg) => {
-                    self.state.set_status(msg, true);
+                    self.state.set_status(msg.clone(), true);
+                    self.state
+                        .sem_log
+                        .log_error(ts, NODE_BTN_SEND_LIVE, "live.prep", "chat", &msg);
                     return;
                 }
             };
             let prof = self.state.active_profile().clone();
+            self.state.sem_log.log_net(
+                ts,
+                "live.chat.req",
+                prof.kind.id(),
+                &format!("{} ({})", prof.endpoint_url, prof.model),
+            );
             let outcome = net::send_live_chat(&prof, &json_body);
+            let done_ts = now_ms();
             if let Some(err) = outcome.transport_err {
                 self.state.last_live_summary = format!("Live err: {err}");
                 self.state.set_status(
                     format!("Live HTTP failed ({err}) — Offline RAG remains available"),
                     true,
                 );
+                self.state
+                    .sem_log
+                    .log_error(done_ts, NODE_BTN_SEND_LIVE, "live.chat.err", prof.kind.id(), &err);
                 return;
             }
             if outcome.status_code >= 200 && outcome.status_code < 300 {
@@ -133,10 +181,26 @@ mod app {
                             outcome.status_code,
                             outcome.rtt_ms,
                         );
+                        self.state.sem_log.log_net(
+                            done_ts,
+                            "live.chat.ok",
+                            prof.kind.id(),
+                            &format!(
+                                "HTTP {} {}ms actor={}",
+                                outcome.status_code, outcome.rtt_ms, actor as u8
+                            ),
+                        );
                     }
                     Err(e) => {
                         self.state.last_live_summary = format!("HTTP {} parse err", outcome.status_code);
                         self.state.set_status(format!("Live response parse error: {e}"), true);
+                        self.state.sem_log.log_error(
+                            done_ts,
+                            NODE_BTN_SEND_LIVE,
+                            "live.chat.parse",
+                            prof.kind.id(),
+                            &e,
+                        );
                     }
                 }
             } else {
@@ -149,15 +213,34 @@ mod app {
                     ),
                     true,
                 );
+                self.state.sem_log.log_error(
+                    done_ts,
+                    NODE_BTN_SEND_LIVE,
+                    "live.chat.http",
+                    prof.kind.id(),
+                    &format!("HTTP {} ({}ms)", outcome.status_code, outcome.rtt_ms),
+                );
             }
         }
 
         fn run_test_endpoint(&mut self) {
+            let ts = now_ms();
             let prof = self.state.active_profile().clone();
+            self.state
+                .sem_log
+                .log_net(ts, "probe.req", prof.kind.id(), &prof.endpoint_url);
             let outcome = net::probe_endpoint(&prof);
+            let done_ts = now_ms();
             if let Some(err) = outcome.transport_err {
                 self.state.last_live_summary = format!("Probe err: {err}");
                 self.state.set_status(format!("Endpoint probe failed: {err}"), true);
+                self.state.sem_log.log_error(
+                    done_ts,
+                    NODE_BTN_TEST_ENDPOINT,
+                    "probe.err",
+                    prof.kind.id(),
+                    &err,
+                );
             } else {
                 self.state.last_live_summary =
                     format!("Probe HTTP {} ({} ms)", outcome.status_code, outcome.rtt_ms);
@@ -170,13 +253,27 @@ mod app {
                     ),
                     outcome.status_code >= 400,
                 );
+                self.state.sem_log.log_net(
+                    done_ts,
+                    "probe.ok",
+                    prof.kind.id(),
+                    &format!("HTTP {} ({}ms)", outcome.status_code, outcome.rtt_ms),
+                );
             }
         }
 
-        fn launch_selected_agent(&mut self, client: &mut GuiClient) {
+        fn launch_selected_agent(&mut self, actor: LogActor, client: &mut GuiClient) {
+            let ts = now_ms();
             let Some(plan) = self.state.build_launch_plan() else {
                 self.state
                     .set_status(String::from("No agent selected"), true);
+                self.state.sem_log.log_error(
+                    ts,
+                    NODE_BTN_AGENT_LAUNCH,
+                    "agent.launch",
+                    "none",
+                    "no agent selected",
+                );
                 return;
             };
             if plan.is_install_fallback {
@@ -203,57 +300,151 @@ mod app {
                             false,
                         );
                     }
+                    self.state.sem_log.log_file(
+                        ts,
+                        actor,
+                        "agent.launch",
+                        &plan.agent_name,
+                        &format!("pid={pid} exec={}", plan.exec_path),
+                    );
                 }
                 Err(e) => {
                     let _ = clipboard::fs_set_text(&plan.install_cmd);
+                    let ename = userlib::errno_name(e);
                     self.state.set_status(
                         format!(
-                            "Launch {} unavailable ({}); copied `{}`",
-                            plan.agent_name,
-                            userlib::errno_name(e),
-                            plan.install_cmd
+                            "Launch {} unavailable ({ename}); copied `{}`",
+                            plan.agent_name, plan.install_cmd
                         ),
                         true,
+                    );
+                    self.state.sem_log.log_error(
+                        ts,
+                        NODE_BTN_AGENT_LAUNCH,
+                        "agent.launch.fail",
+                        &plan.agent_name,
+                        ename,
                     );
                 }
             }
         }
 
-        fn apply_side_effect(&mut self, fx: SemanticSideEffect, client: &mut GuiClient) {
+        fn apply_side_effect(
+            &mut self,
+            fx: SemanticSideEffect,
+            actor: LogActor,
+            client: &mut GuiClient,
+        ) {
+            let ts = now_ms();
             match fx {
                 SemanticSideEffect::None => {}
                 SemanticSideEffect::SaveWorkspace => {
-                    if let Err(e) = self.state.save_workspace_fs(&mut self.fs) {
-                        self.state.set_status(format!("Save failed: {e}"), true);
+                    match self.state.save_workspace_fs(&mut self.fs) {
+                        Ok(()) => self.state.sem_log.log_file(
+                            ts,
+                            actor,
+                            "workspace.save",
+                            APPDATA_WORKSPACE_PATH,
+                            "redacted ok",
+                        ),
+                        Err(e) => {
+                            self.state.set_status(format!("Save failed: {e}"), true);
+                            self.state.sem_log.log_error(
+                                ts,
+                                NODE_BTN_SAVE,
+                                "workspace.save",
+                                APPDATA_WORKSPACE_PATH,
+                                &e,
+                            );
+                        }
                     }
                 }
-                SemanticSideEffect::ExportMd => {
-                    if let Err(e) = self.state.export_md_fs(&mut self.fs) {
+                SemanticSideEffect::ExportMd => match self.state.export_md_fs(&mut self.fs) {
+                    Ok(()) => self.state.sem_log.log_file(
+                        ts,
+                        actor,
+                        "export.md",
+                        EXPORT_MD_PATH,
+                        "redacted ok",
+                    ),
+                    Err(e) => {
                         self.state.set_status(format!("Export MD failed: {e}"), true);
+                        self.state.sem_log.log_error(
+                            ts,
+                            NODE_BTN_EXPORT_MD,
+                            "export.md",
+                            EXPORT_MD_PATH,
+                            &e,
+                        );
                     }
-                }
-                SemanticSideEffect::ExportPdf => {
-                    if let Err(e) = self.state.export_pdf_fs(&mut self.fs) {
+                },
+                SemanticSideEffect::ExportPdf => match self.state.export_pdf_fs(&mut self.fs) {
+                    Ok(()) => self.state.sem_log.log_file(
+                        ts,
+                        actor,
+                        "export.pdf",
+                        EXPORT_PDF_PATH,
+                        "redacted ok",
+                    ),
+                    Err(e) => {
                         self.state.set_status(format!("Export PDF failed: {e}"), true);
+                        self.state.sem_log.log_error(
+                            ts,
+                            NODE_BTN_EXPORT_PDF,
+                            "export.pdf",
+                            EXPORT_PDF_PATH,
+                            &e,
+                        );
                     }
-                }
-                SemanticSideEffect::ExportJson => {
-                    if let Err(e) = self.state.export_json_fs(&mut self.fs) {
+                },
+                SemanticSideEffect::ExportJson => match self.state.export_json_fs(&mut self.fs) {
+                    Ok(()) => self.state.sem_log.log_file(
+                        ts,
+                        actor,
+                        "export.json",
+                        EXPORT_JSON_PATH,
+                        "redacted ok",
+                    ),
+                    Err(e) => {
                         self.state.set_status(format!("Export JSON failed: {e}"), true);
+                        self.state.sem_log.log_error(
+                            ts,
+                            NODE_BTN_EXPORT_JSON,
+                            "export.json",
+                            EXPORT_JSON_PATH,
+                            &e,
+                        );
                     }
-                }
-                SemanticSideEffect::SendLive => self.run_live_send(),
+                },
+                SemanticSideEffect::SendLive => self.run_live_send(actor),
                 SemanticSideEffect::IndexHome => {
-                    let _ = self.state.index_home_fs(&self.fs);
+                    let added = self.state.index_home_fs(&self.fs);
+                    self.state.sem_log.log_file(
+                        ts,
+                        actor,
+                        "rag.index",
+                        "/home",
+                        &format!("+{added} files"),
+                    );
                 }
                 SemanticSideEffect::RescanAgents => {
-                    let _ = self.state.scan_agents_and_mcp(&self.fs);
+                    let found = self.state.scan_agents_and_mcp(&self.fs);
+                    self.state.sem_log.log_file(
+                        ts,
+                        actor,
+                        "agents.scan",
+                        "/home/apps-upstream",
+                        &format!("{found} installed"),
+                    );
                 }
-                SemanticSideEffect::LaunchSelectedAgent => self.launch_selected_agent(client),
+                SemanticSideEffect::LaunchSelectedAgent => self.launch_selected_agent(actor, client),
                 SemanticSideEffect::CopyAgentInstallCmd => {
                     if let Some(ag) = self.state.selected_agent() {
                         let cmd = ag.install_cmd();
                         self.copy_text(client, &cmd, "install command");
+                        self.state
+                            .sem_log
+                            .log_state(ts, "agent.copy_cmd", "clipboard", &cmd);
                     }
                 }
                 SemanticSideEffect::TestEndpointLive => self.run_test_endpoint(),
@@ -261,41 +452,99 @@ mod app {
         }
 
         fn handle_click(&mut self, hit: Hit, client: &mut GuiClient) {
+            let ts = now_ms();
             match hit {
-                Hit::Tab(t) => self.state.switch_tab(t),
+                Hit::Tab(t) => {
+                    self.state.switch_tab(t);
+                    let idx = AppTab::ALL.iter().position(|x| *x == t).unwrap_or(0);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_TAB_CHAT + idx as u32,
+                        "tab",
+                        t.id(),
+                        "select",
+                    );
+                }
                 Hit::SaveWorkspace | Hit::SaveRedactedConfig => {
-                    if let Err(e) = self.state.save_workspace_fs(&mut self.fs) {
-                        self.state.set_status(format!("Save failed: {e}"), true);
-                    }
+                    self.apply_side_effect(SemanticSideEffect::SaveWorkspace, LogActor::Human, client);
                 }
                 Hit::ExportMd => {
-                    if let Err(e) = self.state.export_md_fs(&mut self.fs) {
-                        self.state.set_status(format!("Export MD failed: {e}"), true);
-                    }
+                    self.apply_side_effect(SemanticSideEffect::ExportMd, LogActor::Human, client);
                 }
                 Hit::ExportPdf => {
-                    if let Err(e) = self.state.export_pdf_fs(&mut self.fs) {
-                        self.state.set_status(format!("Export PDF failed: {e}"), true);
-                    }
+                    self.apply_side_effect(SemanticSideEffect::ExportPdf, LogActor::Human, client);
                 }
                 Hit::ExportJson => {
-                    if let Err(e) = self.state.export_json_fs(&mut self.fs) {
-                        self.state.set_status(format!("Export JSON failed: {e}"), true);
-                    }
+                    self.apply_side_effect(SemanticSideEffect::ExportJson, LogActor::Human, client);
                 }
                 Hit::ChatProvider(i) | Hit::ProvCard(i) => {
-                    self.state.select_provider(ProviderKind::from_index(i));
+                    let kind = ProviderKind::from_index(i);
+                    self.state.select_provider(kind);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_CHAT_PROV_BASE + i as u32,
+                        "provider",
+                        kind.id(),
+                        "select",
+                    );
                 }
-                Hit::ModelPrev => self.state.cycle_active_model(-1),
-                Hit::ModelNext | Hit::ProvModelCycle => self.state.cycle_active_model(1),
-                Hit::TempDec => self.state.step_temp(-1),
-                Hit::TempInc => self.state.step_temp(1),
-                Hit::MaxTokDec => self.state.step_max_tokens(false),
-                Hit::MaxTokInc => self.state.step_max_tokens(true),
-                Hit::Preset(i) => self.state.set_preset(SystemPreset::from_index(i)),
+                Hit::ModelPrev => {
+                    self.state.cycle_active_model(-1);
+                    let m = self.state.active_profile().model.clone();
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_BTN_MODEL_PREV, "model.prev", "model", &m);
+                }
+                Hit::ModelNext | Hit::ProvModelCycle => {
+                    self.state.cycle_active_model(1);
+                    let m = self.state.active_profile().model.clone();
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_BTN_MODEL_NEXT, "model.next", "model", &m);
+                }
+                Hit::TempDec => {
+                    self.state.step_temp(-1);
+                    let v = format!("{}.{}", self.state.temp_tenths / 10, self.state.temp_tenths % 10);
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_BTN_TEMP_DEC, "temp.dec", "Temperature", &v);
+                }
+                Hit::TempInc => {
+                    self.state.step_temp(1);
+                    let v = format!("{}.{}", self.state.temp_tenths / 10, self.state.temp_tenths % 10);
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_BTN_TEMP_INC, "temp.inc", "Temperature", &v);
+                }
+                Hit::MaxTokDec => {
+                    self.state.step_max_tokens(false);
+                    let v = format!("{}", self.state.max_tokens);
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_BTN_MAXTOK_DEC, "max_tokens.dec", "Max Tokens", &v);
+                }
+                Hit::MaxTokInc => {
+                    self.state.step_max_tokens(true);
+                    let v = format!("{}", self.state.max_tokens);
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_BTN_MAXTOK_INC, "max_tokens.inc", "Max Tokens", &v);
+                }
+                Hit::Preset(i) => {
+                    let p = SystemPreset::from_index(i);
+                    self.state.set_preset(p);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_PRESET_BASE + i as u32,
+                        "preset",
+                        p.name(),
+                        "select",
+                    );
+                }
                 Hit::ToggleAttachRag => {
                     self.state.attach_rag = !self.state.attach_rag;
                     self.state.recompute_tokens();
+                    let on = if self.state.attach_rag { "on" } else { "off" };
                     self.state.set_status(
                         format!(
                             "Attach Top-3 RAG Context: {}",
@@ -303,56 +552,137 @@ mod app {
                         ),
                         false,
                     );
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_CHK_ATTACH_RAG, "rag.attach", "RAG Context", on);
                 }
                 Hit::ToggleSendMode => {
                     self.state.send_mode = match self.state.send_mode {
                         SendMode::OfflineRag => SendMode::LiveApi,
                         SendMode::LiveApi => SendMode::OfflineRag,
                     };
+                    let lbl = self.state.send_mode.label();
+                    self.state.set_status(format!("Send mode: {lbl}"), false);
                     self.state
-                        .set_status(format!("Send mode: {}", self.state.send_mode.label()), false);
+                        .sem_log
+                        .log_human(ts, NODE_BTN_MODE_TOGGLE, "mode", "Send Mode", lbl);
                 }
-                Hit::NewChat => self.state.new_chat(),
-                Hit::ClearChat => self.state.clear_chat(),
+                Hit::NewChat => {
+                    self.state.new_chat();
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_BTN_NEW_CHAT, "chat.new", "Chat", "click");
+                }
+                Hit::ClearChat => {
+                    self.state.clear_chat();
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_BTN_CLEAR_CHAT, "chat.clear", "Chat", "click");
+                }
                 Hit::ChatScrollUp => {
                     self.state.chat_scroll = self.state.chat_scroll.saturating_sub(1);
+                    let pos = format!("{}", self.state.chat_scroll);
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_BTN_CHAT_UP, "chat.scroll", "Chat Transcript", &pos);
                 }
                 Hit::ChatScrollDown => {
                     if !self.state.messages.is_empty() {
                         self.state.chat_scroll =
                             (self.state.chat_scroll + 1).min(self.state.messages.len() - 1);
                     }
+                    let pos = format!("{}", self.state.chat_scroll);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_CHAT_DOWN,
+                        "chat.scroll",
+                        "Chat Transcript",
+                        &pos,
+                    );
                 }
                 Hit::QuickPrompt(i) => {
                     self.state.send_offline_message(Some(quick_prompt_text(i)));
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_QUICK_PROMPT_BASE + i as u32,
+                        "chat.quick",
+                        "Quick Prompt",
+                        &format!("idx={i}"),
+                    );
                 }
                 Hit::SendOffline => {
                     self.state.send_offline_message(None);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_SEND_OFFLINE,
+                        "chat.send",
+                        "Offline RAG",
+                        &format!("msgs={}", self.state.messages.len()),
+                    );
                 }
-                Hit::SendLive => self.run_live_send(),
+                Hit::SendLive => self.run_live_send(LogActor::Human),
                 Hit::RagIndexHome => {
-                    let _ = self.state.index_home_fs(&self.fs);
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_BTN_RAG_INDEX, "rag.index", "/home", "click");
+                    self.apply_side_effect(SemanticSideEffect::IndexHome, LogActor::Human, client);
                 }
-                Hit::RagResetDocs => self.state.reset_rag_docs(),
+                Hit::RagResetDocs => {
+                    self.state.reset_rag_docs();
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_BTN_RAG_RESET, "rag.reset", "RAG", "click");
+                }
                 Hit::RagDocRow(slot) => {
                     let idx = self.state.rag_doc_page * 6 + slot;
                     if idx < self.state.rag_docs.len() {
                         self.state.rag_selected_doc = idx;
+                        let path = self.state.rag_docs[idx].path.clone();
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_RAG_DOC_BASE + slot as u32,
+                            "rag.doc",
+                            &path,
+                            "select",
+                        );
                     }
                 }
                 Hit::RagDocPrev => {
                     self.state.rag_doc_page = self.state.rag_doc_page.saturating_sub(1);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_RAG_DOC_PREV,
+                        "rag.page",
+                        "RAG Docs",
+                        &format!("page={}", self.state.rag_doc_page),
+                    );
                 }
                 Hit::RagDocNext => {
                     if (self.state.rag_doc_page + 1) * 6 < self.state.rag_docs.len() {
                         self.state.rag_doc_page += 1;
                     }
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_RAG_DOC_NEXT,
+                        "rag.page",
+                        "RAG Docs",
+                        &format!("page={}", self.state.rag_doc_page),
+                    );
                 }
-                Hit::RagSearch => self.state.run_rag_search(),
+                Hit::RagSearch => {
+                    self.state.run_rag_search();
+                    let q = self.state.rag_query.clone();
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_BTN_RAG_SEARCH, "rag.search", "BM25", &q);
+                }
                 Hit::RagClearQuery => {
                     self.state.rag_query.clear();
                     self.state.rag_hits.clear();
                     self.state.recompute_tokens();
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_BTN_RAG_CLEAR, "rag.clear", "BM25", "click");
                 }
                 Hit::RagHitRow(slot) => {
                     if let Some(hit) = self.state.rag_hits.get(slot) {
@@ -360,107 +690,281 @@ mod app {
                         if hit.doc_idx < self.state.rag_docs.len() {
                             self.state.rag_selected_doc = hit.doc_idx;
                         }
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_RAG_HIT_BASE + slot as u32,
+                            "rag.hit",
+                            "RAG Hit",
+                            &format!("slot={slot}"),
+                        );
                     }
                 }
-                Hit::RagUseInChat => self.state.use_rag_query_in_chat(),
+                Hit::RagUseInChat => {
+                    self.state.use_rag_query_in_chat();
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_RAG_USE_CHAT,
+                        "rag.use_chat",
+                        "Chat",
+                        "click",
+                    );
+                }
                 Hit::AgentFilter(i) => {
-                    self.state.agent_filter = AgentFilter::ALL[i % 4];
+                    let f = AgentFilter::ALL[i % 4];
+                    self.state.agent_filter = f;
                     self.state.agent_page = 0;
                     let filtered = self.state.filtered_agent_indices();
                     if let Some(&first) = filtered.first() {
                         self.state.selected_agent_idx = first;
                     }
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_AGENT_FILTER_BASE + (i % 4) as u32,
+                        "agent.filter",
+                        f.label(),
+                        "select",
+                    );
                 }
                 Hit::AgentsRescan | Hit::McpProbe => {
-                    let _ = self.state.scan_agents_and_mcp(&self.fs);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_AGENTS_RESCAN,
+                        "agent.rescan",
+                        "Agents",
+                        "click",
+                    );
+                    self.apply_side_effect(
+                        SemanticSideEffect::RescanAgents,
+                        LogActor::Human,
+                        client,
+                    );
                 }
                 Hit::AgentRow(slot) => {
                     let filtered = self.state.filtered_agent_indices();
                     if let Some(&ag_idx) = filtered.get(self.state.agent_page * 6 + slot) {
                         self.state.selected_agent_idx = ag_idx;
+                        let name = self.state.agents[ag_idx].id;
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_AGENT_ROW_BASE + slot as u32,
+                            "agent.select",
+                            name,
+                            "row",
+                        );
                     }
                 }
                 Hit::AgentPagePrev => {
                     self.state.agent_page = self.state.agent_page.saturating_sub(1);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_AGENT_PREV,
+                        "agent.page",
+                        "Agents",
+                        &format!("page={}", self.state.agent_page),
+                    );
                 }
                 Hit::AgentPageNext => {
                     let filtered = self.state.filtered_agent_indices();
                     if (self.state.agent_page + 1) * 6 < filtered.len() {
                         self.state.agent_page += 1;
                     }
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_AGENT_NEXT,
+                        "agent.page",
+                        "Agents",
+                        &format!("page={}", self.state.agent_page),
+                    );
                 }
-                Hit::AgentLaunch => self.launch_selected_agent(client),
+                Hit::AgentLaunch => self.launch_selected_agent(LogActor::Human, client),
                 Hit::AgentCopyCmd => {
-                    if let Some(ag) = self.state.selected_agent() {
-                        let cmd = ag.install_cmd();
-                        self.copy_text(client, &cmd, "pkg install command");
-                    }
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_AGENT_COPY_CMD,
+                        "agent.copy_cmd",
+                        "Clipboard",
+                        "click",
+                    );
+                    self.apply_side_effect(
+                        SemanticSideEffect::CopyAgentInstallCmd,
+                        LogActor::Human,
+                        client,
+                    );
                 }
                 Hit::McpRow(i) => {
                     if i < self.state.mcp_servers.len() {
                         self.state.selected_mcp_idx = i;
+                        let name = self.state.mcp_servers[i].id;
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_MCP_ROW_BASE + i as u32,
+                            "mcp.select",
+                            name,
+                            "row",
+                        );
                     }
                 }
                 Hit::McpToggle => {
                     if let Some(srv) = self.state.mcp_servers.get_mut(self.state.selected_mcp_idx) {
                         srv.enabled = !srv.enabled;
+                        let name = srv.name;
+                        let en = srv.enabled;
                         let msg = format!(
                             "MCP server '{}' {}",
-                            srv.name,
-                            if srv.enabled { "enabled" } else { "disabled" }
+                            name,
+                            if en { "enabled" } else { "disabled" }
                         );
                         self.state.set_status(msg, false);
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_BTN_MCP_TOGGLE,
+                            "mcp.toggle",
+                            name,
+                            if en { "on" } else { "off" },
+                        );
                     }
                 }
-                Hit::ClearApiKey => self.state.clear_active_api_key(),
-                Hit::TimeoutDec => self.state.step_timeout(-1),
-                Hit::TimeoutInc => self.state.step_timeout(1),
+                Hit::ClearApiKey => {
+                    self.state.clear_active_api_key();
+                    self.state.sem_log.log_secret(
+                        ts,
+                        LogActor::Human,
+                        NODE_BTN_CLEAR_KEY,
+                        "api_key.clear",
+                        self.state.active_provider.id(),
+                    );
+                }
+                Hit::TimeoutDec => {
+                    self.state.step_timeout(-1);
+                    let v = format!("{}s", self.state.active_profile().timeout_sec);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_TIMEOUT_DEC,
+                        "timeout.dec",
+                        "HTTP Timeout",
+                        &v,
+                    );
+                }
+                Hit::TimeoutInc => {
+                    self.state.step_timeout(1);
+                    let v = format!("{}s", self.state.active_profile().timeout_sec);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_TIMEOUT_INC,
+                        "timeout.inc",
+                        "HTTP Timeout",
+                        &v,
+                    );
+                }
                 Hit::ToggleVerifyTls => {
                     let p = self.state.active_profile_mut();
                     p.verify_tls = !p.verify_tls;
+                    let on = if p.verify_tls { "on" } else { "off" };
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_CHK_VERIFY_TLS, "tls.toggle", "Verify TLS", on);
                 }
                 Hit::TestEndpoint => self.run_test_endpoint(),
-                Hit::ResetProvider => self.state.reset_active_provider(),
-                Hit::Input(f) => self.state.focus_field(f),
+                Hit::ResetProvider => {
+                    self.state.reset_active_provider();
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_RESET_PROV,
+                        "provider.reset",
+                        self.state.active_provider.id(),
+                        "defaults",
+                    );
+                }
+                Hit::Input(f) => {
+                    self.state.focus_field(f);
+                    let nid = match f {
+                        FocusField::ChatInput => NODE_INPUT_CHAT_PROMPT,
+                        FocusField::RagQuery => NODE_INPUT_RAG_QUERY,
+                        FocusField::ProviderUrl => NODE_INPUT_PROV_URL,
+                        FocusField::ProviderModel => NODE_INPUT_PROV_MODEL,
+                        FocusField::ProviderApiKey => NODE_INPUT_PROV_API_KEY,
+                        FocusField::None => NID_APP_CTL,
+                    };
+                    if f == FocusField::ProviderApiKey {
+                        self.state.sem_log.log_secret(
+                            ts,
+                            LogActor::Human,
+                            nid,
+                            "focus",
+                            "API Key",
+                        );
+                    } else {
+                        self.state.sem_log.log_human(ts, nid, "focus", "input", "click");
+                    }
+                }
             }
         }
 
         fn handle_key(&mut self, vk: u16, mods: u32, input: u32, client: &mut GuiClient) -> bool {
             let ctrl = (mods & MOD_CTRL) != 0;
             let shift = (mods & MOD_SHIFT) != 0;
+            let ts = now_ms();
 
             if ctrl {
                 match vk {
                     0x31 => {
                         self.state.switch_tab(AppTab::Chat);
+                        self.state
+                            .sem_log
+                            .log_human(ts, NODE_TAB_CHAT, "key.tab", "chat", "Ctrl+1");
                         return true;
                     }
                     0x32 => {
                         self.state.switch_tab(AppTab::Rag);
+                        self.state
+                            .sem_log
+                            .log_human(ts, NODE_TAB_CHAT + 1, "key.tab", "rag", "Ctrl+2");
                         return true;
                     }
                     0x33 => {
                         self.state.switch_tab(AppTab::Agents);
+                        self.state
+                            .sem_log
+                            .log_human(ts, NODE_TAB_CHAT + 2, "key.tab", "agents", "Ctrl+3");
                         return true;
                     }
                     0x34 => {
                         self.state.switch_tab(AppTab::Providers);
+                        self.state
+                            .sem_log
+                            .log_human(ts, NODE_TAB_CHAT + 3, "key.tab", "providers", "Ctrl+4");
                         return true;
                     }
                     0x53 => {
-                        let _ = self.state.save_workspace_fs(&mut self.fs);
+                        self.apply_side_effect(
+                            SemanticSideEffect::SaveWorkspace,
+                            LogActor::Human,
+                            client,
+                        );
                         return true;
                     }
                     0x45 => {
-                        let _ = self.state.export_json_fs(&mut self.fs);
+                        self.apply_side_effect(
+                            SemanticSideEffect::ExportJson,
+                            LogActor::Human,
+                            client,
+                        );
                         return true;
                     }
                     0x4D => {
-                        let _ = self.state.export_md_fs(&mut self.fs);
+                        self.apply_side_effect(
+                            SemanticSideEffect::ExportMd,
+                            LogActor::Human,
+                            client,
+                        );
                         return true;
                     }
                     0x50 => {
-                        let _ = self.state.export_pdf_fs(&mut self.fs);
+                        self.apply_side_effect(
+                            SemanticSideEffect::ExportPdf,
+                            LogActor::Human,
+                            client,
+                        );
                         return true;
                     }
                     0x43 => {
@@ -495,11 +999,34 @@ mod app {
                                 }
                             }
                         }
+                        self.state
+                            .sem_log
+                            .log_human(ts, NID_APP_CTL, "key.copy", self.state.tab.id(), "Ctrl+C");
                         return true;
                     }
                     0x56 => {
                         if let Some(clip) = self.paste_text(client) {
-                            return self.state.paste_active(&clip);
+                            let ok = self.state.paste_active(&clip);
+                            if ok {
+                                if self.state.focus == FocusField::ProviderApiKey {
+                                    self.state.sem_log.log_secret(
+                                        ts,
+                                        LogActor::Human,
+                                        NODE_INPUT_PROV_API_KEY,
+                                        "api_key.paste",
+                                        self.state.active_provider.id(),
+                                    );
+                                } else {
+                                    self.state.sem_log.log_human(
+                                        ts,
+                                        NID_APP_CTL,
+                                        "key.paste",
+                                        self.state.tab.id(),
+                                        "Ctrl+V",
+                                    );
+                                }
+                            }
+                            return ok;
                         }
                         return false;
                     }
@@ -520,15 +1047,31 @@ mod app {
                     match self.state.tab {
                         AppTab::Chat => {
                             if self.state.send_mode == SendMode::LiveApi {
-                                self.run_live_send();
+                                self.run_live_send(LogActor::Human);
                             } else {
                                 self.state.send_offline_message(None);
+                                self.state.sem_log.log_human(
+                                    ts,
+                                    NODE_BTN_SEND_OFFLINE,
+                                    "key.send",
+                                    "Chat",
+                                    "Enter",
+                                );
                             }
                         }
-                        AppTab::Rag => self.state.run_rag_search(),
-                        AppTab::Agents => self.launch_selected_agent(client),
+                        AppTab::Rag => {
+                            self.state.run_rag_search();
+                            self.state
+                                .sem_log
+                                .log_human(ts, NODE_BTN_RAG_SEARCH, "key.search", "RAG", "Enter");
+                        }
+                        AppTab::Agents => self.launch_selected_agent(LogActor::Human, client),
                         AppTab::Providers => {
-                            let _ = self.state.save_workspace_fs(&mut self.fs);
+                            self.apply_side_effect(
+                                SemanticSideEffect::SaveWorkspace,
+                                LogActor::Human,
+                                client,
+                            );
                         }
                     }
                     return true;
@@ -553,6 +1096,13 @@ mod app {
                 }
                 VK_UP if self.state.tab == AppTab::Chat => {
                     self.state.chat_scroll = self.state.chat_scroll.saturating_sub(1);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_DOC_CHAT_TRANSCRIPT,
+                        "key.scroll",
+                        "Chat Transcript",
+                        "Up",
+                    );
                     return true;
                 }
                 VK_DOWN if self.state.tab == AppTab::Chat => {
@@ -560,6 +1110,13 @@ mod app {
                         self.state.chat_scroll =
                             (self.state.chat_scroll + 1).min(self.state.messages.len() - 1);
                     }
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_DOC_CHAT_TRANSCRIPT,
+                        "key.scroll",
+                        "Chat Transcript",
+                        "Down",
+                    );
                     return true;
                 }
                 _ => {}
@@ -601,6 +1158,7 @@ mod app {
 
         let mut app = AgentHubApp::new_boxed();
         app.draw(&mut client, &mut win);
+        let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -614,6 +1172,7 @@ mod app {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
                         let _ = app.state.save_workspace_fs(&mut app.fs);
+                        app.log_exit(&mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -626,11 +1185,20 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::SemanticAct(act) => {
+                        let ts_ms = now_ms();
+                        let tree = semantic::build_semantic_tree(&app.state, &app.lay);
+                        let mut log = core::mem::replace(
+                            &mut app.state.sem_log,
+                            SemanticLogger::new("agenthub"),
+                        );
                         let mut fx = SemanticSideEffect::None;
-                        let handled = app_semantic::dispatch_semantic_act(
+                        let handled = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut log,
+                            ts_ms,
+                            Some(&tree),
                             |nid, action| {
                                 let (out, side) = semantic::handle_semantic_act_with_effect(
                                     &mut app.state,
@@ -641,14 +1209,18 @@ mod app {
                                 out
                             },
                         );
+                        let domain_log = core::mem::replace(&mut app.state.sem_log, log);
+                        semantic::merge_semantic_log(&mut app.state.sem_log, &domain_log);
                         if handled {
-                            app.apply_side_effect(fx, &mut client);
+                            app.apply_side_effect(fx, LogActor::Agent, &mut client);
                             redraw = true;
                         }
+                        let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
                             let _ = app.state.save_workspace_fs(&mut app.fs);
+                            app.log_exit(&mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -658,6 +1230,7 @@ mod app {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
                                 let _ = app.state.save_workspace_fs(&mut app.fs);
+                                app.log_exit(&mut client, win.wid, "close_btn");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -704,6 +1277,13 @@ mod app {
                                     app.state.chat_scroll = (app.state.chat_scroll + 1)
                                         .min(app.state.messages.len() - 1);
                                 }
+                                app.state.sem_log.log_human(
+                                    now_ms(),
+                                    NODE_DOC_CHAT_TRANSCRIPT,
+                                    "wheel.scroll",
+                                    "Chat Transcript",
+                                    &format!("pos={}", app.state.chat_scroll),
+                                );
                                 redraw = true;
                             }
                         }
@@ -715,6 +1295,7 @@ mod app {
 
             if redraw {
                 app.draw(&mut client, &mut win);
+                let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
             } else if (win.x, win.y) != prev_pos {
                 app.publish_semantic(&mut client, &win);
             }
@@ -730,13 +1311,23 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let st = engine::HubState::new();
+        let lay = engine::Layout::compute();
+        println!("{}", semantic::schema_json(&st, &lay));
+    }
+}
 
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
     use alloc::collections::BTreeSet;
     use alloc::string::String;
-    use app_semantic::{Role, SemanticAction, SemanticOutcome, MAX_NODES, ST_INTERACTIVE, ST_SECRET};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, CAP_ADJUST, CAP_COMMAND, MAX_NODES, SCHEMA_JSON_MAX,
+        ST_INTERACTIVE, ST_SECRET,
+    };
     use studio_io::{FsBackend, MemoryFs};
 
     use crate::engine::{AppTab, FocusField, Hit, HubState, Layout, WIN_H, WIN_W};
@@ -1379,5 +1970,330 @@ mod tests {
         assert!(out_dir.join("chat.md").is_file());
         assert!(out_dir.join("chat.pdf").is_file());
         assert!(out_dir.join("workspace.agent.json").is_file());
+    }
+
+    #[test]
+    fn test_semantic_v3_commands_sliders_scroll_and_set_value_fallback() {
+        let mut st = HubState::new();
+        let lay = Layout::compute();
+
+        // Validate v3 invariants across ALL 4 tabs
+        for tab in AppTab::ALL {
+            st.switch_tab(tab);
+            let tree = semantic::build_semantic_tree(&st, &lay);
+            tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+            let ctl = tree.find(semantic::NID_APP_CTL).expect("NID_APP_CTL");
+            assert_eq!(ctl.role, Role::Command);
+            assert_ne!(ctl.states & CAP_COMMAND, 0);
+        }
+
+        // Verify sliders expose Role::Slider + CAP_ADJUST
+        st.switch_tab(AppTab::Chat);
+        let chat_tree = semantic::build_semantic_tree(&st, &lay);
+        let temp_node = chat_tree.find(semantic::NODE_LBL_TEMP_VAL).unwrap();
+        assert_eq!(temp_node.role, Role::Slider);
+        assert_ne!(temp_node.states & CAP_ADJUST, 0);
+        let maxtok_node = chat_tree.find(semantic::NODE_LBL_MAXTOK_VAL).unwrap();
+        assert_eq!(maxtok_node.role, Role::Slider);
+        assert_ne!(maxtok_node.states & CAP_ADJUST, 0);
+
+        // Slider Adjust & SetValue
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::NODE_LBL_TEMP_VAL,
+                SemanticAction::Adjust("+3")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.temp_tenths, 10);
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::NODE_LBL_TEMP_VAL,
+                SemanticAction::SetValue("0.4")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.temp_tenths, 4);
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::NODE_LBL_MAXTOK_VAL,
+                SemanticAction::Adjust("inc")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.max_tokens, 2048);
+
+        // Chat Scroll on Document
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::NODE_DOC_CHAT_TRANSCRIPT,
+                SemanticAction::Scroll("bottom")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.chat_scroll, st.messages.len() - 1);
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::NODE_DOC_CHAT_TRANSCRIPT,
+                SemanticAction::Scroll("top")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.chat_scroll, 0);
+
+        // NID_APP_CTL Command + SetValue fallback across all 4 tabs
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::NID_APP_CTL,
+                SemanticAction::Command("provider openai")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.active_provider, ProviderKind::OpenAi);
+
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::NID_APP_CTL,
+                SemanticAction::SetValue("model gpt-4.1")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.active_profile().model, "gpt-4.1");
+
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::NID_APP_CTL,
+                SemanticAction::Command("temp 1.2")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.temp_tenths, 12);
+
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::NID_APP_CTL,
+                SemanticAction::Command("preset architect")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.preset, SystemPreset::Architect);
+
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::NID_APP_CTL,
+                SemanticAction::Command("chat.send Hello semantic v3")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::NID_APP_CTL,
+                SemanticAction::Command("tab rag")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.tab, AppTab::Rag);
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::NID_APP_CTL,
+                SemanticAction::Command("rag.search BYOK")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::NID_APP_CTL,
+                SemanticAction::Command("tab agents")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.tab, AppTab::Agents);
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::NID_APP_CTL,
+                SemanticAction::Command("agent.filter cli")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::NODE_MCP_LIST_SCROLL,
+                SemanticAction::Scroll("down")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.selected_mcp_idx, 1);
+
+        // Providers tab slider + commands
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::NID_APP_CTL,
+                SemanticAction::Command("tab providers")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::NODE_LBL_TIMEOUT_VAL,
+                SemanticAction::Adjust("=12")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.active_profile().timeout_sec, 12);
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::NID_APP_CTL,
+                SemanticAction::Command("provider.tls off")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(!st.active_profile().verify_tls);
+
+        // Side-effect commands + help, schema, status
+        assert_eq!(
+            semantic::handle_semantic_act_with_effect(
+                &mut st,
+                semantic::NID_APP_CTL,
+                SemanticAction::Command("save")
+            ),
+            (SemanticOutcome::Ok, SemanticSideEffect::SaveWorkspace)
+        );
+        assert_eq!(
+            semantic::handle_semantic_act_with_effect(
+                &mut st,
+                semantic::NID_APP_CTL,
+                SemanticAction::Command("export pdf")
+            ),
+            (SemanticOutcome::Ok, SemanticSideEffect::ExportPdf)
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::NID_APP_CTL,
+                SemanticAction::Command("help")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(st.status.contains("AgentHub Commands"));
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::NID_APP_CTL,
+                SemanticAction::Command("schema")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(st.status.contains("Schema v3"));
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                semantic::NID_APP_CTL,
+                SemanticAction::Command("status")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(st.status.contains("AgentHub"));
+
+        for bad in ["", "unknown_cmd", "tab bogus", "provider bogus", "export docx", "provider.url ftp://x"] {
+            assert_eq!(
+                semantic::handle_semantic_act(
+                    &mut st,
+                    semantic::NID_APP_CTL,
+                    SemanticAction::Command(bad)
+                ),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn test_semantic_logger_bounded_and_zero_leak_password_redaction() {
+        let mut st = HubState::new();
+        let lay = Layout::compute();
+        assert!(!st.sem_log.is_empty());
+        assert_eq!(st.sem_log.entries()[0].verb, "app.start");
+
+        // SetValue on NID_APP_CTL maps to Command and logs as LogKind::Cmd.
+        st.switch_tab(AppTab::Providers);
+        let tree = semantic::build_semantic_tree(&st, &lay);
+        let mut logger = SemanticLogger::new("agenthub");
+        let out = dispatch_action_logged(
+            semantic::NID_APP_CTL,
+            10,
+            Some(SemanticAction::SetValue("provider openai")),
+            &mut logger,
+            1000,
+            Some(&tree),
+            |nid, act| semantic::handle_semantic_act(&mut st, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().target, "AgentHub Control");
+
+        // Setting an opaque API key on NODE_INPUT_PROV_API_KEY MUST redact via Role::Password + ST_SECRET!
+        let out_key = dispatch_action_logged(
+            NODE_INPUT_PROV_API_KEY,
+            11,
+            Some(SemanticAction::SetValue("opaque-key-AGENTHUB777")),
+            &mut logger,
+            1100,
+            Some(&tree),
+            |nid, act| semantic::handle_semantic_act(&mut st, nid, act),
+        );
+        assert_eq!(out_key, SemanticOutcome::Ok);
+        let last = logger.last().unwrap();
+        assert!(last.sensitive);
+        assert_eq!(last.detail, "[REDACTED]");
+        assert!(!last.detail.contains("AGENTHUB777"));
+
+        assert_logger_bounded_and_redacted(&mut st.sem_log);
+    }
+
+    #[test]
+    fn test_semantic_schema_json_valid_bounded_and_synced() {
+        let st = HubState::new();
+        let lay = Layout::compute();
+        let json = semantic::schema_json(&st, &lay);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "agenthub schema_json exceeded 8 KiB: {}B",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"agenthub\""));
+        for cmd in semantic::COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                json.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in agenthub/semantic.schema.json must match schema_json(&HubState::new(), &Layout::compute())"
+        );
     }
 }

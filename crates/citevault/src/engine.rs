@@ -7,6 +7,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
+use app_semantic::{LogActor, SemanticLogger};
 use studio_io::FsBackend;
 
 use crate::bib::serialize_bibtex_entry;
@@ -24,6 +25,18 @@ use crate::ris::serialize_ris_entry;
 use crate::showcase::build_showcase_library;
 
 pub const MAX_UNDO: usize = 24;
+
+#[cfg(target_os = "none")]
+#[inline]
+fn now_ms() -> u64 {
+    userlib::syscall::clock_ns() / 1_000_000
+}
+
+#[cfg(not(target_os = "none"))]
+#[inline]
+fn now_ms() -> u64 {
+    0
+}
 
 #[derive(Debug, Clone)]
 struct LibrarySnapshot {
@@ -55,6 +68,7 @@ pub struct CiteDocument {
     pub last_copied: String,
     pub pending_clipboard: Option<String>,
     pub status: String,
+    pub sem_log: SemanticLogger,
 
     undo_stack: Vec<LibrarySnapshot>,
     redo_stack: Vec<LibrarySnapshot>,
@@ -87,6 +101,7 @@ impl CiteDocument {
             status: String::from(
                 "CiteVault ready — 8 CS & AI papers loaded | APA 7th / BibTeX / RIS / PDF",
             ),
+            sem_log: SemanticLogger::new("citevault"),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             edit_snapshot_taken: false,
@@ -790,12 +805,25 @@ impl CiteDocument {
         } else {
             String::from(DEFAULT_BIB_PATH)
         };
-        let bytes = write_bibtex_file(fs, &path, &self.entries)?;
+        let bytes = match write_bibtex_file(fs, &path, &self.entries) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "export.bib", &path, &e);
+                return Err(e);
+            }
+        };
         self.status = format!(
             "Exported {} entries to {} ({} B)",
             self.entries.len(),
             path,
             bytes
+        );
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.bib",
+            &path,
+            &format!("{} entries {}B", self.entries.len(), bytes),
         );
         Ok(bytes)
     }
@@ -806,12 +834,25 @@ impl CiteDocument {
         } else {
             String::from(DEFAULT_RIS_PATH)
         };
-        let bytes = write_ris_file(fs, &path, &self.entries)?;
+        let bytes = match write_ris_file(fs, &path, &self.entries) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "export.ris", &path, &e);
+                return Err(e);
+            }
+        };
         self.status = format!(
             "Exported {} entries to {} ({} B)",
             self.entries.len(),
             path,
             bytes
+        );
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.ris",
+            &path,
+            &format!("{} entries {}B", self.entries.len(), bytes),
         );
         Ok(bytes)
     }
@@ -819,7 +860,13 @@ impl CiteDocument {
     pub fn export_markdown_to_fs<F: FsBackend>(&mut self, fs: &mut F) -> Result<usize, String> {
         let refs = self.filtered_entries_refs();
         let count = refs.len();
-        let bytes = write_markdown_file(fs, DEFAULT_MD_PATH, &refs, self.citation_style, self.collection)?;
+        let bytes = match write_markdown_file(fs, DEFAULT_MD_PATH, &refs, self.citation_style, self.collection) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "export.md", DEFAULT_MD_PATH, &e);
+                return Err(e);
+            }
+        };
         self.status = format!(
             "Exported {} refs ({}) to {} ({} B)",
             count,
@@ -827,13 +874,26 @@ impl CiteDocument {
             DEFAULT_MD_PATH,
             bytes
         );
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.md",
+            DEFAULT_MD_PATH,
+            &format!("{} refs {}B", count, bytes),
+        );
         Ok(bytes)
     }
 
     pub fn export_pdf_to_fs<F: FsBackend>(&mut self, fs: &mut F) -> Result<usize, String> {
         let refs = self.filtered_entries_refs();
         let count = refs.len();
-        let bytes = write_pdf_file(fs, DEFAULT_PDF_PATH, &refs, self.citation_style, self.collection)?;
+        let bytes = match write_pdf_file(fs, DEFAULT_PDF_PATH, &refs, self.citation_style, self.collection) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "export.pdf", DEFAULT_PDF_PATH, &e);
+                return Err(e);
+            }
+        };
         self.status = format!(
             "Exported A4 PDF ({} refs, {}) to {} ({} B)",
             count,
@@ -841,15 +901,29 @@ impl CiteDocument {
             DEFAULT_PDF_PATH,
             bytes
         );
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.pdf",
+            DEFAULT_PDF_PATH,
+            &format!("{} refs {}B", count, bytes),
+        );
         Ok(bytes)
     }
 
     pub fn import_from_fs<F: FsBackend>(&mut self, fs: &F) -> Result<usize, String> {
         let path = self.file_path.trim().to_string();
         if path.is_empty() {
+            self.sem_log.log_error(now_ms(), 0, "import", "", "File path is empty");
             return Err(String::from("File path is empty"));
         }
-        let (imported, fmt_name) = read_references_file(fs, &path, self.next_id)?;
+        let (imported, fmt_name) = match read_references_file(fs, &path, self.next_id) {
+            Ok(v) => v,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "import", &path, &e);
+                return Err(e);
+            }
+        };
         let count = imported.len();
         self.push_undo();
 
@@ -881,6 +955,49 @@ impl CiteDocument {
         self.status = format!(
             "Imported {count} {fmt_name} entries from {path} (+{added} new, {updated} updated)"
         );
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "import",
+            &path,
+            &format!("{count} {fmt_name} (+{added} new, {updated} upd)"),
+        );
         Ok(count)
+    }
+
+    pub fn import_inline_bibtex(&mut self, raw_bib: &str) -> usize {
+        let imported = crate::bib::parse_bibtex(raw_bib, self.next_id);
+        let count = imported.len();
+        if count == 0 {
+            return 0;
+        }
+        self.push_undo();
+        let mut added = 0usize;
+        let mut updated = 0usize;
+        for mut item in imported {
+            if let Some(existing) = self
+                .entries
+                .iter_mut()
+                .find(|e| e.citekey.eq_ignore_ascii_case(&item.citekey))
+            {
+                item.id = existing.id;
+                item.starred = existing.starred || item.starred;
+                if item.notes.is_empty() {
+                    item.notes = existing.notes.clone();
+                }
+                *existing = item;
+                updated += 1;
+            } else {
+                item.id = self.next_id;
+                self.next_id = self.next_id.saturating_add(1);
+                self.selected_id = Some(item.id);
+                self.entries.push(item);
+                added += 1;
+            }
+        }
+        self.recompute();
+        self.ensure_selected_visible();
+        self.status = format!("Imported {count} inline BibTeX (+{added} new, {updated} updated)");
+        count
     }
 }

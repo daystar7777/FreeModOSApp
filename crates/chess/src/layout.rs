@@ -10,6 +10,7 @@ pub const WIN_Y: i32 = 55;
 pub const WIDTH: u32 = 820;
 pub const HEIGHT: u32 = 560;
 pub const TITLEBAR_H: i32 = 32;
+pub const APP_CONTROL_RECT: Rect = Rect::from_xywh(0, 0, WIDTH as i32, TITLEBAR_H);
 
 // Left side: Evaluation bar + 8x8 Chessboard (50px squares = 400x400 + dedicated coordinate rails)
 pub const SQ_SIZE: i32 = 50;
@@ -39,6 +40,7 @@ pub const ACTIONS_CARD: Rect = Rect::from_xywh(486, 452, 322, 82);
 pub const FOOTER_RECT: Rect = Rect::from_xywh(1, 537, 818, 22);
 
 // Settings Card buttons (Row 1: Opponent Mode, Row 2: AI Depth)
+pub const DEPTH_SLIDER_RECT: Rect = Rect::from_xywh(494, 108, 306, 18);
 pub const BTN_MODE_AI_W: Rect = Rect::from_xywh(494, 128, 98, 26);
 pub const BTN_MODE_AI_B: Rect = Rect::from_xywh(598, 128, 98, 26);
 pub const BTN_MODE_2P: Rect = Rect::from_xywh(702, 128, 98, 26);

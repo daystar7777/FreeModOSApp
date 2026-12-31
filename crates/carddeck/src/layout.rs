@@ -106,6 +106,11 @@ pub enum Hit {
     CsvPasteClip,
 }
 
+/// Reserved root app control rect inside the window titlebar.
+pub fn app_control_rect() -> Rect {
+    Rect::from_xywh(0, 0, WIN_W as i32, TITLEBAR_H)
+}
+
 /// Top bar mode tab rect (index 0..4).
 pub fn tab_rect(tab: Tab) -> Rect {
     let idx = tab as i32;
@@ -298,6 +303,10 @@ pub fn editor_cancel_rect() -> Rect {
 pub fn stats_kpi_rect(idx: usize) -> Rect {
     let i = (idx.min(3)) as i32;
     Rect::from_xywh(235 + i * 144, 82, 136, 66)
+}
+
+pub fn stats_retention_slider_rect() -> Rect {
+    Rect::from_xywh(235, 158, 182, 28)
 }
 
 pub fn stats_retention_btn_rect(pct: u8) -> Rect {
