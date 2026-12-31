@@ -2,6 +2,7 @@
 //! priority ordering, subtask toggles, filters, 24-level undo/redo, and studio-io I/O.
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use studio_io::FsBackend;
 
 use crate::export::{
@@ -18,6 +19,24 @@ use crate::model::{
 pub const MAX_UNDO: usize = 24;
 pub const MAX_VISIBLE_PER_COL: usize = 4;
 pub const MAX_CARDS: usize = 64;
+pub const WIP_LIMIT_MIN: usize = 1;
+pub const WIP_LIMIT_MAX: usize = 20;
+
+/// Monotonic millisecond clock usable on both FreeModOS (`target_os = "none"`) and host tests.
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 
 #[derive(Debug, Clone)]
 struct BoardSnapshot {
@@ -44,11 +63,26 @@ pub struct BoardDocument {
     redo_stack: Vec<BoardSnapshot>,
     pub dirty: bool,
     pub status: String,
+    pub sem_log: SemanticLogger,
 }
 
 impl BoardDocument {
     pub fn new() -> Self {
         let cards = showcase_cards();
+        let mut sem_log = SemanticLogger::new("kanbanflow");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "kanbanflow",
+            "board=FreeModOS v0.8 Launch Sprint cards=10 wip=3",
+        );
         let mut doc = Self {
             board_name: String::from(SHOWCASE_BOARD_NAME),
             wip_limit: WIP_LIMIT_DEFAULT,
@@ -67,6 +101,7 @@ impl BoardDocument {
             status: String::from(
                 "Loaded FreeModOS v0.8 Launch Sprint (10 cards, 42 pts, In Progress WIP 3/3)",
             ),
+            sem_log,
         };
         doc.ensure_selected_visible();
         doc
@@ -296,6 +331,13 @@ impl BoardDocument {
     pub fn add_card_in_column(&mut self, col: Column) -> Option<u32> {
         if self.cards.len() >= MAX_CARDS {
             self.status = format!("Card limit reached ({MAX_CARDS})");
+            self.sem_log.log_error(
+                now_ms(),
+                NID_APP_CTL,
+                "card.add",
+                col.name(),
+                "card limit reached",
+            );
             return None;
         }
         self.push_undo();
@@ -337,6 +379,13 @@ impl BoardDocument {
     pub fn duplicate_selected(&mut self) -> Option<u32> {
         if self.cards.len() >= MAX_CARDS {
             self.status = format!("Card limit reached ({MAX_CARDS})");
+            self.sem_log.log_error(
+                now_ms(),
+                NID_APP_CTL,
+                "card.dup",
+                "board",
+                "card limit reached",
+            );
             return None;
         }
         let idx = self.selected_index()?;
@@ -455,6 +504,96 @@ impl BoardDocument {
         let key = self.cards[swap_with].key.clone();
         self.ensure_selected_visible();
         self.status = format!("Moved {key} down in {}", col.name());
+        true
+    }
+
+    pub fn move_selected_to_column(&mut self, target_col: Column) -> bool {
+        let Some(idx) = self.selected_index() else {
+            return false;
+        };
+        if self.cards[idx].column == target_col {
+            let key = self.cards[idx].key.clone();
+            self.status = format!("{key} already in {}", target_col.name());
+            return true;
+        }
+        self.push_undo();
+        let key = self.cards[idx].key.clone();
+        self.cards[idx].column = target_col;
+        self.ensure_selected_visible();
+        self.update_status_with_wip(&format!("Moved {key} -> {}", target_col.name()), target_col);
+        true
+    }
+
+    pub fn select_card_by_key(&mut self, token: &str) -> bool {
+        let t = token.trim();
+        if t.is_empty() {
+            return false;
+        }
+        if let Ok(id) = t.parse::<u32>() {
+            return self.select_card(id);
+        }
+        if let Some(id) = self
+            .cards
+            .iter()
+            .find(|c| c.key.eq_ignore_ascii_case(t))
+            .map(|c| c.id)
+        {
+            return self.select_card(id);
+        }
+        false
+    }
+
+    pub fn set_wip_limit(&mut self, limit: usize) -> bool {
+        let clamped = limit.clamp(WIP_LIMIT_MIN, WIP_LIMIT_MAX);
+        if self.wip_limit != clamped {
+            self.push_undo();
+            self.wip_limit = clamped;
+        }
+        let m = self.metrics();
+        if m.wip_exceeded {
+            self.status = format!(
+                "WIP limit set to {} — WARNING: In Progress {}/{} exceeded!",
+                self.wip_limit, m.in_progress_count, self.wip_limit
+            );
+        } else {
+            self.status = format!(
+                "WIP limit set to {} (In Progress {}/{})",
+                self.wip_limit, m.in_progress_count, self.wip_limit
+            );
+        }
+        true
+    }
+
+    pub fn rename_board(&mut self, name: &str) -> bool {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        self.push_undo();
+        self.board_name = String::from(clean);
+        self.status = format!("Board renamed to '{}'", self.board_name);
+        true
+    }
+
+    pub fn set_subtask_done(&mut self, sub_idx: usize, done: bool) -> bool {
+        if sub_idx >= SUBTASK_COUNT {
+            return false;
+        }
+        let Some(idx) = self.selected_index() else {
+            return false;
+        };
+        if self.cards[idx].subtasks[sub_idx].done == done {
+            return true;
+        }
+        self.push_undo();
+        self.cards[idx].subtasks[sub_idx].done = done;
+        let done_cnt = self.cards[idx].subtasks_done();
+        let key = self.cards[idx].key.clone();
+        self.status = format!(
+            "{key} subtask {} {} ({done_cnt}/{SUBTASK_COUNT})",
+            sub_idx + 1,
+            if done { "checked" } else { "unchecked" }
+        );
         true
     }
 
@@ -681,7 +820,16 @@ impl BoardDocument {
     // Industry Exports & `.kanban.json` Persistence via `studio-io`
     // ========================================================================
 
+    #[cfg(test)]
     pub fn save_json_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
+        self.save_json_to_fs_as(fs, LogActor::App)
+    }
+
+    pub fn save_json_to_fs_as(
+        &mut self,
+        fs: &mut dyn FsBackend,
+        actor: LogActor,
+    ) -> Result<usize, String> {
         let path = if self.json_path.trim().is_empty() {
             String::from(DEFAULT_JSON_PATH)
         } else {
@@ -694,21 +842,63 @@ impl BoardDocument {
             self.selected_card_id,
             &self.cards,
         );
-        fs.write_file(&path, payload.as_bytes())?;
-        self.dirty = false;
-        self.status = format!("Saved {} ({} bytes)", path, payload.len());
-        Ok(payload.len())
+        match fs.write_file(&path, payload.as_bytes()) {
+            Ok(()) => {
+                self.dirty = false;
+                self.status = format!("Saved {} ({} bytes)", path, payload.len());
+                self.sem_log.log_file(
+                    now_ms(),
+                    actor,
+                    "file.save_json",
+                    &path,
+                    &format!("{} cards, {}B", self.cards.len(), payload.len()),
+                );
+                Ok(payload.len())
+            }
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "file.save_json", &path, &e);
+                Err(e)
+            }
+        }
     }
 
+    #[cfg(test)]
     pub fn load_json_from_fs(&mut self, fs: &dyn FsBackend) -> Result<usize, String> {
+        self.load_json_from_fs_as(fs, LogActor::App)
+    }
+
+    pub fn load_json_from_fs_as(
+        &mut self,
+        fs: &dyn FsBackend,
+        actor: LogActor,
+    ) -> Result<usize, String> {
         let path = if self.json_path.trim().is_empty() {
             String::from(DEFAULT_JSON_PATH)
         } else {
             self.json_path.clone()
         };
-        let bytes = fs.read_file(&path, 512 * 1024)?;
-        let text = core::str::from_utf8(&bytes).map_err(|_| String::from("Invalid UTF-8 JSON"))?;
-        let parsed = parse_kanban_json(text)?;
+        let bytes = match fs.read_file(&path, 512 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "file.load_json", &path, &e);
+                return Err(e);
+            }
+        };
+        let text = match core::str::from_utf8(&bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                let err = String::from("Invalid UTF-8 JSON");
+                self.sem_log.log_error(now_ms(), 0, "file.load_json", &path, &err);
+                return Err(err);
+            }
+        };
+        let parsed = match parse_kanban_json(text) {
+            Ok(p) => p,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "file.load_json", &path, &e);
+                return Err(e);
+            }
+        };
         self.push_undo();
         self.board_name = parsed.board_name;
         self.wip_limit = parsed.wip_limit;
@@ -723,27 +913,103 @@ impl BoardDocument {
         self.dirty = false;
         let count = self.cards.len();
         self.status = format!("Loaded {} ({count} cards)", path);
+        self.sem_log.log_file(
+            now_ms(),
+            actor,
+            "file.load_json",
+            &path,
+            &format!("{count} cards"),
+        );
         Ok(count)
     }
 
+    #[cfg(test)]
     pub fn export_markdown_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
+        self.export_markdown_to_fs_as(fs, LogActor::App)
+    }
+
+    pub fn export_markdown_to_fs_as(
+        &mut self,
+        fs: &mut dyn FsBackend,
+        actor: LogActor,
+    ) -> Result<usize, String> {
         let md = export_markdown(&self.board_name, self.wip_limit, &self.cards);
-        fs.write_file(DEFAULT_MD_PATH, md.as_bytes())?;
-        self.status = format!("Exported {} ({} bytes)", DEFAULT_MD_PATH, md.len());
-        Ok(md.len())
+        match fs.write_file(DEFAULT_MD_PATH, md.as_bytes()) {
+            Ok(()) => {
+                self.status = format!("Exported {} ({} bytes)", DEFAULT_MD_PATH, md.len());
+                self.sem_log.log_file(
+                    now_ms(),
+                    actor,
+                    "export.md",
+                    DEFAULT_MD_PATH,
+                    &format!("{}B", md.len()),
+                );
+                Ok(md.len())
+            }
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "export.md", DEFAULT_MD_PATH, &e);
+                Err(e)
+            }
+        }
     }
 
+    #[cfg(test)]
     pub fn export_csv_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
-        let csv = export_csv(&self.cards);
-        fs.write_file(DEFAULT_CSV_PATH, csv.as_bytes())?;
-        self.status = format!("Exported {} ({} bytes)", DEFAULT_CSV_PATH, csv.len());
-        Ok(csv.len())
+        self.export_csv_to_fs_as(fs, LogActor::App)
     }
 
+    pub fn export_csv_to_fs_as(
+        &mut self,
+        fs: &mut dyn FsBackend,
+        actor: LogActor,
+    ) -> Result<usize, String> {
+        let csv = export_csv(&self.cards);
+        match fs.write_file(DEFAULT_CSV_PATH, csv.as_bytes()) {
+            Ok(()) => {
+                self.status = format!("Exported {} ({} bytes)", DEFAULT_CSV_PATH, csv.len());
+                self.sem_log.log_file(
+                    now_ms(),
+                    actor,
+                    "export.csv",
+                    DEFAULT_CSV_PATH,
+                    &format!("{}B", csv.len()),
+                );
+                Ok(csv.len())
+            }
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "export.csv", DEFAULT_CSV_PATH, &e);
+                Err(e)
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub fn export_pdf_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
+        self.export_pdf_to_fs_as(fs, LogActor::App)
+    }
+
+    pub fn export_pdf_to_fs_as(
+        &mut self,
+        fs: &mut dyn FsBackend,
+        actor: LogActor,
+    ) -> Result<usize, String> {
         let pdf = export_pdf(&self.board_name, self.wip_limit, &self.cards);
-        fs.write_file(DEFAULT_PDF_PATH, &pdf)?;
-        self.status = format!("Exported {} ({} bytes)", DEFAULT_PDF_PATH, pdf.len());
-        Ok(pdf.len())
+        match fs.write_file(DEFAULT_PDF_PATH, &pdf) {
+            Ok(()) => {
+                self.status = format!("Exported {} ({} bytes)", DEFAULT_PDF_PATH, pdf.len());
+                self.sem_log.log_file(
+                    now_ms(),
+                    actor,
+                    "export.pdf",
+                    DEFAULT_PDF_PATH,
+                    &format!("{}B", pdf.len()),
+                );
+                Ok(pdf.len())
+            }
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "export.pdf", DEFAULT_PDF_PATH, &e);
+                Err(e)
+            }
+        }
     }
 }

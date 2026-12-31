@@ -27,8 +27,9 @@ use crate::layout::{
     self, UiTarget, FILTER_TAB_COUNT, INSPECTOR_TAB_COUNT, LEFT_PANE_RECT, RIGHT_PANE_RECT,
     STATUS_RECT, VISIBLE_ROWS, WIN_H, WIN_W, WIN_X, WIN_Y,
 };
-use crate::model::{format_commit_short, FilterTab, FmontoModel, InspectorTab};
+use crate::model::{format_commit_short, now_ms, FilterTab, FmontoModel, InspectorTab};
 use crate::semantic;
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 
 const COL_SKY: Color = Color::rgb(56, 189, 248);
 const COL_EMERALD: Color = Color::rgb(52, 211, 153);
@@ -872,67 +873,210 @@ impl App {
     }
 
     fn handle_click(&mut self, target: UiTarget) {
+        let ts = now_ms();
         if target != UiTarget::SearchInput {
             self.flush_ime();
             self.model.search_focused = false;
         }
+        self.model.passphrase_focused = false;
         match target {
-            UiTarget::SeedDemo => self.model.seed_demo(),
-            UiTarget::Remember => self.model.remember_new_decision(),
-            UiTarget::Reach => self.model.set_inspector_tab(InspectorTab::Reach),
-            UiTarget::Verify => self.model.verify_store(),
+            UiTarget::SeedDemo => {
+                self.model.seed_demo();
+                self.model
+                    .sem_log
+                    .log_human(ts, semantic::NID_SEED_DEMO, "click", "Seed Demo", "ok");
+            }
+            UiTarget::Remember => {
+                self.model.remember_new_decision();
+                self.model
+                    .sem_log
+                    .log_human(ts, semantic::NID_REMEMBER, "click", "Remember", "ok");
+            }
+            UiTarget::Reach => {
+                self.model.set_inspector_tab(InspectorTab::Reach);
+                self.model
+                    .sem_log
+                    .log_human(ts, semantic::NID_REACH, "click", "Reach", "ok");
+            }
+            UiTarget::Verify => {
+                self.model.verify_store();
+                self.model
+                    .sem_log
+                    .log_human(ts, semantic::NID_VERIFY, "click", "Verify", "ok");
+            }
             UiTarget::Export => {
                 if let Err(e) = self.model.export_jsonl_with(write_export_file) {
                     self.model.status = format!("Export error: {e}");
                     self.model.status_alert = true;
                 }
+                self.model
+                    .sem_log
+                    .log_human(ts, semantic::NID_EXPORT, "click", "Export JSONL", "ok");
             }
-            UiTarget::Reopen => self.model.reopen_store(),
-            UiTarget::FilterTab(i) => self.model.set_filter_tab(FilterTab::from_index(i)),
-            UiTarget::SearchInput => self.model.search_focused = true,
-            UiTarget::MatchMode => self.model.cycle_match_mode(),
-            UiTarget::ClearSearch => self.model.clear_search(),
-            UiTarget::PrevPage => self.model.page_prev(),
-            UiTarget::NextPage => self.model.page_next(),
-            UiTarget::FactRow(i) => self.model.select_row(self.model.scroll + i),
-            UiTarget::InspectorTab(i) => self.model.set_inspector_tab(InspectorTab::from_index(i)),
-            UiTarget::InspPrimary => match self.model.inspector_tab {
-                InspectorTab::Proof => self.model.set_inspector_tab(InspectorTab::Reach),
-                InspectorTab::Reach => self.model.toggle_reach_dir(),
-                InspectorTab::Stats => self.model.verify_store(),
-            },
-            UiTarget::InspSecondary => match self.model.inspector_tab {
-                InspectorTab::Proof => self.model.explain_selected(),
-                InspectorTab::Reach => self.model.set_inspector_tab(InspectorTab::Proof),
-                InspectorTab::Stats => {
-                    if let Err(e) = self.model.export_jsonl_with(write_export_file) {
-                        self.model.status = format!("Export error: {e}");
-                        self.model.status_alert = true;
+            UiTarget::Reopen => {
+                self.model.reopen_store();
+                self.model
+                    .sem_log
+                    .log_human(ts, semantic::NID_REOPEN, "click", "Reopen", "ok");
+            }
+            UiTarget::FilterTab(i) => {
+                let tab = FilterTab::from_index(i);
+                self.model.set_filter_tab(tab);
+                self.model.sem_log.log_human(
+                    ts,
+                    semantic::NID_FILTER_BASE + i as u32,
+                    "tab",
+                    tab.semantic_label(),
+                    "select",
+                );
+            }
+            UiTarget::SearchInput => {
+                self.model.search_focused = true;
+                self.model.sem_log.log_human(
+                    ts,
+                    semantic::NID_SEARCH_INPUT,
+                    "focus",
+                    "Search Input",
+                    "focused",
+                );
+            }
+            UiTarget::MatchMode => {
+                self.model.cycle_match_mode();
+                let lbl = self.model.match_mode_label();
+                self.model.sem_log.log_human(
+                    ts,
+                    semantic::NID_MATCH_MODE,
+                    "toggle",
+                    "Match Mode",
+                    lbl,
+                );
+            }
+            UiTarget::ClearSearch => {
+                self.model.clear_search();
+                self.model.sem_log.log_human(
+                    ts,
+                    semantic::NID_CLEAR_SEARCH,
+                    "click",
+                    "Clear Search",
+                    "cleared",
+                );
+            }
+            UiTarget::PrevPage => {
+                self.model.page_prev();
+                self.model.sem_log.log_human(
+                    ts,
+                    semantic::NID_PREV_PAGE,
+                    "scroll",
+                    "Facts List",
+                    "page_up",
+                );
+            }
+            UiTarget::NextPage => {
+                self.model.page_next();
+                self.model.sem_log.log_human(
+                    ts,
+                    semantic::NID_NEXT_PAGE,
+                    "scroll",
+                    "Facts List",
+                    "page_down",
+                );
+            }
+            UiTarget::FactRow(i) => {
+                let abs = self.model.scroll + i;
+                self.model.select_row(abs);
+                self.model.sem_log.log_human(
+                    ts,
+                    semantic::NID_ROW_BASE + i as u32,
+                    "select",
+                    "Fact Row",
+                    &format!("#{}", abs + 1),
+                );
+            }
+            UiTarget::InspectorTab(i) => {
+                let tab = InspectorTab::from_index(i);
+                self.model.inspector_scroll = 0;
+                self.model.set_inspector_tab(tab);
+                self.model.sem_log.log_human(
+                    ts,
+                    semantic::NID_INSP_TAB_BASE + i as u32,
+                    "tab",
+                    tab.semantic_label(),
+                    "select",
+                );
+            }
+            UiTarget::InspPrimary => {
+                match self.model.inspector_tab {
+                    InspectorTab::Proof => self.model.set_inspector_tab(InspectorTab::Reach),
+                    InspectorTab::Reach => self.model.toggle_reach_dir(),
+                    InspectorTab::Stats => self.model.verify_store(),
+                }
+                self.model.sem_log.log_human(
+                    ts,
+                    semantic::NID_INSP_PRIMARY,
+                    "click",
+                    "Inspector Primary",
+                    "ok",
+                );
+            }
+            UiTarget::InspSecondary => {
+                match self.model.inspector_tab {
+                    InspectorTab::Proof => self.model.explain_selected(),
+                    InspectorTab::Reach => self.model.set_inspector_tab(InspectorTab::Proof),
+                    InspectorTab::Stats => {
+                        if let Err(e) = self.model.export_jsonl_with(write_export_file) {
+                            self.model.status = format!("Export error: {e}");
+                            self.model.status_alert = true;
+                        }
                     }
                 }
-            },
+                self.model.sem_log.log_human(
+                    ts,
+                    semantic::NID_INSP_SECONDARY,
+                    "click",
+                    "Inspector Secondary",
+                    "ok",
+                );
+            }
         }
     }
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
+        let ts = now_ms();
         match vk {
             VK_ESCAPE => {
                 self.flush_ime();
                 self.model.search_focused = false;
+                self.model.passphrase_focused = false;
                 self.model.clear_search();
+                self.model
+                    .sem_log
+                    .log_human(ts, semantic::NID_CLEAR_SEARCH, "key", "Escape", "clear");
                 true
             }
             VK_UP => {
                 self.model.move_selection(-1);
+                self.model
+                    .sem_log
+                    .log_human(ts, semantic::NID_FACTS_SCROLL, "key", "Up", "prev_row");
                 true
             }
             VK_DOWN => {
                 self.model.move_selection(1);
+                self.model
+                    .sem_log
+                    .log_human(ts, semantic::NID_FACTS_SCROLL, "key", "Down", "next_row");
                 true
             }
             VK_RETURN => {
                 self.flush_ime();
                 self.model.refresh_rows();
+                self.model.sem_log.log_human(
+                    ts,
+                    semantic::NID_SEARCH_INPUT,
+                    "key",
+                    "Return",
+                    "refresh",
+                );
                 true
             }
             VK_BACK => {
@@ -942,6 +1086,13 @@ impl App {
                 self.ime.backspace(&mut self.model.search);
                 if self.model.search.len() != before {
                     self.model.refresh_rows();
+                    self.model.sem_log.log_human(
+                        ts,
+                        semantic::NID_SEARCH_INPUT,
+                        "edit",
+                        "Search Input",
+                        "backspace",
+                    );
                     true
                 } else {
                     false
@@ -952,12 +1103,36 @@ impl App {
                 self.ime.sync(&mut self.model.search, input);
                 if let Some(true) = self.ime.key(&mut self.model.search, vk, mods, 128) {
                     self.model.refresh_rows();
+                    self.model.sem_log.log_human(
+                        ts,
+                        semantic::NID_SEARCH_INPUT,
+                        "edit",
+                        "Search Input",
+                        "typing",
+                    );
                     true
                 } else {
                     false
                 }
             }
         }
+    }
+
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.model.sem_log.record(
+            now_ms(),
+            0,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "fmonto",
+            reason,
+        );
+        let _ = self.model.sem_log.flush_to_os(client, wid);
     }
 }
 
@@ -981,6 +1156,7 @@ pub fn run_gui() -> i32 {
 
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.model.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -998,6 +1174,7 @@ pub fn run_gui() -> i32 {
                     return 0;
                 }
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     app.model.close_store();
                     let _ = client.destroy_window(win.wid);
                     return 0;
@@ -1011,6 +1188,7 @@ pub fn run_gui() -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         app.model.close_store();
                         let _ = client.destroy_window(win.wid);
                         return 0;
@@ -1022,10 +1200,19 @@ pub fn run_gui() -> i32 {
                 }
                 UiEvent::SemanticAct(act) => {
                     app.flush_ime();
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let ts_ms = now_ms();
+                    let pre_tree = semantic::build_semantic_tree(&app.model);
+                    let mut log = core::mem::replace(
+                        &mut app.model.sem_log,
+                        SemanticLogger::new("fmonto"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log,
+                        ts_ms,
+                        Some(&pre_tree),
                         |nid, action| {
                             semantic::handle_semantic_act(
                                 &mut app.model,
@@ -1035,6 +1222,9 @@ pub fn run_gui() -> i32 {
                             )
                         },
                     );
+                    let domain_log = core::mem::replace(&mut app.model.sem_log, log);
+                    semantic::merge_semantic_log(&mut app.model.sem_log, &domain_log);
+                    let _ = app.model.sem_log.flush_to_os(&mut client, win.wid);
                     if mutated {
                         redraw = true;
                         publish_sem = true;
@@ -1044,6 +1234,7 @@ pub fn run_gui() -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 app.model.close_store();
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
@@ -1061,6 +1252,7 @@ pub fn run_gui() -> i32 {
                             } else {
                                 app.flush_ime();
                                 app.model.search_focused = false;
+                                app.model.passphrase_focused = false;
                                 redraw = true;
                                 publish_sem = true;
                             }
@@ -1088,12 +1280,27 @@ pub fn run_gui() -> i32 {
                     }
                     POINTER_KIND_WHEEL => {
                         if LEFT_PANE_RECT.contains_point(p.x, p.y) {
+                            let ts = now_ms();
                             if p.wheel > 0 {
                                 app.model.move_selection(-2);
+                                app.model.sem_log.log_human(
+                                    ts,
+                                    semantic::NID_FACTS_SCROLL,
+                                    "wheel",
+                                    "Facts List",
+                                    "up",
+                                );
                                 redraw = true;
                                 publish_sem = true;
                             } else if p.wheel < 0 {
                                 app.model.move_selection(2);
+                                app.model.sem_log.log_human(
+                                    ts,
+                                    semantic::NID_FACTS_SCROLL,
+                                    "wheel",
+                                    "Facts List",
+                                    "down",
+                                );
                                 redraw = true;
                                 publish_sem = true;
                             }
@@ -1113,6 +1320,7 @@ pub fn run_gui() -> i32 {
             last_win_pos = (win.x, win.y);
         }
 
+        let _ = app.model.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {
             app.model.close_store();

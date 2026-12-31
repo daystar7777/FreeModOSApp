@@ -2,6 +2,7 @@
 //! recurring bill scheduler, 24-level Undo/Redo, and filesystem interop.
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use studio_io::FsBackend;
 
 use crate::export::{
@@ -23,6 +24,22 @@ use crate::showcase::{
 pub const MAX_UNDO: usize = 24;
 pub const MAX_VISIBLE_TX_ROWS: usize = 10;
 pub const MAX_VISIBLE_BILL_ROWS: usize = 8;
+
+/// Monotonic millisecond clock usable on both FreeModOS (`target_os = "none"`) and host tests.
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 
 #[derive(Debug, Clone)]
 struct UndoSnapshot {
@@ -67,6 +84,7 @@ pub struct LedgerDocument {
     pub next_bill_id: u32,
     pub dirty: bool,
     pub status: String,
+    pub sem_log: SemanticLogger,
 
     undo_stack: Vec<UndoSnapshot>,
     redo_stack: Vec<UndoSnapshot>,
@@ -83,6 +101,20 @@ impl LedgerDocument {
         let selected_bill_id = recurring.get(1).or_else(|| recurring.first()).map(|b| b.id);
         let next_tx_id = transactions.iter().map(|t| t.id).max().unwrap_or(0) + 1;
         let next_bill_id = recurring.iter().map(|b| b.id).max().unwrap_or(0) + 1;
+        let mut sem_log = SemanticLogger::new("ledgerbook");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "ledgerbook",
+            "month=2026-12 accounts=4 envelopes=6 tx=14 Dr=Cr",
+        );
 
         let mut doc = Self {
             title: String::from(SHOWCASE_TITLE),
@@ -110,6 +142,7 @@ impl LedgerDocument {
             next_bill_id,
             dirty: false,
             status: String::from("December 2026 Personal & Studio Budget ready · Double-entry Dr=Cr balanced"),
+            sem_log,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
@@ -458,6 +491,48 @@ impl LedgerDocument {
             "{name} budget set to {}",
             format_money(next, self.currency)
         );
+    }
+
+    pub fn set_envelope_budget(&mut self, idx: usize, cents: i64) {
+        if idx >= self.envelopes.len() {
+            return;
+        }
+        self.push_undo();
+        let clamped = cents.max(0);
+        self.envelopes[idx].budgeted_cents = clamped;
+        self.selected_envelope = idx;
+        let name = self.envelopes[idx].category.name();
+        self.status = format!(
+            "{name} budget set to {}",
+            format_money(clamped, self.currency)
+        );
+    }
+
+    pub fn set_selected_tx_category(&mut self, cat: Category) {
+        if self.selected_tx().is_none() {
+            return;
+        }
+        self.push_undo();
+        if let Some(tx) = self.selected_tx_mut() {
+            tx.category = cat;
+        }
+        self.status = format!("Transaction category -> {}", cat.name());
+    }
+
+    pub fn set_selected_tx_transfer_dest(&mut self, dest_id: u32) -> bool {
+        let Some(cur_acct) = self.selected_tx().map(|t| t.account_id) else {
+            return false;
+        };
+        if dest_id == cur_acct || !self.accounts.iter().any(|a| a.id == dest_id) {
+            return false;
+        }
+        self.push_undo();
+        if let Some(tx) = self.selected_tx_mut() {
+            tx.transfer_to_id = dest_id;
+            tx.tx_type = TxType::Transfer;
+        }
+        self.status = format!("Transfer destination -> {}", self.account_name(dest_id));
+        true
     }
 
     pub fn jump_to_ledger_filtered(
@@ -1028,18 +1103,69 @@ impl LedgerDocument {
     // Filesystem Save / Load / Export / Import (`studio-io`)
     // ------------------------------------------------------------------------
 
+    #[cfg(test)]
     pub fn save_json_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<(), String> {
-        let json = serialize_ledger_json(self);
-        fs.write_file(DEFAULT_JSON_PATH, json.as_bytes())?;
-        self.dirty = false;
-        self.status = format!("Saved {} ({} bytes)", DEFAULT_JSON_PATH, json.len());
-        Ok(())
+        self.save_json_to_fs_as(fs, LogActor::App)
     }
 
+    pub fn save_json_to_fs_as(
+        &mut self,
+        fs: &mut dyn FsBackend,
+        actor: LogActor,
+    ) -> Result<(), String> {
+        let json = serialize_ledger_json(self);
+        match fs.write_file(DEFAULT_JSON_PATH, json.as_bytes()) {
+            Ok(()) => {
+                self.dirty = false;
+                self.status = format!("Saved {} ({} bytes)", DEFAULT_JSON_PATH, json.len());
+                self.sem_log.log_file(
+                    now_ms(),
+                    actor,
+                    "file.save_json",
+                    DEFAULT_JSON_PATH,
+                    &format!("{} tx, {}B", self.transactions.len(), json.len()),
+                );
+                Ok(())
+            }
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "file.save_json", DEFAULT_JSON_PATH, &e);
+                Err(e)
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub fn load_json_from_fs(&mut self, fs: &dyn FsBackend) -> Result<(), String> {
-        let bytes = fs.read_file(DEFAULT_JSON_PATH, 512 * 1024)?;
-        let text = core::str::from_utf8(&bytes).map_err(|_| String::from("Invalid UTF-8 JSON"))?;
-        let parsed = deserialize_ledger_json(text)?;
+        self.load_json_from_fs_as(fs, LogActor::App)
+    }
+
+    pub fn load_json_from_fs_as(
+        &mut self,
+        fs: &dyn FsBackend,
+        actor: LogActor,
+    ) -> Result<(), String> {
+        let bytes = match fs.read_file(DEFAULT_JSON_PATH, 512 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "file.load_json", DEFAULT_JSON_PATH, &e);
+                return Err(e);
+            }
+        };
+        let text = match core::str::from_utf8(&bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                let err = String::from("Invalid UTF-8 JSON");
+                self.sem_log.log_error(now_ms(), 0, "file.load_json", DEFAULT_JSON_PATH, &err);
+                return Err(err);
+            }
+        };
+        let parsed = match deserialize_ledger_json(text) {
+            Ok(p) => p,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "file.load_json", DEFAULT_JSON_PATH, &e);
+                return Err(e);
+            }
+        };
         self.push_undo();
         self.title = parsed.title;
         self.month_label = parsed.month_label;
@@ -1059,21 +1185,74 @@ impl LedgerDocument {
         self.sync_editor_buffers();
         self.dirty = false;
         self.status = format!("Loaded {} ({} tx)", DEFAULT_JSON_PATH, self.transactions.len());
+        self.sem_log.log_file(
+            now_ms(),
+            actor,
+            "file.load_json",
+            DEFAULT_JSON_PATH,
+            &format!("{} tx", self.transactions.len()),
+        );
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn export_csv_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<(), String> {
-        let csv = export_csv(self);
-        fs.write_file(DEFAULT_CSV_PATH, csv.as_bytes())?;
-        self.status = format!("Exported CSV -> {} ({} bytes)", DEFAULT_CSV_PATH, csv.len());
-        Ok(())
+        self.export_csv_to_fs_as(fs, LogActor::App)
     }
 
+    pub fn export_csv_to_fs_as(
+        &mut self,
+        fs: &mut dyn FsBackend,
+        actor: LogActor,
+    ) -> Result<(), String> {
+        let csv = export_csv(self);
+        match fs.write_file(DEFAULT_CSV_PATH, csv.as_bytes()) {
+            Ok(()) => {
+                self.status = format!("Exported CSV -> {} ({} bytes)", DEFAULT_CSV_PATH, csv.len());
+                self.sem_log.log_file(
+                    now_ms(),
+                    actor,
+                    "export.csv",
+                    DEFAULT_CSV_PATH,
+                    &format!("{}B", csv.len()),
+                );
+                Ok(())
+            }
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "export.csv", DEFAULT_CSV_PATH, &e);
+                Err(e)
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub fn export_pdf_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<(), String> {
+        self.export_pdf_to_fs_as(fs, LogActor::App)
+    }
+
+    pub fn export_pdf_to_fs_as(
+        &mut self,
+        fs: &mut dyn FsBackend,
+        actor: LogActor,
+    ) -> Result<(), String> {
         let pdf = export_monthly_statement_pdf(self);
-        fs.write_file(DEFAULT_PDF_PATH, &pdf)?;
-        self.status = format!("Exported A4 PDF -> {} ({} bytes)", DEFAULT_PDF_PATH, pdf.len());
-        Ok(())
+        match fs.write_file(DEFAULT_PDF_PATH, &pdf) {
+            Ok(()) => {
+                self.status = format!("Exported A4 PDF -> {} ({} bytes)", DEFAULT_PDF_PATH, pdf.len());
+                self.sem_log.log_file(
+                    now_ms(),
+                    actor,
+                    "export.pdf",
+                    DEFAULT_PDF_PATH,
+                    &format!("{}B", pdf.len()),
+                );
+                Ok(())
+            }
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "export.pdf", DEFAULT_PDF_PATH, &e);
+                Err(e)
+            }
+        }
     }
 
     pub fn append_imported_transactions(&mut self, items: Vec<ImportedTx>, source_label: &str) -> usize {
@@ -1108,7 +1287,16 @@ impl LedgerDocument {
 
     /// Import bank transactions from `/home/bank_import.ofx`, `/home/bank_import.qif`,
     /// `/home/bank_import.csv`, or `/home/ledger_export.csv` (auto-detecting OFX/QIF/CSV).
+    #[cfg(test)]
     pub fn import_bank_from_fs(&mut self, fs: &dyn FsBackend) -> Result<usize, String> {
+        self.import_bank_from_fs_as(fs, LogActor::App)
+    }
+
+    pub fn import_bank_from_fs_as(
+        &mut self,
+        fs: &dyn FsBackend,
+        actor: LogActor,
+    ) -> Result<usize, String> {
         const CANDIDATES: [&str; 4] = [
             "/home/bank_import.ofx",
             "/home/bank_import.qif",
@@ -1120,11 +1308,20 @@ impl LedgerDocument {
                 if let Ok(text) = core::str::from_utf8(&bytes) {
                     if let Ok((fmt, items)) = parse_bank_auto(text) {
                         let n = self.append_imported_transactions(items, &format!("{fmt} ({path})"));
+                        self.sem_log.log_file(
+                            now_ms(),
+                            actor,
+                            "import.bank",
+                            path,
+                            &format!("{fmt} {n} tx"),
+                        );
                         return Ok(n);
                     }
                 }
             }
         }
-        Err(String::from("No /home/bank_import.{ofx,qif,csv} or /home/ledger_export.csv found"))
+        let err = String::from("No /home/bank_import.{ofx,qif,csv} or /home/ledger_export.csv found");
+        self.sem_log.log_error(now_ms(), 0, "import.bank", "/home/bank_import.*", &err);
+        Err(err)
     }
 }

@@ -5,12 +5,29 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 
 use crate::crypto::{
     self, decrypt_vault, encrypt_vault, estimate_password_entropy, generate_password, sha256,
     zeroize_bytes, zeroize_string, CryptoError, GenConfig, Strength, DEFAULT_PBKDF2_ITERS,
     MAX_GEN_LEN, MIN_GEN_LEN,
 };
+
+/// Monotonic millisecond clock usable on both FreeModOS (`target_os = "none"`) and host tests.
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 
 pub const DEFAULT_DEMO_PASSPHRASE: &str = "freemodos";
 pub const PAYLOAD_MAGIC: &[u8; 4] = b"KVP1";
@@ -208,8 +225,20 @@ pub struct VaultState {
     pub gen_masked: bool,
     pub status_msg: String,
     pub status_tone: StatusTone,
+    pub sem_log: SemanticLogger,
     rng_state: [u8; 32],
     rng_counter: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultAuditSummary {
+    pub total: usize,
+    pub strong: usize,
+    pub fair: usize,
+    pub weak: usize,
+    pub empty: usize,
+    pub reused: usize,
+    pub report_text: String,
 }
 
 impl VaultState {
@@ -217,6 +246,20 @@ impl VaultState {
     pub fn new_demo(initial_entropy: [u8; 32]) -> Self {
         let entries = demo_entries();
         let selected_id = entries.first().map(|e| e.id);
+        let mut sem_log = SemanticLogger::new("keyvault");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "keyvault",
+            "mode=demo unlocked entries=4",
+        );
         let mut state = Self {
             entries,
             next_id: 5,
@@ -240,6 +283,7 @@ impl VaultState {
             gen_masked: false,
             status_msg: String::from("Unlocked Demo Vault · 4 demo entries ready"),
             status_tone: StatusTone::Success,
+            sem_log,
             rng_state: initial_entropy,
             rng_counter: 1,
         };
@@ -262,6 +306,13 @@ impl VaultState {
                 "Corrupted vault file ignored — loaded clean Demo Vault",
                 StatusTone::Warning,
             );
+            st.sem_log.log_error(
+                now_ms(),
+                0,
+                "vault.load",
+                "/home/.appdata/keyvault/vault.kvlt",
+                "corrupted header, fell back to demo",
+            );
             return st;
         };
 
@@ -271,6 +322,28 @@ impl VaultState {
             if let Some((next_id, entries)) = parsed {
                 let selected_id = entries.first().map(|e| e.id);
                 let count = entries.len();
+                let mut sem_log = SemanticLogger::new("keyvault");
+                let ts = now_ms();
+                sem_log.log_file(
+                    ts,
+                    LogActor::App,
+                    "vault.load",
+                    "/home/.appdata/keyvault/vault.kvlt",
+                    &format!("decrypted {count} entries"),
+                );
+                sem_log.record(
+                    ts,
+                    NID_APP_CTL,
+                    0,
+                    LogKind::Lifecycle,
+                    LogLevel::Info,
+                    LogActor::App,
+                    false,
+                    true,
+                    "app.start",
+                    "keyvault",
+                    &format!("mode=disk unlocked entries={count}"),
+                );
                 let mut state = Self {
                     entries,
                     next_id,
@@ -297,6 +370,7 @@ impl VaultState {
                         if count == 1 { "y" } else { "ies" }
                     ),
                     status_tone: StatusTone::Success,
+                    sem_log,
                     rng_state: initial_entropy,
                     rng_counter: 1,
                 };
@@ -307,6 +381,28 @@ impl VaultState {
         }
 
         // Valid KVLT0001 header protected by a non-default passphrase: open locked.
+        let mut sem_log = SemanticLogger::new("keyvault");
+        let ts = now_ms();
+        sem_log.log_file(
+            ts,
+            LogActor::App,
+            "vault.load",
+            "/home/.appdata/keyvault/vault.kvlt",
+            "encrypted vault awaiting unlock",
+        );
+        sem_log.record(
+            ts,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "keyvault",
+            "mode=disk locked",
+        );
         let mut state = Self {
             entries: Vec::new(),
             next_id: 1,
@@ -330,6 +426,7 @@ impl VaultState {
             gen_masked: false,
             status_msg: String::from("Encrypted vault found — enter master passphrase to unlock"),
             status_tone: StatusTone::Neutral,
+            sem_log,
             rng_state: initial_entropy,
             rng_counter: 1,
         };
@@ -714,6 +811,132 @@ impl VaultState {
             ),
             StatusTone::Success,
         );
+    }
+
+    pub fn gen_set_length(&mut self, len: usize) {
+        let clamped = len.clamp(MIN_GEN_LEN, MAX_GEN_LEN);
+        if clamped != self.gen_cfg.length {
+            self.gen_cfg.length = clamped;
+            self.gen_regenerate();
+        }
+    }
+
+    pub fn gen_set_charset(&mut self, which: GenCharset, enabled: bool) -> bool {
+        let current = match which {
+            GenCharset::Upper => self.gen_cfg.uppercase,
+            GenCharset::Lower => self.gen_cfg.lowercase,
+            GenCharset::Digits => self.gen_cfg.digits,
+            GenCharset::Symbols => self.gen_cfg.symbols,
+        };
+        if current == enabled {
+            return true;
+        }
+        self.gen_toggle_charset(which)
+    }
+
+    pub fn set_selected_category(&mut self, cat: EntryCategory, visible_rows: usize) -> bool {
+        let Some(entry) = self.selected_entry_mut() else {
+            return false;
+        };
+        entry.category = cat;
+        self.dirty = true;
+        self.ensure_valid_selection(visible_rows);
+        self.set_status(format!("Moved entry to {}", cat.label()), StatusTone::Neutral);
+        true
+    }
+
+    /// Update the master passphrase (only while unlocked), zeroizing the previous secret.
+    /// SECURITY: NEVER logs or displays any passphrase characters!
+    pub fn set_master_passphrase(&mut self, mut next_pass: String) -> bool {
+        if self.locked || next_pass.is_empty() {
+            zeroize_string(&mut next_pass);
+            return false;
+        }
+        truncate_chars(&mut next_pass, MAX_PASS_LEN);
+        zeroize_string(&mut self.master_passphrase);
+        self.master_passphrase = next_pass;
+        self.dirty = true;
+        self.set_status(
+            "Master passphrase rotated (save vault to persist)",
+            StatusTone::Success,
+        );
+        self.sem_log.log_secret(
+            now_ms(),
+            LogActor::App,
+            NID_APP_CTL,
+            "vault.master",
+            "Master Passphrase",
+        );
+        true
+    }
+
+    /// Run a strictly zero-leak password hygiene audit across all entries.
+    /// Uses SHA-256 digests to detect reused passwords so NO plaintext password EVER
+    /// enters the audit report or status text!
+    pub fn audit_vault(&mut self) -> VaultAuditSummary {
+        let mut strong = 0usize;
+        let mut fair = 0usize;
+        let mut weak = 0usize;
+        let mut empty = 0usize;
+        let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(self.entries.len());
+        for e in &self.entries {
+            hashes.push(sha256(e.password.as_bytes()));
+        }
+        let mut reused = 0usize;
+        let mut report = String::from("KeyVault Security Audit Report (Zero-Leak / No Passwords)\n");
+        report.push_str("=========================================================\n");
+        for (i, e) in self.entries.iter().enumerate() {
+            let is_empty = e.password.is_empty();
+            let (bits, st) = e.strength();
+            let dup_count = if is_empty {
+                0
+            } else {
+                hashes.iter().filter(|h| **h == hashes[i]).count()
+            };
+            let is_reused = dup_count > 1;
+            if is_reused {
+                reused += 1;
+            }
+            if is_empty {
+                empty += 1;
+            } else {
+                match st {
+                    Strength::Weak => weak += 1,
+                    Strength::Fair => fair += 1,
+                    Strength::Strong | Strength::VeryStrong => strong += 1,
+                }
+            }
+            let title = if e.title.is_empty() { "(Untitled)" } else { &e.title };
+            report.push_str(&format!(
+                "- [{}] {} ({}) : {} bits [{}]{}\n",
+                e.category.short_tag(),
+                title,
+                e.id,
+                bits,
+                if is_empty { "Empty" } else { st.label() },
+                if is_reused { " REUSED" } else { "" }
+            ));
+        }
+        let total = self.entries.len();
+        let summary_line = format!(
+            "Audit: {total} items | {strong} strong | {fair} fair | {weak} weak | {empty} empty | {reused} reused"
+        );
+        report.push_str(&format!("\n{summary_line}\n"));
+        let tone = if weak > 0 || empty > 0 || reused > 0 {
+            StatusTone::Warning
+        } else {
+            StatusTone::Success
+        };
+        self.set_status(summary_line, tone);
+        VaultAuditSummary {
+            total,
+            strong,
+            fair,
+            weak,
+            empty,
+            reused,
+            report_text: report,
+        }
     }
 
     pub fn gen_adjust_length(&mut self, delta: i32) {

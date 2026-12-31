@@ -3,7 +3,11 @@
 use std::fs;
 use std::path::Path;
 
-use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE, ST_SELECTED};
+use app_semantic::{
+    assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+    SemanticLogger, SemanticOutcome, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE,
+    NID_APP_CTL, SCHEMA_JSON_MAX, ST_INTERACTIVE, ST_SELECTED,
+};
 use studio_io::{decode_image, parse_xml, FsBackend, MemoryFs};
 
 use crate::engine::{
@@ -15,12 +19,14 @@ use crate::export::{
     SpecimenSettings,
 };
 use crate::semantic::{
-    build_semantic_tree, handle_semantic_act, NID_BLOCK_BASE, NID_CAT_BASE, NID_CMP_NEXT,
-    NID_CMP_SWAP, NID_EXP_CSS, NID_EXP_PDF, NID_EXP_PNG, NID_EXP_SVG, NID_FAV_FILTER,
-    NID_FAV_TOGGLE, NID_FILENAME, NID_FONT_ITEM_BASE, NID_GLYPH_CELL_BASE, NID_LEAD_INC,
-    NID_META_COV_BASE, NID_PRESET_BASE, NID_PREVIEW_THEME, NID_SAMPLE_TEXT, NID_SCAN, NID_SEARCH,
-    NID_SEARCH_CLEAR, NID_SIZE_INC, NID_TAB_COMPARE, NID_TAB_GLYPHS, NID_TAB_METADATA,
-    NID_TAB_WATERFALL, NID_TRACK_INC,
+    build_semantic_tree, handle_semantic_act, merge_semantic_log, schema_json, COMMANDS,
+    NID_BLOCK_BASE, NID_CAT_BASE, NID_CMP_NEXT, NID_CMP_SWAP, NID_COMPARE_DOC, NID_EXP_CSS,
+    NID_EXP_PDF, NID_EXP_PNG, NID_EXP_SVG, NID_FAV_FILTER, NID_FAV_TOGGLE, NID_FILENAME,
+    NID_FONT_ITEM_BASE, NID_FONT_LIST, NID_GLYPH_CELL_BASE, NID_GLYPH_DOC, NID_GLYPH_GRID,
+    NID_LEAD_INC, NID_META_COV_BASE, NID_PRESET_BASE, NID_PREVIEW_THEME, NID_SAMPLE_TEXT, NID_SCAN,
+    NID_SEARCH, NID_SEARCH_CLEAR, NID_SIZE_INC, NID_SLIDER_LEADING, NID_SLIDER_SIZE,
+    NID_SLIDER_TRACKING, NID_TAB_COMPARE, NID_TAB_GLYPHS, NID_TAB_METADATA, NID_TAB_WATERFALL,
+    NID_TRACK_INC, NID_WATERFALL_DOC,
 };
 use crate::sfnt::{
     build_synthetic_sfnt, format_html_entity, format_utf8_bytes, parse_sfnt, FontCategory,
@@ -348,14 +354,31 @@ fn semantic_tree_all_tabs_36_plus_controls_and_actions() {
     let mut fs = MemoryFs::new();
     let mut state = AppState::new();
 
-    // Validate semantic tree invariants AND >= 36 interactive controls on ALL 4 tabs!
+    // Validate Semantic Control v3 invariants AND >= 36 interactive controls on ALL 4 tabs!
     for tab in [MainTab::Waterfall, MainTab::Compare, MainTab::Glyphs, MainTab::Metadata] {
         state.active_tab = tab;
         if tab == MainTab::Glyphs {
             state.sync_selected_glyph();
         }
         let tree = build_semantic_tree(&state, &l);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+        let ctl = tree.find(NID_APP_CTL).unwrap();
+        assert_eq!(ctl.role, Role::Command);
+        assert_ne!(ctl.states & (CAP_COMMAND | CAP_SET_VALUE), 0);
+        let flist = tree.find(NID_FONT_LIST).unwrap();
+        assert_eq!(flist.role, Role::ScrollArea);
+        assert_ne!(flist.states & CAP_SCROLL, 0);
+        assert_eq!(tree.find(NID_FONT_ITEM_BASE).unwrap().parent_id, NID_FONT_LIST);
+        if tab == MainTab::Waterfall {
+            assert_eq!(tree.find(NID_SLIDER_SIZE).unwrap().role, Role::Slider);
+            assert_ne!(tree.find(NID_SLIDER_TRACKING).unwrap().states & CAP_ADJUST, 0);
+            assert_eq!(tree.find(NID_WATERFALL_DOC).unwrap().role, Role::Canvas);
+        }
+        if tab == MainTab::Glyphs {
+            assert_eq!(tree.find(NID_GLYPH_GRID).unwrap().role, Role::ScrollArea);
+            assert_eq!(tree.find(NID_GLYPH_CELL_BASE).unwrap().parent_id, NID_GLYPH_GRID);
+            assert_eq!(tree.find(NID_GLYPH_DOC).unwrap().role, Role::Canvas);
+        }
         let interactive = tree
             .nodes()
             .iter()
@@ -475,4 +498,251 @@ fn waterfall_scaling_compare_ellipsis_and_bilinear_sampler_invariants() {
     assert!(mid > 100 && mid < 255, "expected smooth mid transition, got {mid}");
     assert_eq!(sample_alpha_bilinear(&buf, 2, 2, 0, 0, 8, 8, true), 255);
     assert_eq!(sample_alpha_bilinear(&buf, 2, 2, 7, 7, 8, 8, true), 0);
+}
+
+#[test]
+fn semantic_v3_commands_sliders_kerning_glyphs_canvas_scroll_adjust() {
+    let l = layout();
+    let mut fs = MemoryFs::new();
+    let mut state = AppState::new();
+
+    // 1. NID_APP_CTL Command + SetValue fallback across all fontstudio features
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::SetValue("preview preset=kr theme=light")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert!(state.settings.sample_text.contains("다람쥐"));
+    assert!(!state.settings.dark_preview);
+
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("size =28")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.settings.base_size_px, 28);
+
+    // Global tracking + optical pair kerning
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("kerning +3")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.settings.tracking_px, 3);
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("kerning pair=AV val=-75")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.kerning_pair('A', 'V'), -75);
+
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("leading =180")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.settings.line_height_pct, 180);
+
+    // Sliders Adjust + SetValue + Focus
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &mut fs,
+            NID_SLIDER_SIZE,
+            SemanticAction::Adjust("+4")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.settings.base_size_px, 32);
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &mut fs,
+            NID_SLIDER_TRACKING,
+            SemanticAction::Adjust("dec")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.settings.tracking_px, 2);
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &mut fs,
+            NID_SLIDER_LEADING,
+            SemanticAction::SetValue("160")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.settings.line_height_pct, 160);
+
+    // Canvas Command + Scroll on Waterfall
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &mut fs,
+            NID_WATERFALL_DOC,
+            SemanticAction::Scroll("up")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.settings.base_size_px, 36);
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &mut fs,
+            NID_WATERFALL_DOC,
+            SemanticAction::Command("metrics")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert!(state.status.contains("UPM:"));
+
+    // Catalog, Compare, Glyphs, Metrics, Export, Help, Schema, Status
+    for cmd in [
+        "font.select Mono",
+        "font.scroll down",
+        "font.scroll top",
+        "search serif",
+        "search ",
+        "category mono",
+        "category all",
+        "favorite toggle",
+        "favorite on",
+        "favorite filter",
+        "favorite filter",
+        "scan",
+        "reset_typo",
+        "tab compare",
+        "compare next",
+        "compare swap",
+        "compare reset",
+        "glyph.block hangul",
+        "glyph.page next",
+        "glyph.page prev",
+        "glyph.select U+0041",
+        "metrics U+0042",
+        "filename v3_spec",
+        "export pdf",
+        "export svg",
+        "export css",
+        "export png",
+        "tab metadata",
+        "help",
+        "schema",
+        "status",
+    ] {
+        assert_eq!(
+            handle_semantic_act(&mut state, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+            SemanticOutcome::Ok,
+            "command failed: {cmd}"
+        );
+    }
+
+    assert!(fs.read_file("/home/v3_spec.pdf", 1024 * 1024).is_ok());
+    assert!(fs.read_file("/home/v3_spec.svg", 1024 * 1024).is_ok());
+    assert!(fs.read_file("/home/v3_spec.css", 1024 * 1024).is_ok());
+    assert!(fs.read_file("/home/v3_spec.png", 1024 * 1024).is_ok());
+
+    // ScrollArea + Canvas Scroll across Compare and Glyphs tabs
+    state.active_tab = MainTab::Compare;
+    assert_eq!(
+        handle_semantic_act(&mut state, &mut fs, NID_COMPARE_DOC, SemanticAction::Scroll("next")),
+        SemanticOutcome::Ok
+    );
+    state.active_tab = MainTab::Glyphs;
+    state.set_glyph_block(UnicodeBlock::BasicLatin);
+    assert_eq!(
+        handle_semantic_act(&mut state, &mut fs, NID_GLYPH_GRID, SemanticAction::Scroll("down")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &mut fs, NID_GLYPH_DOC, SemanticAction::Scroll("prev")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &mut fs, NID_FONT_LIST, SemanticAction::Scroll("down")),
+        SemanticOutcome::Ok
+    );
+
+    // Malformed commands return Unsupported cleanly
+    for bad in ["", "bogus", "tab nope", "category nope", "size bogus", "kerning bogus", "export bmp", "glyph.block mars"] {
+        assert_eq!(
+            handle_semantic_act(&mut state, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+            SemanticOutcome::Unsupported,
+            "expected Unsupported for {bad:?}"
+        );
+    }
+
+    let final_tree = build_semantic_tree(&state, &l);
+    final_tree.assert_valid_v3(WIN_W, WIN_H);
+}
+
+#[test]
+fn semantic_logger_dispatch_bounded_and_redacted() {
+    let l = layout();
+    let mut fs = MemoryFs::new();
+    let mut state = AppState::new();
+    let pre_tree = build_semantic_tree(&state, &l);
+
+    let mut log = core::mem::replace(&mut state.sem_log, SemanticLogger::new("fontstudio"));
+    let out = dispatch_action_logged(
+        NID_APP_CTL,
+        55,
+        Some(SemanticAction::SetValue("kerning pair=To val=-50")),
+        &mut log,
+        2000,
+        Some(&pre_tree),
+        |nid, act| handle_semantic_act(&mut state, &mut fs, nid, act),
+    );
+    let dom = core::mem::replace(&mut state.sem_log, log);
+    merge_semantic_log(&mut state.sem_log, &dom);
+
+    assert_eq!(out, SemanticOutcome::Ok);
+    assert_eq!(state.kerning_pair('T', 'o'), -50);
+    assert!(state.sem_log.entries().iter().any(|e| e.kind == LogKind::Cmd));
+    assert_logger_bounded_and_redacted(&mut state.sem_log);
+}
+
+#[test]
+fn semantic_schema_json_valid_bounded_and_synced() {
+    let state = AppState::new();
+    let l = layout();
+    let json = schema_json(&state, &l);
+    assert!(
+        json.len() <= SCHEMA_JSON_MAX,
+        "schema_json exceeded 8 KiB: {} bytes",
+        json.len()
+    );
+    assert!(json.contains("\"app_id\":\"fontstudio\""));
+    for cmd in COMMANDS {
+        let needle = format!("\"verb\":\"{}\"", cmd.verb);
+        assert!(json.contains(&needle), "schema missing verb {}", cmd.verb);
+    }
+
+    let disk = include_str!("../semantic.schema.json").trim();
+    assert!(disk.len() <= SCHEMA_JSON_MAX);
+    assert_eq!(
+        disk, json,
+        "checked-in semantic.schema.json must match schema_json(&AppState::new(), &layout())"
+    );
 }

@@ -16,6 +16,10 @@ pub const LEFT_PANE_RECT: Rect = Rect::from_xywh(14, 112, 568, 472);
 pub const RIGHT_PANE_RECT: Rect = Rect::from_xywh(592, 112, 314, 472);
 pub const STATUS_RECT: Rect = Rect::from_xywh(14, 590, 892, 28);
 
+/// Reserved root `NID_APP_CTL` (`id=1`) semantic command controller rect in the titlebar band
+/// (strictly in-bounds and disjoint from caption buttons and Row 1 controls).
+pub const APP_CTL_RECT: Rect = Rect::from_xywh(14, 4, 820, 24);
+
 // Row 1: Action toolbar (y = 38..68)
 pub const fn btn_seed_demo() -> Rect {
     Rect::from_xywh(14, 38, 92, 30)
@@ -64,9 +68,12 @@ pub const fn btn_clear_search() -> Rect {
     Rect::from_xywh(838, 74, 68, 30)
 }
 
-// Left Pane: pagination + 14 visible fact rows
+// Left Pane: scroll header + pagination + 14 visible fact rows
 pub const fn left_header_rect() -> Rect {
     Rect::from_xywh(14, 112, 568, 28)
+}
+pub const fn facts_scroll_rect() -> Rect {
+    Rect::from_xywh(16, 114, 442, 24)
 }
 pub const fn btn_prev_page() -> Rect {
     Rect::from_xywh(464, 114, 54, 24)
@@ -78,7 +85,7 @@ pub const fn fact_row_rect(i: usize) -> Rect {
     Rect::from_xywh(18, 144 + (i as i32) * 31, 560, 29)
 }
 
-// Right Pane: inspector tabs + selected fact card + body + bottom action buttons
+// Right Pane: inspector tabs + selected fact card + body + passphrase + bottom action buttons
 pub const fn inspector_tab_rect(i: usize) -> Rect {
     match i {
         0 => Rect::from_xywh(592, 112, 102, 28),
@@ -91,6 +98,12 @@ pub const fn selected_card_rect() -> Rect {
 }
 pub const fn inspector_body_rect() -> Rect {
     Rect::from_xywh(596, 240, 306, 298)
+}
+pub const fn inspector_scroll_rect() -> Rect {
+    Rect::from_xywh(596, 240, 306, 264)
+}
+pub const fn passphrase_input_rect() -> Rect {
+    Rect::from_xywh(596, 508, 306, 30)
 }
 pub const fn btn_insp_primary() -> Rect {
     Rect::from_xywh(596, 546, 150, 30)

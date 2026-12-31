@@ -5,6 +5,7 @@
 //! bar/sparkline, WIP warning badges, and full `FieldIme` + OS-Native Semantic UI.
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -19,7 +20,7 @@ use winproto::{
     VK_TAB, VK_UP, WS_VISIBLE,
 };
 
-use crate::engine::{BoardDocument, MAX_VISIBLE_PER_COL};
+use crate::engine::{now_ms, BoardDocument, MAX_VISIBLE_PER_COL};
 use crate::layout::{
     self, UiTarget, BOARD_RECT, INSPECTOR_RECT, RIBBON_RECT, STATUS_RECT, TOOLBAR_RECT, WIN_H,
     WIN_W, WIN_X, WIN_Y,
@@ -28,7 +29,15 @@ use crate::model::{
     Card, Column, FocusField, Priority, PriorityFilter, SprintMetrics, Tag, TagFilter,
     BURNDOWN_DAYS, COLUMN_COUNT, STORY_POINTS, SUBTASK_COUNT,
 };
-use crate::semantic;
+use crate::semantic::{
+    self, NID_ADD_CARD, NID_APP_CTL, NID_CARD_SLOT_BASE, NID_COL_ADD_BASE,
+    NID_COL_SCROLL_AREA_BASE, NID_COL_SCROLL_DN_BASE, NID_COL_SCROLL_UP_BASE, NID_DEL_CARD,
+    NID_DUP_CARD, NID_EXPORT_CSV, NID_EXPORT_MD, NID_EXPORT_PDF, NID_FILTER_PRI_BASE,
+    NID_FILTER_TAG_BASE, NID_INSP_ASSIGNEE, NID_INSP_DESC, NID_INSP_DUE, NID_INSP_PRI_BASE,
+    NID_INSP_PTS_BASE, NID_INSP_SUBTASK_BASE, NID_INSP_TAG_BASE, NID_INSP_TITLE, NID_LOAD_JSON,
+    NID_MOVE_DOWN, NID_MOVE_LEFT, NID_MOVE_RIGHT, NID_MOVE_UP, NID_REDO, NID_RELOAD_DEMO,
+    NID_RESET_FILTERS, NID_SAVE_JSON, NID_SEARCH, NID_UNDO,
+};
 
 #[inline]
 fn c(rgb: u32) -> Color {
@@ -267,17 +276,37 @@ impl App {
         tree.commit_if_changed(client, win, &mut self.semantic_hash);
     }
 
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "kanbanflow",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
     fn handle_ui_click(&mut self, target: UiTarget) {
+        let ts = now_ms();
         match target {
             UiTarget::SearchInput => {
                 self.set_focus(FocusField::Search);
                 self.doc.status = String::from("Filtering cards by search text...");
+                self.doc.sem_log.log_human(ts, NID_SEARCH, "focus", "Search Cards", "");
                 return;
             }
             UiTarget::InspTitle => {
                 if self.doc.selected_card().is_some() {
                     self.set_focus(FocusField::Title);
                     self.doc.status = String::from("Editing card title (Enter=done, Tab=next)");
+                    self.doc.sem_log.log_human(ts, NID_INSP_TITLE, "focus", "Card Title", "");
                 }
                 return;
             }
@@ -285,6 +314,7 @@ impl App {
                 if self.doc.selected_card().is_some() {
                     self.set_focus(FocusField::Assignee);
                     self.doc.status = String::from("Editing assignee (Enter=done, Tab=next)");
+                    self.doc.sem_log.log_human(ts, NID_INSP_ASSIGNEE, "focus", "Card Assignee", "");
                 }
                 return;
             }
@@ -292,6 +322,7 @@ impl App {
                 if self.doc.selected_card().is_some() {
                     self.set_focus(FocusField::DueDate);
                     self.doc.status = String::from("Editing due date (YYYY-MM-DD)");
+                    self.doc.sem_log.log_human(ts, NID_INSP_DUE, "focus", "Card Due Date", "");
                 }
                 return;
             }
@@ -299,6 +330,7 @@ impl App {
                 if self.doc.selected_card().is_some() {
                     self.set_focus(FocusField::Description);
                     self.doc.status = String::from("Editing card notes (Enter=done)");
+                    self.doc.sem_log.log_human(ts, NID_INSP_DESC, "focus", "Card Description", "");
                 }
                 return;
             }
@@ -310,100 +342,191 @@ impl App {
         match target {
             UiTarget::AddCard => {
                 self.doc.add_card();
+                self.doc.sem_log.log_human(ts, NID_ADD_CARD, "click", "Add Card", &self.doc.status.clone());
             }
             UiTarget::Undo => {
                 self.doc.undo();
+                self.doc.sem_log.log_human(ts, NID_UNDO, "click", "Undo", &self.doc.status.clone());
             }
             UiTarget::Redo => {
                 self.doc.redo();
+                self.doc.sem_log.log_human(ts, NID_REDO, "click", "Redo", &self.doc.status.clone());
             }
             UiTarget::SaveJson => {
-                if let Err(e) = self.doc.save_json_to_fs(&mut self.fs) {
+                if let Err(e) = self.doc.save_json_to_fs_as(&mut self.fs, LogActor::Human) {
                     self.doc.status = format!("Save failed: {e}");
                 }
+                self.doc.sem_log.log_human(ts, NID_SAVE_JSON, "click", "Save Board", &self.doc.status.clone());
             }
             UiTarget::LoadJson => {
-                if let Err(e) = self.doc.load_json_from_fs(&self.fs) {
+                if let Err(e) = self.doc.load_json_from_fs_as(&self.fs, LogActor::Human) {
                     self.doc.status = format!("Load failed: {e}");
                 }
+                self.doc.sem_log.log_human(ts, NID_LOAD_JSON, "click", "Load Board", &self.doc.status.clone());
             }
             UiTarget::ExportMd => {
-                if let Err(e) = self.doc.export_markdown_to_fs(&mut self.fs) {
+                if let Err(e) = self.doc.export_markdown_to_fs_as(&mut self.fs, LogActor::Human) {
                     self.doc.status = format!("Markdown export failed: {e}");
                 }
+                self.doc.sem_log.log_human(ts, NID_EXPORT_MD, "click", "Export MD", &self.doc.status.clone());
             }
             UiTarget::ExportCsv => {
-                if let Err(e) = self.doc.export_csv_to_fs(&mut self.fs) {
+                if let Err(e) = self.doc.export_csv_to_fs_as(&mut self.fs, LogActor::Human) {
                     self.doc.status = format!("CSV export failed: {e}");
                 }
+                self.doc.sem_log.log_human(ts, NID_EXPORT_CSV, "click", "Export CSV", &self.doc.status.clone());
             }
             UiTarget::ExportPdf => {
-                if let Err(e) = self.doc.export_pdf_to_fs(&mut self.fs) {
+                if let Err(e) = self.doc.export_pdf_to_fs_as(&mut self.fs, LogActor::Human) {
                     self.doc.status = format!("PDF export failed: {e}");
                 }
+                self.doc.sem_log.log_human(ts, NID_EXPORT_PDF, "click", "Export PDF", &self.doc.status.clone());
             }
             UiTarget::ReloadDemo => {
                 self.doc.reload_showcase();
+                self.doc.sem_log.log_human(ts, NID_RELOAD_DEMO, "click", "Reload Demo", "showcase");
             }
             UiTarget::FilterPriority(i) => {
                 if let Some(&pf) = PriorityFilter::ALL_MODES.get(i) {
                     self.doc.set_priority_filter(pf);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_FILTER_PRI_BASE + i as u32,
+                        "click",
+                        "Filter Priority",
+                        pf.label(),
+                    );
                 }
             }
             UiTarget::ResetFilters => {
                 self.doc.reset_filters();
+                self.doc.sem_log.log_human(ts, NID_RESET_FILTERS, "click", "Reset Filters", "cleared");
             }
             UiTarget::FilterTag(i) => {
                 if let Some(&tf) = TagFilter::ALL_MODES.get(i) {
                     self.doc.set_tag_filter(tf);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_FILTER_TAG_BASE + i as u32,
+                        "click",
+                        "Filter Tag",
+                        tf.label(),
+                    );
                 }
             }
             UiTarget::ColAdd(ci) => {
-                self.doc.add_card_in_column(Column::from_index(ci));
+                let col = Column::from_index(ci);
+                self.doc.add_card_in_column(col);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_COL_ADD_BASE + ci as u32,
+                    "click",
+                    col.name(),
+                    &self.doc.status.clone(),
+                );
             }
             UiTarget::CardSlot(ci, slot) => {
                 let vis = self.doc.visible_ids_in_col(Column::from_index(ci));
                 if let Some(&id) = vis.get(slot) {
                     self.doc.select_card(id);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_CARD_SLOT_BASE + (ci * MAX_VISIBLE_PER_COL + slot) as u32,
+                        "select",
+                        "Card",
+                        &format!("id={id}"),
+                    );
                 }
             }
             UiTarget::ColScrollUp(ci) => {
-                self.doc.scroll_column(Column::from_index(ci), -1);
+                let col = Column::from_index(ci);
+                self.doc.scroll_column(col, -1);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_COL_SCROLL_UP_BASE + ci as u32,
+                    "scroll",
+                    col.name(),
+                    &format!("offset={}", self.doc.col_scroll[ci]),
+                );
             }
             UiTarget::ColScrollDown(ci) => {
-                self.doc.scroll_column(Column::from_index(ci), 1);
+                let col = Column::from_index(ci);
+                self.doc.scroll_column(col, 1);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_COL_SCROLL_DN_BASE + ci as u32,
+                    "scroll",
+                    col.name(),
+                    &format!("offset={}", self.doc.col_scroll[ci]),
+                );
             }
             UiTarget::MoveLeft => {
                 self.doc.move_selected_left();
+                self.doc.sem_log.log_human(ts, NID_MOVE_LEFT, "click", "Move Left", &self.doc.status.clone());
             }
             UiTarget::MoveRight => {
                 self.doc.move_selected_right();
+                self.doc.sem_log.log_human(ts, NID_MOVE_RIGHT, "click", "Move Right", &self.doc.status.clone());
             }
             UiTarget::MoveUp => {
                 self.doc.move_selected_up();
+                self.doc.sem_log.log_human(ts, NID_MOVE_UP, "click", "Move Up", &self.doc.status.clone());
             }
             UiTarget::MoveDown => {
                 self.doc.move_selected_down();
+                self.doc.sem_log.log_human(ts, NID_MOVE_DOWN, "click", "Move Down", &self.doc.status.clone());
             }
             UiTarget::DupCard => {
                 self.doc.duplicate_selected();
+                self.doc.sem_log.log_human(ts, NID_DUP_CARD, "click", "Duplicate", &self.doc.status.clone());
             }
             UiTarget::DelCard => {
                 self.doc.delete_selected();
+                self.doc.sem_log.log_human(ts, NID_DEL_CARD, "click", "Delete", &self.doc.status.clone());
             }
             UiTarget::InspPriority(i) => {
-                self.doc.set_selected_priority(Priority::from_index(i));
+                let pri = Priority::from_index(i);
+                self.doc.set_selected_priority(pri);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_INSP_PRI_BASE + i as u32,
+                    "click",
+                    "Priority",
+                    pri.code(),
+                );
             }
             UiTarget::InspTag(i) => {
-                self.doc.set_selected_tag(Tag::from_index(i));
+                let tag = Tag::from_index(i);
+                self.doc.set_selected_tag(tag);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_INSP_TAG_BASE + i as u32,
+                    "click",
+                    "Tag",
+                    tag.name(),
+                );
             }
             UiTarget::InspPoints(i) => {
                 if let Some(&pts) = STORY_POINTS.get(i) {
                     self.doc.set_selected_points(pts);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_INSP_PTS_BASE + i as u32,
+                        "click",
+                        "Story Points",
+                        &format!("{pts}pt"),
+                    );
                 }
             }
             UiTarget::InspSubtask(i) => {
                 self.doc.toggle_subtask(i);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_INSP_SUBTASK_BASE + i as u32,
+                    "toggle",
+                    "Subtask",
+                    &self.doc.status.clone(),
+                );
             }
             UiTarget::SearchInput
             | UiTarget::InspTitle
@@ -489,6 +612,7 @@ impl App {
     }
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
+        let ts = now_ms();
         let ctrl = (mods & MOD_CTRL) != 0;
         let shift = (mods & MOD_SHIFT) != 0;
 
@@ -498,32 +622,40 @@ impl App {
                 match b.to_ascii_lowercase() {
                     b'z' => {
                         self.flush_ime();
-                        return self.doc.undo();
+                        let ok = self.doc.undo();
+                        self.doc.sem_log.log_human(ts, NID_UNDO, "key.shortcut", "Ctrl+Z", &self.doc.status.clone());
+                        return ok;
                     }
                     b'y' => {
                         self.flush_ime();
-                        return self.doc.redo();
+                        let ok = self.doc.redo();
+                        self.doc.sem_log.log_human(ts, NID_REDO, "key.shortcut", "Ctrl+Y", &self.doc.status.clone());
+                        return ok;
                     }
                     b'n' => {
                         self.flush_ime();
                         self.doc.add_card();
                         self.set_focus(FocusField::Title);
+                        self.doc.sem_log.log_human(ts, NID_ADD_CARD, "key.shortcut", "Ctrl+N", &self.doc.status.clone());
                         return true;
                     }
                     b'd' => {
                         self.flush_ime();
                         self.doc.duplicate_selected();
+                        self.doc.sem_log.log_human(ts, NID_DUP_CARD, "key.shortcut", "Ctrl+D", &self.doc.status.clone());
                         return true;
                     }
                     b's' => {
                         self.flush_ime();
-                        if let Err(e) = self.doc.save_json_to_fs(&mut self.fs) {
+                        if let Err(e) = self.doc.save_json_to_fs_as(&mut self.fs, LogActor::Human) {
                             self.doc.status = format!("Save failed: {e}");
                         }
+                        self.doc.sem_log.log_human(ts, NID_SAVE_JSON, "key.shortcut", "Ctrl+S", &self.doc.status.clone());
                         return true;
                     }
                     b'f' => {
                         self.set_focus(FocusField::Search);
+                        self.doc.sem_log.log_human(ts, NID_SEARCH, "key.shortcut", "Ctrl+F", "focus search");
                         return true;
                     }
                     _ => {}
@@ -547,16 +679,34 @@ impl App {
 
         // Focused text editing mode
         if self.doc.focus != FocusField::None {
+            let field = self.doc.focus;
+            let field_nid = match field {
+                FocusField::Search => NID_SEARCH,
+                FocusField::Title => NID_INSP_TITLE,
+                FocusField::Assignee => NID_INSP_ASSIGNEE,
+                FocusField::DueDate => NID_INSP_DUE,
+                FocusField::Description => NID_INSP_DESC,
+                FocusField::None => 0,
+            };
             match vk {
                 VK_ESCAPE | VK_RETURN => {
                     self.set_focus(FocusField::None);
+                    self.doc.sem_log.log_human(ts, field_nid, "edit.commit", "field", "done");
                     return true;
                 }
                 VK_BACK => {
-                    return self.apply_text_key(self.doc.focus, vk, mods, input, true);
+                    let ok = self.apply_text_key(field, vk, mods, input, true);
+                    if ok {
+                        self.doc.sem_log.log_human(ts, field_nid, "edit.type", "field", "backspace");
+                    }
+                    return ok;
                 }
                 _ => {
-                    return self.apply_text_key(self.doc.focus, vk, mods, input, false);
+                    let ok = self.apply_text_key(field, vk, mods, input, false);
+                    if ok {
+                        self.doc.sem_log.log_human(ts, field_nid, "edit.type", "field", "char");
+                    }
+                    return ok;
                 }
             }
         }
@@ -565,38 +715,53 @@ impl App {
         match vk {
             VK_LEFT => {
                 if shift {
-                    return self.doc.move_selected_left();
+                    let ok = self.doc.move_selected_left();
+                    self.doc.sem_log.log_human(ts, NID_MOVE_LEFT, "key.move", "Shift+Left", &self.doc.status.clone());
+                    return ok;
                 }
                 self.doc.select_adjacent_column(-1);
+                self.doc.sem_log.log_human(ts, NID_APP_CTL, "key.nav", "Left", &self.doc.status.clone());
                 return true;
             }
             VK_RIGHT => {
                 if shift {
-                    return self.doc.move_selected_right();
+                    let ok = self.doc.move_selected_right();
+                    self.doc.sem_log.log_human(ts, NID_MOVE_RIGHT, "key.move", "Shift+Right", &self.doc.status.clone());
+                    return ok;
                 }
                 self.doc.select_adjacent_column(1);
+                self.doc.sem_log.log_human(ts, NID_APP_CTL, "key.nav", "Right", &self.doc.status.clone());
                 return true;
             }
             VK_UP => {
                 if shift {
-                    return self.doc.move_selected_up();
+                    let ok = self.doc.move_selected_up();
+                    self.doc.sem_log.log_human(ts, NID_MOVE_UP, "key.move", "Shift+Up", &self.doc.status.clone());
+                    return ok;
                 }
                 self.doc.select_prev_in_column();
+                self.doc.sem_log.log_human(ts, NID_APP_CTL, "key.nav", "Up", &self.doc.status.clone());
                 return true;
             }
             VK_DOWN => {
                 if shift {
-                    return self.doc.move_selected_down();
+                    let ok = self.doc.move_selected_down();
+                    self.doc.sem_log.log_human(ts, NID_MOVE_DOWN, "key.move", "Shift+Down", &self.doc.status.clone());
+                    return ok;
                 }
                 self.doc.select_next_in_column();
+                self.doc.sem_log.log_human(ts, NID_APP_CTL, "key.nav", "Down", &self.doc.status.clone());
                 return true;
             }
             VK_DELETE => {
-                return self.doc.delete_selected();
+                let ok = self.doc.delete_selected();
+                self.doc.sem_log.log_human(ts, NID_DEL_CARD, "key.shortcut", "Delete", &self.doc.status.clone());
+                return ok;
             }
             VK_ESCAPE => {
                 if self.doc.has_active_filter() {
                     self.doc.reset_filters();
+                    self.doc.sem_log.log_human(ts, NID_RESET_FILTERS, "key.shortcut", "Escape", "reset filters");
                     return true;
                 }
                 return false;
@@ -606,17 +771,46 @@ impl App {
 
         if let Some(b) = vk_to_ascii(vk, 0) {
             match b {
-                b'[' => return self.doc.move_selected_left(),
-                b']' => return self.doc.move_selected_right(),
-                b'k' | b'K' => return self.doc.move_selected_up(),
-                b'j' | b'J' => return self.doc.move_selected_down(),
+                b'[' => {
+                    let ok = self.doc.move_selected_left();
+                    self.doc.sem_log.log_human(ts, NID_MOVE_LEFT, "key.move", "[", &self.doc.status.clone());
+                    return ok;
+                }
+                b']' => {
+                    let ok = self.doc.move_selected_right();
+                    self.doc.sem_log.log_human(ts, NID_MOVE_RIGHT, "key.move", "]", &self.doc.status.clone());
+                    return ok;
+                }
+                b'k' | b'K' => {
+                    let ok = self.doc.move_selected_up();
+                    self.doc.sem_log.log_human(ts, NID_MOVE_UP, "key.move", "k", &self.doc.status.clone());
+                    return ok;
+                }
+                b'j' | b'J' => {
+                    let ok = self.doc.move_selected_down();
+                    self.doc.sem_log.log_human(ts, NID_MOVE_DOWN, "key.move", "j", &self.doc.status.clone());
+                    return ok;
+                }
                 b'/' => {
                     self.set_focus(FocusField::Search);
+                    self.doc.sem_log.log_human(ts, NID_SEARCH, "key.shortcut", "/", "focus search");
                     return true;
                 }
-                b'1' => return self.doc.toggle_subtask(0),
-                b'2' => return self.doc.toggle_subtask(1),
-                b'3' => return self.doc.toggle_subtask(2),
+                b'1' => {
+                    let ok = self.doc.toggle_subtask(0);
+                    self.doc.sem_log.log_human(ts, NID_INSP_SUBTASK_BASE, "key.toggle", "1", &self.doc.status.clone());
+                    return ok;
+                }
+                b'2' => {
+                    let ok = self.doc.toggle_subtask(1);
+                    self.doc.sem_log.log_human(ts, NID_INSP_SUBTASK_BASE + 1, "key.toggle", "2", &self.doc.status.clone());
+                    return ok;
+                }
+                b'3' => {
+                    let ok = self.doc.toggle_subtask(2);
+                    self.doc.sem_log.log_human(ts, NID_INSP_SUBTASK_BASE + 2, "key.toggle", "3", &self.doc.status.clone());
+                    return ok;
+                }
                 _ => {}
             }
         }
@@ -1831,6 +2025,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed state guarantees 64 KiB bare-metal user stack safety
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1845,6 +2040,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1857,6 +2053,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1867,10 +2064,19 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::SemanticAct(act) => {
                     app.flush_ime();
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let ts_ms = now_ms();
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let mut log = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("kanbanflow"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log,
+                        ts_ms,
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -1881,6 +2087,9 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let domain_log = core::mem::replace(&mut app.doc.sem_log, log);
+                    semantic::merge_semantic_log(&mut app.doc.sem_log, &domain_log);
+                    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
                     if mutated {
                         redraw = true;
                         user_interaction = true;
@@ -1890,6 +2099,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1932,7 +2142,15 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         for ci in 0..COLUMN_COUNT {
                             if layout::col_panel_rect(ci).contains_point(p.x, p.y) {
                                 let delta = if p.wheel > 0 { -1 } else { 1 };
-                                app.doc.scroll_column(Column::from_index(ci), delta);
+                                let col = Column::from_index(ci);
+                                app.doc.scroll_column(col, delta);
+                                app.doc.sem_log.log_human(
+                                    now_ms(),
+                                    NID_COL_SCROLL_AREA_BASE + ci as u32,
+                                    "wheel.scroll",
+                                    col.name(),
+                                    &format!("offset={}", app.doc.col_scroll[ci]),
+                                );
                                 redraw = true;
                                 user_interaction = true;
                                 break;
@@ -1953,6 +2171,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             last_win_pos = (win.x, win.y);
         }
 
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {
             return 0;

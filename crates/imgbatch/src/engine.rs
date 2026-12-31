@@ -7,10 +7,26 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::Rect;
 
 use crate::codecs::{encode_image, Image, ImageFormat};
 use crate::samples;
+
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 
 pub const WIN_X: i32 = 90;
 pub const WIN_Y: i32 = 55;
@@ -859,6 +875,7 @@ pub struct AppState {
     pub total_exported_files: usize,
     pub total_exported_bytes: usize,
     pub extra_sample_seq: usize,
+    pub sem_log: SemanticLogger,
 }
 
 fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
@@ -911,8 +928,27 @@ impl AppState {
             total_exported_files: 0,
             total_exported_bytes: 0,
             extra_sample_seq: 0,
+            sem_log: SemanticLogger::new("imgbatch"),
         };
         state.rebuild_preview();
+        state.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "imgbatch",
+            &format!(
+                "queue={} preset={} fmt={}",
+                state.queue.len(),
+                state.config.preset.map(|p| p.key()).unwrap_or("custom"),
+                state.config.format.ext()
+            ),
+        );
         state
     }
 
@@ -1291,11 +1327,28 @@ impl AppState {
     }
 
     pub fn rotate_90(&mut self) {
-        self.config.rotation = (self.config.rotation + 1) & 3;
+        self.set_rotation((self.config.rotation + 1) & 3);
+    }
+
+    pub fn set_rotation(&mut self, quarter_turns: u8) {
+        self.config.rotation = quarter_turns & 3;
         self.config.preset = None;
         self.invalidate_exports();
         self.rebuild_preview();
         self.status = format!("Rotation: {} deg", (self.config.rotation as u32) * 90);
+    }
+
+    pub fn set_filter_enabled(&mut self, kind: FilterKind, enabled: bool) {
+        if self.config.filter_enabled(kind) != enabled {
+            self.toggle_filter(kind);
+        } else {
+            self.status = format!(
+                "Filter {} {} ({} active pipeline ops)",
+                kind.label(),
+                if enabled { "ON" } else { "OFF" },
+                self.config.active_filter_count()
+            );
+        }
     }
 
     pub fn toggle_flip_h(&mut self) {
@@ -1598,6 +1651,7 @@ pub struct SliderRects {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Layout {
+    pub app_control: Rect,
     pub toolbar: Rect,
     pub preset_btns: [Rect; 5],
     pub reset_btn: Rect,
@@ -1611,6 +1665,7 @@ pub struct Layout {
     pub queue_scroll_down: Rect,
     pub filter_box: Rect,
     pub filter_clear_btn: Rect,
+    pub queue_list_rect: Rect,
     pub queue_rows: [Rect; QUEUE_VISIBLE_ROWS],
     pub queue_checks: [Rect; QUEUE_VISIBLE_ROWS],
     pub queue_summary: Rect,
@@ -1715,6 +1770,7 @@ pub fn layout() -> Layout {
     let metrics_c3 = Rect::new(metrics_bar.left + 254, metrics_bar.top, metrics_bar.right - 6, metrics_bar.bottom);
 
     Layout {
+        app_control: Rect::from_xywh(0, 0, WIN_W as i32, 32),
         toolbar: Rect::new(8, 36, 812, 72),
         preset_btns,
         reset_btn: Rect::from_xywh(377, 41, 52, 26),
@@ -1728,6 +1784,7 @@ pub fn layout() -> Layout {
         queue_scroll_down: Rect::from_xywh(190, 81, 18, 18),
         filter_box: Rect::from_xywh(14, 103, 194, 24),
         filter_clear_btn: Rect::from_xywh(186, 106, 19, 18),
+        queue_list_rect: Rect::new(14, 132, 208, 420),
         queue_rows,
         queue_checks,
         queue_summary: Rect::new(14, 426, 208, 486),

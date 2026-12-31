@@ -101,6 +101,22 @@ pub enum UiTarget {
 }
 
 // ============================================================================
+// Root Semantic Command Controller (`NID_APP_CTL = 1`, titlebar strip)
+// ============================================================================
+
+pub fn app_control_rect() -> Rect {
+    Rect::from_xywh(8, 4, WIN_W - 88, 24)
+}
+
+pub fn led_tx_scroll_rect() -> Rect {
+    Rect::from_xywh(12, 138, 572, 22)
+}
+
+pub fn rec_bill_scroll_rect() -> Rect {
+    Rect::from_xywh(14, 146, 496, 20)
+}
+
+// ============================================================================
 // Persistent Top Toolbar (`y = 37..63`, `h = 26`)
 // ============================================================================
 

@@ -6,6 +6,7 @@ pub const WIN_X: i32 = 62;
 pub const WIN_Y: i32 = 48;
 pub const WIN_W: i32 = 900;
 pub const WIN_H: i32 = 600;
+pub const TITLEBAR_H: i32 = 32;
 
 pub const ROW_HDR_W: i32 = 38;
 pub const COL_HDR_H: i32 = 24;
@@ -73,6 +74,7 @@ pub struct Layout {
     pub visible_cols: usize,
     pub col_widths: [i32; MAX_VISIBLE_COLS],
 
+    pub app_control: Rect,
     pub toolbar: Rect,
     pub btn_new: Rect,
     pub btn_open: Rect,
@@ -111,6 +113,7 @@ pub struct Layout {
     pub chart_canvas: Rect,
     pub chart_legend: Rect,
     pub file_refresh_btn: Rect,
+    pub file_list: Rect,
     pub file_rows: [Rect; MAX_VISIBLE_FILES],
 
     pub sheet_bar: Rect,
@@ -123,6 +126,7 @@ pub struct Layout {
 
 impl Layout {
     pub fn compute(sidebar_open: bool) -> Self {
+        let app_control = Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H);
         let toolbar = Rect::new(1, 32, WIN_W - 1, 66);
         let y = 37;
         let h = 24;
@@ -202,6 +206,12 @@ impl Layout {
         let chart_legend = Rect::new(sidebar.left + 8, sidebar.top + 314, sidebar.right - 8, sidebar.bottom - 8);
 
         let file_refresh_btn = Rect::from_xywh(sidebar.right - 74, sidebar.top + 36, 66, 22);
+        let file_list = Rect::new(
+            sidebar.left + 8,
+            sidebar.top + 64,
+            sidebar.right - 8,
+            sidebar.bottom - 6,
+        );
         let mut file_rows = [Rect::EMPTY; MAX_VISIBLE_FILES];
         for (i, slot) in file_rows.iter_mut().enumerate() {
             *slot = Rect::from_xywh(
@@ -226,6 +236,7 @@ impl Layout {
             sidebar_open,
             visible_cols,
             col_widths,
+            app_control,
             toolbar,
             btn_new,
             btn_open,
@@ -261,6 +272,7 @@ impl Layout {
             chart_canvas,
             chart_legend,
             file_refresh_btn,
+            file_list,
             file_rows,
             sheet_bar,
             sheet_tabs,

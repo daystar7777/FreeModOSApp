@@ -8,12 +8,26 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
+
 use crate::diff::{
     self, build_split_rows, build_unified_rows, diff_hunks, diff_stats, DiffHunk, DiffStats,
     SplitRow, UnifiedRow,
 };
 use crate::layout::{self, HitTarget};
 use crate::sha1::{sha1_hex, short_sha};
+
+#[cfg(target_os = "none")]
+#[inline]
+pub fn now_ms() -> u64 {
+    userlib::syscall::clock_ns() / 1_000_000
+}
+
+#[cfg(not(target_os = "none"))]
+#[inline]
+pub fn now_ms() -> u64 {
+    0
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -218,6 +232,7 @@ pub struct Workbench {
     pub home_entries: Vec<String>,
     pub last_copied_sha: String,
     pub dirty_persist: bool,
+    pub sem_log: SemanticLogger,
 }
 
 impl Workbench {
@@ -227,6 +242,20 @@ impl Workbench {
             build_uitk_toolkit_repo(),
             build_home_workspace_repo(),
         ];
+        let mut sem_log = SemanticLogger::new("gitdesk");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "gitdesk",
+            &format!("repos={} active={}", repos.len(), repos[0].name),
+        );
         let mut wb = Self {
             repos,
             active_repo: 0,
@@ -255,6 +284,7 @@ impl Workbench {
             ],
             last_copied_sha: String::new(),
             dirty_persist: false,
+            sem_log,
         };
         wb.ensure_valid_selection();
         wb
@@ -484,7 +514,144 @@ impl Workbench {
             let name = self.repo().name.clone();
             let branch = self.repo().current_branch.clone();
             self.status_msg = format!("Switched repo -> {} ({})", name, branch);
+            self.sem_log
+                .log_state(now_ms(), "git.repo", &name, &branch);
         }
+    }
+
+    pub fn switch_repo_by_name(&mut self, name: &str) -> bool {
+        let needle = name.trim();
+        if let Some(idx) = self
+            .repos
+            .iter()
+            .position(|r| r.name.eq_ignore_ascii_case(needle))
+        {
+            self.switch_repo(idx);
+            return true;
+        }
+        false
+    }
+
+    pub fn select_file_by_path(&mut self, path: &str, pane: Option<FilePane>) -> bool {
+        let target_pane = match pane {
+            Some(p) => p,
+            None => {
+                let is_unstaged = self
+                    .repo()
+                    .files
+                    .iter()
+                    .any(|f| f.path == path && f.has_unstaged());
+                if is_unstaged {
+                    FilePane::Unstaged
+                } else {
+                    FilePane::Staged
+                }
+            }
+        };
+        let list = match target_pane {
+            FilePane::Staged => self.staged_indices(),
+            FilePane::Unstaged => self.unstaged_indices(),
+        };
+        let Some(pos) = list
+            .iter()
+            .position(|&fi| self.repo().files[fi].path == path)
+        else {
+            return false;
+        };
+        self.selected_pane = target_pane;
+        self.selected_path = String::from(path);
+        self.diff_scroll = 0;
+        match target_pane {
+            FilePane::Staged => {
+                if pos < self.staged_scroll {
+                    self.staged_scroll = pos;
+                } else if pos >= self.staged_scroll + layout::STAGED_VISIBLE_ROWS {
+                    self.staged_scroll = pos + 1 - layout::STAGED_VISIBLE_ROWS;
+                }
+            }
+            FilePane::Unstaged => {
+                if pos < self.unstaged_scroll {
+                    self.unstaged_scroll = pos;
+                } else if pos >= self.unstaged_scroll + layout::UNSTAGED_VISIBLE_ROWS {
+                    self.unstaged_scroll = pos + 1 - layout::UNSTAGED_VISIBLE_ROWS;
+                }
+            }
+        }
+        self.status_msg = format!(
+            "Viewing {} diff: {}",
+            if target_pane == FilePane::Staged { "staged" } else { "unstaged" },
+            path
+        );
+        true
+    }
+
+    pub fn select_commit_by_sha(&mut self, sha_prefix: &str) -> bool {
+        let q = sha_prefix.trim();
+        if q.is_empty() {
+            return false;
+        }
+        let rows = self.compute_graph_rows();
+        let found = rows.iter().enumerate().find(|(_, gr)| {
+            let c = &self.repo().commits[gr.commit_idx];
+            c.sha.len() >= q.len() && c.sha[..q.len()].eq_ignore_ascii_case(q)
+        });
+        if let Some((vis_pos, gr)) = found {
+            self.selected_commit_idx = gr.commit_idx;
+            self.selected_commit_file = 0;
+            self.commit_diff_scroll = 0;
+            if vis_pos < self.graph_scroll {
+                self.graph_scroll = vis_pos;
+            } else if vis_pos >= self.graph_scroll + layout::GRAPH_VISIBLE_ROWS {
+                self.graph_scroll = vis_pos + 1 - layout::GRAPH_VISIBLE_ROWS;
+            }
+            let c = &self.repo().commits[self.selected_commit_idx];
+            self.status_msg = format!("Commit {} {}", short_sha(&c.sha), c.message);
+            return true;
+        }
+        // Fallback across full commit list even if filtered
+        if let Some(ci) = self.repo().commits.iter().position(|c| {
+            c.sha.len() >= q.len() && c.sha[..q.len()].eq_ignore_ascii_case(q)
+        }) {
+            self.selected_commit_idx = ci;
+            self.selected_commit_file = 0;
+            self.commit_diff_scroll = 0;
+            let c = &self.repo().commits[ci];
+            self.status_msg = format!("Commit {} {}", short_sha(&c.sha), c.message);
+            return true;
+        }
+        false
+    }
+
+    pub fn checkout_branch_by_name(&mut self, name: &str) -> bool {
+        let needle = name.trim();
+        let Some(idx) = self
+            .repo()
+            .branches
+            .iter()
+            .position(|b| b.name == needle)
+        else {
+            return false;
+        };
+        if self.repo().branches[idx].name == self.repo().current_branch
+            && self.repo().detached_head.is_none()
+        {
+            self.status_msg = format!("Already on branch '{}'", needle);
+            return true;
+        }
+        self.checkout_branch(idx)
+    }
+
+    pub fn merge_branch_by_name(&mut self, name: &str) -> bool {
+        let needle = name.trim();
+        let Some(idx) = self
+            .repo()
+            .branches
+            .iter()
+            .position(|b| b.name == needle)
+        else {
+            return false;
+        };
+        self.merge_branch(idx)
     }
 
     pub fn cycle_repo(&mut self) {
@@ -598,6 +765,7 @@ impl Workbench {
         self.status_msg = format!("Staged {}", path);
         self.dirty_persist = true;
         self.ensure_valid_selection();
+        self.sem_log.log_state(now_ms(), "git.stage", path, "file");
         true
     }
 
@@ -612,6 +780,8 @@ impl Workbench {
         self.status_msg = format!("Unstaged {}", path);
         self.dirty_persist = true;
         self.ensure_valid_selection();
+        self.sem_log
+            .log_state(now_ms(), "git.unstage", path, "file");
         true
     }
 
@@ -627,6 +797,8 @@ impl Workbench {
             self.status_msg = format!("Staged all {} file(s)", count);
             self.dirty_persist = true;
             self.ensure_valid_selection();
+            self.sem_log
+                .log_state(now_ms(), "git.stage_all", "index", &format!("{count} files"));
         } else {
             self.status_msg = String::from("Working tree already clean");
         }
@@ -645,6 +817,12 @@ impl Workbench {
             self.status_msg = format!("Unstaged all {} file(s)", count);
             self.dirty_persist = true;
             self.ensure_valid_selection();
+            self.sem_log.log_state(
+                now_ms(),
+                "git.unstage_all",
+                "index",
+                &format!("{count} files"),
+            );
         } else {
             self.status_msg = String::from("Index is empty");
         }
@@ -799,6 +977,8 @@ impl Workbench {
         if msg.is_empty() {
             self.status_msg = String::from("Enter a commit message first");
             self.focus = FocusField::CommitMessage;
+            self.sem_log
+                .log_error(now_ms(), 36, "git.commit", "message", "empty commit message");
             return None;
         }
 
@@ -819,6 +999,8 @@ impl Workbench {
 
         if staged_files.is_empty() && !self.amend_mode {
             self.status_msg = String::from("Nothing staged to commit — stage a file or hunk first");
+            self.sem_log
+                .log_error(now_ms(), 36, "git.commit", "index", "nothing staged");
             return None;
         }
 
@@ -924,6 +1106,12 @@ impl Workbench {
             short_sha(&new_sha),
             branch
         );
+        self.sem_log.log_state(
+            now_ms(),
+            if amend { "git.amend" } else { "git.commit" },
+            short_sha(&new_sha),
+            &format!("{branch}: {msg}"),
+        );
         Some(new_sha)
     }
 
@@ -961,6 +1149,8 @@ impl Workbench {
         self.focus = FocusField::None;
         self.dirty_persist = true;
         self.status_msg = format!("Created & switched to branch '{}'", name);
+        self.sem_log
+            .log_state(now_ms(), "git.branch.create", &name, "switched");
         true
     }
 
@@ -1020,6 +1210,12 @@ impl Workbench {
             Some(bn) => format!("Checked out branch '{}' ({})", bn, short_sha(sha)),
             None => format!("Detached HEAD at {}", short_sha(sha)),
         };
+        self.sem_log.log_state(
+            now_ms(),
+            "git.checkout",
+            branch_name.unwrap_or("DETACHED"),
+            short_sha(sha),
+        );
         true
     }
 
@@ -1126,6 +1322,12 @@ impl Workbench {
             cur_name,
             short_sha(&merge_sha)
         );
+        self.sem_log.log_state(
+            now_ms(),
+            "git.merge",
+            &src.name,
+            &format!("into {cur_name} ({})", short_sha(&merge_sha)),
+        );
         true
     }
 
@@ -1190,6 +1392,12 @@ impl Workbench {
         self.dirty_persist = true;
         self.ensure_valid_selection();
         self.status_msg = format!("Stashed {} dirty file(s) from {}", dirty_count, branch);
+        self.sem_log.log_state(
+            now_ms(),
+            "git.stash.push",
+            &branch,
+            &format!("{dirty_count} files"),
+        );
         true
     }
 
@@ -1203,6 +1411,8 @@ impl Workbench {
         self.dirty_persist = true;
         self.ensure_valid_selection();
         self.status_msg = format!("Popped stash@{{{}}}: {}", idx, stash.label);
+        self.sem_log
+            .log_state(now_ms(), "git.stash.pop", &format!("stash@{{{idx}}}"), &stash.label);
         true
     }
 
@@ -1213,6 +1423,12 @@ impl Workbench {
         let dropped = self.repo_mut().stashes.remove(idx);
         self.dirty_persist = true;
         self.status_msg = format!("Dropped stash@{{{}}}: {}", idx, dropped.label);
+        self.sem_log.log_state(
+            now_ms(),
+            "git.stash.drop",
+            &format!("stash@{{{idx}}}"),
+            &dropped.label,
+        );
         true
     }
 
@@ -1634,6 +1850,13 @@ impl Workbench {
             }
         }
         self.status_msg = format!("Scanned /home ({} entries)", self.home_entries.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "fs.scan_home",
+            "/home",
+            &format!("{} entries", self.home_entries.len()),
+        );
     }
 
     /// Hit-test local window coordinates `(x, y)` against the current view.

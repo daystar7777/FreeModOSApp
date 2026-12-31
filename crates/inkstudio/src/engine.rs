@@ -4,13 +4,29 @@
 //! 4 multi-blend layers, 16-level RLE undo/redo, cached compositing, and semantic CLI commands.
 
 use alloc::{format, string::String, vec, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use studio_io::{FsBackend, RgbaImage};
 
 use crate::export::{
-    export_bmp_file, export_pdf_file, export_png_file, import_image_resized, parse_ink_json,
-    serialize_ink_json, InkProjectSnapshot, DEFAULT_BMP_PATH, DEFAULT_PDF_PATH, DEFAULT_PNG_PATH,
-    DEFAULT_PROJECT_PATH,
+    export_bmp_file, export_pdf_file, export_png_file, export_svg_file, import_image_resized,
+    parse_ink_json, serialize_ink_json, InkProjectSnapshot, DEFAULT_BMP_PATH, DEFAULT_PDF_PATH,
+    DEFAULT_PNG_PATH, DEFAULT_PROJECT_PATH, DEFAULT_SVG_PATH,
 };
+
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 use crate::model::{
     alpha_over, composite_layers_into, div255, next_layer_opacity, rle_decode, rle_encode,
     BlendMode, BrushKind, FocusField, Layer, PanelPreset, ScreentonePattern, Swatch, SymmetryMode,
@@ -76,6 +92,7 @@ pub struct InkDocument {
     pub file_path: String,
     pub status: String,
     pub dirty: bool,
+    pub sem_log: SemanticLogger,
 
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
@@ -109,12 +126,31 @@ impl InkDocument {
             file_path: String::from(DEFAULT_PROJECT_PATH),
             status: String::from("Loaded Skyward Ch.01 (4 layers, Action 3-Panel)"),
             dirty: false,
+            sem_log: SemanticLogger::new("inkstudio"),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             composite_cache: vec![PAPER_WARM; CANVAS_LEN],
             composite_dirty: true,
         };
         doc.ensure_composite();
+        doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "inkstudio",
+            &format!(
+                "title={} layers={} panel={}",
+                doc.title,
+                LAYER_COUNT,
+                doc.panel_preset.id_str()
+            ),
+        );
         doc
     }
 
@@ -452,6 +488,35 @@ impl InkDocument {
                 "Layer {} opacity: {}%",
                 self.layers[idx].name, self.layers[idx].opacity
             );
+        }
+    }
+
+    pub fn set_layer_visible(&mut self, idx: usize, visible: bool) {
+        if idx < LAYER_COUNT {
+            self.layers[idx].visible = visible;
+            self.mark_dirty();
+            self.status = format!(
+                "Layer {} {}",
+                self.layers[idx].name,
+                if visible { "shown" } else { "hidden" }
+            );
+        }
+    }
+
+    pub fn set_layer_blend(&mut self, idx: usize, blend: BlendMode) {
+        if idx < LAYER_COUNT {
+            self.layers[idx].blend = blend;
+            self.mark_dirty();
+            self.status = format!("Layer {} blend: {}", self.layers[idx].name, blend.name());
+        }
+    }
+
+    pub fn set_layer_opacity(&mut self, idx: usize, opacity: u8) {
+        if idx < LAYER_COUNT {
+            let clamped = opacity.clamp(25, 100);
+            self.layers[idx].opacity = clamped;
+            self.mark_dirty();
+            self.status = format!("Layer {} opacity: {}%", self.layers[idx].name, clamped);
         }
     }
 
@@ -941,35 +1006,115 @@ impl InkDocument {
     // Filesystem Export & Project Persistence (studio-io)
     // ========================================================================
 
-    pub fn export_png_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
+    pub fn export_png_to_fs_at(
+        &mut self,
+        fs: &mut dyn FsBackend,
+        path: &str,
+    ) -> Result<usize, String> {
+        let ts = now_ms();
         let img = self.composite_image();
-        let bytes = export_png_file(&img, fs, DEFAULT_PNG_PATH)?;
-        self.status = format!("Exported PNG {} ({} B)", DEFAULT_PNG_PATH, bytes);
-        Ok(bytes)
+        match export_png_file(&img, fs, path) {
+            Ok(bytes) => {
+                self.status = format!("Exported PNG {} ({} B)", path, bytes);
+                self.sem_log
+                    .log_file(ts, LogActor::App, "export.png", path, &format!("{}B", bytes));
+                Ok(bytes)
+            }
+            Err(e) => {
+                self.sem_log.log_error(ts, 0, "export.png", path, &e);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn export_png_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
+        self.export_png_to_fs_at(fs, DEFAULT_PNG_PATH)
+    }
+
+    pub fn export_bmp_to_fs_at(
+        &mut self,
+        fs: &mut dyn FsBackend,
+        path: &str,
+    ) -> Result<usize, String> {
+        let ts = now_ms();
+        let img = self.composite_image();
+        match export_bmp_file(&img, fs, path) {
+            Ok(bytes) => {
+                self.status = format!("Exported BMP {} ({} B)", path, bytes);
+                self.sem_log
+                    .log_file(ts, LogActor::App, "export.bmp", path, &format!("{}B", bytes));
+                Ok(bytes)
+            }
+            Err(e) => {
+                self.sem_log.log_error(ts, 0, "export.bmp", path, &e);
+                Err(e)
+            }
+        }
     }
 
     pub fn export_bmp_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
-        let img = self.composite_image();
-        let bytes = export_bmp_file(&img, fs, DEFAULT_BMP_PATH)?;
-        self.status = format!("Exported BMP {} ({} B)", DEFAULT_BMP_PATH, bytes);
-        Ok(bytes)
+        self.export_bmp_to_fs_at(fs, DEFAULT_BMP_PATH)
     }
 
-    pub fn export_pdf_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
+    pub fn export_pdf_to_fs_at(
+        &mut self,
+        fs: &mut dyn FsBackend,
+        path: &str,
+    ) -> Result<usize, String> {
+        let ts = now_ms();
         let img = self.composite_image();
-        let bytes = export_pdf_file(
+        match export_pdf_file(
             &img,
             &self.title,
             self.panel_preset,
             &self.layers,
             fs,
-            DEFAULT_PDF_PATH,
-        )?;
-        self.status = format!("Exported PDF {} ({} B)", DEFAULT_PDF_PATH, bytes);
-        Ok(bytes)
+            path,
+        ) {
+            Ok(bytes) => {
+                self.status = format!("Exported PDF {} ({} B)", path, bytes);
+                self.sem_log
+                    .log_file(ts, LogActor::App, "export.pdf", path, &format!("{}B", bytes));
+                Ok(bytes)
+            }
+            Err(e) => {
+                self.sem_log.log_error(ts, 0, "export.pdf", path, &e);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn export_pdf_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
+        self.export_pdf_to_fs_at(fs, DEFAULT_PDF_PATH)
+    }
+
+    pub fn export_svg_to_fs_at(
+        &mut self,
+        fs: &mut dyn FsBackend,
+        path: &str,
+    ) -> Result<usize, String> {
+        let ts = now_ms();
+        let img = self.composite_image();
+        match export_svg_file(&img, &self.title, self.panel_preset, fs, path) {
+            Ok(bytes) => {
+                self.status = format!("Exported SVG {} ({} B)", path, bytes);
+                self.sem_log
+                    .log_file(ts, LogActor::App, "export.svg", path, &format!("{}B", bytes));
+                Ok(bytes)
+            }
+            Err(e) => {
+                self.sem_log.log_error(ts, 0, "export.svg", path, &e);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn export_svg_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
+        self.export_svg_to_fs_at(fs, DEFAULT_SVG_PATH)
     }
 
     pub fn save_project_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
+        let ts = now_ms();
         let path = if self.file_path.trim().is_empty() {
             String::from(DEFAULT_PROJECT_PATH)
         } else {
@@ -991,22 +1136,55 @@ impl InkDocument {
         };
         let json = serialize_ink_json(&snap);
         let bytes = json.as_bytes();
-        fs.write_file(&path, bytes)?;
-        self.dirty = false;
-        self.status = format!("Saved {} ({} B)", path, bytes.len());
-        Ok(bytes.len())
+        match fs.write_file(&path, bytes) {
+            Ok(()) => {
+                self.dirty = false;
+                self.status = format!("Saved {} ({} B)", path, bytes.len());
+                self.sem_log.log_file(
+                    ts,
+                    LogActor::App,
+                    "project.save",
+                    &path,
+                    &format!("{}B", bytes.len()),
+                );
+                Ok(bytes.len())
+            }
+            Err(e) => {
+                self.sem_log.log_error(ts, 0, "project.save", &path, &e);
+                Err(e)
+            }
+        }
     }
 
     pub fn load_project_from_fs(&mut self, fs: &dyn FsBackend) -> Result<(), String> {
+        let ts = now_ms();
         let path = if self.file_path.trim().is_empty() {
             String::from(DEFAULT_PROJECT_PATH)
         } else {
             self.file_path.clone()
         };
-        let bytes = fs.read_file(&path, 8 * 1024 * 1024)?;
-        let raw = core::str::from_utf8(&bytes)
-            .map_err(|_| String::from("Project file is not valid UTF-8"))?;
-        let snap = parse_ink_json(raw)?;
+        let bytes = match fs.read_file(&path, 8 * 1024 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(ts, 0, "project.load", &path, &e);
+                return Err(e);
+            }
+        };
+        let raw = match core::str::from_utf8(&bytes) {
+            Ok(s) => s,
+            Err(_) => {
+                let err = String::from("Project file is not valid UTF-8");
+                self.sem_log.log_error(ts, 0, "project.load", &path, &err);
+                return Err(err);
+            }
+        };
+        let snap = match parse_ink_json(raw) {
+            Ok(s) => s,
+            Err(e) => {
+                self.sem_log.log_error(ts, 0, "project.load", &path, &e);
+                return Err(e);
+            }
+        };
 
         let undo = self.capture_full_doc();
         self.push_undo_entry(undo);
@@ -1027,11 +1205,19 @@ impl InkDocument {
         self.composite_dirty = true;
         self.ensure_composite();
         self.status = format!("Loaded {}", path);
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "project.load",
+            &path,
+            &format!("{}B", bytes.len()),
+        );
         Ok(())
     }
 
     /// Import PNG/BMP/PPM/JPEG image (from `file_path` if image extension, else `/home/illustration.png`).
     pub fn import_png_from_fs(&mut self, fs: &dyn FsBackend) -> Result<(), String> {
+        let ts = now_ms();
         let low = self.file_path.trim().to_ascii_lowercase();
         let path = if low.ends_with(".png")
             || low.ends_with(".bmp")
@@ -1043,7 +1229,13 @@ impl InkDocument {
         } else {
             String::from(DEFAULT_PNG_PATH)
         };
-        let pixels = import_image_resized(fs, &path)?;
+        let pixels = match import_image_resized(fs, &path) {
+            Ok(px) => px,
+            Err(e) => {
+                self.sem_log.log_error(ts, 0, "import.img", &path, &e);
+                return Err(e);
+            }
+        };
         let undo = self.capture_single_layer(self.active_layer);
         self.push_undo_entry(undo);
         self.layers[self.active_layer].pixels = pixels;
@@ -1051,6 +1243,13 @@ impl InkDocument {
         self.status = format!(
             "Imported {} into {}",
             path, self.layers[self.active_layer].name
+        );
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "import.img",
+            &path,
+            &self.layers[self.active_layer].name,
         );
         Ok(())
     }

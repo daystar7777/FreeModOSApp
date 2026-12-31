@@ -899,6 +899,16 @@ impl Workbook {
         now
     }
 
+    pub fn set_bold_active(&mut self, bold: bool) -> bool {
+        self.push_undo();
+        let s = self.active_sheet_mut();
+        let (c, r) = (s.cursor_col, s.cursor_row);
+        let cell = s.cells.entry((r, c)).or_default();
+        cell.bold = bold;
+        self.dirty = true;
+        bold
+    }
+
     pub fn cycle_format_active(&mut self) -> NumberFormat {
         self.push_undo();
         let s = self.active_sheet_mut();
@@ -910,6 +920,16 @@ impl Workbook {
         now
     }
 
+    pub fn set_format_active(&mut self, fmt: NumberFormat) -> NumberFormat {
+        self.push_undo();
+        let s = self.active_sheet_mut();
+        let (c, r) = (s.cursor_col, s.cursor_row);
+        let cell = s.cells.entry((r, c)).or_default();
+        cell.fmt = fmt;
+        self.dirty = true;
+        fmt
+    }
+
     pub fn cycle_align_active(&mut self) -> TextAlign {
         self.push_undo();
         let s = self.active_sheet_mut();
@@ -919,6 +939,16 @@ impl Workbook {
         let now = cell.align;
         self.dirty = true;
         now
+    }
+
+    pub fn set_align_active(&mut self, align: TextAlign) -> TextAlign {
+        self.push_undo();
+        let s = self.active_sheet_mut();
+        let (c, r) = (s.cursor_col, s.cursor_row);
+        let cell = s.cells.entry((r, c)).or_default();
+        cell.align = align;
+        self.dirty = true;
+        align
     }
 
     /// Insert `=SUM(...)` automatically in active cell using contiguous numbers above or to the left.

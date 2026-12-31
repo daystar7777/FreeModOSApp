@@ -12,6 +12,8 @@ use crate::crypto::{sha256, MAX_VAULT_PLAINTEXT};
 const APPDATA_ROOT: &[u8] = b"/home/.appdata";
 const APP_DIR: &[u8] = b"/home/.appdata/keyvault";
 const VAULT_PATH: &[u8] = b"/home/.appdata/keyvault/vault.kvlt";
+pub const BACKUP_EXPORT_PATH: &str = "/home/keyvault_backup.kvlt";
+pub const AUDIT_EXPORT_PATH: &str = "/home/keyvault_audit.txt";
 const MAX_FILE_BYTES: usize = MAX_VAULT_PLAINTEXT + 1024;
 
 static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -73,6 +75,15 @@ pub fn load_vault_blob() -> Option<Vec<u8>> {
 pub fn save_vault_blob(data: &[u8]) -> bool {
     ensure_dirs();
     let Ok(fd) = syscall::open(VAULT_PATH, O_CREAT | O_WRONLY | O_TRUNC) else {
+        return false;
+    };
+    let written = io::write_all(fd, data).is_ok();
+    let closed = syscall::close(fd).is_ok();
+    written && closed
+}
+
+pub fn write_export_file(path: &str, data: &[u8]) -> bool {
+    let Ok(fd) = syscall::open(path.as_bytes(), O_CREAT | O_WRONLY | O_TRUNC) else {
         return false;
     };
     let written = io::write_all(fd, data).is_ok();

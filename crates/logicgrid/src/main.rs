@@ -25,7 +25,11 @@ fn main() {}
 
 #[cfg(test)]
 mod tests {
-    use app_semantic::{Role, SemanticAction, SemanticOutcome, ST_CHECKED, ST_INTERACTIVE};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE,
+        NID_APP_CTL, SCHEMA_JSON_MAX, ST_CHECKED, ST_INTERACTIVE,
+    };
     use gui_core::Rect;
     use studio_io::{FsBackend, MemoryFs};
 
@@ -37,9 +41,9 @@ mod tests {
         NONO_PUZZLE_COUNT, NONO_SIZE,
     };
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_BOARD, NID_CHECK, NID_DIGIT_BASE,
-        NID_DPAD_RIGHT, NID_HINT, NID_LOAD, NID_PRESET_BASE, NID_SAVE, NID_STAGE_TOGGLE_A,
-        NID_STAGE_TOGGLE_B, NID_TAB_BASE, NID_UNDO,
+        build_semantic_tree, handle_semantic_act, merge_semantic_log, schema_json, COMMANDS,
+        NID_BOARD, NID_CHECK, NID_DIGIT_BASE, NID_DPAD_RIGHT, NID_HINT, NID_LOAD, NID_PRESET_BASE,
+        NID_SAVE, NID_STAGE_TOGGLE_A, NID_STAGE_TOGGLE_B, NID_TAB_BASE, NID_UNDO,
     };
     use crate::sudoku::{
         count_solutions, is_valid_complete_grid, SudokuDiff, SUDOKU_PRESETS, SUDO_CELLS, SUDO_SIZE,
@@ -391,7 +395,7 @@ mod tests {
         for &kind in &GameKind::ALL {
             doc.switch_game(kind);
             let tree = build_semantic_tree(&doc);
-            tree.assert_valid(WIN_W, WIN_H);
+            tree.assert_valid_v3(WIN_W, WIN_H);
 
             let total = tree.len();
             let interactive = tree
@@ -408,9 +412,16 @@ mod tests {
                 "{kind:?} interactive count {interactive} must be in 35..=80"
             );
 
-            // Verify Role::Document board exists
+            // Verify Role::Canvas board and NID_APP_CTL exist with v3 capabilities
+            let ctl_node = tree.find(NID_APP_CTL).expect("NID_APP_CTL present");
+            assert_eq!(ctl_node.role, Role::Command);
+            assert_ne!(ctl_node.states & (CAP_COMMAND | CAP_SET_VALUE), 0);
             let board_node = tree.find(NID_BOARD).expect("NID_BOARD present");
-            assert_eq!(board_node.role, Role::Document);
+            assert_eq!(board_node.role, Role::Canvas);
+            assert_ne!(
+                board_node.states & (CAP_COMMAND | CAP_SCROLL | CAP_ADJUST),
+                0
+            );
 
             // Strict pairwise non-overlap across EVERY pair of semantic nodes!
             let nodes = tree.nodes();
@@ -598,5 +609,193 @@ mod tests {
         assert_ne!(doc.sudo.cell_notes(0, 0), 0);
         assert!(doc.sudo_clear_notes());
         assert_eq!(doc.sudo.cell_notes(0, 0), 0);
+    }
+
+    #[test]
+    fn semantic_v3_commands_scroll_adjust_and_all_8_actions() {
+        let mut fs = MemoryFs::new();
+        let mut doc = LogicGridDoc::new();
+
+        // Board Scroll (cursor move) & Adjust (preset/difficulty cycle)
+        doc.set_cursor(2, 2);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_BOARD, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.cursor(), (2, 3));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_BOARD, SemanticAction::Scroll("right")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.cursor(), (3, 3));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_BOARD, SemanticAction::Adjust("+1")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.nono.puzzle_idx, 1);
+
+        // SetValue fallback on NID_APP_CTL + Focus
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Focus),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::SetValue("puzzle 2")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.nono.puzzle_idx, 2);
+
+        // Full command surface across Nonogram, Sudoku, Minesweeper, session & records
+        for cmd in [
+            "puzzle next",
+            "puzzle prev",
+            "fill 1 1",
+            "mark 0 0",
+            "clear 0 0",
+            "markx on",
+            "markx off",
+            "custom",
+            "custom",
+            "game sudoku",
+            "difficulty medium",
+            "set 0 0 4",
+            "note 1 0 3",
+            "erase 0 0",
+            "notes on",
+            "notes off",
+            "autonotes",
+            "clearnotes",
+            "new sudoku easy",
+            "game mines",
+            "difficulty 15",
+            "reveal 5 5",
+            "flag 0 0",
+            "chord 5 5",
+            "flagmode on",
+            "flagmode off",
+            "new mines 20",
+            "cursor 4 4",
+            "cursor up",
+            "act",
+            "digit 3",
+            "hint",
+            "verify",
+            "undo",
+            "reset",
+            "save",
+            "load",
+            "records.save",
+            "records.reset",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "command {:?} should succeed",
+                cmd
+            );
+        }
+
+        // Board Adjust on Sudoku and Minesweeper
+        doc.switch_game(GameKind::Sudoku);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_BOARD, SemanticAction::Adjust("max")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.sudo.diff, SudokuDiff::Hard);
+        doc.switch_game(GameKind::Minesweeper);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_BOARD, SemanticAction::Adjust("max")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.mines.density, MineDensity::Mines26);
+
+        // Malformed commands return Unsupported cleanly
+        for bad in [
+            "",
+            "unknown_verb",
+            "game chess",
+            "puzzle 99",
+            "difficulty impossible",
+            "fill 99 99",
+            "set 0 0 12",
+            "reveal 50 50",
+            "digit 99",
+            "markx maybe",
+            "notes maybe",
+            "flagmode maybe",
+            "act sideways",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn semantic_logger_dispatch_bounded_and_redacted() {
+        let mut fs = MemoryFs::new();
+        let mut doc = LogicGridDoc::new();
+        assert!(
+            doc.sem_log.entries().iter().any(|e| e.verb == "app.start"),
+            "LogicGridDoc::new() must log app.start"
+        );
+
+        let tree = build_semantic_tree(&doc);
+        let mut dispatch_log = SemanticLogger::new("logicgrid");
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            88,
+            Some(SemanticAction::SetValue("game sudoku")),
+            &mut dispatch_log,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(doc.active_game, GameKind::Sudoku);
+        assert_eq!(dispatch_log.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(dispatch_log.last().unwrap().verb, "command");
+        assert_eq!(dispatch_log.last().unwrap().target, "LogicGrid Control");
+
+        merge_semantic_log(&mut doc.sem_log, &dispatch_log);
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_matches_checked_in_artifact() {
+        let doc = LogicGridDoc::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"logicgrid\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                json.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&LogicGridDoc::new())"
+        );
     }
 }

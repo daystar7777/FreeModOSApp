@@ -3,7 +3,23 @@
 //! reporting, and `FsBackend`-abstracted export/persistence operations.
 
 use alloc::{format, string::String, vec, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use studio_io::FsBackend;
+
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 
 use crate::export::{
     export_invoice_markdown, export_invoice_pdf, export_ledger_csv, numbered_pdf_path,
@@ -53,6 +69,7 @@ pub struct InvoiceDocument {
 
     pub dirty: bool,
     pub status: String,
+    pub sem_log: SemanticLogger,
     undo_stack: Vec<UndoSnapshot>,
     redo_stack: Vec<UndoSnapshot>,
 }
@@ -80,10 +97,24 @@ impl InvoiceDocument {
             status: String::from(
                 "Ready — 5 client invoices loaded (INV-2026-041..045). Click PDF to export A4.",
             ),
+            sem_log: SemanticLogger::new("invoicecraft"),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
         doc.sync_item_buffers();
+        doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "invoicecraft",
+            &format!("invoices={} next_seq={}", doc.invoices.len(), doc.next_seq),
+        );
         doc
     }
 
@@ -515,12 +546,19 @@ impl InvoiceDocument {
         let Some(idx) = self.selected_index() else {
             return false;
         };
-        self.push_undo();
         let next = self.invoices[idx].status.next();
-        self.invoices[idx].status = next;
+        self.set_selected_status(next)
+    }
+
+    pub fn set_selected_status(&mut self, status: InvoiceStatus) -> bool {
+        let Some(idx) = self.selected_index() else {
+            return false;
+        };
+        self.push_undo();
+        self.invoices[idx].status = status;
         let num = self.invoices[idx].number.clone();
         self.dirty = true;
-        self.status = format!("{num} status -> {}", next.name());
+        self.status = format!("{num} status -> {}", status.name());
         true
     }
 
@@ -852,6 +890,7 @@ impl InvoiceDocument {
     // ------------------------------------------------------------------------
 
     pub fn save_json_to_fs<F: FsBackend>(&mut self, fs: &mut F) -> Result<String, String> {
+        let ts = now_ms();
         let data = WorkspaceData {
             seller: self.seller.clone(),
             next_seq: self.next_seq,
@@ -859,20 +898,59 @@ impl InvoiceDocument {
             invoices: self.invoices.clone(),
         };
         let payload = serialize_workspace_json(&data);
-        fs.write_file(DEFAULT_JSON_PATH, payload.as_bytes())?;
-        self.dirty = false;
-        self.status = format!(
-            "Saved {} invoices -> {DEFAULT_JSON_PATH} ({} B)",
-            self.invoices.len(),
-            payload.len()
-        );
-        Ok(String::from(DEFAULT_JSON_PATH))
+        match fs.write_file(DEFAULT_JSON_PATH, payload.as_bytes()) {
+            Ok(()) => {
+                self.dirty = false;
+                self.status = format!(
+                    "Saved {} invoices -> {DEFAULT_JSON_PATH} ({} B)",
+                    self.invoices.len(),
+                    payload.len()
+                );
+                self.sem_log.log_file(
+                    ts,
+                    LogActor::App,
+                    "workspace.save",
+                    DEFAULT_JSON_PATH,
+                    &format!("{} inv {}B", self.invoices.len(), payload.len()),
+                );
+                Ok(String::from(DEFAULT_JSON_PATH))
+            }
+            Err(e) => {
+                self.sem_log
+                    .log_error(ts, 0, "workspace.save", DEFAULT_JSON_PATH, &e);
+                Err(e)
+            }
+        }
     }
 
     pub fn load_json_from_fs<F: FsBackend>(&mut self, fs: &F) -> Result<(), String> {
-        let raw = fs.read_file(DEFAULT_JSON_PATH, 1024 * 1024)?;
-        let src = core::str::from_utf8(&raw).map_err(|_| String::from("Invalid UTF-8 in .inv.json"))?;
-        let data = parse_workspace_json(src).map_err(String::from)?;
+        let ts = now_ms();
+        let raw = match fs.read_file(DEFAULT_JSON_PATH, 1024 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log
+                    .log_error(ts, 0, "workspace.load", DEFAULT_JSON_PATH, &e);
+                return Err(e);
+            }
+        };
+        let src = match core::str::from_utf8(&raw) {
+            Ok(s) => s,
+            Err(_) => {
+                let err = String::from("Invalid UTF-8 in .inv.json");
+                self.sem_log
+                    .log_error(ts, 0, "workspace.load", DEFAULT_JSON_PATH, &err);
+                return Err(err);
+            }
+        };
+        let data = match parse_workspace_json(src) {
+            Ok(d) => d,
+            Err(e) => {
+                let err = String::from(e);
+                self.sem_log
+                    .log_error(ts, 0, "workspace.load", DEFAULT_JSON_PATH, &err);
+                return Err(err);
+            }
+        };
         self.push_undo();
         self.seller = data.seller;
         self.invoices = data.invoices;
@@ -902,46 +980,110 @@ impl InvoiceDocument {
             "Loaded {} invoices from {DEFAULT_JSON_PATH}",
             self.invoices.len()
         );
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "workspace.load",
+            DEFAULT_JSON_PATH,
+            &format!("{} inv {}B", self.invoices.len(), raw.len()),
+        );
         Ok(())
     }
 
     pub fn export_pdf_to_fs<F: FsBackend>(&mut self, fs: &mut F) -> Result<String, String> {
-        let inv = self
-            .selected_invoice()
-            .ok_or_else(|| String::from("No active invoice"))?
-            .clone();
+        let ts = now_ms();
+        let inv = match self.selected_invoice() {
+            Some(i) => i.clone(),
+            None => {
+                let err = String::from("No active invoice");
+                self.sem_log
+                    .log_error(ts, 0, "export.pdf", DEFAULT_PDF_PATH, &err);
+                return Err(err);
+            }
+        };
         let bytes = export_invoice_pdf(&self.seller, &inv);
         let named = numbered_pdf_path(&inv.number);
-        fs.write_file(&named, &bytes)?;
-        fs.write_file(DEFAULT_PDF_PATH, &bytes)?;
+        if let Err(e) = fs.write_file(&named, &bytes) {
+            self.sem_log.log_error(ts, 0, "export.pdf", &named, &e);
+            return Err(e);
+        }
+        if let Err(e) = fs.write_file(DEFAULT_PDF_PATH, &bytes) {
+            self.sem_log
+                .log_error(ts, 0, "export.pdf", DEFAULT_PDF_PATH, &e);
+            return Err(e);
+        }
         self.status = format!("Exported A4 PDF -> {named} ({} B)", bytes.len());
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.pdf",
+            &named,
+            &format!("{} {}B", inv.number, bytes.len()),
+        );
         Ok(named)
     }
 
     pub fn export_csv_to_fs<F: FsBackend>(&mut self, fs: &mut F) -> Result<String, String> {
+        let ts = now_ms();
         let csv = export_ledger_csv(&self.invoices);
-        fs.write_file(DEFAULT_CSV_PATH, csv.as_bytes())?;
-        self.status = format!(
-            "Exported ledger CSV -> {DEFAULT_CSV_PATH} ({} invoices)",
-            self.invoices.len()
-        );
-        Ok(String::from(DEFAULT_CSV_PATH))
+        match fs.write_file(DEFAULT_CSV_PATH, csv.as_bytes()) {
+            Ok(()) => {
+                self.status = format!(
+                    "Exported ledger CSV -> {DEFAULT_CSV_PATH} ({} invoices)",
+                    self.invoices.len()
+                );
+                self.sem_log.log_file(
+                    ts,
+                    LogActor::App,
+                    "export.csv",
+                    DEFAULT_CSV_PATH,
+                    &format!("{} inv {}B", self.invoices.len(), csv.len()),
+                );
+                Ok(String::from(DEFAULT_CSV_PATH))
+            }
+            Err(e) => {
+                self.sem_log
+                    .log_error(ts, 0, "export.csv", DEFAULT_CSV_PATH, &e);
+                Err(e)
+            }
+        }
     }
 
     pub fn export_markdown_to_fs<F: FsBackend>(
         &mut self,
         fs: &mut F,
     ) -> Result<String, String> {
-        let inv = self
-            .selected_invoice()
-            .ok_or_else(|| String::from("No active invoice"))?
-            .clone();
+        let ts = now_ms();
+        let inv = match self.selected_invoice() {
+            Some(i) => i.clone(),
+            None => {
+                let err = String::from("No active invoice");
+                self.sem_log
+                    .log_error(ts, 0, "export.md", DEFAULT_MD_PATH, &err);
+                return Err(err);
+            }
+        };
         let md = export_invoice_markdown(&self.seller, &inv);
-        fs.write_file(DEFAULT_MD_PATH, md.as_bytes())?;
-        self.status = format!(
-            "Exported Markdown -> {DEFAULT_MD_PATH} ({} B)",
-            md.len()
-        );
-        Ok(String::from(DEFAULT_MD_PATH))
+        match fs.write_file(DEFAULT_MD_PATH, md.as_bytes()) {
+            Ok(()) => {
+                self.status = format!(
+                    "Exported Markdown -> {DEFAULT_MD_PATH} ({} B)",
+                    md.len()
+                );
+                self.sem_log.log_file(
+                    ts,
+                    LogActor::App,
+                    "export.md",
+                    DEFAULT_MD_PATH,
+                    &format!("{} {}B", inv.number, md.len()),
+                );
+                Ok(String::from(DEFAULT_MD_PATH))
+            }
+            Err(e) => {
+                self.sem_log
+                    .log_error(ts, 0, "export.md", DEFAULT_MD_PATH, &e);
+                Err(e)
+            }
+        }
     }
 }

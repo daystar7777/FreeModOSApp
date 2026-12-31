@@ -17,6 +17,9 @@ mod ui;
 #[cfg(target_os = "none")]
 mod app {
     use alloc::format;
+    use app_semantic::{
+        dispatch_semantic_act_logged, LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL,
+    };
     use gui_core::Font8x16;
     use uitk::{vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use winproto::{
@@ -27,12 +30,12 @@ mod app {
 
     use crate::{
         engine::{
-            build_prepare_upload_json, parent_dir, AppState, Hit, Layout, StatusTone, Tab,
-            BROWSER_ROWS, HISTORY_ROWS, INBOX_ROWS, PEER_ROWS, QUEUE_ROWS, WIN_H, WIN_W, WIN_X,
-            WIN_Y,
+            build_prepare_upload_json, now_ms, parent_dir, AppState, Hit, InputField, Layout,
+            StatusTone, Tab, BROWSER_ROWS, HISTORY_ROWS, INBOX_ROWS, PEER_ROWS, QUEUE_ROWS, WIN_H,
+            WIN_W, WIN_X, WIN_Y,
         },
         platform,
-        semantic::{self, PlatformOp},
+        semantic::{self, ids, PlatformOp},
         ui,
     };
 
@@ -67,6 +70,41 @@ mod app {
         fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
             let tree = semantic::build_semantic_tree(&self.state);
             let _ = tree.commit_if_changed(client, win, &mut self.semantic_hash);
+        }
+
+        fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+            self.state.sem_log.record(
+                now_ms(),
+                NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::Human,
+                false,
+                true,
+                "app.exit",
+                "localdrop",
+                reason,
+            );
+            let _ = self.state.sem_log.flush_to_os(client, wid);
+        }
+
+        fn input_node_id(field: InputField) -> u32 {
+            match field {
+                InputField::SendHost => ids::INPUT_SEND_HOST,
+                InputField::SendPort => ids::INPUT_SEND_PORT,
+                InputField::SendPin => ids::INPUT_SEND_PIN,
+                InputField::PeerAlias => ids::INPUT_PEER_ALIAS,
+                InputField::PeerHost => ids::INPUT_PEER_HOST,
+                InputField::PeerPort => ids::INPUT_PEER_PORT,
+                InputField::PeerModel => ids::INPUT_PEER_MODEL,
+                InputField::PullEndpoint => ids::INPUT_PULL_ENDPOINT,
+                InputField::PullPin => ids::INPUT_PULL_PIN,
+                InputField::CfgAlias => ids::INPUT_CFG_ALIAS,
+                InputField::CfgModel => ids::INPUT_CFG_MODEL,
+                InputField::CfgPort => ids::INPUT_CFG_PORT,
+                InputField::CfgPin => ids::INPUT_CFG_PIN,
+            }
         }
 
         fn run_platform_op(&mut self, op: PlatformOp) {
@@ -169,6 +207,7 @@ mod app {
         }
 
         fn handle_hit(&mut self, hit: Hit) {
+            let ts = now_ms();
             // Clicking outside inputs unfocuses unless clicking an input itself
             if !matches!(hit, Hit::Input(_)) {
                 self.state.focused_input = None;
@@ -176,6 +215,13 @@ mod app {
             match hit {
                 Hit::Input(field) => {
                     self.state.focused_input = Some(field);
+                    self.state.sem_log.log_human(
+                        ts,
+                        Self::input_node_id(field),
+                        "focus",
+                        field.label(),
+                        "",
+                    );
                 }
                 Hit::NavTab(tab) => {
                     self.state.tab = tab;
@@ -184,35 +230,79 @@ mod app {
                     }
                     self.state
                         .set_status(StatusTone::Info, format!("View: {}", tab.label()));
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::TAB_SEND + tab.index() as u32,
+                        "tab",
+                        tab.label(),
+                        "",
+                    );
                 }
                 Hit::SidebarPing => {
+                    self.state
+                        .sem_log
+                        .log_human(ts, ids::SIDEBAR_PING, "click", "Ping Peer", "");
                     platform::probe_active_peer(&mut self.state);
                 }
                 Hit::SidebarCopyFp | Hit::CfgCopyFp => {
+                    self.state.sem_log.log_human(
+                        ts,
+                        if matches!(hit, Hit::SidebarCopyFp) {
+                            ids::SIDEBAR_COPY_FP
+                        } else {
+                            ids::CFG_COPY_FP
+                        },
+                        "click",
+                        "Copy Fingerprint",
+                        "",
+                    );
                     self.run_platform_op(PlatformOp::CopyFingerprint);
                 }
 
                 // ---- Send Files ----
-                Hit::SendHashAll => platform::hash_all_queued(&mut self.state),
-                Hit::SendPushNow => platform::send_queue_now(&mut self.state),
+                Hit::SendHashAll => {
+                    self.state
+                        .sem_log
+                        .log_human(ts, ids::SEND_HASH_ALL, "click", "Hash All", "");
+                    platform::hash_all_queued(&mut self.state);
+                }
+                Hit::SendPushNow => {
+                    self.state
+                        .sem_log
+                        .log_human(ts, ids::SEND_PUSH_NOW, "click", "Send Now", "");
+                    platform::send_queue_now(&mut self.state);
+                }
                 Hit::BrowserUp => {
                     let parent = parent_dir(&self.state.current_dir);
                     self.state.current_dir = parent;
                     self.state.selected_browser = 0;
                     platform::refresh_browser(&mut self.state);
-                    self.state.set_status(
-                        StatusTone::Info,
-                        format!("Browsing {}", self.state.current_dir),
-                    );
+                    let dir = self.state.current_dir.clone();
+                    self.state
+                        .sem_log
+                        .log_human(ts, ids::BROWSER_UP, "browser.up", &dir, "");
+                    self.state
+                        .set_status(StatusTone::Info, format!("Browsing {}", dir));
                 }
                 Hit::BrowserRefresh => {
                     platform::refresh_browser(&mut self.state);
-                    self.state.set_status(
-                        StatusTone::Info,
-                        format!("Refreshed {}", self.state.current_dir),
-                    );
+                    let dir = self.state.current_dir.clone();
+                    self.state
+                        .sem_log
+                        .log_human(ts, ids::BROWSER_REFRESH, "browser.refresh", &dir, "");
+                    self.state
+                        .set_status(StatusTone::Info, format!("Refreshed {}", dir));
                 }
-                Hit::BrowserNewSample => platform::create_sample_note(&mut self.state),
+                Hit::BrowserNewSample => {
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::BROWSER_NEW_SAMPLE,
+                        "click",
+                        "New Sample Note",
+                        "",
+                    );
+                    platform::create_sample_note(&mut self.state);
+                }
                 Hit::BrowserRow(idx) => {
                     if let Some(entry) = self.state.browser_entries.get(idx).cloned() {
                         self.state.selected_browser = idx;
@@ -220,123 +310,330 @@ mod app {
                             self.state.current_dir = entry.full_path;
                             self.state.selected_browser = 0;
                             platform::refresh_browser(&mut self.state);
-                            self.state.set_status(
-                                StatusTone::Info,
-                                format!("Opened {}", self.state.current_dir),
+                            let dir = self.state.current_dir.clone();
+                            self.state.sem_log.log_human(
+                                ts,
+                                ids::BROWSER_SCROLL,
+                                "browser.open",
+                                &dir,
+                                "",
                             );
+                            self.state
+                                .set_status(StatusTone::Info, format!("Opened {}", dir));
                         } else if let Some(added_path) =
                             self.state.toggle_queue_browser_entry(idx)
                         {
                             platform::hash_queued_path(&mut self.state, &added_path);
+                            self.state.sem_log.log_human(
+                                ts,
+                                ids::BROWSER_SCROLL,
+                                "queue.add",
+                                &entry.name,
+                                "",
+                            );
+                        } else {
+                            self.state.sem_log.log_human(
+                                ts,
+                                ids::BROWSER_SCROLL,
+                                "queue.remove",
+                                &entry.name,
+                                "",
+                            );
                         }
                     }
                 }
                 Hit::BrowserPrev => {
                     self.state.browser_scroll =
                         self.state.browser_scroll.saturating_sub(BROWSER_ROWS);
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::BROWSER_PREV,
+                        "scroll",
+                        "File Browser",
+                        &format!("offset={}", self.state.browser_scroll),
+                    );
                 }
                 Hit::BrowserNext => {
                     let max_s = self.state.browser_entries.len().saturating_sub(BROWSER_ROWS);
                     self.state.browser_scroll =
                         (self.state.browser_scroll + BROWSER_ROWS).min(max_s);
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::BROWSER_NEXT,
+                        "scroll",
+                        "File Browser",
+                        &format!("offset={}", self.state.browser_scroll),
+                    );
                 }
-                Hit::QueueSaveManifest => platform::export_manifest_json(&mut self.state),
-                Hit::QueueClear => self.state.clear_queue(),
-                Hit::QueueRemove(idx) => self.state.remove_queue_index(idx),
+                Hit::QueueSaveManifest => {
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::QUEUE_SAVE_MANIFEST,
+                        "click",
+                        "Save Manifest",
+                        "",
+                    );
+                    platform::export_manifest_json(&mut self.state);
+                }
+                Hit::QueueClear => {
+                    self.state.clear_queue();
+                    self.state
+                        .sem_log
+                        .log_human(ts, ids::QUEUE_CLEAR, "click", "Clear Queue", "");
+                }
+                Hit::QueueRemove(idx) => {
+                    self.state.remove_queue_index(idx);
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::QUEUE_SCROLL,
+                        "queue.remove",
+                        "Transfer Queue",
+                        &format!("idx={}", idx),
+                    );
+                }
                 Hit::QueuePrev => {
                     self.state.queue_scroll = self.state.queue_scroll.saturating_sub(1);
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::QUEUE_PREV,
+                        "scroll",
+                        "Transfer Queue",
+                        &format!("offset={}", self.state.queue_scroll),
+                    );
                 }
                 Hit::QueueNext => {
                     let max_s = self.state.queue.len().saturating_sub(QUEUE_ROWS);
                     self.state.queue_scroll = (self.state.queue_scroll + 1).min(max_s);
-                }
-                Hit::CopyManifestJson => {
-                    self.run_platform_op(PlatformOp::CopyManifestJson);
-                }
-                Hit::QuickPeerChip(idx) => self.state.select_peer(idx),
-                Hit::SendProtoToggle => {
-                    self.state.send_proto = self.state.send_proto.toggle();
-                    self.state.set_status(
-                        StatusTone::Info,
-                        format!(
-                            "Send transport switched to {}",
-                            self.state.send_proto.label()
-                        ),
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::QUEUE_NEXT,
+                        "scroll",
+                        "Transfer Queue",
+                        &format!("offset={}", self.state.queue_scroll),
                     );
                 }
-                Hit::SendAnnounce => platform::register_with_active_peer(&mut self.state),
+                Hit::CopyManifestJson => {
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::COPY_MANIFEST_JSON,
+                        "click",
+                        "Copy Manifest JSON",
+                        "",
+                    );
+                    self.run_platform_op(PlatformOp::CopyManifestJson);
+                }
+                Hit::QuickPeerChip(idx) => {
+                    self.state.select_peer(idx);
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::QUICK_PEER_BASE + idx as u32,
+                        "peer.select",
+                        "Quick Peer",
+                        &format!("idx={}", idx),
+                    );
+                }
+                Hit::SendProtoToggle => {
+                    self.state.send_proto = self.state.send_proto.toggle();
+                    let lbl = self.state.send_proto.label();
+                    self.state
+                        .sem_log
+                        .log_human(ts, ids::SEND_PROTO_HTTPS, "toggle", "Send Protocol", lbl);
+                    self.state.set_status(
+                        StatusTone::Info,
+                        format!("Send transport switched to {}", lbl),
+                    );
+                }
+                Hit::SendAnnounce => {
+                    self.state
+                        .sem_log
+                        .log_human(ts, ids::SEND_ANNOUNCE, "click", "Register /v2", "");
+                    platform::register_with_active_peer(&mut self.state);
+                }
 
                 // ---- LAN Peers ----
                 Hit::PeersProbeSelected | Hit::PeerPing => {
+                    self.state
+                        .sem_log
+                        .log_human(ts, ids::PEERS_PROBE_SELECTED, "click", "Probe /info", "");
                     platform::probe_active_peer(&mut self.state);
                 }
-                Hit::PeersAddNew => self.state.add_new_peer_draft(),
+                Hit::PeersAddNew => {
+                    self.state.add_new_peer_draft();
+                    self.state
+                        .sem_log
+                        .log_human(ts, ids::PEERS_ADD_NEW, "click", "Add Peer", "");
+                }
                 Hit::PeersPrev => {
                     self.state.peer_scroll = self.state.peer_scroll.saturating_sub(1);
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::PEERS_PREV,
+                        "scroll",
+                        "LAN Peers List",
+                        &format!("offset={}", self.state.peer_scroll),
+                    );
                 }
                 Hit::PeersNext => {
                     let max_s = self.state.peers.len().saturating_sub(PEER_ROWS);
                     self.state.peer_scroll = (self.state.peer_scroll + 1).min(max_s);
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::PEERS_NEXT,
+                        "scroll",
+                        "LAN Peers List",
+                        &format!("offset={}", self.state.peer_scroll),
+                    );
                 }
-                Hit::PeerRow(idx) => self.state.select_peer(idx),
+                Hit::PeerRow(idx) => {
+                    self.state.select_peer(idx);
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::PEERS_SCROLL,
+                        "peer.select",
+                        "LAN Peers List",
+                        &format!("idx={}", idx),
+                    );
+                }
                 Hit::PeerProtoToggle => {
                     self.state.edit_peer_proto = self.state.edit_peer_proto.toggle();
-                    self.state.set_status(
-                        StatusTone::Info,
-                        format!(
-                            "Peer protocol set to {}",
-                            self.state.edit_peer_proto.label()
-                        ),
-                    );
+                    let lbl = self.state.edit_peer_proto.label();
+                    self.state
+                        .sem_log
+                        .log_human(ts, ids::PEER_PROTO_HTTPS, "toggle", "Peer Protocol", lbl);
+                    self.state
+                        .set_status(StatusTone::Info, format!("Peer protocol set to {}", lbl));
                 }
                 Hit::PeerTypeToggle => {
                     self.state.edit_peer_type = self.state.edit_peer_type.next();
-                    self.state.set_status(
-                        StatusTone::Info,
-                        format!("Peer device type: {}", self.state.edit_peer_type.as_str()),
-                    );
+                    let lbl = self.state.edit_peer_type.as_str();
+                    self.state
+                        .sem_log
+                        .log_human(ts, ids::PEER_TYPE_CYCLE, "click", "Peer Device Type", lbl);
+                    self.state
+                        .set_status(StatusTone::Info, format!("Peer device type: {}", lbl));
                 }
                 Hit::PeerSave => {
                     if self.state.save_edited_peer() {
                         let _ = platform::save_peers_to_disk(&self.state);
+                        self.state
+                            .sem_log
+                            .log_human(ts, ids::PEER_SAVE, "peer.save", "Save Peer", "ok");
                     }
                 }
-                Hit::PeerRegister => platform::register_with_active_peer(&mut self.state),
+                Hit::PeerRegister => {
+                    self.state
+                        .sem_log
+                        .log_human(ts, ids::PEER_REGISTER, "click", "Register Peer", "");
+                    platform::register_with_active_peer(&mut self.state);
+                }
                 Hit::PeerUseInSend => {
                     let idx = self.state.selected_peer;
                     self.state.select_peer(idx);
                     self.state.tab = Tab::Send;
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::PEER_USE_IN_SEND,
+                        "click",
+                        "Use in Send",
+                        &format!("idx={}", idx),
+                    );
                 }
                 Hit::PeerDelete => {
                     if self.state.delete_selected_peer() {
                         let _ = platform::save_peers_to_disk(&self.state);
+                        self.state
+                            .sem_log
+                            .log_human(ts, ids::PEER_DELETE, "peer.delete", "Delete Peer", "ok");
                     }
                 }
 
                 // ---- Receive / Pull ----
-                Hit::ReceiveFetchOffer => platform::fetch_remote_offer(&mut self.state),
-                Hit::ReceiveDownloadAll => platform::pull_all_offers(&mut self.state),
-                Hit::ReceiveStageDemo => self.state.stage_demo_remote_offer(),
-                Hit::ReceivePullOffer(i) => platform::pull_offer_index(&mut self.state, i),
-                Hit::InboxVerifyAll => platform::verify_all_inbox(&mut self.state),
+                Hit::ReceiveFetchOffer => {
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::RECEIVE_FETCH_OFFER,
+                        "click",
+                        "Fetch Offer",
+                        "",
+                    );
+                    platform::fetch_remote_offer(&mut self.state);
+                }
+                Hit::ReceiveDownloadAll => {
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::RECEIVE_DOWNLOAD_ALL,
+                        "click",
+                        "Download All",
+                        "",
+                    );
+                    platform::pull_all_offers(&mut self.state);
+                }
+                Hit::ReceiveStageDemo => {
+                    self.state.stage_demo_remote_offer();
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::RECEIVE_STAGE_DEMO,
+                        "click",
+                        "Stage Demo Offer",
+                        "",
+                    );
+                }
+                Hit::ReceivePullOffer(i) => {
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::OFFER_PULL_BASE + i as u32,
+                        "click",
+                        "Pull Offer",
+                        &format!("idx={}", i),
+                    );
+                    platform::pull_offer_index(&mut self.state, i);
+                }
+                Hit::InboxVerifyAll => {
+                    self.state
+                        .sem_log
+                        .log_human(ts, ids::INBOX_VERIFY_ALL, "click", "Verify SHA", "");
+                    platform::verify_all_inbox(&mut self.state);
+                }
                 Hit::InboxRefresh => {
                     platform::refresh_inbox(&mut self.state);
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::INBOX_REFRESH,
+                        "click",
+                        "Refresh Inbox",
+                        &format!("{} files", self.state.inbox_entries.len()),
+                    );
                     self.state.set_status(
                         StatusTone::Info,
                         format!("Inbox refreshed ({} files)", self.state.inbox_entries.len()),
                     );
                 }
                 Hit::InboxRow(idx) => {
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::INBOX_SCROLL,
+                        "inbox.copy_path",
+                        "Inbox Files List",
+                        &format!("idx={}", idx),
+                    );
                     self.run_platform_op(PlatformOp::CopyInboxPath(idx));
                 }
 
                 // ---- Transfer History ----
-                Hit::HistoryExport => platform::export_history_log(&mut self.state),
+                Hit::HistoryExport => {
+                    self.state
+                        .sem_log
+                        .log_human(ts, ids::HISTORY_EXPORT, "click", "Export Log", "");
+                    platform::export_history_log(&mut self.state);
+                }
                 Hit::HistoryClear => {
                     self.state.history.clear();
                     self.state.selected_history = 0;
                     self.state.history_scroll = 0;
                     let _ = platform::save_history_to_disk(&self.state);
+                    self.state
+                        .sem_log
+                        .log_human(ts, ids::HISTORY_CLEAR, "click", "Clear Log", "");
                     self.state
                         .set_status(StatusTone::Info, "Cleared transfer audit history");
                 }
@@ -346,6 +643,13 @@ mod app {
                     self.state.selected_history = 0;
                     self.state.clamp_scrolls();
                     let count = self.state.filtered_history_indices().len();
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::HISTORY_FILTER_ALL,
+                        "filter",
+                        f.label(),
+                        &format!("{} records", count),
+                    );
                     self.state.set_status(
                         StatusTone::Info,
                         format!("History filter: {} ({} records)", f.label(), count),
@@ -354,17 +658,45 @@ mod app {
                 Hit::HistoryPrev => {
                     self.state.history_scroll =
                         self.state.history_scroll.saturating_sub(HISTORY_ROWS);
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::HISTORY_PREV,
+                        "scroll",
+                        "Transfer History List",
+                        &format!("offset={}", self.state.history_scroll),
+                    );
                 }
                 Hit::HistoryNext => {
                     let len = self.state.filtered_history_indices().len();
                     let max_s = len.saturating_sub(HISTORY_ROWS);
                     self.state.history_scroll =
                         (self.state.history_scroll + HISTORY_ROWS).min(max_s);
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::HISTORY_NEXT,
+                        "scroll",
+                        "Transfer History List",
+                        &format!("offset={}", self.state.history_scroll),
+                    );
                 }
                 Hit::HistoryRow(fidx) => {
                     self.state.selected_history = fidx;
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::HISTORY_SCROLL,
+                        "select",
+                        "Transfer History List",
+                        &format!("row={}", fidx),
+                    );
                 }
                 Hit::HistoryCopySha => {
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::HISTORY_COPY_SHA,
+                        "click",
+                        "Copy Record SHA-256",
+                        "",
+                    );
                     self.run_platform_op(PlatformOp::CopyHistorySha);
                 }
 
@@ -372,27 +704,43 @@ mod app {
                 Hit::CfgSave => {
                     if self.state.save_settings_from_inputs() {
                         let _ = platform::save_config_to_disk(&self.state);
+                        self.state
+                            .sem_log
+                            .log_human(ts, ids::CFG_SAVE, "cfg.save", "Save Config", "ok");
                     }
                 }
-                Hit::CfgCheckLan => platform::check_lan_adapter(&mut self.state),
+                Hit::CfgCheckLan => {
+                    self.state
+                        .sem_log
+                        .log_human(ts, ids::CFG_CHECK_LAN, "click", "Check LAN", "");
+                    platform::check_lan_adapter(&mut self.state);
+                }
                 Hit::CfgProtoToggle => {
                     self.state.cfg_proto = self.state.cfg_proto.toggle();
-                    self.state.set_status(
-                        StatusTone::Info,
-                        format!(
-                            "Default protocol set to {}",
-                            self.state.cfg_proto.label()
-                        ),
-                    );
+                    let lbl = self.state.cfg_proto.label();
+                    self.state
+                        .sem_log
+                        .log_human(ts, ids::CFG_PROTO_HTTPS, "toggle", "Default Protocol", lbl);
+                    self.state
+                        .set_status(StatusTone::Info, format!("Default protocol set to {}", lbl));
                 }
                 Hit::CfgTypeToggle => {
                     self.state.cfg_type = self.state.cfg_type.next();
-                    self.state.set_status(
-                        StatusTone::Info,
-                        format!("Device type: {}", self.state.cfg_type.as_str()),
-                    );
+                    let lbl = self.state.cfg_type.as_str();
+                    self.state
+                        .sem_log
+                        .log_human(ts, ids::CFG_TYPE_CYCLE, "click", "Device Type", lbl);
+                    self.state
+                        .set_status(StatusTone::Info, format!("Device type: {}", lbl));
                 }
                 Hit::CfgRegenFp => {
+                    self.state.sem_log.log_human(
+                        ts,
+                        ids::CFG_REGEN_FP,
+                        "click",
+                        "Regenerate Fingerprint",
+                        "",
+                    );
                     self.run_platform_op(PlatformOp::RegenFingerprint);
                 }
             }
@@ -434,7 +782,30 @@ mod app {
                             return true;
                         }
                         b'u' | b'U' if self.state.focused_input.is_some() => {
-                            return self.state.clear_focused_input();
+                            let cleared = self.state.clear_focused_input();
+                            if cleared {
+                                if let Some(field) = self.state.focused_input {
+                                    let nid = Self::input_node_id(field);
+                                    if field.is_secret() {
+                                        self.state.sem_log.log_secret(
+                                            now_ms(),
+                                            LogActor::Human,
+                                            nid,
+                                            "pin.clear",
+                                            field.label(),
+                                        );
+                                    } else {
+                                        self.state.sem_log.log_human(
+                                            now_ms(),
+                                            nid,
+                                            "input.clear",
+                                            field.label(),
+                                            "ctrl+u",
+                                        );
+                                    }
+                                }
+                            }
+                            return cleared;
                         }
                         b'1' => {
                             self.handle_hit(Hit::NavTab(Tab::Send));
@@ -461,9 +832,27 @@ mod app {
                 }
             }
 
-            if self.state.focused_input.is_some() {
+            if let Some(field) = self.state.focused_input {
+                let ts = now_ms();
+                let nid = Self::input_node_id(field);
                 if vk == VK_BACK {
-                    return self.state.backspace();
+                    let changed = self.state.backspace();
+                    if changed {
+                        if field.is_secret() {
+                            self.state.sem_log.log_secret(
+                                ts,
+                                LogActor::Human,
+                                nid,
+                                "pin.edit",
+                                field.label(),
+                            );
+                        } else {
+                            self.state
+                                .sem_log
+                                .log_human(ts, nid, "input.edit", field.label(), "backspace");
+                        }
+                    }
+                    return changed;
                 }
                 if vk == VK_RETURN {
                     match self.state.tab {
@@ -477,7 +866,27 @@ mod app {
                 if !ctrl {
                     if let Some(b) = vk_to_ascii(vk, mods) {
                         if b.is_ascii_graphic() || b == b' ' {
-                            return self.state.type_char(b as char);
+                            let changed = self.state.type_char(b as char);
+                            if changed {
+                                if field.is_secret() {
+                                    self.state.sem_log.log_secret(
+                                        ts,
+                                        LogActor::Human,
+                                        nid,
+                                        "pin.edit",
+                                        field.label(),
+                                    );
+                                } else {
+                                    self.state.sem_log.log_human(
+                                        ts,
+                                        nid,
+                                        "input.edit",
+                                        field.label(),
+                                        "type",
+                                    );
+                                }
+                            }
+                            return changed;
                         }
                     }
                 }
@@ -613,6 +1022,7 @@ mod app {
         }
 
         fn handle_wheel(&mut self, x: i32, y: i32, delta: i32) -> bool {
+            let ts = now_ms();
             let up = delta > 0;
             match self.state.tab {
                 Tab::Send => {
@@ -624,6 +1034,13 @@ mod app {
                                 self.state.browser_entries.len().saturating_sub(BROWSER_ROWS);
                             self.state.browser_scroll = (self.state.browser_scroll + 2).min(max_s);
                         }
+                        self.state.sem_log.log_human(
+                            ts,
+                            ids::BROWSER_SCROLL,
+                            "wheel.scroll",
+                            "File Browser",
+                            &format!("offset={}", self.state.browser_scroll),
+                        );
                         return true;
                     }
                     if Layout::queue_card().contains_point(x, y) {
@@ -633,6 +1050,13 @@ mod app {
                             let max_s = self.state.queue.len().saturating_sub(QUEUE_ROWS);
                             self.state.queue_scroll = (self.state.queue_scroll + 1).min(max_s);
                         }
+                        self.state.sem_log.log_human(
+                            ts,
+                            ids::QUEUE_SCROLL,
+                            "wheel.scroll",
+                            "Transfer Queue",
+                            &format!("offset={}", self.state.queue_scroll),
+                        );
                         return true;
                     }
                 }
@@ -644,6 +1068,13 @@ mod app {
                             let max_s = self.state.peers.len().saturating_sub(PEER_ROWS);
                             self.state.peer_scroll = (self.state.peer_scroll + 1).min(max_s);
                         }
+                        self.state.sem_log.log_human(
+                            ts,
+                            ids::PEERS_SCROLL,
+                            "wheel.scroll",
+                            "LAN Peers List",
+                            &format!("offset={}", self.state.peer_scroll),
+                        );
                         return true;
                     }
                 }
@@ -655,6 +1086,13 @@ mod app {
                             let max_s = self.state.inbox_entries.len().saturating_sub(INBOX_ROWS);
                             self.state.inbox_scroll = (self.state.inbox_scroll + 1).min(max_s);
                         }
+                        self.state.sem_log.log_human(
+                            ts,
+                            ids::INBOX_SCROLL,
+                            "wheel.scroll",
+                            "Inbox Files List",
+                            &format!("offset={}", self.state.inbox_scroll),
+                        );
                         return true;
                     }
                 }
@@ -667,6 +1105,13 @@ mod app {
                             let max_s = len.saturating_sub(HISTORY_ROWS);
                             self.state.history_scroll = (self.state.history_scroll + 2).min(max_s);
                         }
+                        self.state.sem_log.log_human(
+                            ts,
+                            ids::HISTORY_SCROLL,
+                            "wheel.scroll",
+                            "Transfer History List",
+                            &format!("offset={}", self.state.history_scroll),
+                        );
                         return true;
                     }
                 }
@@ -704,6 +1149,7 @@ mod app {
         };
         let font = Font8x16::embedded();
         runner.draw(&mut client, &mut win, &font);
+        let _ = runner.state.sem_log.flush_to_os(&mut client, win.wid);
         let mut last_win_pos = (win.x, win.y);
 
         loop {
@@ -716,26 +1162,48 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
+                        runner.log_exit(&mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
                     UiEvent::SemanticAct(act) => {
+                        let arg_len = (act.arg_len as usize).min(act.arg.len());
+                        let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
+                        let pre_tree = semantic::build_semantic_tree_for_dispatch(
+                            &runner.state,
+                            act.node_id,
+                            arg_str,
+                        );
                         let mut pending_op = PlatformOp::None;
-                        let handled = app_semantic::dispatch_semantic_act(
+                        let mut log_for_dispatch = core::mem::replace(
+                            &mut runner.state.sem_log,
+                            SemanticLogger::new("localdrop"),
+                        );
+                        let handled = dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut log_for_dispatch,
+                            now_ms(),
+                            Some(&pre_tree),
                             |nid, action| {
-                                let (outcome, op) =
-                                    semantic::handle_semantic_act_with_op(&mut runner.state, nid, action);
+                                let (outcome, op) = semantic::handle_semantic_act_with_op(
+                                    &mut runner.state,
+                                    nid,
+                                    action,
+                                );
                                 pending_op = op;
                                 outcome
                             },
                         );
+                        let inner_log =
+                            core::mem::replace(&mut runner.state.sem_log, log_for_dispatch);
+                        semantic::merge_semantic_log(&mut runner.state.sem_log, &inner_log);
                         if handled {
                             runner.run_platform_op(pending_op);
                             redraw = true;
                         }
+                        let _ = runner.state.sem_log.flush_to_os(&mut client, win.wid);
                     }
                     UiEvent::ThemeChanged(_) | UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
                         if !win.focused {
@@ -747,6 +1215,7 @@ mod app {
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            runner.log_exit(&mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -755,6 +1224,7 @@ mod app {
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                runner.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -808,6 +1278,7 @@ mod app {
                 runner.publish_semantic(&mut client, &win);
                 last_win_pos = (win.x, win.y);
             }
+            let _ = runner.state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;

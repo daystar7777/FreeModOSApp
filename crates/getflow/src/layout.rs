@@ -61,6 +61,9 @@ pub enum HitTarget {
     CopyUrl,
 }
 
+// --- Root App Control (Semantic v3 NID_APP_CTL) ---
+pub fn rect_app_control() -> Rect { Rect::from_xywh(0, 0, WIDTH as i32, TITLEBAR_H) }
+
 // --- Row 1 Action Toolbar ---
 pub fn rect_fetch_live() -> Rect { Rect::from_xywh(10, 38, 92, 28) }
 pub fn rect_toggle_pause() -> Rect { Rect::from_xywh(108, 38, 76, 28) }

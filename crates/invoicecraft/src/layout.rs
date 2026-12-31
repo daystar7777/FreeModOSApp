@@ -21,6 +21,21 @@ pub const PREVIEW_PANE_RECT: Rect = Rect::from_xywh(548, 122, WIN_W - 548, 434);
 pub const PAPER_RECT: Rect = Rect::from_xywh(562, 130, 304, 418);
 pub const STATUS_RECT: Rect = Rect::from_xywh(0, WIN_H - 24, WIN_W, 24);
 
+/// Reserved non-overlapping rect in the window titlebar for `NID_APP_CTL` (`id = 1`).
+pub fn app_control_rect() -> Rect {
+    Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H)
+}
+
+/// Non-overlapping header rect for the invoice list scroll area (`NID_INV_LIST_SCROLL`).
+pub fn inv_list_header_rect() -> Rect {
+    Rect::from_xywh(7, 127, 128, 20)
+}
+
+/// Non-overlapping header rect for the line-items scroll area (`NID_ITEM_LIST_SCROLL`).
+pub fn item_list_header_rect() -> Rect {
+    Rect::from_xywh(202, 252, 96, 22)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiTarget {
     // Top Toolbar

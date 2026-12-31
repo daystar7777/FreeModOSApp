@@ -14,6 +14,7 @@ pub const WIN_W: i32 = 880;
 pub const WIN_H: i32 = 580;
 
 pub const TITLEBAR_H: i32 = 32;
+pub const APP_CTL_RECT: Rect = Rect::from_xywh(8, 4, WIN_W - 16, 24);
 pub const TOPBAR_RECT: Rect = Rect::from_xywh(0, TITLEBAR_H, WIN_W, 38);
 pub const STAGE_RECT: Rect = Rect::from_xywh(10, 74, 540, 478);
 pub const STATUS_RECT: Rect = Rect::from_xywh(0, 556, WIN_W, 24);

@@ -20,12 +20,21 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::InvoiceDocument::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use alloc::{string::String, vec};
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use alloc::{format, string::String, vec};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE,
+        SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use gui_core::Rect;
     use studio_io::{zlib_decompress, FsBackend, MemoryFs};
 
@@ -41,12 +50,14 @@ mod tests {
         InvoiceStatus, LineItem, StatusFilter,
     };
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_ADD_ITEM, NID_CURRENCY_BASE,
-        NID_CYCLE_STATUS, NID_DEL_INV, NID_DEL_ITEM, NID_DISC_BASE, NID_DOCTYPE_BASE, NID_DUP_INV,
-        NID_DUP_ITEM, NID_EDIT_CLIENT, NID_EDIT_DUE, NID_EDIT_NOTES, NID_EXPORT_CSV,
-        NID_EXPORT_MD, NID_EXPORT_PDF, NID_FILTER_STATUS_BASE, NID_INV_SLOT_BASE, NID_ITEM_DESC,
-        NID_ITEM_PRICE_INC, NID_ITEM_PRICE_VAL, NID_ITEM_QTY_INC, NID_ITEM_QTY_VAL, NID_LOAD_JSON,
-        NID_NEW_INV, NID_REDO, NID_SAVE_JSON, NID_SEARCH, NID_TAX_BASE, NID_UNDO,
+        build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_A4_PREVIEW,
+        NID_ADD_ITEM, NID_APP_CTL, NID_CURRENCY_BASE, NID_CYCLE_STATUS, NID_DEL_INV, NID_DEL_ITEM,
+        NID_DISC_BASE, NID_DOCTYPE_BASE, NID_DUP_INV, NID_DUP_ITEM, NID_EDIT_CLIENT, NID_EDIT_DUE,
+        NID_EDIT_NOTES, NID_EXPORT_CSV, NID_EXPORT_MD, NID_EXPORT_PDF, NID_FILTER_STATUS_BASE,
+        NID_INV_LIST_SCROLL, NID_INV_SLOT_BASE, NID_ITEM_DESC, NID_ITEM_LIST_SCROLL,
+        NID_ITEM_PRICE_INC, NID_ITEM_PRICE_VAL, NID_ITEM_QTY_INC, NID_ITEM_QTY_VAL,
+        NID_ITEM_SLOT_BASE, NID_LOAD_JSON, NID_NEW_INV, NID_REDO, NID_SAVE_JSON, NID_SEARCH,
+        NID_TAX_BASE, NID_UNDO,
     };
 
     fn rects_overlap(a: Rect, b: Rect) -> bool {
@@ -349,8 +360,28 @@ mod tests {
         let mut fs = MemoryFs::new();
 
         let tree = build_semantic_tree(&doc);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
         assert!(tree.len() <= 96, "node count {} exceeds 96", tree.len());
+        let ctl = tree.find(NID_APP_CTL).unwrap();
+        assert_eq!(ctl.role, Role::Command);
+        assert_eq!(ctl.label, "InvoiceCraft Control");
+        assert_ne!(ctl.states & CAP_COMMAND, 0);
+        assert_ne!(ctl.states & CAP_SET_VALUE, 0);
+        assert_eq!(tree.find(NID_INV_LIST_SCROLL).unwrap().role, Role::ScrollArea);
+        assert_ne!(tree.find(NID_INV_LIST_SCROLL).unwrap().states & CAP_SCROLL, 0);
+        assert_eq!(
+            tree.find(NID_INV_SLOT_BASE).unwrap().parent_id,
+            NID_INV_LIST_SCROLL
+        );
+        assert_eq!(tree.find(NID_ITEM_LIST_SCROLL).unwrap().role, Role::ScrollArea);
+        assert_eq!(
+            tree.find(NID_ITEM_SLOT_BASE).unwrap().parent_id,
+            NID_ITEM_LIST_SCROLL
+        );
+        assert_eq!(tree.find(NID_ITEM_QTY_VAL).unwrap().role, Role::Slider);
+        assert_ne!(tree.find(NID_ITEM_QTY_VAL).unwrap().states & CAP_ADJUST, 0);
+        assert_eq!(tree.find(NID_ITEM_PRICE_VAL).unwrap().role, Role::Slider);
+        assert_eq!(tree.find(NID_A4_PREVIEW).unwrap().role, Role::Document);
 
         let interactive = tree
             .nodes()
@@ -546,10 +577,154 @@ mod tests {
             SemanticOutcome::Ok
         );
 
-        // Verify updated tree still passes every invariant including zero overlap
+        // Verify updated tree still passes every invariant including zero overlap & v3
         let tree2 = build_semantic_tree(&doc);
-        tree2.assert_valid(WIN_W, WIN_H);
+        tree2.assert_valid_v3(WIN_W, WIN_H);
         assert_ne!(tree.fingerprint(), tree2.fingerprint());
+    }
+
+    #[test]
+    fn semantic_v3_commands_scroll_adjust_logger_and_schema_sync() {
+        let mut doc = InvoiceDocument::new();
+        let mut fs = MemoryFs::new();
+        assert!(!doc.sem_log.is_empty());
+        assert_eq!(doc.sem_log.entries()[0].verb, "app.start");
+
+        // Adjust on Qty & Price sliders
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_ITEM_QTY_VAL, SemanticAction::Adjust("+4")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_item().unwrap().qty, 5);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_ITEM_PRICE_VAL, SemanticAction::Adjust("inc")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_item().unwrap().unit_price, 282_500);
+
+        // Scroll on Invoices List, Line Items List, and A4 Preview Document
+        doc.new_invoice(DocType::Invoice);
+        doc.new_invoice(DocType::Quote);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_INV_LIST_SCROLL, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.inv_scroll, 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_INV_LIST_SCROLL, SemanticAction::Scroll("bottom")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.inv_scroll >= 1);
+
+        doc.add_line_item();
+        doc.add_line_item();
+        doc.add_line_item();
+        doc.add_line_item();
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_ITEM_LIST_SCROLL, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.item_scroll, 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_ITEM_LIST_SCROLL, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.item_scroll, 1);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_A4_PREVIEW, SemanticAction::Scroll("prev")),
+            SemanticOutcome::Ok
+        );
+
+        // SetValue fallback + full COMMANDS catalog on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::SetValue("invoice.new quote")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_invoice().unwrap().doc_type, DocType::Quote);
+
+        for cmd in [
+            "invoice.type receipt",
+            "invoice.status paid",
+            "invoice.currency eur",
+            "invoice.tax 20%",
+            "invoice.discount 5%",
+            "client.set name=\"Nordic AI\" email=ap@nordic.ai due=2026-06-01 terms=\"Net 30\" notes=\"Wire OK\"",
+            "item.add desc=\"Security Review\" qty=3 price=450.00",
+            "item.select 0",
+            "item.set desc=\"Core Consulting\" qty=2 price=250.00",
+            "item.dup",
+            "item.delete",
+            "invoice.dup",
+            "invoice.delete",
+            "undo",
+            "redo",
+            "invoice.select INV-2026-041",
+            "filter paid",
+            "filter all",
+            "search Acme",
+            "search clear",
+            "save",
+            "load",
+            "export.pdf",
+            "export.csv",
+            "export.md",
+            "demo",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "command failed: {}",
+                cmd
+            );
+        }
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "bogus", "invoice.currency btc", "invoice.type memo", "filter bogus"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+
+        // Logged dispatch + bounded/redacted semantic logger contract
+        let pre_tree = build_semantic_tree(&doc);
+        let mut log = SemanticLogger::new("invoicecraft");
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            77,
+            Some(SemanticAction::SetValue("invoice.status sent")),
+            &mut log,
+            1000,
+            Some(&pre_tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(log.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(log.last().unwrap().target, "InvoiceCraft Control");
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+
+        // Verify schema_json <= 8 KiB, valid, contains every verb, and matches semantic.schema.json
+        let fresh = InvoiceDocument::new();
+        let js = schema_json(&fresh);
+        assert!(js.len() <= SCHEMA_JSON_MAX, "schema too large: {}B", js.len());
+        assert!(js.contains("\"app_id\":\"invoicecraft\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(js.contains(&needle), "missing command verb {}", cmd.verb);
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(disk, js, "semantic.schema.json must match schema_json()");
     }
 
     #[test]
@@ -606,7 +781,7 @@ mod tests {
         assert!(doc.invoices.is_empty());
         assert!(doc.selected_invoice().is_none());
         let empty_tree = build_semantic_tree(&doc);
-        empty_tree.assert_valid(WIN_W, WIN_H);
+        empty_tree.assert_valid_v3(WIN_W, WIN_H);
 
         doc.reload_showcase();
         assert_eq!(doc.invoices.len(), 5);

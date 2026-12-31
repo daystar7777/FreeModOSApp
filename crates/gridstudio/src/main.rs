@@ -23,9 +23,11 @@ mod ui;
 #[cfg(target_os = "none")]
 mod app {
     use alloc::{format, string::String};
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
     use gui_core::Font8x16;
     use studio_io::NativeFs;
     use uitk::{clipboard, key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
+    use userlib::syscall;
     use winproto::{
         CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, MOD_SHIFT,
         POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK,
@@ -37,13 +39,27 @@ mod app {
         engine::Workbook,
         formula::CellAddr,
         layout::{FocusTarget, Hit, VISIBLE_ROWS, WIN_H, WIN_W, WIN_X, WIN_Y},
-        semantic::{build_semantic_tree, handle_semantic_act},
+        semantic::{
+            build_semantic_tree, handle_semantic_act, merge_semantic_log, NID_APP_CTL,
+            NID_BTN_ADD_COL, NID_BTN_ADD_ROW, NID_BTN_ADD_SHEET, NID_BTN_ALIGN, NID_BTN_AUTOSUM,
+            NID_BTN_BOLD, NID_BTN_CHART_MODE, NID_BTN_DEL_SHEET, NID_BTN_EXPORT_CSV,
+            NID_BTN_EXPORT_PDF, NID_BTN_FORMAT, NID_BTN_NEW, NID_BTN_OPEN, NID_BTN_REDO,
+            NID_BTN_SAVE_XLSX, NID_BTN_SORT_ASC, NID_BTN_SORT_DESC, NID_BTN_UNDO, NID_CHART_BAR,
+            NID_CHART_LINE, NID_CHART_PIE, NID_DOCUMENT, NID_FILE_REFRESH, NID_FILE_ROW_BASE,
+            NID_FILTER_INPUT, NID_FORMULA_INPUT, NID_HSCROLL, NID_PATH_INPUT, NID_SHEET_TAB_BASE,
+            NID_SIDE_TAB_CHART, NID_SIDE_TAB_FILES, NID_VSCROLL,
+        },
         state::{
             list_spreadsheet_files, AppEffect, GridState, StatusTone, FILTER_MAX_BYTES,
             FORMULA_MAX_BYTES, PATH_MAX_BYTES,
         },
         ui::{self, RenderState},
     };
+
+    #[inline]
+    fn now_ms() -> u64 {
+        syscall::clock_ns() / 1_000_000
+    }
 
     const VK_F2: u16 = 0x71;
     const VK_B: u16 = 0x42;
@@ -68,16 +84,18 @@ mod app {
 
     impl App {
         fn new() -> Self {
+            let ts = now_ms();
             let fs = NativeFs::new();
             let files = list_spreadsheet_files(&fs);
             let wb = Workbook::starter();
-            let state = GridState::new(
+            let state = GridState::new_at(
                 wb,
                 files,
                 format!(
                     "Ready — 3 starter sheets ({} Excel formulas, OOXML .xlsx, Live Charts)",
                     crate::formula::SUPPORTED_FUNCTIONS.len()
                 ),
+                ts,
             );
             let last_title = state.window_title();
             Self {
@@ -91,7 +109,75 @@ mod app {
             }
         }
 
+        fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+            self.state.sem_log.record(
+                now_ms(),
+                NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::Human,
+                false,
+                true,
+                "app.exit",
+                "gridstudio",
+                reason,
+            );
+            let _ = self.state.sem_log.flush_to_os(client, wid);
+        }
+
+        fn log_human_hit(&mut self, hit: Hit, ts: u64) {
+            let (nid, verb, target) = match hit {
+                Hit::BtnNew => (NID_BTN_NEW, "click", "New Workbook"),
+                Hit::BtnOpen => (NID_BTN_OPEN, "click", "Open /home"),
+                Hit::BtnSaveXlsx => (NID_BTN_SAVE_XLSX, "click", "Save XLSX"),
+                Hit::BtnExportCsv => (NID_BTN_EXPORT_CSV, "click", "Export CSV"),
+                Hit::BtnExportPdf => (NID_BTN_EXPORT_PDF, "click", "Export PDF"),
+                Hit::BtnAutoSum => (NID_BTN_AUTOSUM, "click", "AutoSum"),
+                Hit::BtnBold => (NID_BTN_BOLD, "toggle", "Bold"),
+                Hit::BtnFormat => (NID_BTN_FORMAT, "click", "Format"),
+                Hit::BtnAlign => (NID_BTN_ALIGN, "click", "Align"),
+                Hit::BtnSortAsc => (NID_BTN_SORT_ASC, "click", "Sort A-Z"),
+                Hit::BtnSortDesc => (NID_BTN_SORT_DESC, "click", "Sort Z-A"),
+                Hit::BtnAddRow => (NID_BTN_ADD_ROW, "click", "Add Row"),
+                Hit::BtnAddCol => (NID_BTN_ADD_COL, "click", "Add Column"),
+                Hit::BtnChartMode => (NID_BTN_CHART_MODE, "toggle", "Chart Mode"),
+                Hit::BtnUndo => (NID_BTN_UNDO, "click", "Undo"),
+                Hit::BtnRedo => (NID_BTN_REDO, "click", "Redo"),
+                Hit::FormulaInput => (NID_FORMULA_INPUT, "focus", "Formula"),
+                Hit::FilterInput => (NID_FILTER_INPUT, "focus", "Filter Search"),
+                Hit::PathInput => (NID_PATH_INPUT, "focus", "Filename"),
+                Hit::GridCell { .. } => {
+                    let s = self.state.workbook.active_sheet();
+                    let a1 = CellAddr {
+                        col: s.cursor_col,
+                        row: s.cursor_row,
+                    }
+                    .format_a1();
+                    self.state.sem_log.log_human(ts, NID_DOCUMENT, "cell.select", &a1, "click");
+                    return;
+                }
+                Hit::ColHeader(_) => (NID_DOCUMENT, "col.select", "Grid Column"),
+                Hit::VScrollTrack => (NID_VSCROLL, "scroll", "Vertical Scroll"),
+                Hit::HScrollTrack => (NID_HSCROLL, "scroll", "Horizontal Scroll"),
+                Hit::SideTabChart => (NID_SIDE_TAB_CHART, "select", "Chart Panel"),
+                Hit::SideTabFiles => (NID_SIDE_TAB_FILES, "select", "Files Panel"),
+                Hit::ChartTypeBar => (NID_CHART_BAR, "select", "Bar Chart"),
+                Hit::ChartTypeLine => (NID_CHART_LINE, "select", "Line Chart"),
+                Hit::ChartTypePie => (NID_CHART_PIE, "select", "Pie Chart"),
+                Hit::FileRefresh => (NID_FILE_REFRESH, "click", "Refresh Files"),
+                Hit::FileRow(i) => (NID_FILE_ROW_BASE + i as u32, "open", "File Row"),
+                Hit::SheetTab(i) => (NID_SHEET_TAB_BASE + i as u32, "select", "Sheet Tab"),
+                Hit::BtnAddSheet => (NID_BTN_ADD_SHEET, "click", "Add Sheet"),
+                Hit::BtnDelSheet => (NID_BTN_DEL_SHEET, "click", "Delete Sheet"),
+            };
+            self.state
+                .sem_log
+                .log_human(ts, nid, verb, target, &self.state.status_msg.clone());
+        }
+
         fn flush_effects(&mut self) {
+            self.state.set_clock_ms(now_ms());
             self.state.execute_effect(&mut self.fs);
         }
 
@@ -109,6 +195,7 @@ mod app {
         }
 
         fn handle_scrollbar(&mut self, hit: Hit, px: i32, py: i32) {
+            let ts = now_ms();
             let vc = self.state.layout.visible_cols;
             match hit {
                 Hit::VScrollTrack => {
@@ -118,6 +205,14 @@ mod app {
                     if max_s > 0 && tr.height() > 1 {
                         let rel = (py - tr.top).clamp(0, tr.height() - 1) as usize;
                         s.scroll_row = (rel * max_s) / (tr.height() as usize - 1);
+                        let row = s.scroll_row + 1;
+                        self.state.sem_log.log_human(
+                            ts,
+                            NID_VSCROLL,
+                            "scroll.v",
+                            "Vertical Scroll",
+                            &format!("row={row}"),
+                        );
                     }
                 }
                 Hit::HScrollTrack => {
@@ -127,6 +222,14 @@ mod app {
                     if max_s > 0 && tr.width() > 1 {
                         let rel = (px - tr.left).clamp(0, tr.width() - 1) as usize;
                         s.scroll_col = (rel * max_s) / (tr.width() as usize - 1);
+                        let col = s.scroll_col;
+                        self.state.sem_log.log_human(
+                            ts,
+                            NID_HSCROLL,
+                            "scroll.h",
+                            "Horizontal Scroll",
+                            &format!("col={col}"),
+                        );
                     }
                 }
                 _ => {}
@@ -134,6 +237,8 @@ mod app {
         }
 
         fn keyboard(&mut self, vk: u16, mods: u32, input: u32) -> bool {
+            let ts = now_ms();
+            self.state.set_clock_ms(ts);
             let ctrl = (mods & MOD_CTRL) != 0;
             let alt = (mods & MOD_ALT) != 0;
             let shift = (mods & MOD_SHIFT) != 0;
@@ -141,41 +246,88 @@ mod app {
             // Alt+= triggers AutoSum
             if alt && vk == VK_OEM_PLUS {
                 self.state.handle_hit(Hit::BtnAutoSum);
+                self.state
+                    .sem_log
+                    .log_human(ts, NID_BTN_AUTOSUM, "shortcut", "Alt+=", "AutoSum");
                 return true;
             }
             // Alt+1..6 switches sheets
             if alt && (0x31..=0x36).contains(&vk) {
-                return self.state.select_sheet((vk - 0x31) as usize);
+                let idx = (vk - 0x31) as usize;
+                let ok = self.state.select_sheet(idx);
+                if ok {
+                    self.state.sem_log.log_human(
+                        ts,
+                        NID_SHEET_TAB_BASE + idx as u32,
+                        "shortcut",
+                        "Alt+N",
+                        &format!("sheet={idx}"),
+                    );
+                }
+                return ok;
             }
 
             if ctrl {
                 match vk {
                     VK_S => {
-                        self.state.queue_effect(AppEffect::SaveXlsx);
+                        self.state.queue_effect_as(AppEffect::SaveXlsx, LogActor::Human);
+                        self.state
+                            .sem_log
+                            .log_human(ts, NID_BTN_SAVE_XLSX, "shortcut", "Ctrl+S", "Save XLSX");
                         return true;
                     }
                     VK_Z => {
                         if shift {
                             self.state.handle_hit(Hit::BtnRedo);
+                            self.state.sem_log.log_human(
+                                ts,
+                                NID_BTN_REDO,
+                                "shortcut",
+                                "Ctrl+Shift+Z",
+                                "Redo",
+                            );
                         } else {
                             self.state.handle_hit(Hit::BtnUndo);
+                            self.state
+                                .sem_log
+                                .log_human(ts, NID_BTN_UNDO, "shortcut", "Ctrl+Z", "Undo");
                         }
                         return true;
                     }
                     VK_Y => {
                         self.state.handle_hit(Hit::BtnRedo);
+                        self.state
+                            .sem_log
+                            .log_human(ts, NID_BTN_REDO, "shortcut", "Ctrl+Y", "Redo");
                         return true;
                     }
                     VK_B => {
                         self.state.handle_hit(Hit::BtnBold);
+                        self.state
+                            .sem_log
+                            .log_human(ts, NID_BTN_BOLD, "shortcut", "Ctrl+B", "Bold");
                         return true;
                     }
                     VK_F => {
                         self.state.handle_hit(Hit::FilterInput);
+                        self.state.sem_log.log_human(
+                            ts,
+                            NID_FILTER_INPUT,
+                            "shortcut",
+                            "Ctrl+F",
+                            "Filter",
+                        );
                         return true;
                     }
                     VK_N => {
                         self.state.handle_hit(Hit::BtnAddSheet);
+                        self.state.sem_log.log_human(
+                            ts,
+                            NID_BTN_ADD_SHEET,
+                            "shortcut",
+                            "Ctrl+N",
+                            "Add Sheet",
+                        );
                         return true;
                     }
                     VK_C => {
@@ -248,15 +400,24 @@ mod app {
 
         fn key_formula(&mut self, vk: u16, mods: u32, input: u32, shift: bool) -> bool {
             let vc = self.state.layout.visible_cols;
+            let ts = now_ms();
             match vk {
                 VK_RETURN => {
+                    let edited = self.state.formula_buf.clone();
                     self.state.commit_formula_edit();
+                    self.state
+                        .sem_log
+                        .log_human(ts, NID_FORMULA_INPUT, "formula.commit", "Formula", &edited);
                     self.state.workbook.active_sheet_mut().move_cursor(0, 1, vc, VISIBLE_ROWS);
                     self.state.sync_formula_from_cursor();
                     true
                 }
                 VK_TAB => {
+                    let edited = self.state.formula_buf.clone();
                     self.state.commit_formula_edit();
+                    self.state
+                        .sem_log
+                        .log_human(ts, NID_FORMULA_INPUT, "formula.commit", "Formula", &edited);
                     self.state.workbook.active_sheet_mut().move_cursor(
                         if shift { -1 } else { 1 },
                         0,
@@ -610,6 +771,7 @@ mod app {
         let font = Font8x16::embedded();
         app.draw(&mut client, &mut win, &font);
         app.publish_semantic(&mut client, &win);
+        let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
         let mut last_pos = (win.x, win.y);
 
         loop {
@@ -622,6 +784,7 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
+                        app.log_exit(&mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -635,22 +798,37 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::SemanticAct(act) => {
-                        let mutated = app_semantic::dispatch_semantic_act(
+                        let ts = now_ms();
+                        app.state.set_clock_ms(ts);
+                        let pre_tree = build_semantic_tree(&app.state);
+                        let act_id = act.act_id;
+                        let mut dispatch_log = core::mem::replace(
+                            &mut app.state.sem_log,
+                            SemanticLogger::new("gridstudio"),
+                        );
+                        let mutated = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut dispatch_log,
+                            ts,
+                            Some(&pre_tree),
                             |nid, action| {
                                 let out = handle_semantic_act(&mut app.state, nid, action);
                                 app.flush_effects();
                                 out
                             },
                         );
+                        let inner_log = core::mem::replace(&mut app.state.sem_log, dispatch_log);
+                        merge_semantic_log(&mut app.state.sem_log, &inner_log, act_id);
+                        let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
                         if mutated {
                             redraw = true;
                         }
                     }
                     UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            app.log_exit(&mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -665,6 +843,7 @@ mod app {
                         match p.kind {
                             POINTER_KIND_DOWN if (p.buttons & MK_LBUTTON) != 0 => {
                                 if win.close_btn_rect().contains_point(p.x, p.y) {
+                                    app.log_exit(&mut client, win.wid, "close_button");
                                     let _ = client.destroy_window(win.wid);
                                     return 0;
                                 }
@@ -700,7 +879,13 @@ mod app {
                                         app.state.layout.hit_test(p.x, p.y, app.state.side_tab, sc, fc);
                                     app.hover = now;
                                     if now == Some(target) {
+                                        let ts = now_ms();
+                                        app.state.set_clock_ms(ts);
                                         app.state.handle_hit(target);
+                                        if let Some(eff) = app.state.take_effect() {
+                                            app.state.queue_effect_as(eff, LogActor::Human);
+                                        }
+                                        app.log_human_hit(target, ts);
                                         app.flush_effects();
                                     }
                                     redraw = true;
@@ -709,6 +894,7 @@ mod app {
                             }
                             POINTER_KIND_WHEEL => {
                                 if app.state.layout.grid_panel.contains_point(p.x, p.y) {
+                                    let ts = now_ms();
                                     let s = app.state.workbook.active_sheet_mut();
                                     let max_s = s.rows.saturating_sub(VISIBLE_ROWS);
                                     if p.wheel < 0 {
@@ -716,6 +902,14 @@ mod app {
                                     } else if p.wheel > 0 {
                                         s.scroll_row = s.scroll_row.saturating_sub(3);
                                     }
+                                    let row = s.scroll_row + 1;
+                                    app.state.sem_log.log_human(
+                                        ts,
+                                        NID_DOCUMENT,
+                                        "wheel.scroll",
+                                        "Grid",
+                                        &format!("row={row}"),
+                                    );
                                     redraw = true;
                                 }
                             }
@@ -734,6 +928,7 @@ mod app {
                 app.publish_semantic(&mut client, &win);
                 last_pos = (win.x, win.y);
             }
+            let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -745,7 +940,12 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let state = state::GridState::new(engine::Workbook::starter(), alloc::vec::Vec::new(), "Ready");
+        println!("{}", semantic::schema_json(&state));
+    }
+}
 
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
@@ -754,14 +954,18 @@ mod tests {
         formula::{CellValue, FormulaError, SUPPORTED_FUNCTIONS},
         layout::{Hit, SideTab, WIN_H, WIN_W},
         semantic::{
-            build_semantic_tree, handle_semantic_act, NID_BTN_AUTOSUM, NID_BTN_CHART_MODE,
-            NID_BTN_SAVE_XLSX, NID_BTN_SORT_ASC, NID_FORMULA_INPUT, NID_GRID_CELL_BASE,
-            NID_PATH_INPUT, NID_SHEET_TAB_BASE,
+            build_semantic_tree, handle_semantic_act, merge_semantic_log, schema_json, COMMANDS,
+            NID_APP_CTL, NID_BTN_AUTOSUM, NID_BTN_CHART_MODE, NID_BTN_SAVE_XLSX, NID_BTN_SORT_ASC,
+            NID_CHART_CANVAS, NID_DOCUMENT, NID_FORMULA_INPUT, NID_GRID_CELL_BASE, NID_HSCROLL,
+            NID_PATH_INPUT, NID_SHEET_TAB_BASE, NID_VSCROLL,
         },
-        state::GridState,
+        state::{FileEntry, GridState},
         xlsx::{export_delimited, export_pdf, parse_delimited, parse_xlsx, write_xlsx},
     };
-    use app_semantic::{SemanticAction, SemanticOutcome};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, CAP_COMMAND, CAP_SET_VALUE, SCHEMA_JSON_MAX,
+    };
     use libm::fabs;
     use studio_io::{FsBackend, MemoryFs};
 
@@ -1164,5 +1368,293 @@ mod tests {
         assert_eq!(st.workbook.active_sheet().name, "Custom Tab");
         assert!(st.workbook.delete_active_sheet());
         assert_eq!(st.workbook.sheets.len(), 3);
+    }
+
+    #[test]
+    fn semantic_v3_tree_commands_set_value_fallback_scroll_adjust() {
+        let mut fs = MemoryFs::new();
+        let files = vec![FileEntry {
+            name: String::from("workbook.xlsx"),
+            path: String::from("/home/workbook.xlsx"),
+            size: 1234,
+        }];
+        let mut state = GridState::new(Workbook::starter(), files, "Ready");
+
+        // 1. Validate Semantic Control v3 invariants across all layouts (Chart, Files, Chart-Off)
+        let tree = build_semantic_tree(&state);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+        let ctl = tree.find(NID_APP_CTL).expect("NID_APP_CTL missing");
+        assert_eq!(ctl.role, Role::Command);
+        assert_ne!(ctl.states & CAP_COMMAND, 0);
+        assert_ne!(ctl.states & CAP_SET_VALUE, 0);
+        assert_eq!(tree.find(NID_CHART_CANVAS).unwrap().role, Role::Canvas);
+        assert_eq!(tree.find(NID_VSCROLL).unwrap().role, Role::Slider);
+        assert_eq!(tree.find(NID_HSCROLL).unwrap().role, Role::Slider);
+
+        // Files sidebar layout
+        assert_eq!(
+            handle_semantic_act(&mut state, NID_APP_CTL, SemanticAction::Command("sidebar files")),
+            SemanticOutcome::Ok
+        );
+        build_semantic_tree(&state).assert_valid_v3(WIN_W, WIN_H);
+        // Back to Chart layout
+        assert_eq!(
+            handle_semantic_act(&mut state, NID_APP_CTL, SemanticAction::Command("sidebar chart")),
+            SemanticOutcome::Ok
+        );
+        build_semantic_tree(&state).assert_valid_v3(WIN_W, WIN_H);
+
+        // 2. Commands via NID_APP_CTL (cells, formulas, formatting, align, sort, sheets, charts, I/O)
+        assert_eq!(
+            handle_semantic_act(&mut state, NID_APP_CTL, SemanticAction::Command("cell.select B2")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            (
+                state.workbook.active_sheet().cursor_col,
+                state.workbook.active_sheet().cursor_row
+            ),
+            (1, 1)
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut state,
+                NID_APP_CTL,
+                SemanticAction::Command("cell.set D10 =SUM(B2:D2)")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_num(state.workbook.active_sheet().value_at(3, 9), 64500.0, 1e-6);
+
+        // SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(
+                &mut state,
+                NID_APP_CTL,
+                SemanticAction::SetValue("cell.set D11 =10*5")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_num(state.workbook.active_sheet().value_at(3, 10), 50.0, 1e-9);
+
+        // Formatting, bold, align, clear, undo, redo
+        assert_eq!(
+            handle_semantic_act(&mut state, NID_APP_CTL, SemanticAction::Command("cell.bold on")),
+            SemanticOutcome::Ok
+        );
+        assert!(state.workbook.active_sheet().cell(3, 10).unwrap().bold);
+        assert_eq!(
+            handle_semantic_act(
+                &mut state,
+                NID_APP_CTL,
+                SemanticAction::Command("cell.format currency")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            state.workbook.active_sheet().cell(3, 10).unwrap().fmt,
+            NumberFormat::Currency
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut state,
+                NID_APP_CTL,
+                SemanticAction::Command("cell.align center")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut state, NID_APP_CTL, SemanticAction::Command("cell.clear D11")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(state.workbook.active_sheet().raw_at(3, 10), "");
+        assert_eq!(
+            handle_semantic_act(&mut state, NID_APP_CTL, SemanticAction::Command("undo")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(state.workbook.active_sheet().raw_at(3, 10), "=10*5");
+        assert_eq!(
+            handle_semantic_act(&mut state, NID_APP_CTL, SemanticAction::Command("redo")),
+            SemanticOutcome::Ok
+        );
+
+        // Sheet add / rename / select / delete
+        assert_eq!(
+            handle_semantic_act(
+                &mut state,
+                NID_APP_CTL,
+                SemanticAction::Command("sheet.add Forecast")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(state.workbook.active_sheet().name, "Forecast");
+        assert_eq!(
+            handle_semantic_act(
+                &mut state,
+                NID_APP_CTL,
+                SemanticAction::Command("sheet.rename Q2Plan")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(state.workbook.active_sheet().name, "Q2Plan");
+        assert_eq!(
+            handle_semantic_act(
+                &mut state,
+                NID_APP_CTL,
+                SemanticAction::Command("sheet.delete")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(state.workbook.sheets.len(), 3);
+        assert_eq!(
+            handle_semantic_act(
+                &mut state,
+                NID_APP_CTL,
+                SemanticAction::Command("sheet.select 0")
+            ),
+            SemanticOutcome::Ok
+        );
+
+        // Scroll & Adjust across NID_DOCUMENT, NID_VSCROLL, NID_HSCROLL, NID_CHART_CANVAS
+        assert_eq!(
+            handle_semantic_act(&mut state, NID_DOCUMENT, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(state.workbook.active_sheet().scroll_row, 3);
+        assert_eq!(
+            handle_semantic_act(&mut state, NID_VSCROLL, SemanticAction::Adjust("+5")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(state.workbook.active_sheet().scroll_row, 8);
+        assert_eq!(
+            handle_semantic_act(&mut state, NID_HSCROLL, SemanticAction::Adjust("+2")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(state.workbook.active_sheet().scroll_col, 2);
+        assert_eq!(
+            handle_semantic_act(&mut state, NID_DOCUMENT, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(state.workbook.active_sheet().scroll_row, 0);
+        assert_eq!(state.workbook.active_sheet().scroll_col, 0);
+        assert_eq!(
+            handle_semantic_act(&mut state, NID_CHART_CANVAS, SemanticAction::Adjust("inc")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(state.chart_mode, ChartType::Line);
+        assert_eq!(
+            handle_semantic_act(&mut state, NID_APP_CTL, SemanticAction::Command("chart off")),
+            SemanticOutcome::Ok
+        );
+        build_semantic_tree(&state).assert_valid_v3(WIN_W, WIN_H);
+
+        // Save XLSX + Export CSV + Export PDF + Open via NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(
+                &mut state,
+                NID_APP_CTL,
+                SemanticAction::Command("save /home/v3_test.xlsx")
+            ),
+            SemanticOutcome::Ok
+        );
+        state.execute_effect(&mut fs);
+        assert!(fs.read_file("/home/v3_test.xlsx", 1024 * 1024).is_ok());
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut state,
+                NID_APP_CTL,
+                SemanticAction::Command("export.csv /home/v3_test.csv")
+            ),
+            SemanticOutcome::Ok
+        );
+        state.execute_effect(&mut fs);
+        assert!(fs.read_file("/home/v3_test.csv", 1024 * 1024).is_ok());
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut state,
+                NID_APP_CTL,
+                SemanticAction::Command("export.pdf /home/v3_test.pdf")
+            ),
+            SemanticOutcome::Ok
+        );
+        state.execute_effect(&mut fs);
+        assert!(fs.read_file("/home/v3_test.pdf", 1024 * 1024).is_ok());
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut state,
+                NID_APP_CTL,
+                SemanticAction::Command("open /home/v3_test.xlsx")
+            ),
+            SemanticOutcome::Ok
+        );
+        state.execute_effect(&mut fs);
+
+        // help, schema, status & malformed commands
+        for verb in ["help", "schema", "status"] {
+            assert_eq!(
+                handle_semantic_act(&mut state, NID_APP_CTL, SemanticAction::Command(verb)),
+                SemanticOutcome::Ok
+            );
+        }
+        for bad in ["", "unknown_verb", "cell.select NOTACELL", "chart radar", "sort sideways"] {
+            assert_eq!(
+                handle_semantic_act(&mut state, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn semantic_logger_bounded_redacted_and_dispatch_logged() {
+        let mut state = GridState::new(Workbook::starter(), Vec::new(), "Ready");
+        assert!(
+            state.sem_log.entries().iter().any(|e| e.verb == "app.start"),
+            "app.start lifecycle log must be recorded on startup"
+        );
+        let tree = build_semantic_tree(&state);
+        let mut dispatch_log =
+            core::mem::replace(&mut state.sem_log, SemanticLogger::new("gridstudio"));
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            7,
+            Some(SemanticAction::SetValue("cell.set C12 =42+8")),
+            &mut dispatch_log,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut state, nid, act),
+        );
+        let inner = core::mem::replace(&mut state.sem_log, dispatch_log);
+        merge_semantic_log(&mut state.sem_log, &inner, 7);
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_num(state.workbook.active_sheet().value_at(2, 11), 50.0, 1e-9);
+        assert!(state.sem_log.entries().iter().any(|e| e.kind == LogKind::Cmd));
+
+        assert_logger_bounded_and_redacted(&mut state.sem_log);
+    }
+
+    #[test]
+    fn semantic_schema_json_valid_bounded_and_synced() {
+        let state = GridState::new(Workbook::starter(), Vec::new(), "Ready");
+        let json = schema_json(&state);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"gridstudio\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(json.contains(&needle), "missing command verb {}", cmd.verb);
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&default_state)"
+        );
     }
 }

@@ -6,6 +6,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::Rect;
 use studio_io::{
     decode_image, encode_bmp, encode_png, encode_ppm, FsBackend, PdfColor, PdfDoc, PdfFont,
@@ -30,6 +31,18 @@ pub const WIN_H: i32 = 600;
 pub const FILMSTRIP_VISIBLE: usize = 6;
 pub const FILES_VISIBLE: usize = 7;
 pub const APPDATA_DIR: &str = "/home/.appdata/lightstudio";
+
+#[inline]
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorTab {
@@ -100,6 +113,9 @@ pub enum Hit {
 
 #[derive(Debug, Clone)]
 pub struct Layout {
+    // Titlebar Command Controller anchor (in-bounds, non-overlapping)
+    pub app_control: Rect,
+
     // Row 1: Main Toolbar
     pub toolbar: Rect,
     pub btn_open_home: Rect,
@@ -173,6 +189,7 @@ pub struct Layout {
 }
 
 pub fn layout() -> Layout {
+    let app_control = Rect::from_xywh(8, 4, WIN_W - 16, 24);
     let toolbar = Rect::new(8, 34, 892, 64);
     let y1 = 37;
     let h1 = 24;
@@ -285,6 +302,7 @@ pub fn layout() -> Layout {
     let status_bar = Rect::new(8, 568, 892, 592);
 
     Layout {
+        app_control,
         toolbar,
         btn_open_home,
         btn_save_xmp,
@@ -355,6 +373,7 @@ pub struct AppState {
     pub file_scroll: usize,
     pub next_photo_id: u32,
     pub status: String,
+    pub sem_log: SemanticLogger,
 }
 
 impl AppState {
@@ -363,6 +382,20 @@ impl AppState {
         let next_photo_id = (photos.len() as u32) + 1;
         let developed = photos[0].develop();
         let histogram = compute_histogram(&developed);
+        let mut sem_log = SemanticLogger::new("lightstudio");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "lightstudio",
+            &format!("{} studio plates loaded", photos.len()),
+        );
         Self {
             photos,
             active_idx: 0,
@@ -379,6 +412,7 @@ impl AppState {
             file_scroll: 0,
             next_photo_id,
             status: String::from("Ready — 6 studio plates loaded (non-destructive develop)"),
+            sem_log,
         }
     }
 
@@ -486,9 +520,34 @@ impl AppState {
 
     pub fn cycle_color_label(&mut self) {
         let next = self.active().color_label.next();
-        self.active_mut().color_label = next;
+        self.set_color_label(next);
+    }
+
+    pub fn set_color_label(&mut self, label: ColorLabel) {
+        self.active_mut().color_label = label;
         self.active_mut().xmp_synced = false;
-        self.status = format!("Color label -> {}", next.label());
+        self.status = format!("Color label -> {}", label.label());
+    }
+
+    pub fn histogram_summary(&self) -> String {
+        format!(
+            "L={} R={} G={} B={} Clip S:{}% H:{}%",
+            self.histogram.mean_luma,
+            self.histogram.mean_r,
+            self.histogram.mean_g,
+            self.histogram.mean_b,
+            self.histogram.shadow_clip_pct,
+            self.histogram.highlight_clip_pct,
+        )
+    }
+
+    pub fn scroll_files(&mut self, delta: i32) {
+        let max_s = self.home_files.len().saturating_sub(FILES_VISIBLE);
+        if delta < 0 {
+            self.file_scroll = self.file_scroll.saturating_sub((-delta) as usize);
+        } else if delta > 0 {
+            self.file_scroll = (self.file_scroll + delta as usize).min(max_s);
+        }
     }
 
     pub fn step_basic(&mut self, slider: BasicSlider, delta: i16) {
@@ -520,7 +579,12 @@ impl AppState {
 
     pub fn step_curve(&mut self, pt: CurvePoint, delta: i16) {
         let cur = self.active().settings.get_curve(pt);
-        let next = (cur + delta).clamp(-50, 50);
+        self.set_curve_exact(pt, cur + delta);
+    }
+
+    pub fn set_curve_exact(&mut self, pt: CurvePoint, val: i16) {
+        let cur = self.active().settings.get_curve(pt);
+        let next = val.clamp(-50, 50);
         if next == cur {
             return;
         }
@@ -534,7 +598,13 @@ impl AppState {
     pub fn step_hsl_hue(&mut self, delta: i16) {
         let idx = self.active_hsl_band.index();
         let cur = self.active().settings.hsl_hue[idx];
-        let next = (cur + delta).clamp(-60, 60);
+        self.set_hsl_hue_exact(cur + delta);
+    }
+
+    pub fn set_hsl_hue_exact(&mut self, val: i16) {
+        let idx = self.active_hsl_band.index();
+        let cur = self.active().settings.hsl_hue[idx];
+        let next = val.clamp(-60, 60);
         if next == cur {
             return;
         }
@@ -548,7 +618,13 @@ impl AppState {
     pub fn step_hsl_sat(&mut self, delta: i16) {
         let idx = self.active_hsl_band.index();
         let cur = self.active().settings.hsl_sat[idx];
-        let next = (cur + delta).clamp(-100, 100);
+        self.set_hsl_sat_exact(cur + delta);
+    }
+
+    pub fn set_hsl_sat_exact(&mut self, val: i16) {
+        let idx = self.active_hsl_band.index();
+        let cur = self.active().settings.hsl_sat[idx];
+        let next = val.clamp(-100, 100);
         if next == cur {
             return;
         }
@@ -678,9 +754,19 @@ impl AppState {
         let stem = self.active().stem.clone();
         let appdata_path = format!("{}/{}.xmp", APPDATA_DIR, stem);
         let home_path = format!("/home/{}.xmp", stem);
-        fs.write_file(&appdata_path, xml.as_bytes())?;
+        if let Err(e) = fs.write_file(&appdata_path, xml.as_bytes()) {
+            self.sem_log.log_error(now_ms(), 0, "xmp.save", &appdata_path, &e);
+            return Err(e);
+        }
         let _ = fs.write_file(&home_path, xml.as_bytes());
         self.active_mut().xmp_synced = true;
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "xmp.save",
+            &appdata_path,
+            &format!("{} B", xml.len()),
+        );
         self.status = format!("Saved XMP sidecar -> {}", appdata_path);
         Ok(appdata_path)
     }
@@ -690,10 +776,20 @@ impl AppState {
         for photo in &mut self.photos {
             let xml = write_xmp(photo);
             let path = format!("{}/{}.xmp", APPDATA_DIR, photo.stem);
-            fs.write_file(&path, xml.as_bytes())?;
+            if let Err(e) = fs.write_file(&path, xml.as_bytes()) {
+                self.sem_log.log_error(now_ms(), 0, "xmp.save_all", &path, &e);
+                return Err(e);
+            }
             photo.xmp_synced = true;
             count += 1;
         }
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "xmp.save_all",
+            APPDATA_DIR,
+            &format!("{} sidecars", count),
+        );
         self.status = format!("Saved {} XMP sidecars to {}", count, APPDATA_DIR);
         Ok(count)
     }
@@ -704,20 +800,64 @@ impl AppState {
         let home_path = format!("/home/{}.xmp", stem);
         let (path, raw) = match fs.read_file(&appdata_path, 512 * 1024) {
             Ok(b) => (appdata_path, b),
+            Err(_) => match fs.read_file(&home_path, 512 * 1024) {
+                Ok(b) => (home_path, b),
+                Err(e) => {
+                    self.sem_log.log_error(now_ms(), 0, "xmp.load", &appdata_path, &e);
+                    return Err(e);
+                }
+            },
+        };
+        let text = match core::str::from_utf8(&raw) {
+            Ok(t) => t,
             Err(_) => {
-                let b = fs.read_file(&home_path, 512 * 1024)?;
-                (home_path, b)
+                let err = String::from("Invalid UTF-8 XMP");
+                self.sem_log.log_error(now_ms(), 0, "xmp.load", &path, &err);
+                return Err(err);
             }
         };
-        let text = core::str::from_utf8(&raw).map_err(|_| String::from("Invalid UTF-8 XMP"))?;
-        self.apply_xmp_text(text, &path)?;
+        if let Err(e) = self.apply_xmp_text(text, &path) {
+            self.sem_log.log_error(now_ms(), 0, "xmp.load", &path, &e);
+            return Err(e);
+        }
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "xmp.load",
+            &path,
+            &format!("{} B", raw.len()),
+        );
         Ok(path)
     }
 
     pub fn load_xmp_from_path(&mut self, path: &str, fs: &impl FsBackend) -> Result<(), String> {
-        let raw = fs.read_file(path, 512 * 1024)?;
-        let text = core::str::from_utf8(&raw).map_err(|_| String::from("Invalid UTF-8 XMP"))?;
-        self.apply_xmp_text(text, path)
+        let raw = match fs.read_file(path, 512 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "xmp.load", path, &e);
+                return Err(e);
+            }
+        };
+        let text = match core::str::from_utf8(&raw) {
+            Ok(t) => t,
+            Err(_) => {
+                let err = String::from("Invalid UTF-8 XMP");
+                self.sem_log.log_error(now_ms(), 0, "xmp.load", path, &err);
+                return Err(err);
+            }
+        };
+        if let Err(e) = self.apply_xmp_text(text, path) {
+            self.sem_log.log_error(now_ms(), 0, "xmp.load", path, &e);
+            return Err(e);
+        }
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "xmp.load",
+            path,
+            &format!("{} B", raw.len()),
+        );
+        Ok(())
     }
 
     fn apply_xmp_text(&mut self, text: &str, source: &str) -> Result<(), String> {
@@ -739,7 +879,17 @@ impl AppState {
     pub fn export_png(&mut self, fs: &mut impl FsBackend) -> Result<String, String> {
         let path = format!("/home/{}_developed.png", self.active().stem);
         let bytes = encode_png(&self.developed);
-        fs.write_file(&path, &bytes)?;
+        if let Err(e) = fs.write_file(&path, &bytes) {
+            self.sem_log.log_error(now_ms(), 0, "export.png", &path, &e);
+            return Err(e);
+        }
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.png",
+            &path,
+            &format!("{} B", bytes.len()),
+        );
         self.status = format!("Exported PNG -> {} ({} B)", path, bytes.len());
         Ok(path)
     }
@@ -747,7 +897,17 @@ impl AppState {
     pub fn export_bmp(&mut self, fs: &mut impl FsBackend) -> Result<String, String> {
         let path = format!("/home/{}_developed.bmp", self.active().stem);
         let bytes = encode_bmp(&self.developed);
-        fs.write_file(&path, &bytes)?;
+        if let Err(e) = fs.write_file(&path, &bytes) {
+            self.sem_log.log_error(now_ms(), 0, "export.bmp", &path, &e);
+            return Err(e);
+        }
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.bmp",
+            &path,
+            &format!("{} B", bytes.len()),
+        );
         self.status = format!("Exported BMP -> {} ({} B)", path, bytes.len());
         Ok(path)
     }
@@ -755,7 +915,17 @@ impl AppState {
     pub fn export_ppm(&mut self, fs: &mut impl FsBackend) -> Result<String, String> {
         let path = format!("/home/{}_developed.ppm", self.active().stem);
         let bytes = encode_ppm(&self.developed);
-        fs.write_file(&path, &bytes)?;
+        if let Err(e) = fs.write_file(&path, &bytes) {
+            self.sem_log.log_error(now_ms(), 0, "export.ppm", &path, &e);
+            return Err(e);
+        }
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.ppm",
+            &path,
+            &format!("{} B", bytes.len()),
+        );
         self.status = format!("Exported PPM -> {} ({} B)", path, bytes.len());
         Ok(path)
     }
@@ -907,7 +1077,17 @@ impl AppState {
     pub fn export_contact_sheet_pdf(&mut self, fs: &mut impl FsBackend) -> Result<String, String> {
         let path = String::from("/home/lightstudio_contact_sheet.pdf");
         let bytes = self.build_contact_sheet_pdf();
-        fs.write_file(&path, &bytes)?;
+        if let Err(e) = fs.write_file(&path, &bytes) {
+            self.sem_log.log_error(now_ms(), 0, "export.pdf", &path, &e);
+            return Err(e);
+        }
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.pdf",
+            &path,
+            &format!("{} B", bytes.len()),
+        );
         self.status = format!("Exported PDF Contact Sheet -> {} ({} B)", path, bytes.len());
         Ok(path)
     }
@@ -1029,6 +1209,13 @@ impl AppState {
         }
 
         self.photos.push(item);
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "photo.import",
+            path,
+            &format!("{}x{}", decoded.width, decoded.height),
+        );
         Ok(self.photos.len() - 1)
     }
 

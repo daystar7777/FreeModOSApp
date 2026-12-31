@@ -1,24 +1,32 @@
-//! OS-Native Semantic UI tree builder and direct `OP_SEMANTIC_ACT` router for HexView.
+//! OS-Native Semantic Control v3 tree builder, declarative command schema, and direct
+//! `OP_SEMANTIC_ACT` router for HexView.
 //!
 //! Compiles on BOTH host (`cargo test`) and bare-metal FreeModOS (`x86_64-unknown-none`),
-//! exposing every toolbar control, sidebar tab, interactive bit checkbox, live data
-//! inspector readout, structure field, bookmark, file browser item, search/goto input,
-//! hex/ASCII buffer document, and status readout using the exact `Layout` rects painted
-//! by `ui.rs`.
+//! exposing `NID_APP_CTL` (`id=1`), every toolbar control, sidebar tab, interactive bit
+//! checkbox, live data inspector table, structure scroll area, bookmark list, file browser
+//! scroll area, search/goto input, hex/ASCII buffer document, hex scrollbar slider, and
+//! status readouts using the exact `Layout` rects painted by `ui.rs`.
 
 use alloc::{format, string::String, vec::Vec};
-use app_semantic::{SemanticAction, SemanticOutcome, SemanticTree};
+use app_semantic::{
+    format_schema_json, parse_adjust_delta, parse_command_line, parse_kv_arg, verb_eq, CommandSpec,
+    LogActor, Role, SemanticAction, SemanticLogger, SemanticOutcome, SemanticTree, CAP_COMMAND,
+    CAP_INVOKE, CAP_SCROLL, CAP_SET_VALUE, CAP_TOGGLE, ST_ENABLED, ST_FOCUSED, ST_INTERACTIVE,
+    ST_SELECTED, ST_VISIBLE,
+};
+pub use app_semantic::NID_APP_CTL;
 use gui_core::Rect;
 
 use crate::engine::{
-    format_size, parent_home_dir, parse_hex_pattern, truncate_prefix_chars, EditPane,
-    HexViewState, Layout, SearchMode, SidebarTab, StatusTone, BOOKMARK_VISIBLE_ROWS, COLS,
-    FILE_VISIBLE_ROWS, SAMPLES_DIR, STRUCT_VISIBLE_ROWS,
+    format_size, parent_home_dir, parse_hex_pattern, parse_offset, sanitize_home_dir,
+    truncate_prefix_chars, EditPane, Endian, HexViewState, Layout, SearchMode, SidebarTab,
+    StatusTone, BOOKMARK_VISIBLE_ROWS, COLS, FILE_VISIBLE_ROWS, SAMPLES_DIR, STRUCT_VISIBLE_ROWS,
+    VISIBLE_ROWS,
 };
 use crate::formats::PresetKind;
 
 // ---------------------------------------------------------------------------
-// Stable, globally unique Semantic Node IDs
+// Stable, globally unique Semantic Node IDs (`NID_APP_CTL = 1` reserved)
 // ---------------------------------------------------------------------------
 
 // Sidebar Tabs (10..12)
@@ -64,18 +72,23 @@ pub const NODE_FILES_NEW_BTN: u32 = 58;
 pub const NODE_FILES_SAVEAS_BTN: u32 = 59;
 pub const NODE_FILES_REFRESH_BTN: u32 = 65;
 
-// Primary Textbox & Editor Document (60..61)
+// Primary Textbox, Editor Document, Scrollbar Slider, & List/ScrollArea Containers (60..69)
 pub const NODE_SEARCH_INPUT: u32 = 60;
 pub const NODE_HEX_DOCUMENT: u32 = 61;
+pub const NODE_HEX_SCROLLBAR: u32 = 62;
+pub const NODE_INSP_LIST: u32 = 66;
+pub const NODE_STRUCT_SCROLL: u32 = 67;
+pub const NODE_BMK_LIST: u32 = 68;
+pub const NODE_FILES_SCROLL: u32 = 69;
 
 // Dynamic Interactive List Items (80..121)
-/// 10 live data inspector rows (`80..=89`).
+/// 10 live data inspector rows (`80..=89`), parented to `NODE_INSP_LIST`.
 pub const NODE_INSP_ROW_BASE: u32 = 80;
-/// Up to 11 visible parsed structure fields (`90..=100`).
+/// Up to 11 visible parsed structure fields (`90..=100`), parented to `NODE_STRUCT_SCROLL`.
 pub const NODE_STRUCT_ROW_BASE: u32 = 90;
-/// Up to 6 visible bookmarks (`101..=106`).
+/// Up to 6 visible bookmarks (`101..=106`), parented to `NODE_BMK_LIST`.
 pub const NODE_BMK_ROW_BASE: u32 = 101;
-/// Up to 15 visible files/directories (`107..=121`).
+/// Up to 15 visible files/directories (`107..=121`), parented to `NODE_FILES_SCROLL`.
 pub const NODE_FILE_ROW_BASE: u32 = 107;
 
 // Output / Diagnostic / Status Readouts (122..129)
@@ -88,6 +101,170 @@ pub const NODE_STRUCT_SUMMARY: u32 = 127;
 pub const NODE_FILES_DIR: u32 = 128;
 pub const NODE_HEX_ACTIVE_ROW: u32 = 129;
 
+/// Complete declarative Semantic Control v3 command surface exposed on `NID_APP_CTL` (`id=1`).
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        verb: "preset",
+        args: "<elf64|pe64|png|data>",
+        summary: "Load built-in binary sample preset",
+    },
+    CommandSpec {
+        verb: "tab",
+        args: "<inspect|struct|files>",
+        summary: "Switch sidebar panel tab",
+    },
+    CommandSpec {
+        verb: "goto",
+        args: "<OFFSET>",
+        summary: "Jump cursor to hex or decimal offset",
+    },
+    CommandSpec {
+        verb: "select",
+        args: "<OFFSET> <LEN> | all",
+        summary: "Select byte span or entire buffer",
+    },
+    CommandSpec {
+        verb: "search.mode",
+        args: "<hex|text|goto|next>",
+        summary: "Set or cycle search/goto mode",
+    },
+    CommandSpec {
+        verb: "search",
+        args: "<PATTERN>",
+        summary: "Find hex pattern (?? wildcard) or text",
+    },
+    CommandSpec {
+        verb: "search.next",
+        args: "",
+        summary: "Jump to next search match",
+    },
+    CommandSpec {
+        verb: "pane",
+        args: "<hex|ascii|toggle>",
+        summary: "Switch active HEX or ASCII edit pane",
+    },
+    CommandSpec {
+        verb: "patch",
+        args: "<HEX_BYTES>",
+        summary: "Patch hex bytes at cursor",
+    },
+    CommandSpec {
+        verb: "write.ascii",
+        args: "<TEXT>",
+        summary: "Write ASCII bytes at cursor",
+    },
+    CommandSpec {
+        verb: "bit.toggle",
+        args: "<0..7>",
+        summary: "Flip bit 0..7 of byte at cursor",
+    },
+    CommandSpec {
+        verb: "endian",
+        args: "<le|be|toggle>",
+        summary: "Set or toggle Little/Big Endian",
+    },
+    CommandSpec {
+        verb: "inspect",
+        args: "[row]",
+        summary: "Read data inspector or select row 0..9",
+    },
+    CommandSpec {
+        verb: "append",
+        args: "[rows]",
+        summary: "Append 16-byte zero row(s) to buffer",
+    },
+    CommandSpec {
+        verb: "zero",
+        args: "",
+        summary: "Zero-fill current selection",
+    },
+    CommandSpec {
+        verb: "undo",
+        args: "",
+        summary: "Undo last buffer edit",
+    },
+    CommandSpec {
+        verb: "redo",
+        args: "",
+        summary: "Redo undone buffer edit",
+    },
+    CommandSpec {
+        verb: "copy",
+        args: "",
+        summary: "Copy selected hex bytes to clipboard",
+    },
+    CommandSpec {
+        verb: "template.select",
+        args: "<idx>",
+        summary: "Select parsed structure field by index",
+    },
+    CommandSpec {
+        verb: "bookmark.toggle",
+        args: "",
+        summary: "Toggle bookmark at cursor/selection",
+    },
+    CommandSpec {
+        verb: "bookmark.add",
+        args: "[LABEL]",
+        summary: "Add named bookmark at cursor/selection",
+    },
+    CommandSpec {
+        verb: "bookmark.goto",
+        args: "<idx>",
+        summary: "Jump to bookmark by index",
+    },
+    CommandSpec {
+        verb: "bookmark.delete",
+        args: "[idx]",
+        summary: "Delete selected or indexed bookmark",
+    },
+    CommandSpec {
+        verb: "scroll",
+        args: "<up|down|page_up|page_down|top|bottom|+N|-N>",
+        summary: "Scroll hex viewport rows",
+    },
+    CommandSpec {
+        verb: "file.dir",
+        args: "<home|samples|up|PATH>",
+        summary: "Navigate Files browser directory",
+    },
+    CommandSpec {
+        verb: "file.new",
+        args: "[size]",
+        summary: "Create new zeroed binary buffer",
+    },
+    CommandSpec {
+        verb: "file.open",
+        args: "<idx>",
+        summary: "Open listed file or enter directory",
+    },
+    CommandSpec {
+        verb: "file.save",
+        args: "[appdata]",
+        summary: "Save current buffer to disk",
+    },
+    CommandSpec {
+        verb: "file.refresh",
+        args: "",
+        summary: "Refresh active directory listing",
+    },
+    CommandSpec {
+        verb: "help",
+        args: "",
+        summary: "Show available HexView commands",
+    },
+    CommandSpec {
+        verb: "schema",
+        args: "",
+        summary: "Report Semantic v3 schema summary",
+    },
+    CommandSpec {
+        verb: "status",
+        args: "",
+        summary: "Refresh offset, format, and buffer status",
+    },
+];
+
 /// Optional OS-level side effect requested by a semantic action (clipboard/VFS/persistence).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SemanticEffect {
@@ -98,6 +275,52 @@ pub enum SemanticEffect {
     RefreshFileList { notify: bool },
     NavigateSamplesDir,
     OpenFileEntry(usize),
+}
+
+/// Format compact Semantic Control v3 JSON schema (`<= 8 KiB`) for HexView.
+pub fn schema_json(state: &HexViewState) -> String {
+    let tree = build_semantic_tree(state);
+    format_schema_json("hexview", env!("CARGO_PKG_VERSION"), COMMANDS, &tree)
+}
+
+/// Merge entries recorded into a temporary `SemanticLogger` back into `dst`.
+pub fn merge_semantic_log(dst: &mut SemanticLogger, src: &SemanticLogger, fallback_act_id: u32) {
+    for e in src.entries() {
+        let aid = if e.act_id != 0 { e.act_id } else { fallback_act_id };
+        for _ in 0..e.repeat_count.max(1) {
+            dst.record(
+                e.ts_ms,
+                e.node_id,
+                aid,
+                e.kind,
+                e.level,
+                e.actor,
+                e.sensitive,
+                e.no_coalesce,
+                &e.verb,
+                &e.target,
+                &e.detail,
+            );
+        }
+    }
+}
+
+fn push_toggle_button(
+    t: &mut SemanticTree,
+    id: u32,
+    rect: Rect,
+    label: &str,
+    enabled: bool,
+    selected: bool,
+) {
+    let mut st = ST_VISIBLE | ST_INTERACTIVE | CAP_INVOKE | CAP_TOGGLE;
+    if enabled {
+        st |= ST_ENABLED;
+    }
+    if selected {
+        st |= ST_SELECTED;
+    }
+    t.push(id, Role::Button, st, rect, label, "");
 }
 
 fn active_row_preview(state: &HexViewState) -> String {
@@ -139,9 +362,21 @@ fn hex_document_summary(state: &HexViewState) -> String {
     )
 }
 
-/// Builds the complete, deterministic OS-native Semantic Tree from `HexViewState`.
+/// Builds the complete, deterministic OS-native Semantic Control v3 tree from `HexViewState`.
 pub fn build_semantic_tree(state: &HexViewState) -> SemanticTree {
     let mut t = SemanticTree::new();
+
+    // 0. Reserved Root Command/Action Controller (`NID_APP_CTL = 1`, Role::Command)
+    let ctl_summary = format!(
+        "{} | @0x{:04X}/{}B | {} {} | {}",
+        state.file_name,
+        state.cursor,
+        state.data.len(),
+        state.edit_pane.short(),
+        state.endian.short(),
+        state.analysis.badge
+    );
+    t.app_control(Layout::APP_CTL_RECT, "HexView Control", &ctl_summary);
 
     // 1. Sample preset buttons
     for (kind, id, lbl) in [
@@ -156,7 +391,7 @@ pub fn build_semantic_tree(state: &HexViewState) -> SemanticTree {
 
     // 2. Search / Goto controls
     let mode_lbl = format!("Search Mode ({})", state.search_mode.label());
-    t.button(NODE_SEARCH_MODE_BTN, Layout::SEARCH_MODE_BTN, &mode_lbl, true, true);
+    push_toggle_button(&mut t, NODE_SEARCH_MODE_BTN, Layout::SEARCH_MODE_BTN, &mode_lbl, true, true);
     t.textbox(
         NODE_SEARCH_INPUT,
         Layout::SEARCH_INPUT,
@@ -177,7 +412,7 @@ pub fn build_semantic_tree(state: &HexViewState) -> SemanticTree {
 
     // 3. Endianness & edit action buttons
     let endian_lbl = format!("Endianness ({})", state.endian.short());
-    t.button(NODE_ENDIAN_BTN, Layout::ENDIAN_BTN, &endian_lbl, true, true);
+    push_toggle_button(&mut t, NODE_ENDIAN_BTN, Layout::ENDIAN_BTN, &endian_lbl, true, true);
     t.button(
         NODE_UNDO_BTN,
         Layout::UNDO_BTN,
@@ -200,8 +435,10 @@ pub fn build_semantic_tree(state: &HexViewState) -> SemanticTree {
         !state.data.is_empty(),
         false,
     );
-    let bmk_active = !state.data.is_empty() && state.bookmarks.iter().any(|b| b.offset == state.cursor);
-    t.button(
+    let bmk_active =
+        !state.data.is_empty() && state.bookmarks.iter().any(|b| b.offset == state.cursor);
+    push_toggle_button(
+        &mut t,
         NODE_BMK_BTN,
         Layout::BMK_BTN,
         "Toggle Bookmark",
@@ -209,20 +446,48 @@ pub fn build_semantic_tree(state: &HexViewState) -> SemanticTree {
         bmk_active,
     );
 
-    // 4. Primary Hex / ASCII Editor Document + Active Row Readout + Format Footer
+    // 4. Primary Hex / ASCII Editor Document + Scrollbar Slider + Active Row + Format Footer
     t.label_val(
         NODE_HEX_ACTIVE_ROW,
         Layout::HEX_HEADER,
         "Active Hex Row",
         &active_row_preview(state),
     );
-    t.document(
+    let mut doc_st = ST_VISIBLE
+        | ST_ENABLED
+        | ST_INTERACTIVE
+        | CAP_SET_VALUE
+        | CAP_SCROLL
+        | CAP_TOGGLE
+        | CAP_COMMAND;
+    if !state.search_focused {
+        doc_st |= ST_FOCUSED;
+    }
+    t.push(
         NODE_HEX_DOCUMENT,
+        Role::Document,
+        doc_st,
         Layout::HEX_GRID,
         "Hex/ASCII Buffer",
         &hex_document_summary(state),
-        !state.search_focused,
     );
+
+    let max_sr = state.max_scroll_row();
+    let scroll_val = format!(
+        "Row {}/{} (0x{:04X})",
+        state.scroll_row,
+        max_sr,
+        state.scroll_row * COLS
+    );
+    t.slider(
+        NODE_HEX_SCROLLBAR,
+        Layout::HEX_SCROLLBAR,
+        "Hex Scrollbar",
+        &scroll_val,
+        max_sr > 0,
+        false,
+    );
+
     let region_val = if let Some(reg) = state.region_at(state.cursor) {
         format!(
             "{} | {} [0x{:X}..+{}]: {}",
@@ -261,7 +526,7 @@ pub fn build_semantic_tree(state: &HexViewState) -> SemanticTree {
         false,
     );
 
-    // 6. Active Sidebar Tab Nodes
+    // 6. Active Sidebar Tab Nodes (with parent containers & ScrollAreas)
     match state.sidebar_tab {
         SidebarTab::Inspect => {
             let insp = state.inspect_cursor();
@@ -274,7 +539,8 @@ pub fn build_semantic_tree(state: &HexViewState) -> SemanticTree {
             t.label_val(NODE_INSP_OFFSET, off_rect, "Cursor Offset", &off_val);
 
             let insp_end_lbl = format!("Inspector Byte Order ({})", state.endian.label());
-            t.button(
+            push_toggle_button(
+                &mut t,
                 NODE_INSP_ENDIAN_BTN,
                 Layout::INSP_ENDIAN_BADGE,
                 &insp_end_lbl,
@@ -292,14 +558,21 @@ pub fn build_semantic_tree(state: &HexViewState) -> SemanticTree {
                 t.checkbox(NODE_BIT_BASE + (i as u32), Layout::bit_box(i), &lbl, checked, has_data);
             }
 
+            t.list(
+                NODE_INSP_LIST,
+                Layout::INSP_TABLE,
+                "Data Inspector Table",
+                state.endian.short(),
+            );
             let (sel_s, sel_e) = state.selection_range();
             let sel_len = if has_data { sel_e - sel_s + 1 } else { 0 };
             for r in 0..10usize {
                 let (name, val, span) = insp.row_entry(r);
                 let lbl = format!("Inspector {name}");
                 let selected = has_data && sel_s == state.cursor && sel_len == span && span > 1;
-                t.list_item(
+                t.list_item_in(
                     NODE_INSP_ROW_BASE + (r as u32),
+                    NODE_INSP_LIST,
                     Layout::insp_row(r),
                     &lbl,
                     val,
@@ -339,6 +612,19 @@ pub fn build_semantic_tree(state: &HexViewState) -> SemanticTree {
             );
             t.label_val(NODE_STRUCT_SUMMARY, hdr_rect, "Parsed Structure Summary", &sum_val);
 
+            let struct_val = format!(
+                "scroll {}/{} ({} fields)",
+                state.struct_scroll,
+                state.analysis.regions.len().saturating_sub(STRUCT_VISIBLE_ROWS),
+                state.analysis.regions.len()
+            );
+            t.scrollarea(
+                NODE_STRUCT_SCROLL,
+                Layout::STRUCT_LIST,
+                "Parsed Structure List",
+                &struct_val,
+            );
+
             for vis in 0..STRUCT_VISIBLE_ROWS {
                 let idx = state.struct_scroll + vis;
                 let Some(reg) = state.analysis.regions.get(idx) else {
@@ -347,8 +633,9 @@ pub fn build_semantic_tree(state: &HexViewState) -> SemanticTree {
                 let active = state.cursor >= reg.offset && state.cursor < reg.offset + reg.len;
                 let lbl = format!("Field {}: {}", idx + 1, truncate_prefix_chars(&reg.name, 36));
                 let val = format!("0x{:04X} (+{}B) {}", reg.offset, reg.len, reg.value);
-                t.list_item(
+                t.list_item_in(
                     NODE_STRUCT_ROW_BASE + (vis as u32),
+                    NODE_STRUCT_SCROLL,
                     Layout::struct_row(vis),
                     &lbl,
                     &val,
@@ -371,6 +658,12 @@ pub fn build_semantic_tree(state: &HexViewState) -> SemanticTree {
                 false,
             );
 
+            t.list(
+                NODE_BMK_LIST,
+                Layout::BMK_LIST,
+                "Bookmarks List",
+                &format!("{} bookmark(s)", state.bookmarks.len()),
+            );
             for vis in 0..BOOKMARK_VISIBLE_ROWS {
                 let Some(bm) = state.bookmarks.get(vis) else {
                     break;
@@ -378,8 +671,9 @@ pub fn build_semantic_tree(state: &HexViewState) -> SemanticTree {
                 let sel = state.selected_bookmark == Some(vis);
                 let lbl = format!("Bookmark {}: {}", vis + 1, truncate_prefix_chars(&bm.label, 36));
                 let val = format!("0x{:04X} ({} B)", bm.offset, bm.len);
-                t.list_item(
+                t.list_item_in(
                     NODE_BMK_ROW_BASE + (vis as u32),
+                    NODE_BMK_LIST,
                     Layout::bookmark_row(vis),
                     &lbl,
                     &val,
@@ -411,6 +705,19 @@ pub fn build_semantic_tree(state: &HexViewState) -> SemanticTree {
             );
             t.button(NODE_FILES_NEW_BTN, Layout::FILES_NEW_BTN, "New Empty Buffer", true, false);
 
+            let files_val = format!(
+                "scroll {}/{} ({} entries)",
+                state.file_scroll,
+                state.file_entries.len().saturating_sub(FILE_VISIBLE_ROWS),
+                state.file_entries.len()
+            );
+            t.scrollarea(
+                NODE_FILES_SCROLL,
+                Layout::FILES_LIST,
+                "Files Directory List",
+                &files_val,
+            );
+
             for vis in 0..FILE_VISIBLE_ROWS {
                 let idx = state.file_scroll + vis;
                 let Some(ent) = state.file_entries.get(idx) else {
@@ -424,8 +731,9 @@ pub fn build_semantic_tree(state: &HexViewState) -> SemanticTree {
                 } else {
                     format_size(ent.size)
                 };
-                t.list_item(
+                t.list_item_in(
                     NODE_FILE_ROW_BASE + (vis as u32),
+                    NODE_FILES_SCROLL,
                     Layout::file_row(vis),
                     &lbl,
                     &val,
@@ -483,6 +791,803 @@ pub fn build_semantic_tree(state: &HexViewState) -> SemanticTree {
     t
 }
 
+fn unquote_if_wrapped(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2 {
+        let b = t.as_bytes();
+        if (b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'') {
+            return &t[1..t.len() - 1];
+        }
+    }
+    t
+}
+
+fn scroll_hex_viewport(state: &mut HexViewState, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let max_r = state.max_scroll_row();
+    if verb_eq(s, "up") {
+        state.scroll_by(-3);
+    } else if verb_eq(s, "down") {
+        state.scroll_by(3);
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        state.scroll_by(-(VISIBLE_ROWS as isize));
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        state.scroll_by(VISIBLE_ROWS as isize);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        state.scroll_row = 0;
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        state.scroll_row = max_r;
+    } else if let Some(next) = parse_adjust_delta(s, state.scroll_row as i32, 3, 0, max_r as i32) {
+        state.scroll_row = next.max(0) as usize;
+    } else {
+        return SemanticOutcome::Unsupported;
+    }
+    state.set_status(
+        StatusTone::Info,
+        format!(
+            "Scrolled hex viewport to row {} (0x{:04X})",
+            state.scroll_row,
+            state.scroll_row * COLS
+        ),
+    );
+    SemanticOutcome::Ok
+}
+
+fn scroll_list_index(cur: &mut usize, max_scroll: usize, page: usize, raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if verb_eq(s, "up") {
+        *cur = cur.saturating_sub(1);
+    } else if verb_eq(s, "down") {
+        *cur = (*cur + 1).min(max_scroll);
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        *cur = cur.saturating_sub(page);
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        *cur = (*cur + page).min(max_scroll);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        *cur = 0;
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        *cur = max_scroll;
+    } else if let Some(next) = parse_adjust_delta(s, *cur as i32, 1, 0, max_scroll as i32) {
+        *cur = next.max(0) as usize;
+    } else {
+        return false;
+    }
+    true
+}
+
+/// Execute a Semantic Control v3 command string against `HexViewState`.
+pub fn execute_command(
+    state: &mut HexViewState,
+    raw: &str,
+) -> (SemanticOutcome, Option<SemanticEffect>) {
+    let (verb, args) = parse_command_line(raw);
+    if verb.is_empty() {
+        return (SemanticOutcome::Unsupported, None);
+    }
+    let ts = state.log_ts_ms;
+    let ok = |eff: Option<SemanticEffect>| (SemanticOutcome::Ok, eff);
+    let unsup = || (SemanticOutcome::Unsupported, None);
+
+    if verb_eq(verb, "preset") {
+        let arg = args.trim();
+        let kind = if verb_eq(arg, "elf64") || verb_eq(arg, "elf") || arg == "0" {
+            PresetKind::Elf64
+        } else if verb_eq(arg, "pe64") || verb_eq(arg, "pe") || verb_eq(arg, "pe32+") || arg == "1"
+        {
+            PresetKind::Pe64
+        } else if verb_eq(arg, "png") || arg == "2" {
+            PresetKind::Png
+        } else if verb_eq(arg, "data") || verb_eq(arg, "vectors") || arg == "3" {
+            PresetKind::Vectors
+        } else {
+            return unsup();
+        };
+        state.search_focused = false;
+        state.load_preset(kind, None);
+        state.dirty_state_persist = true;
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "preset", kind.filename(), "loaded");
+        return ok(Some(SemanticEffect::PersistState));
+    }
+
+    if verb_eq(verb, "tab") {
+        let arg = args.trim();
+        let tab = if verb_eq(arg, "inspect") || verb_eq(arg, "inspector") || arg == "0" {
+            SidebarTab::Inspect
+        } else if verb_eq(arg, "struct") || verb_eq(arg, "templates") || verb_eq(arg, "template") || arg == "1"
+        {
+            SidebarTab::Struct
+        } else if verb_eq(arg, "files") || verb_eq(arg, "file") || arg == "2" {
+            SidebarTab::Files
+        } else {
+            return unsup();
+        };
+        state.search_focused = false;
+        state.sidebar_tab = tab;
+        let name = match tab {
+            SidebarTab::Inspect => "Inspect",
+            SidebarTab::Struct => "Struct",
+            SidebarTab::Files => "Files",
+        };
+        state.set_status(StatusTone::Info, format!("Switched sidebar to {name} tab"));
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "tab", name, "ok");
+        let eff = if tab == SidebarTab::Files {
+            Some(SemanticEffect::RefreshFileList { notify: false })
+        } else {
+            None
+        };
+        return ok(eff);
+    }
+
+    if verb_eq(verb, "goto") || verb_eq(verb, "offset") {
+        let tok = parse_kv_arg(args, "offset").unwrap_or_else(|| args.trim());
+        let Ok(off) = parse_offset(tok) else {
+            return unsup();
+        };
+        if state.data.is_empty() {
+            return unsup();
+        }
+        let clamped = off.min(state.data.len() - 1);
+        state.search_focused = false;
+        state.set_cursor(clamped, false);
+        state.set_status(
+            StatusTone::Ok,
+            format!("Jumped to offset 0x{clamped:08X} ({clamped})"),
+        );
+        state.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "goto",
+            &format!("0x{clamped:04X}"),
+            "ok",
+        );
+        return ok(None);
+    }
+
+    if verb_eq(verb, "select") {
+        let t = args.trim();
+        if verb_eq(t, "all") {
+            if !state.select_all() {
+                return unsup();
+            }
+            state.sem_log.log_cmd(
+                ts,
+                LogActor::Agent,
+                0,
+                "select",
+                "all",
+                &format!("{}B", state.data.len()),
+            );
+            return ok(None);
+        }
+        let (off_tok, len_tok) = if let (Some(o), Some(l)) =
+            (parse_kv_arg(t, "offset"), parse_kv_arg(t, "len"))
+        {
+            (o, l)
+        } else {
+            parse_command_line(t)
+        };
+        let Ok(off) = parse_offset(off_tok) else {
+            return unsup();
+        };
+        let len = if len_tok.is_empty() {
+            1usize
+        } else {
+            match parse_offset(len_tok) {
+                Ok(n) if n > 0 => n,
+                _ => return unsup(),
+            }
+        };
+        if state.data.is_empty() {
+            return unsup();
+        }
+        state.search_focused = false;
+        state.select_span(off, len);
+        let (s, e) = state.selection_range();
+        state.set_status(
+            StatusTone::Ok,
+            format!("Selected 0x{s:04X}..0x{e:04X} ({} B)", e - s + 1),
+        );
+        state.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "select",
+            &format!("0x{s:04X}"),
+            &format!("{}B", e - s + 1),
+        );
+        return ok(None);
+    }
+
+    if verb_eq(verb, "search.mode") {
+        let arg = args.trim();
+        state.search_mode = if arg.is_empty() || verb_eq(arg, "next") || verb_eq(arg, "cycle") {
+            state.search_mode.next()
+        } else if verb_eq(arg, "hex") {
+            SearchMode::Hex
+        } else if verb_eq(arg, "text") || verb_eq(arg, "txt") || verb_eq(arg, "ascii") {
+            SearchMode::Text
+        } else if verb_eq(arg, "goto") || verb_eq(arg, "offset") {
+            SearchMode::Goto
+        } else {
+            return unsup();
+        };
+        state.search_matches.clear();
+        state.active_match = None;
+        state.set_status(
+            StatusTone::Info,
+            format!("Search mode: {}", state.search_mode.label()),
+        );
+        state.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "search.mode",
+            state.search_mode.label(),
+            "ok",
+        );
+        return ok(None);
+    }
+
+    if verb_eq(verb, "search") || verb_eq(verb, "find") {
+        let mut pat = args.trim();
+        if let Some(m) = parse_kv_arg(args, "mode") {
+            if verb_eq(m, "hex") {
+                state.search_mode = SearchMode::Hex;
+            } else if verb_eq(m, "text") || verb_eq(m, "txt") {
+                state.search_mode = SearchMode::Text;
+            } else if verb_eq(m, "goto") {
+                state.search_mode = SearchMode::Goto;
+            } else {
+                return unsup();
+            }
+            if let Some(q) = parse_kv_arg(args, "q").or_else(|| parse_kv_arg(args, "pattern")) {
+                pat = q;
+            }
+        }
+        let clean = unquote_if_wrapped(pat);
+        if clean.is_empty() {
+            return unsup();
+        }
+        state.search_query = clean.chars().filter(|c| !c.is_control()).take(48).collect();
+        state.search_focused = false;
+        state.run_search(true);
+        let hits = state.search_matches.len();
+        state.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "search",
+            state.search_mode.label(),
+            &format!("{clean} ({hits} hits)"),
+        );
+        return ok(None);
+    }
+
+    if verb_eq(verb, "search.next") || verb_eq(verb, "next") {
+        state.search_focused = false;
+        state.next_match();
+        state.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "search.next",
+            &format!("0x{:04X}", state.cursor),
+            "ok",
+        );
+        return ok(None);
+    }
+
+    if verb_eq(verb, "pane") {
+        let arg = args.trim();
+        state.edit_pane = if arg.is_empty() || verb_eq(arg, "toggle") {
+            state.edit_pane.toggle()
+        } else if verb_eq(arg, "hex") {
+            EditPane::Hex
+        } else if verb_eq(arg, "ascii") || verb_eq(arg, "asc") {
+            EditPane::Ascii
+        } else {
+            return unsup();
+        };
+        state.low_nibble = false;
+        state.set_status(
+            StatusTone::Info,
+            format!("Active edit pane: {}", state.edit_pane.short()),
+        );
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "pane", state.edit_pane.short(), "ok");
+        return ok(None);
+    }
+
+    if verb_eq(verb, "patch") || verb_eq(verb, "edit.hex") {
+        if state.data.is_empty() {
+            return unsup();
+        }
+        let hex_str = unquote_if_wrapped(parse_kv_arg(args, "bytes").unwrap_or(args));
+        let Ok(pat) = parse_hex_pattern(hex_str) else {
+            state
+                .sem_log
+                .log_error(ts, NID_APP_CTL, "patch", "hex", "invalid hex pattern");
+            return unsup();
+        };
+        if pat.is_empty() || pat.iter().any(|b| b.is_none()) {
+            return unsup();
+        }
+        let bytes: Vec<u8> = pat.into_iter().flatten().collect();
+        let off = state.cursor;
+        if !state.patch_bytes_at_cursor(&bytes) {
+            return unsup();
+        }
+        state.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "patch",
+            &format!("0x{off:04X}"),
+            &format!("{}B", bytes.len()),
+        );
+        return ok(None);
+    }
+
+    if verb_eq(verb, "write.ascii") || verb_eq(verb, "edit.ascii") {
+        if state.data.is_empty() {
+            return unsup();
+        }
+        let text = unquote_if_wrapped(parse_kv_arg(args, "text").unwrap_or(args));
+        if text.is_empty() {
+            return unsup();
+        }
+        let off = state.cursor;
+        if !state.patch_bytes_at_cursor(text.as_bytes()) {
+            return unsup();
+        }
+        state.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "write.ascii",
+            &format!("0x{off:04X}"),
+            &format!("{}B", text.len()),
+        );
+        return ok(None);
+    }
+
+    if verb_eq(verb, "bit.toggle") || verb_eq(verb, "bit") {
+        let Ok(bit) = args.trim().parse::<u8>() else {
+            return unsup();
+        };
+        if !state.toggle_bit(bit) {
+            return unsup();
+        }
+        state.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "bit.toggle",
+            &format!("0x{:04X}", state.cursor),
+            &format!("b{bit}"),
+        );
+        return ok(None);
+    }
+
+    if verb_eq(verb, "endian") {
+        let arg = args.trim();
+        state.endian = if arg.is_empty() || verb_eq(arg, "toggle") {
+            state.endian.toggle()
+        } else if verb_eq(arg, "le") || verb_eq(arg, "little") {
+            Endian::Little
+        } else if verb_eq(arg, "be") || verb_eq(arg, "big") {
+            Endian::Big
+        } else {
+            return unsup();
+        };
+        state.dirty_state_persist = true;
+        state.set_status(
+            StatusTone::Info,
+            format!("Byte order set to {}", state.endian.label()),
+        );
+        state
+            .sem_log
+            .log_cmd(ts, LogActor::Agent, 0, "endian", state.endian.short(), "ok");
+        return ok(Some(SemanticEffect::PersistState));
+    }
+
+    if verb_eq(verb, "inspect") {
+        let arg = args.trim();
+        let insp = state.inspect_cursor();
+        if arg.is_empty() {
+            state.set_status(
+                StatusTone::Info,
+                format!(
+                    "@0x{:04X} [{}] u8={} u32={} f32={} CRC32=0x{:08X}",
+                    insp.offset,
+                    state.endian.short(),
+                    insp.u8_i8,
+                    insp.u32_str,
+                    insp.f32_str,
+                    insp.crc32
+                ),
+            );
+            state.sem_log.log_cmd(
+                ts,
+                LogActor::Agent,
+                0,
+                "inspect",
+                &format!("0x{:04X}", insp.offset),
+                &insp.u8_i8,
+            );
+            return ok(None);
+        }
+        let Ok(row) = arg.parse::<usize>() else {
+            return unsup();
+        };
+        if row >= 10 {
+            return unsup();
+        }
+        let (label, val, span) = insp.row_entry(row);
+        if val == "--" {
+            return unsup();
+        }
+        let val_owned = String::from(val);
+        let off = state.cursor;
+        state.select_span(off, span);
+        state.set_status(
+            StatusTone::Ok,
+            format!("Selected {label} ({span} B) & copied: {val_owned}"),
+        );
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "inspect", label, &val_owned);
+        return ok(Some(SemanticEffect::CopyInspectorRow(row)));
+    }
+
+    if verb_eq(verb, "append") {
+        let count = if args.trim().is_empty() {
+            1usize
+        } else {
+            match args.trim().parse::<usize>() {
+                Ok(n) if (1..=64).contains(&n) => n,
+                _ => return unsup(),
+            }
+        };
+        for _ in 0..count {
+            if !state.append_row() {
+                return unsup();
+            }
+        }
+        state.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "append",
+            "buffer",
+            &format!("+{}B", count * COLS),
+        );
+        return ok(None);
+    }
+
+    if verb_eq(verb, "zero") {
+        if state.data.is_empty() {
+            return unsup();
+        }
+        let _ = state.zero_selection();
+        state.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "zero",
+            &format!("0x{:04X}", state.cursor),
+            "ok",
+        );
+        return ok(None);
+    }
+
+    if verb_eq(verb, "undo") {
+        if !state.undo() {
+            return unsup();
+        }
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "undo", "buffer", "ok");
+        return ok(None);
+    }
+
+    if verb_eq(verb, "redo") {
+        if !state.redo() {
+            return unsup();
+        }
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "redo", "buffer", "ok");
+        return ok(None);
+    }
+
+    if verb_eq(verb, "copy") {
+        if state.data.is_empty() {
+            return unsup();
+        }
+        let (s, e) = state.selection_range();
+        state.set_status(
+            StatusTone::Ok,
+            format!("Copied {} hex byte(s) to clipboard", e - s + 1),
+        );
+        state
+            .sem_log
+            .log_cmd(ts, LogActor::Agent, 0, "copy", &format!("0x{s:04X}"), &format!("{}B", e - s + 1));
+        return ok(Some(SemanticEffect::CopySelection));
+    }
+
+    if verb_eq(verb, "template.select") || verb_eq(verb, "struct.select") {
+        let Ok(idx) = args.trim().parse::<usize>() else {
+            return unsup();
+        };
+        let Some(r) = state.analysis.regions.get(idx).cloned() else {
+            return unsup();
+        };
+        state.sidebar_tab = SidebarTab::Struct;
+        state.select_span(r.offset, r.len);
+        state.set_status(
+            StatusTone::Ok,
+            format!("{} [0x{:04X}..+{}]: {}", r.name, r.offset, r.len, r.value),
+        );
+        state.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "template.select",
+            &r.name,
+            &format!("0x{:04X}", r.offset),
+        );
+        return ok(None);
+    }
+
+    if verb_eq(verb, "bookmark.toggle") {
+        if state.data.is_empty() {
+            return unsup();
+        }
+        state.toggle_bookmark_at_cursor();
+        state.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "bookmark.toggle",
+            &format!("0x{:04X}", state.cursor),
+            &format!("count={}", state.bookmarks.len()),
+        );
+        return ok(Some(SemanticEffect::PersistState));
+    }
+
+    if verb_eq(verb, "bookmark.add") {
+        if state.data.is_empty() {
+            return unsup();
+        }
+        let lbl = unquote_if_wrapped(args);
+        state.add_bookmark_labeled(if lbl.is_empty() { None } else { Some(lbl) });
+        state.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "bookmark.add",
+            &format!("0x{:04X}", state.cursor),
+            if lbl.is_empty() { "auto" } else { lbl },
+        );
+        return ok(Some(SemanticEffect::PersistState));
+    }
+
+    if verb_eq(verb, "bookmark.goto") {
+        let Ok(idx) = args.trim().parse::<usize>() else {
+            return unsup();
+        };
+        let Some(bm) = state.bookmarks.get(idx).cloned() else {
+            return unsup();
+        };
+        state.selected_bookmark = Some(idx);
+        state.select_span(bm.offset, bm.len);
+        state.set_status(
+            StatusTone::Ok,
+            format!("Jumped to bookmark '{}' @ 0x{:04X}", bm.label, bm.offset),
+        );
+        state.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "bookmark.goto",
+            &bm.label,
+            &format!("0x{:04X}", bm.offset),
+        );
+        return ok(None);
+    }
+
+    if verb_eq(verb, "bookmark.delete") {
+        let arg = args.trim();
+        if !arg.is_empty() {
+            let Ok(idx) = arg.parse::<usize>() else {
+                return unsup();
+            };
+            if idx >= state.bookmarks.len() {
+                return unsup();
+            }
+            state.selected_bookmark = Some(idx);
+        }
+        if state.selected_bookmark.is_none() {
+            return unsup();
+        }
+        state.delete_selected_bookmark();
+        state.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "bookmark.delete",
+            "bookmarks",
+            &format!("left={}", state.bookmarks.len()),
+        );
+        return ok(Some(SemanticEffect::PersistState));
+    }
+
+    if verb_eq(verb, "scroll") {
+        let out = scroll_hex_viewport(state, args);
+        if out == SemanticOutcome::Ok {
+            state.sem_log.log_cmd(
+                ts,
+                LogActor::Agent,
+                0,
+                "scroll",
+                "hex",
+                &format!("row={}", state.scroll_row),
+            );
+        }
+        return (out, None);
+    }
+
+    if verb_eq(verb, "file.dir") {
+        let arg = unquote_if_wrapped(args);
+        if arg.is_empty() {
+            return unsup();
+        }
+        state.sidebar_tab = SidebarTab::Files;
+        state.file_scroll = 0;
+        state.dirty_state_persist = true;
+        if verb_eq(arg, "home") {
+            state.browse_dir = String::from("/home");
+            state.set_status(StatusTone::Info, "Directory: /home");
+            state.sem_log.log_cmd(ts, LogActor::Agent, 0, "file.dir", "/home", "ok");
+            return ok(Some(SemanticEffect::RefreshFileList { notify: true }));
+        }
+        if verb_eq(arg, "samples") {
+            state.browse_dir = String::from(SAMPLES_DIR);
+            state.set_status(StatusTone::Info, format!("Directory: {SAMPLES_DIR}"));
+            state.sem_log.log_cmd(ts, LogActor::Agent, 0, "file.dir", SAMPLES_DIR, "ok");
+            return ok(Some(SemanticEffect::NavigateSamplesDir));
+        }
+        if verb_eq(arg, "up") {
+            state.browse_dir = parent_home_dir(&state.browse_dir);
+            let dir = state.browse_dir.clone();
+            state.set_status(StatusTone::Info, format!("Directory: {dir}"));
+            state.sem_log.log_cmd(ts, LogActor::Agent, 0, "file.dir", &dir, "up");
+            return ok(Some(SemanticEffect::RefreshFileList { notify: true }));
+        }
+        state.browse_dir = sanitize_home_dir(arg);
+        let dir = state.browse_dir.clone();
+        state.set_status(StatusTone::Info, format!("Directory: {dir}"));
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "file.dir", &dir, "ok");
+        return ok(Some(SemanticEffect::RefreshFileList { notify: true }));
+    }
+
+    if verb_eq(verb, "file.new") {
+        let len = if args.trim().is_empty() {
+            256usize
+        } else {
+            match parse_offset(args.trim()) {
+                Ok(n) if n > 0 => n,
+                _ => return unsup(),
+            }
+        };
+        state.new_empty_buffer(len);
+        state.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "file.new",
+            "untitled.bin",
+            &format!("{}B", state.data.len()),
+        );
+        return ok(None);
+    }
+
+    if verb_eq(verb, "file.open") {
+        let Ok(idx) = args.trim().parse::<usize>() else {
+            return unsup();
+        };
+        let Some(ent) = state.file_entries.get(idx).cloned() else {
+            return unsup();
+        };
+        state.sidebar_tab = SidebarTab::Files;
+        state.set_status(StatusTone::Info, format!("Opening {}...", ent.name));
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "file.open", &ent.name, "queued");
+        return ok(Some(SemanticEffect::OpenFileEntry(idx)));
+    }
+
+    if verb_eq(verb, "file.save") || verb_eq(verb, "save") {
+        let force_appdata = verb_eq(args.trim(), "appdata") || verb_eq(args.trim(), "saveas");
+        let fname = state.file_name.clone();
+        state.set_status(StatusTone::Info, format!("Saving {fname}..."));
+        state.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "file.save",
+            &fname,
+            if force_appdata { "appdata" } else { "default" },
+        );
+        return ok(Some(SemanticEffect::SaveBuffer { force_appdata }));
+    }
+
+    if verb_eq(verb, "file.refresh") {
+        let dir = state.browse_dir.clone();
+        state.set_status(StatusTone::Info, format!("Refreshing {dir}..."));
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "file.refresh", &dir, "queued");
+        return ok(Some(SemanticEffect::RefreshFileList { notify: true }));
+    }
+
+    if verb_eq(verb, "help") {
+        let verbs: Vec<&str> = COMMANDS.iter().map(|c| c.verb).collect();
+        state.set_status(
+            StatusTone::Info,
+            format!("Commands ({}): {}", COMMANDS.len(), verbs.join(", ")),
+        );
+        state.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "help",
+            "commands",
+            &format!("{} verbs", COMMANDS.len()),
+        );
+        return ok(None);
+    }
+
+    if verb_eq(verb, "schema") {
+        let json = schema_json(state);
+        state.set_status(
+            StatusTone::Info,
+            format!(
+                "Schema v3: {} cmds, {} bytes (hexview v{})",
+                COMMANDS.len(),
+                json.len(),
+                env!("CARGO_PKG_VERSION")
+            ),
+        );
+        state.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "schema",
+            "hexview",
+            &format!("{}B {} cmds", json.len(), COMMANDS.len()),
+        );
+        return ok(None);
+    }
+
+    if verb_eq(verb, "status") {
+        let msg = format!(
+            "{} | {} B | @0x{:04X} | {} {} | {} | {} fields | {} bmks | log={}",
+            state.file_name,
+            state.data.len(),
+            state.cursor,
+            state.edit_pane.short(),
+            state.endian.short(),
+            state.analysis.badge,
+            state.analysis.regions.len(),
+            state.bookmarks.len(),
+            state.sem_log.len()
+        );
+        state.set_status(StatusTone::Info, msg.clone());
+        state.sem_log.log_cmd(ts, LogActor::Agent, 0, "status", &state.file_name.clone(), &msg);
+        return ok(None);
+    }
+
+    unsup()
+}
+
 /// Pure host-testable entry point for direct `OP_SEMANTIC_ACT` dispatch.
 #[cfg_attr(target_os = "none", allow(dead_code))]
 pub fn handle_semantic_act(
@@ -508,14 +1613,14 @@ pub fn handle_semantic_act_with_effect(
         NODE_FORMAT_REGION | NODE_STATUS | NODE_BUFFER_SUMMARY | NODE_HEX_ACTIVE_ROW => {
             return unsup();
         }
-        NODE_INSP_OFFSET | NODE_INSP_STATS => {
+        NODE_INSP_OFFSET | NODE_INSP_STATS | NODE_INSP_LIST => {
             return if state.sidebar_tab == SidebarTab::Inspect {
                 unsup()
             } else {
                 not_found()
             };
         }
-        NODE_STRUCT_SUMMARY => {
+        NODE_STRUCT_SUMMARY | NODE_BMK_LIST => {
             return if state.sidebar_tab == SidebarTab::Struct {
                 unsup()
             } else {
@@ -533,6 +1638,18 @@ pub fn handle_semantic_act_with_effect(
     }
 
     match node_id {
+        // --- Reserved Root Command/Action Controller (`NID_APP_CTL = 1`) ---
+        NID_APP_CTL => match action {
+            SemanticAction::Command(cmd) | SemanticAction::SetValue(cmd) => {
+                execute_command(state, cmd)
+            }
+            SemanticAction::Scroll(dir) => (scroll_hex_viewport(state, dir), None),
+            SemanticAction::Focus | SemanticAction::Invoke | SemanticAction::Select => {
+                execute_command(state, "status")
+            }
+            _ => unsup(),
+        },
+
         // --- Sample Presets ---
         NODE_PRESET_ELF64 | NODE_PRESET_PE64 | NODE_PRESET_PNG | NODE_PRESET_DATA => {
             let kind = match node_id {
@@ -609,11 +1726,7 @@ pub fn handle_semantic_act_with_effect(
 
         NODE_SEARCH_INPUT => match action {
             SemanticAction::SetValue(text) => {
-                let clean: String = text
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(48)
-                    .collect();
+                let clean: String = text.chars().filter(|c| !c.is_control()).take(48).collect();
                 state.search_query = clean;
                 state.search_focused = true;
                 if state.search_query.trim().is_empty() {
@@ -772,9 +1885,9 @@ pub fn handle_semantic_act_with_effect(
             _ => unsup(),
         },
 
-        // --- Primary Hex / ASCII Buffer Document ---
+        // --- Primary Hex / ASCII Buffer Document & Scrollbar Slider ---
         NODE_HEX_DOCUMENT => match action {
-            SemanticAction::Focus | SemanticAction::Invoke => {
+            SemanticAction::Focus | SemanticAction::Invoke | SemanticAction::Select => {
                 state.search_focused = false;
                 state.set_status(
                     StatusTone::Info,
@@ -796,6 +1909,22 @@ pub fn handle_semantic_act_with_effect(
                 );
                 ok(None)
             }
+            SemanticAction::Scroll(dir) => (scroll_hex_viewport(state, dir), None),
+            SemanticAction::Adjust(delta) => {
+                if state.data.is_empty() {
+                    return unsup();
+                }
+                let max_off = (state.data.len() - 1) as i32;
+                let Some(next) =
+                    parse_adjust_delta(delta, state.cursor as i32, COLS as i32, 0, max_off)
+                else {
+                    return unsup();
+                };
+                state.search_focused = false;
+                state.set_cursor(next.max(0) as usize, false);
+                ok(None)
+            }
+            SemanticAction::Command(cmd) => execute_command(state, cmd),
             SemanticAction::SetValue(text) => {
                 state.search_focused = false;
                 if state.data.is_empty() {
@@ -832,6 +1961,28 @@ pub fn handle_semantic_act_with_effect(
                     }
                 }
             }
+        },
+
+        NODE_HEX_SCROLLBAR => match action {
+            SemanticAction::Adjust(arg) | SemanticAction::SetValue(arg) => {
+                let max_r = state.max_scroll_row() as i32;
+                let Some(next) = parse_adjust_delta(arg, state.scroll_row as i32, 3, 0, max_r)
+                else {
+                    return unsup();
+                };
+                state.scroll_row = next.max(0) as usize;
+                state.set_status(
+                    StatusTone::Info,
+                    format!(
+                        "Scrolled hex viewport to row {} (0x{:04X})",
+                        state.scroll_row,
+                        state.scroll_row * COLS
+                    ),
+                );
+                ok(None)
+            }
+            SemanticAction::Scroll(dir) => (scroll_hex_viewport(state, dir), None),
+            SemanticAction::Focus => ok(None),
             _ => unsup(),
         },
 
@@ -981,7 +2132,25 @@ pub fn handle_semantic_act_with_effect(
             }
         }
 
-        // --- Struct Tab Interactive Controls ---
+        // --- Struct Tab Interactive Controls & ScrollArea ---
+        NODE_STRUCT_SCROLL => {
+            if state.sidebar_tab != SidebarTab::Struct {
+                return not_found();
+            }
+            match action {
+                SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                    let max_s = state.analysis.regions.len().saturating_sub(STRUCT_VISIBLE_ROWS);
+                    if scroll_list_index(&mut state.struct_scroll, max_s, STRUCT_VISIBLE_ROWS, arg) {
+                        ok(None)
+                    } else {
+                        unsup()
+                    }
+                }
+                SemanticAction::Focus => ok(None),
+                _ => unsup(),
+            }
+        }
+
         NODE_BMK_ADD_BTN => {
             if state.sidebar_tab != SidebarTab::Struct {
                 return not_found();
@@ -1082,7 +2251,25 @@ pub fn handle_semantic_act_with_effect(
             }
         }
 
-        // --- Files Tab Interactive Controls ---
+        // --- Files Tab Interactive Controls & ScrollArea ---
+        NODE_FILES_SCROLL => {
+            if state.sidebar_tab != SidebarTab::Files {
+                return not_found();
+            }
+            match action {
+                SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                    let max_s = state.file_entries.len().saturating_sub(FILE_VISIBLE_ROWS);
+                    if scroll_list_index(&mut state.file_scroll, max_s, FILE_VISIBLE_ROWS, arg) {
+                        ok(None)
+                    } else {
+                        unsup()
+                    }
+                }
+                SemanticAction::Focus => ok(None),
+                _ => unsup(),
+            }
+        }
+
         NODE_FILES_UP_BTN => {
             if state.sidebar_tab != SidebarTab::Files {
                 return not_found();
@@ -1174,7 +2361,10 @@ pub fn handle_semantic_act_with_effect(
             match action {
                 SemanticAction::Invoke => {
                     state.search_focused = false;
-                    state.set_status(StatusTone::Info, format!("Saving {} to /home...", state.file_name));
+                    state.set_status(
+                        StatusTone::Info,
+                        format!("Saving {} to /home...", state.file_name),
+                    );
                     ok(Some(SemanticEffect::SaveBuffer {
                         force_appdata: true,
                     }))
@@ -1236,7 +2426,10 @@ pub fn handle_semantic_act_with_effect(
 mod tests {
     use super::*;
     use alloc::vec;
-    use app_semantic::{ST_CHECKED, ST_FOCUSED, ST_INTERACTIVE, ST_SELECTED};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, SCHEMA_JSON_MAX,
+        ST_CHECKED, ST_FOCUSED, ST_INTERACTIVE, ST_SELECTED,
+    };
     use crate::engine::{Endian, FileEntry, WIN_H, WIN_W};
 
     fn assert_unique_interactive_labels(tree: &SemanticTree) {
@@ -1260,8 +2453,11 @@ mod tests {
 
         // 1. Default ELF64 + Inspect tab
         let t_default = build_semantic_tree(&st);
-        t_default.assert_valid(WIN_W as i32, WIN_H as i32);
+        t_default.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert_unique_interactive_labels(&t_default);
+        assert_eq!(t_default.find(NID_APP_CTL).unwrap().role, Role::Command);
+        assert_eq!(t_default.find(NODE_HEX_SCROLLBAR).unwrap().role, Role::Slider);
+        assert_eq!(t_default.find(NODE_INSP_ROW_BASE).unwrap().parent_id, NODE_INSP_LIST);
         assert!(t_default.find(NODE_STATUS).unwrap().value.contains("ELF64"));
         assert!(t_default.find(NODE_INSP_ROW_BASE).unwrap().value.contains("0x7F"));
         assert!(t_default.find(NODE_INSP_STATS).unwrap().value.contains("CRC32"));
@@ -1271,8 +2467,11 @@ mod tests {
         // 2. Struct tab (ELF64 parsed fields + bookmarks)
         st.sidebar_tab = SidebarTab::Struct;
         let t_struct = build_semantic_tree(&st);
-        t_struct.assert_valid(WIN_W as i32, WIN_H as i32);
+        t_struct.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert_unique_interactive_labels(&t_struct);
+        assert_eq!(t_struct.find(NODE_STRUCT_SCROLL).unwrap().role, Role::ScrollArea);
+        assert_eq!(t_struct.find(NODE_STRUCT_ROW_BASE).unwrap().parent_id, NODE_STRUCT_SCROLL);
+        assert_eq!(t_struct.find(NODE_BMK_ROW_BASE).unwrap().parent_id, NODE_BMK_LIST);
         assert!(t_struct.find(NODE_STRUCT_ROW_BASE).unwrap().label.contains("e_ident.magic"));
         assert!(t_struct.find(NODE_BMK_ROW_BASE).unwrap().label.contains("ELF64 Ident"));
 
@@ -1285,8 +2484,10 @@ mod tests {
             FileEntry { name: String::from("sample_icon.png"), is_dir: false, size: 196 },
         ];
         let t_files = build_semantic_tree(&st);
-        t_files.assert_valid(WIN_W as i32, WIN_H as i32);
+        t_files.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert_unique_interactive_labels(&t_files);
+        assert_eq!(t_files.find(NODE_FILES_SCROLL).unwrap().role, Role::ScrollArea);
+        assert_eq!(t_files.find(NODE_FILE_ROW_BASE).unwrap().parent_id, NODE_FILES_SCROLL);
         assert!(t_files.find(NODE_FILES_DIR).unwrap().value.contains("samples"));
         assert!(t_files.find(NODE_FILE_ROW_BASE).unwrap().label.contains("문서_폴더"));
 
@@ -1295,14 +2496,14 @@ mod tests {
         for kind in [PresetKind::Pe64, PresetKind::Png, PresetKind::Vectors] {
             st.load_preset(kind, None);
             let t = build_semantic_tree(&st);
-            t.assert_valid(WIN_W as i32, WIN_H as i32);
+            t.assert_valid_v3(WIN_W as i32, WIN_H as i32);
             assert_unique_interactive_labels(&t);
         }
 
         // 5. Empty buffer edge case
         st.load_buffer(String::from("empty.bin"), None, None, Vec::new());
         let t_empty = build_semantic_tree(&st);
-        t_empty.assert_valid(WIN_W as i32, WIN_H as i32);
+        t_empty.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert_unique_interactive_labels(&t_empty);
     }
 
@@ -1334,7 +2535,6 @@ mod tests {
             handle_semantic_act(&mut st, NODE_PRESET_DATA, SemanticAction::Invoke),
             SemanticOutcome::Ok
         );
-        // Cycle Search Mode: HEX -> TXT -> GOTO
         assert_eq!(
             handle_semantic_act(&mut st, NODE_SEARCH_MODE_BTN, SemanticAction::Toggle),
             SemanticOutcome::Ok
@@ -1346,7 +2546,6 @@ mod tests {
         );
         assert_eq!(st.search_mode, SearchMode::Goto);
 
-        // SetValue on Search/Goto textbox jumps cursor directly to 0x10 (f32 pi)
         assert_eq!(
             handle_semantic_act(&mut st, NODE_SEARCH_INPUT, SemanticAction::SetValue("0x10")),
             SemanticOutcome::Ok
@@ -1441,26 +2640,22 @@ mod tests {
         let mut st = HexViewState::new_default();
         let fp_initial = build_semantic_tree(&st).fingerprint();
 
-        // Inspector row Select selects span & emits CopyInspectorRow effect
         let (out, eff) =
             handle_semantic_act_with_effect(&mut st, NODE_INSP_ROW_BASE + 3, SemanticAction::Select);
         assert_eq!(out, SemanticOutcome::Ok);
         assert_eq!(eff, Some(SemanticEffect::CopyInspectorRow(3)));
         assert_eq!(st.selection_range(), (0, 3));
 
-        // Copy Selected Hex emits CopySelection
         let (out, eff) = handle_semantic_act_with_effect(&mut st, NODE_COPY_BTN, SemanticAction::Invoke);
         assert_eq!(out, SemanticOutcome::Ok);
         assert_eq!(eff, Some(SemanticEffect::CopySelection));
 
-        // Quick Jump 1 jumps to e_entry (0x18)
         assert_eq!(
             handle_semantic_act(&mut st, NODE_QUICK_JUMP_0, SemanticAction::Invoke),
             SemanticOutcome::Ok
         );
         assert_eq!(st.cursor, 0x18);
 
-        // Append +16 Bytes grows buffer from 384 -> 400 and changes tree fingerprint
         let prev_len = st.data.len();
         assert_eq!(
             handle_semantic_act(&mut st, NODE_APPEND_ROW_BTN, SemanticAction::Invoke),
@@ -1469,7 +2664,6 @@ mod tests {
         assert_eq!(st.data.len(), prev_len + 16);
         assert_ne!(build_semantic_tree(&st).fingerprint(), fp_initial);
 
-        // Zero Selection on non-zero byte zeroes it
         st.set_cursor(0, false);
         assert_eq!(st.data[0], 0x7F);
         assert_eq!(
@@ -1478,7 +2672,6 @@ mod tests {
         );
         assert_eq!(st.data[0], 0x00);
 
-        // Struct tab: Add Bookmark at 0x40, jump to bookmark, delete bookmark
         assert_eq!(
             handle_semantic_act(&mut st, NODE_TAB_STRUCT, SemanticAction::Invoke),
             SemanticOutcome::Ok
@@ -1500,7 +2693,6 @@ mod tests {
         assert_eq!(eff, Some(SemanticEffect::PersistState));
         assert_eq!(st.bookmarks.len(), bmk_before);
 
-        // Files tab: navigation, new empty buffer, Save to /home, open file entry
         let (out, eff) = handle_semantic_act_with_effect(&mut st, NODE_TAB_FILES, SemanticAction::Invoke);
         assert_eq!(out, SemanticOutcome::Ok);
         assert_eq!(eff, Some(SemanticEffect::RefreshFileList { notify: false }));
@@ -1528,7 +2720,222 @@ mod tests {
         assert_eq!(eff, Some(SemanticEffect::SaveBuffer { force_appdata: true }));
 
         let t_final = build_semantic_tree(&st);
-        t_final.assert_valid(WIN_W as i32, WIN_H as i32);
+        t_final.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert_unique_interactive_labels(&t_final);
+    }
+
+    #[test]
+    fn semantic_v3_commands_set_value_fallback_scroll_and_adjust() {
+        let mut st = HexViewState::new_default();
+
+        // goto, select, search, search.next
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("goto 0xC0")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.cursor, 0xC0);
+
+        // SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::SetValue("select 0x10 4")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.selection_range(), (0x10, 0x13));
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("search mode=text q=hexview")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.cursor, 0x10A);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("search.next")),
+            SemanticOutcome::Ok
+        );
+
+        // patch, write.ascii, bit.toggle, endian, undo, redo, append, zero
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("goto 0xB0")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("patch DE AD BE EF")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(&st.data[0xB0..0xB4], &[0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("bit.toggle 0")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.data[0xB0], 0xDF);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("write.ascii HI")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(&st.data[0xB0..0xB2], b"HI");
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("endian be")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.endian, Endian::Big);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("pane ascii")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.edit_pane, EditPane::Ascii);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("undo")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("redo")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("append 2")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.data.len(), 384 + 32);
+
+        // Scroll & Adjust on HEX_DOCUMENT, HEX_SCROLLBAR, STRUCT_SCROLL, FILES_SCROLL
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_HEX_DOCUMENT, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert!(st.scroll_row > 0);
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_HEX_SCROLLBAR, SemanticAction::Adjust("min")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.scroll_row, 0);
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_HEX_DOCUMENT, SemanticAction::Adjust("+32")),
+            SemanticOutcome::Ok
+        );
+
+        // Templates & Bookmarks via commands
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("template.select 1")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.sidebar_tab, SidebarTab::Struct);
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_STRUCT_SCROLL, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("bookmark.add \"Test Mark\"")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(st.bookmarks.iter().any(|b| b.label == "Test Mark"));
+        let bidx = st.bookmarks.len() - 1;
+        assert_eq!(
+            handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command(&format!("bookmark.goto {bidx}"))
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command(&format!("bookmark.delete {bidx}"))
+            ),
+            SemanticOutcome::Ok
+        );
+
+        // Files tab commands & scroll
+        let (out, eff) =
+            handle_semantic_act_with_effect(&mut st, NID_APP_CTL, SemanticAction::Command("file.dir home"));
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(eff, Some(SemanticEffect::RefreshFileList { notify: true }));
+        for i in 0..20 {
+            st.file_entries.push(FileEntry {
+                name: format!("file_{i:02}.bin"),
+                is_dir: false,
+                size: 64,
+            });
+        }
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_FILES_SCROLL, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.file_scroll, 1);
+
+        // help, schema, status & malformed commands
+        for verb in ["help", "schema", "status"] {
+            assert_eq!(
+                handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command(verb)),
+                SemanticOutcome::Ok
+            );
+        }
+        for bad in ["", "unknown", "preset bogus", "goto zzz", "bit.toggle 9", "endian mid"] {
+            assert_eq!(
+                handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {bad:?}"
+            );
+        }
+
+        build_semantic_tree(&st).assert_valid_v3(WIN_W as i32, WIN_H as i32);
+    }
+
+    #[test]
+    fn semantic_logger_bounded_redacted_and_dispatch_logged() {
+        let mut st = HexViewState::new_default();
+        assert!(
+            st.sem_log.entries().iter().any(|e| e.verb == "app.start"),
+            "app.start lifecycle log must be recorded on startup"
+        );
+        let tree = build_semantic_tree(&st);
+        let mut dispatch_log =
+            core::mem::replace(&mut st.sem_log, SemanticLogger::new("hexview"));
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            99,
+            Some(SemanticAction::SetValue("goto 0x40")),
+            &mut dispatch_log,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut st, nid, act),
+        );
+        let inner = core::mem::replace(&mut st.sem_log, dispatch_log);
+        merge_semantic_log(&mut st.sem_log, &inner, 99);
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(st.cursor, 0x40);
+        assert!(st.sem_log.entries().iter().any(|e| e.kind == LogKind::Cmd));
+
+        assert_logger_bounded_and_redacted(&mut st.sem_log);
+    }
+
+    #[test]
+    fn semantic_schema_json_valid_bounded_and_synced() {
+        let st = HexViewState::new_default();
+        let json = schema_json(&st);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"hexview\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(json.contains(&needle), "missing command verb {}", cmd.verb);
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&HexViewState::new_default())"
+        );
     }
 }

@@ -8,6 +8,20 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
+
+#[cfg(target_os = "none")]
+#[inline]
+pub fn now_ms() -> u64 {
+    userlib::syscall::clock_ns() / 1_000_000
+}
+
+#[cfg(not(target_os = "none"))]
+#[inline]
+pub fn now_ms() -> u64 {
+    0
+}
+
 pub const SPEED_HISTORY_LEN: usize = 32;
 pub const MAX_LOGS_PER_ITEM: usize = 16;
 pub const DOWNLOADS_DIR: &str = "/home/.appdata/getflow/downloads";
@@ -680,6 +694,35 @@ impl SpeedLimit {
             _ => Self::Unlimited,
         }
     }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        let low = s.trim().to_ascii_lowercase();
+        match low.as_str() {
+            "unlim" | "unlimited" | "none" | "0" | "max" => Some(Self::Unlimited),
+            "8m" | "8mb" | "8mb/s" | "8" => Some(Self::Cap8MB),
+            "2m" | "2mb" | "2mb/s" | "2" => Some(Self::Cap2MB),
+            "512k" | "512kb" | "512kb/s" | "512" | "min" => Some(Self::Cap512KB),
+            _ => None,
+        }
+    }
+
+    pub fn to_step_index(self) -> i32 {
+        match self {
+            Self::Cap512KB => 0,
+            Self::Cap2MB => 1,
+            Self::Cap8MB => 2,
+            Self::Unlimited => 3,
+        }
+    }
+
+    pub fn from_step_index(idx: i32) -> Self {
+        match idx.clamp(0, 3) {
+            0 => Self::Cap512KB,
+            1 => Self::Cap2MB,
+            2 => Self::Cap8MB,
+            _ => Self::Unlimited,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -930,6 +973,8 @@ pub struct QueueState {
     /// Aggregate session speed history (KiB/s, up to SPEED_HISTORY_LEN).
     pub global_speed_history_kib: Vec<u32>,
     pub global_peak_bps: u64,
+    /// Bounded Semantic Log v1 ring buffer (`<= 64` entries, automatic secret redaction).
+    pub sem_log: SemanticLogger,
 }
 
 impl QueueState {
@@ -938,6 +983,29 @@ impl QueueState {
             if !p.items.is_empty() {
                 let first_id = p.items.first().map(|i| i.id);
                 let max_id = p.items.iter().map(|i| i.id).max().unwrap_or(0);
+                let item_count = p.items.len();
+                let mut sem_log = SemanticLogger::new("getflow");
+                let ts = now_ms();
+                sem_log.log_file(
+                    ts,
+                    LogActor::App,
+                    "queue.load",
+                    "/home/.appdata/getflow/queue.gfq",
+                    &format!("{item_count} items"),
+                );
+                sem_log.record(
+                    ts,
+                    NID_APP_CTL,
+                    0,
+                    LogKind::Lifecycle,
+                    LogLevel::Info,
+                    LogActor::App,
+                    false,
+                    true,
+                    "app.start",
+                    "getflow",
+                    &format!("items={item_count} source=persisted"),
+                );
                 let mut st = Self {
                     items: p.items,
                     next_id: max_id.saturating_add(1),
@@ -967,6 +1035,7 @@ impl QueueState {
                         9080, 8650, 8190, 7920, 8340, 8610, 8280, 8160,
                     ],
                     global_peak_bps: 9410 * 1024,
+                    sem_log,
                 };
                 st.recompute_global_peak();
                 return st;
@@ -1193,6 +1262,21 @@ impl QueueState {
             }
         }
 
+        let mut sem_log = SemanticLogger::new("getflow");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "getflow",
+            &format!("items={} source=starter", items.len()),
+        );
+
         Self {
             items,
             next_id: 7,
@@ -1217,6 +1301,7 @@ impl QueueState {
             ),
             global_speed_history_kib: global_hist,
             global_peak_bps: global_peak,
+            sem_log,
         }
     }
 
@@ -1486,6 +1571,8 @@ impl QueueState {
         };
         if parse_http_url(&normalized).is_none() {
             self.status_msg = format!("Invalid URL syntax: {trimmed}");
+            self.sem_log
+                .log_error(now_ms(), 60, "url.invalid", trimmed, "invalid URL syntax");
             return false;
         }
         let name = filename_from_url(&normalized);
@@ -1560,6 +1647,172 @@ impl QueueState {
         self.url_input = url.to_string();
         self.url_cursor = self.url_input.len();
         self.status_msg = format!("Preset URL: {label}");
+    }
+
+    pub fn set_preset_url(&mut self, idx: usize) -> bool {
+        if idx >= PRESET_URLS.len() {
+            return false;
+        }
+        self.preset_cursor = idx;
+        let (url, label) = PRESET_URLS[idx];
+        self.url_input = url.to_string();
+        self.url_cursor = self.url_input.len();
+        self.status_msg = format!("Preset URL: {label}");
+        true
+    }
+
+    pub fn select_by_id(&mut self, id: u32) -> bool {
+        let Some(pos) = self.items.iter().position(|i| i.id == id) else {
+            return false;
+        };
+        if !self.filter.matches(self.items[pos].status) {
+            self.filter = FilterTab::All;
+        }
+        self.search_query.clear();
+        self.search_cursor = 0;
+        self.selected_id = Some(id);
+        self.sha_cursor = self.items[pos].expected_sha256.len();
+        let vis = self.visible_indices();
+        if let Some(vpos) = vis.iter().position(|&idx| idx == pos) {
+            if vpos < self.queue_scroll {
+                self.queue_scroll = vpos;
+            } else if vpos >= self.queue_scroll + crate::layout::QUEUE_VISIBLE_ROWS {
+                self.queue_scroll = vpos + 1 - crate::layout::QUEUE_VISIBLE_ROWS;
+            }
+        }
+        self.status_msg = format!(
+            "Selected #{} {} ({}%)",
+            id,
+            self.items[pos].name,
+            self.items[pos].percent()
+        );
+        true
+    }
+
+    pub fn pause_item(&mut self, id: Option<u32>) -> bool {
+        let idx = match id {
+            Some(target_id) => match self.items.iter().position(|i| i.id == target_id) {
+                Some(p) => p,
+                None => return false,
+            },
+            None => match self.selected_index() {
+                Some(p) => p,
+                None => return false,
+            },
+        };
+        let item = &mut self.items[idx];
+        if item.status == DownloadStatus::Active || item.status == DownloadStatus::Queued {
+            item.status = DownloadStatus::Paused;
+            item.speed_bps = 0;
+            for s in &mut item.segments {
+                s.active = false;
+            }
+            item.push_log(format!("Paused at {}%", item.percent()));
+            self.status_msg = format!("Paused {}", item.name);
+            self.dirty = true;
+            self.ensure_valid_selection();
+        } else {
+            self.status_msg = format!("{} is already {}", item.name, item.status.code());
+        }
+        true
+    }
+
+    pub fn resume_item(&mut self, id: Option<u32>) -> bool {
+        let idx = match id {
+            Some(target_id) => match self.items.iter().position(|i| i.id == target_id) {
+                Some(p) => p,
+                None => return false,
+            },
+            None => match self.selected_index() {
+                Some(p) => p,
+                None => return false,
+            },
+        };
+        let item = &mut self.items[idx];
+        match item.status {
+            DownloadStatus::Paused | DownloadStatus::Queued | DownloadStatus::Error => {
+                item.status = DownloadStatus::Active;
+                item.error_msg.clear();
+                item.speed_bps = 2850 * 1024;
+                for s in &mut item.segments {
+                    s.active = !s.is_done();
+                }
+                item.push_log(format!("Resumed {} ({} segments)", item.name, item.connections));
+                self.status_msg = format!("Resumed {}", item.name);
+                self.dirty = true;
+                self.ensure_valid_selection();
+            }
+            DownloadStatus::Completed => {
+                item.downloaded_bytes = 0;
+                item.status = DownloadStatus::Active;
+                item.speed_bps = 3100 * 1024;
+                item.computed_sha256.clear();
+                item.checksum_state = ChecksumState::NoDigest;
+                item.segments = build_segments(item.total_bytes, item.connections, 0, true);
+                item.push_log(String::from("Restarted download from byte 0"));
+                self.status_msg = format!("Restarted {}", item.name);
+                self.dirty = true;
+                self.ensure_valid_selection();
+            }
+            DownloadStatus::Active => {
+                self.status_msg = format!("{} is already active", item.name);
+            }
+        }
+        true
+    }
+
+    pub fn remove_by_id(&mut self, id: u32) -> bool {
+        let Some(idx) = self.items.iter().position(|i| i.id == id) else {
+            return false;
+        };
+        let removed = self.items.remove(idx);
+        self.dirty = true;
+        self.ensure_valid_selection();
+        self.status_msg = format!("Removed #{} {} from queue", id, removed.name);
+        true
+    }
+
+    pub fn set_selected_priority(&mut self, priority: Priority) -> bool {
+        let Some(item) = self.selected_item_mut() else {
+            return false;
+        };
+        item.priority = priority;
+        let label = priority.label();
+        let name = item.name.clone();
+        item.push_log(format!("Priority set to {label}"));
+        self.dirty = true;
+        self.status_msg = format!("Priority for {name}: {label}");
+        true
+    }
+
+    pub fn set_speed_limit(&mut self, limit: SpeedLimit) {
+        self.speed_limit = limit;
+        self.dirty = true;
+        self.status_msg = format!("Bandwidth limit: {}", self.speed_limit.button_label());
+    }
+
+    pub fn set_connections(&mut self, conns: u8) {
+        let snapped = if conns <= 4 {
+            4
+        } else if conns <= 8 {
+            8
+        } else {
+            16
+        };
+        self.default_conns = snapped;
+        if let Some(item) = self.selected_item_mut() {
+            if item.status != DownloadStatus::Completed {
+                item.connections = snapped;
+                item.segments = build_segments(
+                    item.total_bytes,
+                    item.connections,
+                    item.downloaded_bytes,
+                    item.status == DownloadStatus::Active,
+                );
+            }
+        }
+        self.dirty = true;
+        self.status_msg = format!("Segment split count set to {} connections", self.default_conns);
     }
 
     pub fn toggle_pause_selected(&mut self) {
@@ -1915,6 +2168,15 @@ impl QueueState {
             self.global_speed_history_kib.push(kib);
             self.recompute_global_peak();
             self.dirty = true;
+            let name = self.items[idx].name.clone();
+            let http_st = self.items[idx].http_status;
+            let bytes_rx = self.items[idx].downloaded_bytes;
+            self.sem_log.log_net(
+                now_ms(),
+                "http.fetch",
+                &name,
+                &format!("HTTP {http_st} ({bytes_rx} B)"),
+            );
             self.status_msg = outcome.summary;
         } else {
             item.status = DownloadStatus::Error;
@@ -1926,6 +2188,10 @@ impl QueueState {
             }
             item.push_speed_sample(0);
             self.dirty = true;
+            let name = self.items[idx].name.clone();
+            let err_summary = outcome.summary.clone();
+            self.sem_log
+                .log_error(now_ms(), 30, "http.fetch", &name, &err_summary);
             self.status_msg = outcome.summary;
         }
         self.ensure_valid_selection();
@@ -1964,7 +2230,16 @@ impl QueueState {
         self.dirty = true;
         self.status_msg = match state {
             ChecksumState::Verified => format!("SHA-256 VERIFIED for {name} ({short}...)"),
-            ChecksumState::Mismatch => format!("SHA-256 MISMATCH for {name}! Expected != Computed"),
+            ChecksumState::Mismatch => {
+                self.sem_log.log_error(
+                    now_ms(),
+                    33,
+                    "sha.mismatch",
+                    &name,
+                    "expected != computed",
+                );
+                format!("SHA-256 MISMATCH for {name}! Expected != Computed")
+            }
             ChecksumState::Unchecked => format!(
                 "SHA-256 computed ({short}...) — enter Expected hash to compare"
             ),

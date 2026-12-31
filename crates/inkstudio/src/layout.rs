@@ -19,6 +19,16 @@ pub const VIEWPORT_RECT: Rect = Rect::from_xywh(176, 68, 468, 486);
 pub const RIGHT_RAIL_RECT: Rect = Rect::from_xywh(644, 68, WIN_W - 644, 486);
 pub const STATUS_RECT: Rect = Rect::from_xywh(0, WIN_H - 26, WIN_W, 26);
 
+/// Reserved non-overlapping rect in the window titlebar for `NID_APP_CTL` (`id = 1`).
+pub fn app_control_rect() -> Rect {
+    Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H)
+}
+
+/// Non-overlapping header rect for the 4-layer stack (`Role::ScrollArea`, `NID_LAYERS_LIST`).
+pub fn layers_list_rect() -> Rect {
+    Rect::from_xywh(654, 166, 218, 16)
+}
+
 /// Centered 1:1 `400 x 320` illustration paper rect inside `VIEWPORT_RECT`.
 pub const CANVAS_RECT: Rect = Rect::from_xywh(210, 152, CANVAS_W as i32, CANVAS_H as i32);
 pub const TOP_RULER_RECT: Rect = Rect::from_xywh(210, 136, CANVAS_W as i32, 14);

@@ -49,8 +49,10 @@ def ensure_ssh_ctl() -> None:
             "ssh", "-fNM", "-o", "BatchMode=yes",
             "-i", str(SSH_KEY),
             "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "ServerAliveInterval=30",
+            "-o", "ServerAliveCountMax=6",
             "-o", f"ControlPath={SSH_CTL}",
-            "-o", "ControlPersist=15m",
+            "-o", "ControlPersist=60m",
             REMOTE,
         ],
         check=True,
@@ -59,7 +61,13 @@ def ensure_ssh_ctl() -> None:
 
 def ssh_base_args() -> list[str]:
     ensure_ssh_ctl()
-    return ["ssh", "-o", "BatchMode=yes", "-o", f"ControlPath={SSH_CTL}", REMOTE]
+    return [
+        "ssh", "-o", "BatchMode=yes",
+        "-i", str(SSH_KEY),
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", f"ControlPath={SSH_CTL}",
+        REMOTE,
+    ]
 
 
 def ssh_run(script: str, stdin_bytes: bytes | None = None) -> str:

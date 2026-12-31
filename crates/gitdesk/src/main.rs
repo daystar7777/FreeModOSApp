@@ -21,6 +21,7 @@ mod app {
     use alloc::format;
     use alloc::string::String;
     use alloc::vec::Vec;
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
     use gui_core::Font8x16;
     use uitk::{clipboard, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use userlib::syscall;
@@ -30,7 +31,7 @@ mod app {
         VK_NEXT, VK_PRIOR, VK_RIGHT, VK_TAB, VK_UP, WS_VISIBLE,
     };
 
-    use crate::engine::{FocusField, Workbench};
+    use crate::engine::{now_ms, FocusField, Workbench};
     use crate::layout::{HitTarget, HEIGHT, WIDTH, WIN_X, WIN_Y};
     use crate::semantic;
     use crate::ui;
@@ -66,19 +67,72 @@ mod app {
         if let Ok(text) = core::str::from_utf8(&buf) {
             if wb.apply_serialized_state(text) {
                 wb.status_msg = String::from("Restored saved workspace state");
+                wb.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "state.load",
+                    STATE_FILE,
+                    &format!("{} B", buf.len()),
+                );
             }
         }
     }
 
-    fn save_state(wb: &mut Workbench) {
+    fn save_state(wb: &mut Workbench, actor: LogActor) {
         ensure_appdata_dir();
         let data = wb.serialize_state();
         let flags = abi::O_CREAT | abi::O_WRONLY | abi::O_TRUNC;
-        if let Ok(fd) = syscall::open(STATE_FILE.as_bytes(), flags) {
-            let _ = userlib::io::write_all(fd, data.as_bytes());
-            let _ = syscall::close(fd);
+        let ts = now_ms();
+        match syscall::open(STATE_FILE.as_bytes(), flags) {
+            Ok(fd) => {
+                let ok = userlib::io::write_all(fd, data.as_bytes()).is_ok();
+                let _ = syscall::close(fd);
+                if ok {
+                    wb.sem_log.log_file(
+                        ts,
+                        actor,
+                        "state.save",
+                        STATE_FILE,
+                        &format!("{} B", data.len()),
+                    );
+                } else {
+                    wb.sem_log.log_error(
+                        ts,
+                        semantic::node_id::SAVE_STATE,
+                        "state.save",
+                        STATE_FILE,
+                        "write failed",
+                    );
+                }
+            }
+            Err(_) => {
+                wb.sem_log.log_error(
+                    ts,
+                    semantic::node_id::SAVE_STATE,
+                    "state.save",
+                    STATE_FILE,
+                    "open failed",
+                );
+            }
         }
         wb.dirty_persist = false;
+    }
+
+    fn log_exit(wb: &mut Workbench, client: &mut GuiClient, wid: u32, reason: &str) {
+        wb.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "gitdesk",
+            reason,
+        );
+        let _ = wb.sem_log.flush_to_os(client, wid);
     }
 
     fn scan_home_dir() -> Vec<(String, String)> {
@@ -169,6 +223,7 @@ mod app {
 
         draw_frame(&mut client, &mut win, &font, &wb, hover);
         semantic::build_semantic_tree(&wb).commit_if_changed(&mut client, &win, &mut semantic_hash);
+        let _ = wb.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -180,14 +235,15 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => {
                         if wb.dirty_persist {
-                            save_state(&mut wb);
+                            save_state(&mut wb, LogActor::App);
                         }
                         return 0;
                     }
                     UiEvent::CloseRequest(_) => {
                         if wb.dirty_persist {
-                            save_state(&mut wb);
+                            save_state(&mut wb, LogActor::Human);
                         }
+                        log_exit(&mut wb, &mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -201,11 +257,24 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::SemanticAct(act) => {
+                        let pre_tree = semantic::build_semantic_tree(&wb);
+                        let act_id = act.act_id;
+                        let ts = now_ms();
                         let mut do_scan = false;
                         let mut do_save = false;
                         let mut copy_sha: Option<String> = None;
-                        let mutated =
-                            app_semantic::dispatch_semantic_act(act, &win, &mut client, |nid, a| {
+                        let mut log_for_dispatch = core::mem::replace(
+                            &mut wb.sem_log,
+                            SemanticLogger::new("gitdesk"),
+                        );
+                        let mutated = app_semantic::dispatch_semantic_act_logged(
+                            act,
+                            &win,
+                            &mut client,
+                            &mut log_for_dispatch,
+                            ts,
+                            Some(&pre_tree),
+                            |nid, a| {
                                 let eff = semantic::handle_semantic_act(&mut wb, nid, a);
                                 do_scan |= eff.scan_home;
                                 do_save |= eff.save_now;
@@ -213,7 +282,24 @@ mod app {
                                     copy_sha = Some(sha);
                                 }
                                 eff.outcome
-                            });
+                            },
+                        );
+                        let inner_logs = core::mem::replace(&mut wb.sem_log, log_for_dispatch);
+                        for e in inner_logs.entries() {
+                            wb.sem_log.record(
+                                e.ts_ms,
+                                e.node_id,
+                                if e.act_id != 0 { e.act_id } else { act_id },
+                                e.kind,
+                                e.level,
+                                e.actor,
+                                e.sensitive,
+                                e.no_coalesce,
+                                &e.verb,
+                                &e.target,
+                                &e.detail,
+                            );
+                        }
                         if mutated {
                             if do_scan {
                                 let entries = scan_home_dir();
@@ -223,64 +309,79 @@ mod app {
                                 let _ = clipboard::fs_set_text(&sha);
                             }
                             if do_save || wb.dirty_persist {
-                                save_state(&mut wb);
+                                save_state(&mut wb, LogActor::Agent);
                             }
                             redraw = true;
                         }
+                        let _ = wb.sem_log.flush_to_os(&mut client, win.wid);
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
                             if wb.dirty_persist {
-                                save_state(&mut wb);
+                                save_state(&mut wb, LogActor::Human);
                             }
+                            log_exit(&mut wb, &mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
+                        let ts = now_ms();
                         let ctrl = (k.modifiers & MOD_CTRL) != 0;
                         let shift = (k.modifiers & MOD_SHIFT) != 0;
                         match k.vk {
                             VK_ESCAPE => {
                                 if wb.handle_escape() {
+                                    wb.sem_log.log_human(ts, NID_APP_CTL, "key.escape", "GitDesk", "ok");
                                     redraw = true;
                                 }
                             }
                             VK_TAB => {
                                 if wb.handle_tab_key(shift, ctrl) {
+                                    wb.sem_log.log_human(ts, NID_APP_CTL, "key.tab", "GitDesk", "focus");
                                     redraw = true;
                                 }
                             }
                             VK_UP => {
                                 wb.move_selection(-1);
+                                wb.sem_log.log_human(ts, NID_APP_CTL, "key.nav", "GitDesk", "up");
                                 redraw = true;
                             }
                             VK_DOWN => {
                                 wb.move_selection(1);
+                                wb.sem_log.log_human(ts, NID_APP_CTL, "key.nav", "GitDesk", "down");
                                 redraw = true;
                             }
                             VK_LEFT if wb.focus == FocusField::None => {
                                 if wb.switch_pane_horizontal(-1) {
+                                    wb.sem_log.log_human(ts, NID_APP_CTL, "key.nav", "GitDesk", "left");
                                     redraw = true;
                                 }
                             }
                             VK_RIGHT if wb.focus == FocusField::None => {
                                 if wb.switch_pane_horizontal(1) {
+                                    wb.sem_log.log_human(ts, NID_APP_CTL, "key.nav", "GitDesk", "right");
                                     redraw = true;
                                 }
                             }
                             VK_PRIOR => {
                                 wb.scroll_diff(-6);
+                                wb.sem_log.log_human(ts, semantic::node_id::DIFF_PREVIEW, "key.scroll", "Diff", "pgup");
                                 redraw = true;
                             }
                             VK_NEXT => {
                                 wb.scroll_diff(6);
+                                wb.sem_log.log_human(ts, semantic::node_id::DIFF_PREVIEW, "key.scroll", "Diff", "pgdn");
                                 redraw = true;
                             }
                             _ => {
                                 if let Some(ch) = vk_to_ascii(k.vk, k.modifiers) {
                                     if wb.handle_ascii(ch, ctrl) {
+                                        if ctrl || wb.focus == FocusField::None {
+                                            let msg = wb.status_msg.clone();
+                                            wb.sem_log.log_human(ts, NID_APP_CTL, "key.shortcut", "GitDesk", &msg);
+                                        }
                                         redraw = true;
                                         if wb.dirty_persist {
-                                            save_state(&mut wb);
+                                            save_state(&mut wb, LogActor::Human);
                                         }
                                     }
                                 }
@@ -291,8 +392,9 @@ mod app {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
                                 if wb.dirty_persist {
-                                    save_state(&mut wb);
+                                    save_state(&mut wb, LogActor::Human);
                                 }
+                                log_exit(&mut wb, &mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -329,8 +431,17 @@ mod app {
                                 let released = wb.hit_test(p.x, p.y);
                                 hover = released;
                                 if released == Some(target) {
+                                    let ts = now_ms();
                                     let (changed, do_scan, do_save, copy_sha) =
                                         wb.handle_click(target);
+                                    let msg = wb.status_msg.clone();
+                                    wb.sem_log.log_human(
+                                        ts,
+                                        NID_APP_CTL,
+                                        "ui.click",
+                                        &format!("{target:?}"),
+                                        &msg,
+                                    );
                                     if do_scan {
                                         let entries = scan_home_dir();
                                         wb.update_home_scan(entries);
@@ -339,7 +450,7 @@ mod app {
                                         let _ = clipboard::fs_set_text(&sha);
                                     }
                                     if do_save || wb.dirty_persist {
-                                        save_state(&mut wb);
+                                        save_state(&mut wb, LogActor::Human);
                                     }
                                     redraw |= changed;
                                 } else {
@@ -351,6 +462,13 @@ mod app {
                         POINTER_KIND_WHEEL => {
                             let step = if p.wheel > 0 { -3 } else { 3 };
                             wb.scroll_at(p.x, p.y, step);
+                            wb.sem_log.log_human(
+                                now_ms(),
+                                semantic::node_id::DIFF_PREVIEW,
+                                "wheel.scroll",
+                                "Viewport",
+                                &format!("delta={step}"),
+                            );
                             redraw = true;
                         }
                         _ => {}
@@ -380,10 +498,11 @@ mod app {
                 );
                 last_win_pos = (win.x, win.y);
             }
+            let _ = wb.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 if wb.dirty_persist {
-                    save_state(&mut wb);
+                    save_state(&mut wb, LogActor::App);
                 }
                 return 0;
             }
@@ -394,4 +513,9 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let wb = engine::Workbench::new();
+        println!("{}", semantic::schema_json(&wb));
+    }
+}

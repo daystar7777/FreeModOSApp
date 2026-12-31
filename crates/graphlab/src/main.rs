@@ -22,12 +22,23 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = model::GraphDocument::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use alloc::collections::BTreeSet;
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use alloc::format;
+    use alloc::string::String;
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE,
+        NID_APP_CTL, SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use studio_io::{decode_image, FsBackend, MemoryFs};
 
     use crate::calculus::{
@@ -47,12 +58,166 @@ mod tests {
     };
     use crate::plot::{plot_fingerprint, px_to_world, render_plot_rgba, world_to_px};
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_CANVAS, NID_EXPORT_PDF, NID_EXPORT_PNG,
-        NID_EXPORT_SVG, NID_EXPR_INPUT_BASE, NID_EXPR_VIS_BASE, NID_GRID, NID_INTEGRAL,
-        NID_INT_BOUNDS, NID_LOAD, NID_MODE_POLAR, NID_PAN_RIGHT, NID_PARAM_INC_BASE,
-        NID_PARAM_VAL_BASE, NID_PRESET_BASE, NID_REDO, NID_SAVE, NID_TANGENT, NID_TRACE_VAL,
-        NID_UNDO, NID_ZOOM_IN,
+        build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_CANVAS,
+        NID_EXPORT_PDF, NID_EXPORT_PNG, NID_EXPORT_SVG, NID_EXPR_INPUT_BASE, NID_EXPR_VIS_BASE,
+        NID_GRID, NID_INTEGRAL, NID_INT_BOUNDS, NID_LOAD, NID_MODE_POLAR, NID_PAN_RIGHT,
+        NID_PARAM_INC_BASE, NID_PARAM_VAL_BASE, NID_PRESET_BASE, NID_REDO, NID_SAVE, NID_TANGENT,
+        NID_TRACE_VAL, NID_UNDO, NID_ZOOM_IN,
     };
+
+    fn validate_json(s: &str) -> Result<(), String> {
+        struct Parser<'a> {
+            b: &'a [u8],
+            i: usize,
+        }
+        impl<'a> Parser<'a> {
+            fn ws(&mut self) {
+                while self.i < self.b.len()
+                    && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t')
+                {
+                    self.i += 1;
+                }
+            }
+            fn peek(&self) -> Option<u8> {
+                self.b.get(self.i).copied()
+            }
+            fn value(&mut self) -> Result<(), String> {
+                self.ws();
+                match self.peek() {
+                    Some(b'{') => self.object(),
+                    Some(b'[') => self.array(),
+                    Some(b'"') => self.string(),
+                    Some(b'0'..=b'9' | b'-') => self.number(),
+                    Some(b't') if self.b[self.i..].starts_with(b"true") => {
+                        self.i += 4;
+                        Ok(())
+                    }
+                    Some(b'f') if self.b[self.i..].starts_with(b"false") => {
+                        self.i += 5;
+                        Ok(())
+                    }
+                    Some(b'n') if self.b[self.i..].starts_with(b"null") => {
+                        self.i += 4;
+                        Ok(())
+                    }
+                    other => Err(format!("unexpected {:?} at {}", other, self.i)),
+                }
+            }
+            fn object(&mut self) -> Result<(), String> {
+                self.i += 1;
+                self.ws();
+                if self.peek() == Some(b'}') {
+                    self.i += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.ws();
+                    self.string()?;
+                    self.ws();
+                    if self.peek() != Some(b':') {
+                        return Err(format!("expected ':' at {}", self.i));
+                    }
+                    self.i += 1;
+                    self.value()?;
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b'}') => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        other => {
+                            return Err(format!("expected ',' or '}}' at {}: {:?}", self.i, other))
+                        }
+                    }
+                }
+            }
+            fn array(&mut self) -> Result<(), String> {
+                self.i += 1;
+                self.ws();
+                if self.peek() == Some(b']') {
+                    self.i += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.value()?;
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b']') => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        other => {
+                            return Err(format!("expected ',' or ']' at {}: {:?}", self.i, other))
+                        }
+                    }
+                }
+            }
+            fn string(&mut self) -> Result<(), String> {
+                if self.peek() != Some(b'"') {
+                    return Err(format!("expected '\"' at {}", self.i));
+                }
+                self.i += 1;
+                while self.i < self.b.len() {
+                    match self.b[self.i] {
+                        b'"' => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        b'\\' => {
+                            self.i += 1;
+                            match self.peek() {
+                                Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
+                                    self.i += 1;
+                                }
+                                Some(b'u') => {
+                                    self.i += 1;
+                                    if self.i + 4 > self.b.len()
+                                        || !self.b[self.i..self.i + 4]
+                                            .iter()
+                                            .all(|c| c.is_ascii_hexdigit())
+                                    {
+                                        return Err(format!("bad \\u escape at {}", self.i));
+                                    }
+                                    self.i += 4;
+                                }
+                                other => return Err(format!("bad escape {:?} at {}", other, self.i)),
+                            }
+                        }
+                        c if c < 0x20 => {
+                            return Err(format!("unescaped control byte {} at {}", c, self.i))
+                        }
+                        _ => self.i += 1,
+                    }
+                }
+                Err(String::from("unterminated string"))
+            }
+            fn number(&mut self) -> Result<(), String> {
+                if self.peek() == Some(b'-') {
+                    self.i += 1;
+                }
+                let start = self.i;
+                while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                    self.i += 1;
+                }
+                if self.i == start {
+                    return Err(format!("bad number at {}", self.i));
+                }
+                Ok(())
+            }
+        }
+        let mut p = Parser {
+            b: s.as_bytes(),
+            i: 0,
+        };
+        p.value()?;
+        p.ws();
+        if p.i != p.b.len() {
+            return Err(format!("trailing bytes at {}", p.i));
+        }
+        Ok(())
+    }
 
     fn assert_q16_near(actual: Q16, expected: Q16, tol: Q16, label: &str) {
         let diff = (actual - expected).abs();
@@ -334,8 +499,27 @@ mod tests {
         let mut fs = MemoryFs::new();
 
         let tree = build_semantic_tree(&doc);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
         assert!(tree.len() <= 96, "semantic tree len {} > 96", tree.len());
+
+        let ctl = tree.find(NID_APP_CTL).expect("NID_APP_CTL missing");
+        assert_eq!(ctl.role, Role::Command);
+        assert_eq!(ctl.label, "GraphLab Control");
+        assert_ne!(ctl.states & CAP_COMMAND, 0);
+        assert_ne!(ctl.states & CAP_SET_VALUE, 0);
+
+        let p0 = tree.find(NID_PARAM_VAL_BASE).unwrap();
+        assert_eq!(p0.role, Role::Slider);
+        assert_ne!(p0.states & CAP_ADJUST, 0);
+
+        let tr = tree.find(NID_TRACE_VAL).unwrap();
+        assert_eq!(tr.role, Role::Slider);
+        assert_ne!(tr.states & CAP_ADJUST, 0);
+
+        let cv = tree.find(NID_CANVAS).unwrap();
+        assert_eq!(cv.role, Role::Canvas);
+        assert_ne!(cv.states & CAP_COMMAND, 0);
+        assert_ne!(cv.states & CAP_SCROLL, 0);
 
         let interactive = tree
             .nodes()
@@ -424,11 +608,208 @@ mod tests {
 
         // Verify semantic fingerprint changes cleanly
         let tree_after = build_semantic_tree(&doc);
-        tree_after.assert_valid(WIN_W, WIN_H);
+        tree_after.assert_valid_v3(WIN_W, WIN_H);
         assert_ne!(tree.fingerprint(), tree_after.fingerprint());
 
         // Suppress unused q_mul warning in tests
         assert_eq!(q_mul(ONE, ONE), Some(ONE));
+    }
+
+    #[test]
+    fn v3_commands_sliders_canvas_scroll_adjust_and_set_value_fallback() {
+        let mut doc = GraphDocument::new();
+        let mut fs = MemoryFs::new();
+
+        // SetValue fallback on NID_APP_CTL -> Command
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::SetValue("expr slot=1 text=\"x^3 - 2*x\"")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.slots[0].text, "x^3 - 2*x");
+
+        // Parameter Slider Adjust (+0.5, dec, min, max) & Trace Slider Adjust
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_PARAM_VAL_BASE,
+                SemanticAction::Adjust("+0.5")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.params[0], from_centi(150));
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_PARAM_VAL_BASE,
+                SemanticAction::Adjust("dec")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.params[0], from_centi(125));
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_TRACE_VAL,
+                SemanticAction::Adjust("=2.0")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.trace_x, from_int(2));
+
+        // Canvas Scroll, Adjust, Command
+        let x_before = doc.x_min;
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CANVAS, SemanticAction::Scroll("right")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.x_min > x_before);
+        let span_before = doc.x_max - doc.x_min;
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CANVAS, SemanticAction::Adjust("in")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.x_max - doc.x_min < span_before);
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_CANVAS,
+                SemanticAction::Command("zoom reset")
+            ),
+            SemanticOutcome::Ok
+        );
+
+        // Full command suite on NID_APP_CTL
+        for cmd in [
+            "show slot=3 off",
+            "active 2",
+            "param b +1.0",
+            "trace +0.5",
+            "integral a=-1 b=2",
+            "mode polar",
+            "mode cartesian",
+            "preset 1",
+            "preset next",
+            "pan left",
+            "zoom out",
+            "zoom fit",
+            "view xmin=-4 xmax=4 ymin=-2 ymax=2",
+            "grid off",
+            "axes off",
+            "tangent off",
+            "shade off",
+            "points off",
+            "undo",
+            "redo",
+            "path /home/custom.graph.json",
+            "save",
+            "load",
+            "export svg",
+            "export png",
+            "export pdf",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "command failed: {cmd}"
+            );
+        }
+        assert!(fs.read_file("/home/custom.graph.json", 65536).is_ok());
+        assert!(fs.read_file(EXPORT_SVG_PATH, 1024 * 1024).is_ok());
+        assert!(fs.read_file(EXPORT_PNG_PATH, 4 * 1024 * 1024).is_ok());
+        assert!(fs.read_file(EXPORT_PDF_PATH, 4 * 1024 * 1024).is_ok());
+
+        // Malformed commands return Unsupported cleanly
+        for bad in [
+            "",
+            "bogus_cmd",
+            "expr slot=9 text=x",
+            "active 9",
+            "param z 1",
+            "mode spherical",
+            "preset 9",
+            "zoom sideways",
+            "view xmin=5 xmax=1 ymin=0 ymax=2",
+            "export bmp",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for command {:?}",
+                bad
+            );
+        }
+
+        let tree = build_semantic_tree(&doc);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_logger_startup_dispatch_bounded_and_redacted() {
+        let mut doc = GraphDocument::new();
+        let mut fs = MemoryFs::new();
+        assert!(!doc.sem_log.is_empty());
+        assert_eq!(doc.sem_log.entries()[0].verb, "app.start");
+
+        let tree = build_semantic_tree(&doc);
+        let mut logger = SemanticLogger::new("graphlab");
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            31,
+            Some(SemanticAction::SetValue("param a 2.5")),
+            &mut logger,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(doc.params[0], from_centi(250));
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().verb, "command");
+        assert_eq!(logger.last().unwrap().target, "GraphLab Control");
+
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+        assert_logger_bounded_and_redacted(&mut logger);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_matches_checked_in_artifact() {
+        let doc = GraphDocument::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        validate_json(&json).expect("schema_json must be strictly valid JSON");
+        assert!(json.contains("\"app_id\":\"graphlab\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                json.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+
+        let disk = include_str!("../semantic.schema.json").trim();
+        validate_json(disk).expect("checked-in semantic.schema.json must be valid JSON");
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&default_doc)"
+        );
     }
 
     #[test]
@@ -442,7 +823,7 @@ mod tests {
             assert_eq!((dark_img.width, dark_img.height), (PLOT_W, PLOT_H));
             assert_ne!(dark_img.pixels[0], light_img.pixels[0]);
             let tree = build_semantic_tree(&doc);
-            tree.assert_valid(WIN_W, WIN_H);
+            tree.assert_valid_v3(WIN_W, WIN_H);
         }
 
         // Asymptote-heavy expressions (tan(x), 1/x, ln(x)) break SVG polyline runs cleanly

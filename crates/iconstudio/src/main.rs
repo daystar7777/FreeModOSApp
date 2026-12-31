@@ -24,7 +24,12 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::IconDocument::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -36,13 +41,19 @@ mod tests {
     };
     use crate::render_icon::{render_icon_at_size, resample_area_box};
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_BADGE, NID_BG_PRESET_BASE, NID_BORDER,
-        NID_BRUSH_SIZE_BASE, NID_CANVAS, NID_CLEAR, NID_EMBLEM_BASE, NID_EXPORT_ICNS,
-        NID_EXPORT_ICO, NID_EXPORT_PACK, NID_EXPORT_PNG256, NID_EXPORT_SVG, NID_GRID, NID_LOAD,
-        NID_MASK_BASE, NID_PATH_INPUT, NID_REDO, NID_SAVE, NID_SHADOW, NID_SWATCH_BASE, NID_SYM_X,
-        NID_SYM_Y, NID_TOOL_BASE, NID_UNDO,
+        build_semantic_tree, handle_semantic_act, merge_semantic_log, schema_json, COMMANDS,
+        NID_APP_CTL, NID_BADGE, NID_BG_PRESET_BASE, NID_BORDER, NID_BRUSH_SIZE_BASE,
+        NID_BRUSH_SLIDER, NID_CANVAS, NID_CLEAR, NID_EMBLEM_BASE, NID_EMBLEM_LIST,
+        NID_EXPORT_ICNS, NID_EXPORT_ICO, NID_EXPORT_PACK, NID_EXPORT_PNG256, NID_EXPORT_SVG,
+        NID_GRID, NID_LOAD, NID_MASK_BASE, NID_PALETTE_LIST, NID_PATH_INPUT, NID_PREVIEW_STRIP,
+        NID_REDO, NID_SAVE, NID_SHADOW, NID_SWATCH_BASE, NID_SYM_X, NID_SYM_Y, NID_TOOL_BASE,
+        NID_UNDO,
     };
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, CAP_COMMAND, CAP_SET_VALUE, SCHEMA_JSON_MAX,
+        ST_INTERACTIVE,
+    };
     use studio_io::{decode_png, parse_xml, FsBackend, MemoryFs, RgbaImage};
 
     #[test]
@@ -437,5 +448,290 @@ mod tests {
         assert!(dir.join("icon.svg").is_file());
         assert!(dir.join("icon_256.png").is_file());
         assert!(dir.join("icon.icon.json").is_file());
+    }
+
+    #[test]
+    fn semantic_v3_tree_commands_set_value_fallback_scroll_and_adjust() {
+        let mut doc = IconDocument::new();
+        let mut fs = MemoryFs::new();
+
+        // 1. Validate Semantic Control v3 invariants & roles/parent links
+        let tree = build_semantic_tree(&doc);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+        let ctl = tree.find(NID_APP_CTL).expect("NID_APP_CTL missing");
+        assert_eq!(ctl.role, Role::Command);
+        assert_ne!(ctl.states & CAP_COMMAND, 0);
+        assert_ne!(ctl.states & CAP_SET_VALUE, 0);
+        assert_eq!(tree.find(NID_CANVAS).unwrap().role, Role::Canvas);
+        assert_eq!(tree.find(NID_BRUSH_SLIDER).unwrap().role, Role::Slider);
+        assert_eq!(tree.find(NID_PREVIEW_STRIP).unwrap().role, Role::ScrollArea);
+        assert_eq!(tree.find(NID_SWATCH_BASE).unwrap().parent_id, NID_PALETTE_LIST);
+        assert_eq!(tree.find(NID_EMBLEM_BASE).unwrap().parent_id, NID_EMBLEM_LIST);
+
+        // 2. Pixel, shape, flood-fill, color, brush, emblem, mask, backdrop, theme, transforms
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("new")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.canvas.non_transparent_count(), 0);
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("brush 1")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.brush_size, 1);
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("pixel x=10 y=12 color=4")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.canvas.get(10, 12), palette_rgba(4));
+
+        // SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::SetValue("draw rect x1=20 y1=20 x2=36 y2=36 color=7")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.canvas.get(28, 28), palette_rgba(7));
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("fill.flood x=28 y=28")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("emblem shield")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.last_emblem, Some(EmblemKind::Shield));
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("mask circle")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.mask, MaskShape::Circle);
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("backdrop radial")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.bg_preset, BgPreset::RadialGlow);
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("theme 2")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.theme_idx, 2);
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("transform rot90")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("nudge dx=2 dy=-1")
+            ),
+            SemanticOutcome::Ok
+        );
+
+        // Toggle flags via commands
+        for cmd in [
+            "grid off",
+            "sym_x on",
+            "sym_y on",
+            "fill_shapes off",
+            "border off",
+            "shadow off",
+            "badge off",
+            "bg.primary 9",
+            "bg.secondary 13",
+            "bg.swap",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "command failed: {cmd}"
+            );
+        }
+
+        // Scroll & Adjust on NID_BRUSH_SLIDER, NID_CANVAS, NID_PREVIEW_STRIP
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_BRUSH_SLIDER, SemanticAction::Adjust("inc")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.brush_size, 2);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_BRUSH_SLIDER, SemanticAction::Adjust("max")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.brush_size, 4);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CANVAS, SemanticAction::Scroll("right")),
+            SemanticOutcome::Ok
+        );
+        let prev_mask = doc.mask;
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_PREVIEW_STRIP, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_ne!(doc.mask, prev_mask);
+        let prev_theme = doc.theme_idx;
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_PREVIEW_STRIP, SemanticAction::Adjust("inc")),
+            SemanticOutcome::Ok
+        );
+        assert_ne!(doc.theme_idx, prev_theme);
+
+        // Save, Load, Export ICO/ICNS/SVG/PNG256/pack via NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("save /home/v3_icon.icon.json")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("load /home/v3_icon.icon.json")
+            ),
+            SemanticOutcome::Ok
+        );
+        for fmt in ["ico", "icns", "svg", "png256", "pack"] {
+            assert_eq!(
+                handle_semantic_act(
+                    &mut doc,
+                    &mut fs,
+                    NID_APP_CTL,
+                    SemanticAction::Command(&format!("export {fmt}"))
+                ),
+                SemanticOutcome::Ok
+            );
+        }
+        assert!(fs.read_file("/home/app.ico", 1024 * 1024).is_ok());
+        assert!(fs.read_file("/home/app.icns", 1024 * 1024).is_ok());
+        assert!(fs.read_file("/home/icon.svg", 1024 * 1024).is_ok());
+        assert!(fs.read_file("/home/icon_256.png", 1024 * 1024).is_ok());
+
+        // help, schema, status & malformed commands
+        for verb in ["help", "schema", "status"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(verb)),
+                SemanticOutcome::Ok
+            );
+        }
+        for bad in [
+            "",
+            "unknown_verb",
+            "pixel x=99 y=99",
+            "tool laser",
+            "mask hexagon",
+            "backdrop neon",
+            "export bmp",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {bad:?}"
+            );
+        }
+
+        build_semantic_tree(&doc).assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_logger_bounded_redacted_and_dispatch_logged() {
+        let mut doc = IconDocument::new();
+        let mut fs = MemoryFs::new();
+        assert!(
+            doc.sem_log.entries().iter().any(|e| e.verb == "app.start"),
+            "app.start lifecycle log must be recorded on startup"
+        );
+        let tree = build_semantic_tree(&doc);
+        let mut dispatch_log =
+            core::mem::replace(&mut doc.sem_log, SemanticLogger::new("iconstudio"));
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            55,
+            Some(SemanticAction::SetValue("emblem bolt")),
+            &mut dispatch_log,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        let inner = core::mem::replace(&mut doc.sem_log, dispatch_log);
+        merge_semantic_log(&mut doc.sem_log, &inner, 55);
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(doc.last_emblem, Some(EmblemKind::Bolt));
+        assert!(doc.sem_log.entries().iter().any(|e| e.kind == LogKind::Cmd));
+
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+    }
+
+    #[test]
+    fn semantic_schema_json_valid_bounded_and_synced() {
+        let doc = IconDocument::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"iconstudio\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(json.contains(&needle), "missing command verb {}", cmd.verb);
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&IconDocument::new())"
+        );
     }
 }

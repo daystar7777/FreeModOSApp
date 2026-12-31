@@ -2,6 +2,7 @@
 //! and pure-integer JSON persistence (`/home/.appdata/logicgrid/records.json` + `.logicgrid.json`).
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use studio_io::FsBackend;
 
 use crate::minesweeper::{
@@ -16,6 +17,18 @@ use crate::types::{
     json_bool, json_str, json_u16_array, json_u32, json_u64, FocusField, GameKind, PuzzleOutcome,
     PuzzleRecords, MAX_UNDO, RECORDS_PATH, SESSION_PATH,
 };
+
+#[inline]
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
 
 pub struct LogicGridDoc {
     pub active_game: GameKind,
@@ -34,6 +47,7 @@ pub struct LogicGridDoc {
     pub hint_info: String,
     pub drag_paint: Option<NonoCell>,
     pub drag_pushed_undo: bool,
+    pub sem_log: SemanticLogger,
 }
 
 impl LogicGridDoc {
@@ -57,6 +71,20 @@ impl LogicGridDoc {
         }
 
         let pct = nono.progress_pct();
+        let mut sem_log = SemanticLogger::new("logicgrid");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "logicgrid",
+            &format!("Nonogram Pixel Rocket ({pct}%)"),
+        );
         Self {
             active_game: GameKind::Nonogram,
             nono,
@@ -76,6 +104,7 @@ impl LogicGridDoc {
             hint_info: String::from("Tip: Emerald clues are satisfied. Press H for Hint, V to Verify."),
             drag_paint: None,
             drag_pushed_undo: false,
+            sem_log,
         }
     }
 
@@ -1148,6 +1177,13 @@ impl LogicGridDoc {
             if let Ok(text) = core::str::from_utf8(&bytes) {
                 if let Ok(rec) = PuzzleRecords::from_json(text) {
                     self.records = rec;
+                    self.sem_log.log_file(
+                        now_ms(),
+                        LogActor::App,
+                        "records.load",
+                        RECORDS_PATH,
+                        &self.records.summary_line(),
+                    );
                 }
             }
         }
@@ -1160,8 +1196,21 @@ impl LogicGridDoc {
 
     pub fn save_records(&mut self, fs: &mut dyn FsBackend) {
         match self.save_records_silent(fs) {
-            Ok(()) => self.status = format!("Saved records to {RECORDS_PATH}"),
-            Err(e) => self.status = format!("Save records failed: {e}"),
+            Ok(()) => {
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "records.save",
+                    RECORDS_PATH,
+                    &self.records.summary_line(),
+                );
+                self.status = format!("Saved records to {RECORDS_PATH}");
+            }
+            Err(e) => {
+                self.sem_log
+                    .log_error(now_ms(), 0, "records.save", RECORDS_PATH, &e);
+                self.status = format!("Save records failed: {e}");
+            }
         }
     }
 
@@ -1169,6 +1218,8 @@ impl LogicGridDoc {
         self.records = PuzzleRecords::default();
         self.win_recorded = [false; 3];
         let _ = self.save_records_silent(fs);
+        self.sem_log
+            .log_file(now_ms(), LogActor::App, "records.reset", RECORDS_PATH, "cleared");
         self.status = String::from("Reset all LogicGrid puzzle records");
     }
 
@@ -1390,17 +1441,53 @@ impl LogicGridDoc {
 
     pub fn save_session(&mut self, fs: &mut dyn FsBackend) -> Result<(), String> {
         let json = self.serialize_session_json();
-        fs.write_file(SESSION_PATH, json.as_bytes())?;
+        if let Err(e) = fs.write_file(SESSION_PATH, json.as_bytes()) {
+            self.sem_log
+                .log_error(now_ms(), 0, "session.save", SESSION_PATH, &e);
+            return Err(e);
+        }
         let _ = self.save_records_silent(fs);
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "session.save",
+            SESSION_PATH,
+            &format!("{} B", json.len()),
+        );
         self.status = format!("Saved session -> {SESSION_PATH}");
         Ok(())
     }
 
     pub fn load_session(&mut self, fs: &dyn FsBackend) -> Result<(), String> {
-        let bytes = fs.read_file(SESSION_PATH, 64 * 1024)?;
-        let text = core::str::from_utf8(&bytes)
-            .map_err(|_| String::from("Invalid UTF-8 in session file"))?;
-        self.deserialize_session_json(text)?;
+        let bytes = match fs.read_file(SESSION_PATH, 64 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log
+                    .log_error(now_ms(), 0, "session.load", SESSION_PATH, &e);
+                return Err(e);
+            }
+        };
+        let text = match core::str::from_utf8(&bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                let err = String::from("Invalid UTF-8 in session file");
+                self.sem_log
+                    .log_error(now_ms(), 0, "session.load", SESSION_PATH, &err);
+                return Err(err);
+            }
+        };
+        if let Err(e) = self.deserialize_session_json(text) {
+            self.sem_log
+                .log_error(now_ms(), 0, "session.load", SESSION_PATH, &e);
+            return Err(e);
+        }
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "session.load",
+            SESSION_PATH,
+            &format!("{} B", bytes.len()),
+        );
         self.status = format!("Loaded session <- {SESSION_PATH}");
         Ok(())
     }

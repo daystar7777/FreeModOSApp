@@ -8,8 +8,23 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::Rect;
 use studio_io::FsBackend;
+
+/// Monotonic millisecond timestamp usable on both bare-metal FreeModOS and host tests.
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static HOST_MS: AtomicU64 = AtomicU64::new(1000);
+        HOST_MS.fetch_add(17, Ordering::Relaxed)
+    }
+}
 
 use crate::export::{
     export_css_fontface, export_pdf_specimen, export_png_specimen, export_svg_specimen,
@@ -312,6 +327,9 @@ pub enum Hit {
 }
 
 pub struct Layout {
+    // Reserved root NID_APP_CTL (id=1) titlebar command controller rect
+    pub app_control: Rect,
+
     // Row 1 Toolbar
     pub toolbar: Rect,
     pub btn_scan: Rect,
@@ -352,10 +370,13 @@ pub struct Layout {
 
     // Waterfall Controls
     pub btn_size_dec: Rect,
+    pub slider_size: Rect,
     pub btn_size_inc: Rect,
     pub btn_track_dec: Rect,
+    pub slider_tracking: Rect,
     pub btn_track_inc: Rect,
     pub btn_lead_dec: Rect,
+    pub slider_leading: Rect,
     pub btn_lead_inc: Rect,
     pub btn_jump_compare: Rect,
     pub btn_jump_glyphs: Rect,
@@ -433,6 +454,8 @@ pub fn layout() -> Layout {
     }
 
     Layout {
+        app_control: Rect::from_xywh(10, 4, 800, 24),
+
         toolbar: Rect::from_xywh(8, 38, 884, 34),
         btn_scan: Rect::from_xywh(14, 43, 108, 24),
         btn_exp_pdf: Rect::from_xywh(128, 43, 62, 24),
@@ -468,10 +491,13 @@ pub fn layout() -> Layout {
         btn_reset_typo: Rect::from_xywh(846, 156, 40, 26),
 
         btn_size_dec: Rect::from_xywh(258, 188, 28, 24),
+        slider_size: Rect::from_xywh(288, 188, 68, 24),
         btn_size_inc: Rect::from_xywh(358, 188, 28, 24),
         btn_track_dec: Rect::from_xywh(394, 188, 28, 24),
+        slider_tracking: Rect::from_xywh(424, 188, 70, 24),
         btn_track_inc: Rect::from_xywh(496, 188, 28, 24),
         btn_lead_dec: Rect::from_xywh(532, 188, 28, 24),
+        slider_leading: Rect::from_xywh(562, 188, 78, 24),
         btn_lead_inc: Rect::from_xywh(642, 188, 28, 24),
         btn_jump_compare: Rect::from_xywh(682, 188, 98, 24),
         btn_jump_glyphs: Rect::from_xywh(786, 188, 100, 24),
@@ -806,12 +832,28 @@ pub struct AppState {
     pub export_stem: String,
     pub focus: FocusArea,
     pub disk_fonts_found: usize,
+    pub kerning_pairs: Vec<(char, char, i16)>,
+    pub sem_log: SemanticLogger,
     pub status: String,
 }
 
 impl AppState {
     pub fn new() -> Self {
         let fonts = builtin_profiles();
+        let mut sem_log = SemanticLogger::new("fontstudio");
+        sem_log.record(
+            now_ms(),
+            0,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "fontstudio",
+            "6 built-in font profiles",
+        );
         Self {
             fonts,
             next_font_id: 100,
@@ -829,6 +871,8 @@ impl AppState {
             export_stem: String::from("specimen"),
             focus: FocusArea::Viewport,
             disk_fonts_found: 0,
+            kerning_pairs: vec![('A', 'V', -60), ('T', 'o', -40), ('W', 'a', -35)],
+            sem_log,
             status: String::from("Ready — 6 built-in specimen profiles loaded"),
         }
     }
@@ -972,20 +1016,142 @@ impl AppState {
 
     pub fn step_size(&mut self, delta: i32) {
         let next = (self.settings.base_size_px as i32 + delta).clamp(12, 48) as u16;
+        self.set_size_px(next);
+    }
+
+    pub fn set_size_px(&mut self, px: u16) {
+        let next = px.clamp(12, 48);
         self.settings.base_size_px = next;
         self.status = format!("Base specimen size: {} px", next);
     }
 
     pub fn step_tracking(&mut self, delta: i32) {
         let next = (self.settings.tracking_px as i32 + delta).clamp(-4, 12) as i8;
+        self.set_tracking_px(next);
+    }
+
+    pub fn set_tracking_px(&mut self, px: i8) {
+        let next = px.clamp(-4, 12);
         self.settings.tracking_px = next;
-        self.status = format!("Tracking: {:+} px", next);
+        self.status = format!("Tracking / Kerning: {:+} px", next);
     }
 
     pub fn step_leading(&mut self, delta: i32) {
         let next = (self.settings.line_height_pct as i32 + delta).clamp(100, 220) as u16;
+        self.set_leading_pct(next);
+    }
+
+    pub fn set_leading_pct(&mut self, pct: u16) {
+        let next = pct.clamp(100, 220);
         self.settings.line_height_pct = next;
         self.status = format!("Line height: {}%", next);
+    }
+
+    pub fn set_kerning_pair(&mut self, left: char, right: char, val: i16) {
+        let clamped = val.clamp(-200, 200);
+        if let Some(slot) = self
+            .kerning_pairs
+            .iter_mut()
+            .find(|(l, r, _)| *l == left && *r == right)
+        {
+            slot.2 = clamped;
+        } else if self.kerning_pairs.len() < 32 {
+            self.kerning_pairs.push((left, right, clamped));
+        }
+        self.status = format!("Kerning pair '{left}{right}': {clamped:+} u");
+        self.sem_log.log_state(
+            now_ms(),
+            "kerning.pair",
+            &format!("{left}{right}"),
+            &format!("{clamped:+}"),
+        );
+    }
+
+    pub fn kerning_pair(&self, left: char, right: char) -> i16 {
+        self.kerning_pairs
+            .iter()
+            .find(|(l, r, _)| *l == left && *r == right)
+            .map(|(_, _, v)| *v)
+            .unwrap_or(0)
+    }
+
+    pub fn scroll_fonts_arg(&mut self, arg: &str) -> bool {
+        let s = arg.trim();
+        let max_s = self.filtered_indices().len().saturating_sub(FONTS_VISIBLE);
+        if s.eq_ignore_ascii_case("up") {
+            self.font_scroll = self.font_scroll.saturating_sub(1);
+            return true;
+        }
+        if s.eq_ignore_ascii_case("down") {
+            self.font_scroll = (self.font_scroll + 1).min(max_s);
+            return true;
+        }
+        if s.eq_ignore_ascii_case("page_up") {
+            self.font_scroll = self.font_scroll.saturating_sub(FONTS_VISIBLE);
+            return true;
+        }
+        if s.eq_ignore_ascii_case("page_down") {
+            self.font_scroll = (self.font_scroll + FONTS_VISIBLE).min(max_s);
+            return true;
+        }
+        if s.eq_ignore_ascii_case("top") || s.eq_ignore_ascii_case("home") {
+            self.font_scroll = 0;
+            return true;
+        }
+        if s.eq_ignore_ascii_case("bottom") || s.eq_ignore_ascii_case("end") {
+            self.font_scroll = max_s;
+            return true;
+        }
+        if let Some(next) =
+            app_semantic::parse_adjust_delta(s, self.font_scroll as i32, 1, 0, max_s as i32)
+        {
+            self.font_scroll = next as usize;
+            return true;
+        }
+        false
+    }
+
+    pub fn select_codepoint(&mut self, cp: u32) -> bool {
+        for &blk in &UnicodeBlock::ALL {
+            let cps = self.selected_font().sfnt.codepoints_in_block(blk, 512);
+            if let Some(pos) = cps.iter().position(|&c| c == cp) {
+                self.glyph_block = blk;
+                self.glyph_page = pos / GLYPHS_PER_PAGE;
+                self.selected_cp = cp;
+                self.status = format!("Inspecting U+{:04X} ({})", cp, blk.label());
+                return true;
+            }
+        }
+        if self.selected_font().sfnt.lookup_glyph_id(cp).is_some() {
+            self.selected_cp = cp;
+            self.status = format!(
+                "Inspecting U+{:04X} ({})",
+                cp,
+                UnicodeBlock::from_codepoint(cp)
+            );
+            return true;
+        }
+        false
+    }
+
+    pub fn metrics_summary(&self) -> String {
+        let sel = self.selected_font();
+        let d = sel.sfnt.glyph_detail(self.selected_cp);
+        format!(
+            "{} | UPM:{} Asc:{} Desc:{} Gap:{} W:{} | U+{:04X} GID:{} Adv:{} LSB:{} Ctr:{} | {} kern",
+            sel.sfnt.family,
+            sel.sfnt.units_per_em,
+            sel.sfnt.ascender,
+            sel.sfnt.descender,
+            sel.sfnt.line_gap,
+            sel.sfnt.weight_class,
+            d.codepoint,
+            d.glyph_id,
+            d.advance_width,
+            d.lsb,
+            d.contours,
+            self.kerning_pairs.len()
+        )
     }
 
     pub fn reset_typography(&mut self) {
@@ -1175,6 +1341,13 @@ impl AppState {
                 self.fonts.len()
             )
         };
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "fonts.scan",
+            "/sys/fonts",
+            &format!("found={} total={}", parsed_new, self.fonts.len()),
+        );
         parsed_new
     }
 
@@ -1182,8 +1355,18 @@ impl AppState {
         let f = self.selected_font().clone();
         let bytes = export_pdf_specimen(&f.sfnt, f.category, &self.settings);
         let path = format!("/home/{}.pdf", self.export_stem);
-        fs.write_file(&path, &bytes)?;
+        if let Err(e) = fs.write_file(&path, &bytes) {
+            self.sem_log.log_error(now_ms(), 11, "export.pdf", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Exported PDF specimen: {} ({} B)", path, bytes.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.pdf",
+            &path,
+            &format!("{}B", bytes.len()),
+        );
         Ok(path)
     }
 
@@ -1191,8 +1374,18 @@ impl AppState {
         let f = self.selected_font().clone();
         let svg = export_svg_specimen(&f.sfnt, f.category, &self.settings);
         let path = format!("/home/{}.svg", self.export_stem);
-        fs.write_file(&path, svg.as_bytes())?;
+        if let Err(e) = fs.write_file(&path, svg.as_bytes()) {
+            self.sem_log.log_error(now_ms(), 12, "export.svg", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Exported SVG poster: {} ({} B)", path, svg.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.svg",
+            &path,
+            &format!("{}B", svg.len()),
+        );
         Ok(path)
     }
 
@@ -1200,8 +1393,18 @@ impl AppState {
         let f = self.selected_font().clone();
         let css = export_css_fontface(&f.sfnt, f.category, &f.source_path, &self.settings);
         let path = format!("/home/{}.css", self.export_stem);
-        fs.write_file(&path, css.as_bytes())?;
+        if let Err(e) = fs.write_file(&path, css.as_bytes()) {
+            self.sem_log.log_error(now_ms(), 13, "export.css", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Exported CSS @font-face: {} ({} B)", path, css.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.css",
+            &path,
+            &format!("{}B", css.len()),
+        );
         Ok(path)
     }
 
@@ -1209,8 +1412,18 @@ impl AppState {
         let f = self.selected_font().clone();
         let png = export_png_specimen(&f.sfnt, f.category, &self.settings);
         let path = format!("/home/{}.png", self.export_stem);
-        fs.write_file(&path, &png)?;
+        if let Err(e) = fs.write_file(&path, &png) {
+            self.sem_log.log_error(now_ms(), 14, "export.png", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Exported PNG specimen: {} ({} B)", path, png.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.png",
+            &path,
+            &format!("{}B", png.len()),
+        );
         Ok(path)
     }
 }

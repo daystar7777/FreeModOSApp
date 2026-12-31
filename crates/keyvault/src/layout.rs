@@ -14,6 +14,9 @@ pub const TITLEBAR_H: i32 = 32;
 
 pub const VISIBLE_ROWS: usize = 7;
 
+/// Reserved root `NID_APP_CTL` (`id=1`) semantic command controller rect in the titlebar band.
+pub const APP_CTL_RECT: Rect = Rect::from_xywh(8, 4, (WIN_W as i32) - 88, 24);
+
 // Bottom status bar (y = 530..559)
 pub const STATUS_BAR: Rect = Rect::new(1, 530, WIN_W as i32 - 1, WIN_H as i32 - 1);
 pub const STATUS_LEFT_RECT: Rect = Rect::new(12, 534, 540, 555);

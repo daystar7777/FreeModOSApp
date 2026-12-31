@@ -6,6 +6,9 @@
 //! (ZERO text overflow/clipping), and full OS-Native Semantic UI (`app-semantic`).
 
 use alloc::{boxed::Box, format, string::String};
+use app_semantic::{
+    dispatch_semantic_act_logged, LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL,
+};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -19,7 +22,7 @@ use winproto::{
     VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP, WS_VISIBLE,
 };
 
-use crate::engine::LogicGridDoc;
+use crate::engine::{now_ms, LogicGridDoc};
 use crate::layout::{
     self, UiTarget, BOARD_RECT, CARD_CURSOR_RECT, CARD_DIGITS_RECT, CARD_IO_RECT,
     CARD_PRESETS_RECT, CHECK_BTN_RECT, CMD_INPUT_RECT, CMD_RUN_RECT, DPAD_ACT_RECT,
@@ -33,7 +36,12 @@ use crate::layout::{
 };
 use crate::minesweeper::{CellCover, MineDensity, MinesweeperGame, MINE_COLS, MINE_ROWS};
 use crate::nonogram::{NonoCell, NONO_PRESETS, NONO_SIZE};
-use crate::semantic;
+use crate::semantic::{
+    self, NID_ACT_BASE, NID_BOARD, NID_CHECK, NID_CMD_INPUT, NID_CMD_RUN, NID_DIGIT_BASE,
+    NID_DPAD_ACT, NID_DPAD_DOWN, NID_DPAD_LEFT, NID_DPAD_RIGHT, NID_DPAD_UP, NID_HINT, NID_LOAD,
+    NID_PRESET_BASE, NID_RESET, NID_RESET_REC, NID_SAVE, NID_SAVE_REC, NID_STAGE_TOGGLE_A,
+    NID_STAGE_TOGGLE_B, NID_TAB_BASE, NID_UNDO,
+};
 use crate::sudoku::{SudokuDiff, SUDO_SIZE};
 use crate::types::{FocusField, GameKind, PuzzleOutcome, SESSION_PATH};
 
@@ -239,6 +247,23 @@ impl App {
         tree.commit_if_changed(client, win, &mut self.semantic_hash);
     }
 
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "logicgrid",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
     fn draw_text_fit(
         &self,
         surf: &mut SurfaceMut<'_>,
@@ -339,43 +364,126 @@ impl App {
     // =========================================================================
 
     fn handle_ui_click(&mut self, target: UiTarget) {
+        let ts = now_ms();
         match target {
-            UiTarget::GameTab(i) => self.doc.switch_game(GameKind::from_index(i)),
+            UiTarget::GameTab(i) => {
+                let kind = GameKind::from_index(i);
+                self.doc.switch_game(kind);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_TAB_BASE + i as u32, "tab", kind.title(), "");
+            }
             UiTarget::Undo => {
                 self.doc.undo();
+                self.doc.sem_log.log_human(ts, NID_UNDO, "click", "Undo", "");
             }
             UiTarget::Hint => {
                 self.doc.apply_hint(&mut self.fs);
+                self.doc.sem_log.log_human(ts, NID_HINT, "click", "Hint", "");
             }
-            UiTarget::Check => self.doc.verify_board(),
-            UiTarget::Reset => self.doc.reset_active(),
+            UiTarget::Check => {
+                self.doc.verify_board();
+                self.doc.sem_log.log_human(ts, NID_CHECK, "click", "Verify", "");
+            }
+            UiTarget::Reset => {
+                self.doc.reset_active();
+                self.doc.sem_log.log_human(ts, NID_RESET, "click", "Reset", "");
+            }
             UiTarget::Save => {
+                self.doc.sem_log.log_human(ts, NID_SAVE, "click", "Save", "");
                 if let Err(e) = self.doc.save_session(&mut self.fs) {
                     self.doc.status = format!("Save failed: {e}");
                 }
             }
             UiTarget::Load => {
+                self.doc.sem_log.log_human(ts, NID_LOAD, "click", "Load", "");
                 if let Err(e) = self.doc.load_session(&self.fs) {
                     self.doc.status = format!("Load failed: {e}");
                 }
             }
-            UiTarget::StageToggleA => self.doc.toggle_stage_a(),
-            UiTarget::StageToggleB => self.doc.trigger_stage_b(&mut self.fs),
-            UiTarget::Preset(i) => self.doc.trigger_preset_slot(i, &mut self.fs),
-            UiTarget::DpadUp => self.doc.move_cursor(0, -1),
-            UiTarget::DpadLeft => self.doc.move_cursor(-1, 0),
+            UiTarget::StageToggleA => {
+                self.doc.toggle_stage_a();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_STAGE_TOGGLE_A, "toggle", "StageToggleA", "");
+            }
+            UiTarget::StageToggleB => {
+                self.doc.trigger_stage_b(&mut self.fs);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_STAGE_TOGGLE_B, "click", "StageToggleB", "");
+            }
+            UiTarget::Preset(i) => {
+                self.doc.trigger_preset_slot(i, &mut self.fs);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_PRESET_BASE + i as u32,
+                    "preset",
+                    self.doc.active_game.tab_label(),
+                    &format!("slot={}", i),
+                );
+            }
+            UiTarget::DpadUp => {
+                self.doc.move_cursor(0, -1);
+                let (c, r) = self.doc.cursor();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_DPAD_UP, "cursor", "up", &format!("({c},{r})"));
+            }
+            UiTarget::DpadLeft => {
+                self.doc.move_cursor(-1, 0);
+                let (c, r) = self.doc.cursor();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_DPAD_LEFT, "cursor", "left", &format!("({c},{r})"));
+            }
             UiTarget::DpadAct => {
                 self.doc.act_on_cursor(false, &mut self.fs);
+                let (c, r) = self.doc.cursor();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_DPAD_ACT, "board.act", "cursor", &format!("({c},{r})"));
             }
-            UiTarget::DpadRight => self.doc.move_cursor(1, 0),
-            UiTarget::DpadDown => self.doc.move_cursor(0, 1),
-            UiTarget::ActionBtn(slot) => self.doc.trigger_card2_action(slot, &mut self.fs),
+            UiTarget::DpadRight => {
+                self.doc.move_cursor(1, 0);
+                let (c, r) = self.doc.cursor();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_DPAD_RIGHT, "cursor", "right", &format!("({c},{r})"));
+            }
+            UiTarget::DpadDown => {
+                self.doc.move_cursor(0, 1);
+                let (c, r) = self.doc.cursor();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_DPAD_DOWN, "cursor", "down", &format!("({c},{r})"));
+            }
+            UiTarget::ActionBtn(slot) => {
+                self.doc.trigger_card2_action(slot, &mut self.fs);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_ACT_BASE + slot as u32,
+                    "board.action",
+                    self.doc.active_game.tab_label(),
+                    &format!("slot={}", slot),
+                );
+            }
             UiTarget::DigitPad(idx) => {
                 let d = if idx < 9 { (idx + 1) as u8 } else { 0 };
                 self.doc.press_digit_pad(d, &mut self.fs);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_DIGIT_BASE + idx as u32,
+                    "digit",
+                    "Digit Pad",
+                    &format!("{}", d),
+                );
             }
             UiTarget::CmdInput => {
                 self.doc.focus = FocusField::CommandInput;
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_CMD_INPUT, "focus", "Move Command", "");
                 self.doc.status = String::from(
                     "Type command (fill 3 4 | mark 3 4 | set 0 1 7 | reveal 5 5 | flag 2 3) + Enter",
                 );
@@ -384,16 +492,33 @@ impl App {
                 let cmd = self.doc.command_input.clone();
                 if cmd.trim().is_empty() {
                     self.doc.apply_hint(&mut self.fs);
+                    self.doc.sem_log.log_human(ts, NID_CMD_RUN, "click", "Hint", "");
                 } else {
+                    self.doc
+                        .sem_log
+                        .log_cmd(ts, LogActor::Human, 0, "cmd.run", "Move Command", &cmd);
                     match self.doc.exec_command(&cmd, &mut self.fs) {
                         Ok(_) => self.doc.command_input.clear(),
-                        Err(e) => self.doc.status = format!("Cmd error: {e}"),
+                        Err(e) => {
+                            self.doc.sem_log.log_error(ts, NID_CMD_RUN, "cmd.err", &cmd, &e);
+                            self.doc.status = format!("Cmd error: {e}");
+                        }
                     }
                 }
                 self.doc.focus = FocusField::None;
             }
-            UiTarget::SaveRec => self.doc.save_records(&mut self.fs),
-            UiTarget::ResetRec => self.doc.reset_records(&mut self.fs),
+            UiTarget::SaveRec => {
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_SAVE_REC, "click", "Save Records", "");
+                self.doc.save_records(&mut self.fs);
+            }
+            UiTarget::ResetRec => {
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_RESET_REC, "click", "Reset Records", "");
+                self.doc.reset_records(&mut self.fs);
+            }
             UiTarget::Board => {}
         }
     }
@@ -403,14 +528,41 @@ impl App {
         let Some((bc, br)) = layout::screen_to_cell(self.doc.active_game, x, y) else {
             return false;
         };
+        let ts = now_ms();
         match self.doc.active_game {
-            GameKind::Nonogram => self.doc.begin_nono_click(bc, br, secondary, &mut self.fs),
+            GameKind::Nonogram => {
+                let changed = self.doc.begin_nono_click(bc, br, secondary, &mut self.fs);
+                if changed {
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_BOARD,
+                        if secondary { "nono.mark" } else { "nono.fill" },
+                        "Nonogram Board",
+                        &format!("({bc},{br})"),
+                    );
+                }
+                changed
+            }
             GameKind::Sudoku => {
                 self.doc.set_cursor(bc, br);
                 if secondary {
                     self.doc.sudo_erase(bc, br);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_BOARD,
+                        "sudo.erase",
+                        "Sudoku Board",
+                        &format!("({bc},{br})"),
+                    );
                 } else {
                     let v = self.doc.sudo.value(bc, br);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_BOARD,
+                        "sudo.select",
+                        "Sudoku Board",
+                        &format!("({bc},{br})"),
+                    );
                     self.doc.status = if v != 0 {
                         format!("Selected Sudoku ({bc},{br}) = {v}")
                     } else {
@@ -421,9 +573,29 @@ impl App {
             }
             GameKind::Minesweeper => {
                 if secondary || self.doc.mines.flag_mode {
-                    self.doc.mines_flag(bc, br)
+                    let changed = self.doc.mines_flag(bc, br);
+                    if changed {
+                        self.doc.sem_log.log_human(
+                            ts,
+                            NID_BOARD,
+                            "mines.flag",
+                            "Minesweeper Board",
+                            &format!("({bc},{br})"),
+                        );
+                    }
+                    changed
                 } else {
-                    self.doc.mines_reveal(bc, br, &mut self.fs)
+                    let changed = self.doc.mines_reveal(bc, br, &mut self.fs);
+                    if changed {
+                        self.doc.sem_log.log_human(
+                            ts,
+                            NID_BOARD,
+                            "mines.reveal",
+                            "Minesweeper Board",
+                            &format!("({bc},{br})"),
+                        );
+                    }
+                    changed
                 }
             }
         }
@@ -431,6 +603,7 @@ impl App {
 
     fn handle_key(&mut self, vk: u16, mods: u32) -> bool {
         let ctrl = (mods & MOD_CTRL) != 0;
+        let ts = now_ms();
 
         if self.doc.focus == FocusField::CommandInput && !ctrl {
             match vk {
@@ -441,9 +614,17 @@ impl App {
                 VK_RETURN => {
                     let cmd = self.doc.command_input.clone();
                     if !cmd.trim().is_empty() {
+                        self.doc
+                            .sem_log
+                            .log_cmd(ts, LogActor::Human, 0, "cmd.enter", "Move Command", &cmd);
                         match self.doc.exec_command(&cmd, &mut self.fs) {
                             Ok(_) => self.doc.command_input.clear(),
-                            Err(e) => self.doc.status = format!("Cmd error: {e}"),
+                            Err(e) => {
+                                self.doc
+                                    .sem_log
+                                    .log_error(ts, NID_CMD_INPUT, "cmd.err", &cmd, &e);
+                                self.doc.status = format!("Cmd error: {e}");
+                            }
                         }
                     }
                     self.doc.focus = FocusField::None;
@@ -468,14 +649,25 @@ impl App {
         if ctrl {
             if let Some(ch) = vk_to_ascii(vk, mods) {
                 match (ch as char).to_ascii_lowercase() {
-                    'z' => return self.doc.undo(),
+                    'z' => {
+                        self.doc
+                            .sem_log
+                            .log_human(ts, NID_UNDO, "shortcut", "Ctrl+Z", "undo");
+                        return self.doc.undo();
+                    }
                     's' => {
+                        self.doc
+                            .sem_log
+                            .log_human(ts, NID_SAVE, "shortcut", "Ctrl+S", "save");
                         if let Err(e) = self.doc.save_session(&mut self.fs) {
                             self.doc.status = format!("Save failed: {e}");
                         }
                         return true;
                     }
                     'o' => {
+                        self.doc
+                            .sem_log
+                            .log_human(ts, NID_LOAD, "shortcut", "Ctrl+O", "load");
                         if let Err(e) = self.doc.load_session(&self.fs) {
                             self.doc.status = format!("Load failed: {e}");
                         }
@@ -489,26 +681,49 @@ impl App {
         match vk {
             VK_UP => {
                 self.doc.move_cursor(0, -1);
+                let (c, r) = self.doc.cursor();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_BOARD, "key.cursor", "up", &format!("({c},{r})"));
                 return true;
             }
             VK_DOWN => {
                 self.doc.move_cursor(0, 1);
+                let (c, r) = self.doc.cursor();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_BOARD, "key.cursor", "down", &format!("({c},{r})"));
                 return true;
             }
             VK_LEFT => {
                 self.doc.move_cursor(-1, 0);
+                let (c, r) = self.doc.cursor();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_BOARD, "key.cursor", "left", &format!("({c},{r})"));
                 return true;
             }
             VK_RIGHT => {
                 self.doc.move_cursor(1, 0);
+                let (c, r) = self.doc.cursor();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_BOARD, "key.cursor", "right", &format!("({c},{r})"));
                 return true;
             }
             VK_SPACE | VK_RETURN => {
                 self.doc.act_on_cursor(false, &mut self.fs);
+                let (c, r) = self.doc.cursor();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_BOARD, "key.act", "cursor", &format!("({c},{r})"));
                 return true;
             }
             VK_BACK | VK_DELETE => {
                 self.doc.press_digit_pad(0, &mut self.fs);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_BOARD, "key.erase", "cursor", "");
                 return true;
             }
             VK_ESCAPE => {
@@ -523,38 +738,74 @@ impl App {
             if self.doc.active_game == GameKind::Sudoku && ('1'..='9').contains(&c_low) {
                 let d = (c_low as u8) - b'0';
                 self.doc.press_digit_pad(d, &mut self.fs);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_BOARD,
+                    "key.digit",
+                    "Sudoku Board",
+                    &format!("{}", d),
+                );
                 return true;
             }
             if self.doc.active_game == GameKind::Sudoku && c_low == '0' {
                 self.doc.press_digit_pad(0, &mut self.fs);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_BOARD, "key.erase", "Sudoku Board", "0");
                 return true;
             }
             match c_low {
                 'h' => {
                     self.doc.apply_hint(&mut self.fs);
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_HINT, "shortcut", "H", "hint");
                     return true;
                 }
                 'v' => {
                     self.doc.verify_board();
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_CHECK, "shortcut", "V", "verify");
                     return true;
                 }
                 'u' => {
                     self.doc.undo();
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_UNDO, "shortcut", "U", "undo");
                     return true;
                 }
                 'r' => {
                     self.doc.reset_active();
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_RESET, "shortcut", "R", "reset");
                     return true;
                 }
                 'n' => {
                     if self.doc.active_game == GameKind::Sudoku {
                         self.doc.toggle_stage_a();
+                        self.doc.sem_log.log_human(
+                            ts,
+                            NID_STAGE_TOGGLE_A,
+                            "shortcut",
+                            "N",
+                            "notes",
+                        );
                         return true;
                     }
                 }
                 'a' => {
                     if self.doc.active_game == GameKind::Sudoku {
                         self.doc.sudo_auto_notes();
+                        self.doc.sem_log.log_human(
+                            ts,
+                            NID_STAGE_TOGGLE_B,
+                            "shortcut",
+                            "A",
+                            "autonotes",
+                        );
                         return true;
                     }
                 }
@@ -563,12 +814,26 @@ impl App {
                         let (cc, cr) = self.doc.cursor();
                         self.doc.begin_nono_click(cc, cr, true, &mut self.fs);
                         self.doc.end_drag();
+                        self.doc.sem_log.log_human(
+                            ts,
+                            NID_BOARD,
+                            "shortcut",
+                            "X",
+                            &format!("({cc},{cr})"),
+                        );
                         return true;
                     }
                 }
                 'e' => {
                     if self.doc.active_game == GameKind::Nonogram {
                         self.doc.toggle_nono_custom_edit();
+                        self.doc.sem_log.log_human(
+                            ts,
+                            NID_STAGE_TOGGLE_B,
+                            "shortcut",
+                            "E",
+                            "custom_edit",
+                        );
                         return true;
                     }
                 }
@@ -576,6 +841,13 @@ impl App {
                     if self.doc.active_game == GameKind::Minesweeper {
                         let (cc, cr) = self.doc.cursor();
                         self.doc.mines_flag(cc, cr);
+                        self.doc.sem_log.log_human(
+                            ts,
+                            NID_BOARD,
+                            "shortcut",
+                            "F",
+                            &format!("({cc},{cr})"),
+                        );
                         return true;
                     }
                 }
@@ -583,11 +855,21 @@ impl App {
                     if self.doc.active_game == GameKind::Minesweeper {
                         let (cc, cr) = self.doc.cursor();
                         self.doc.mines_chord(cc, cr, &mut self.fs);
+                        self.doc.sem_log.log_human(
+                            ts,
+                            NID_BOARD,
+                            "shortcut",
+                            "C",
+                            &format!("({cc},{cr})"),
+                        );
                         return true;
                     }
                 }
                 '/' => {
                     self.doc.focus = FocusField::CommandInput;
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_CMD_INPUT, "shortcut", "/", "focus_cmd");
                     return true;
                 }
                 _ => {}
@@ -1636,6 +1918,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed App guarantees minimal 64 KiB bare-metal stack usage
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1650,6 +1933,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1663,6 +1947,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1672,10 +1957,18 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                 }
                 UiEvent::SemanticAct(act) => {
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let mut log_for_dispatch = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("logicgrid"),
+                    );
+                    let mutated = dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log_for_dispatch,
+                        now_ms(),
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -1686,6 +1979,9 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let inner_log = core::mem::replace(&mut app.doc.sem_log, log_for_dispatch);
+                    semantic::merge_semantic_log(&mut app.doc.sem_log, &inner_log);
+                    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
                     if mutated {
                         redraw = true;
                         publish_sem = true;
@@ -1695,6 +1991,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN if (p.buttons & (MK_LBUTTON | MK_RBUTTON)) != 0 => {
                         let secondary = (p.buttons & MK_RBUTTON) != 0;
                         if !secondary && win.close_btn_rect().contains_point(p.x, p.y) {
+                            app.log_exit(&mut client, win.wid, "close_button");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -1776,6 +2073,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             last_win_pos = (win.x, win.y);
         }
 
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {
             return 0;

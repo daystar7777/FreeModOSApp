@@ -3,6 +3,7 @@
 //! simultaneous 7-size live preview strip, and complete keyboard/pointer/semantic routing.
 
 use alloc::{boxed::Box, format, string::String};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{pack_pixel, Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::{NativeFs, RgbaImage};
 use uitk::{
@@ -10,6 +11,7 @@ use uitk::{
     fonts::{self, Weight},
     theme, vk_to_ascii, widgets, GuiClient, ShmWindow, UiEvent,
 };
+use userlib::syscall;
 use winproto::{
     CLIENT_FLAG_NONE, CURSOR_ARROW, CURSOR_CROSS, CURSOR_HAND, CURSOR_IBEAM, CURSOR_SIZEALL,
     KEY_FLAG_DOWN, MK_LBUTTON, MOD_CTRL, POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP,
@@ -27,9 +29,21 @@ use crate::model::{
     CANVAS_SIZE, PALETTE_COUNT,
 };
 use crate::render_icon::render_native_icon;
-use crate::semantic;
+use crate::semantic::{
+    self, merge_semantic_log, NID_APP_CTL, NID_BADGE, NID_BG_PRESET_BASE, NID_BORDER,
+    NID_BRUSH_SIZE_BASE, NID_CANVAS, NID_CLEAR, NID_DEMO, NID_EMBLEM_BASE, NID_EXPORT_ICNS,
+    NID_EXPORT_ICO, NID_EXPORT_PACK, NID_EXPORT_PNG256, NID_EXPORT_SVG, NID_FILL_SHAPES,
+    NID_FLIP_H, NID_FLIP_V, NID_GRID, NID_LOAD, NID_MASK_BASE, NID_NEW, NID_PATH_INPUT, NID_REDO,
+    NID_ROT_90, NID_SAVE, NID_SET_BG_PRIMARY, NID_SET_BG_SECONDARY, NID_SHADOW, NID_SWAP_BG,
+    NID_SWATCH_BASE, NID_SYM_X, NID_SYM_Y, NID_THEME_CYCLE, NID_TOOL_BASE, NID_UNDO,
+};
 
 const BRUSH_SIZES: [u32; 3] = [1, 2, 4];
+
+#[inline]
+fn now_ms() -> u64 {
+    syscall::clock_ns() / 1_000_000
+}
 
 #[inline]
 fn c(rgb: u32) -> Color {
@@ -157,13 +171,71 @@ pub struct IconApp {
 impl IconApp {
     pub fn new_boxed() -> Box<Self> {
         Box::new(Self {
-            doc: IconDocument::new(),
+            doc: IconDocument::new_at(now_ms()),
             fs: NativeFs::new(),
             font: Font8x16::embedded(),
             hover: None,
             win_drag: None,
             semantic_hash: 0,
         })
+    }
+
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "iconstudio",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
+    fn log_human_target(&mut self, target: UiTarget, ts: u64) {
+        let (nid, verb, label) = match target {
+            UiTarget::NewIcon => (NID_NEW, "click", "New Blank Icon"),
+            UiTarget::DemoReset => (NID_DEMO, "click", "Reset Showcase Demo"),
+            UiTarget::SaveProj => (NID_SAVE, "click", "Save Project"),
+            UiTarget::LoadProj => (NID_LOAD, "click", "Load Project"),
+            UiTarget::ExportIco => (NID_EXPORT_ICO, "click", "Export ICO"),
+            UiTarget::ExportIcns => (NID_EXPORT_ICNS, "click", "Export ICNS"),
+            UiTarget::ExportSvg => (NID_EXPORT_SVG, "click", "Export SVG"),
+            UiTarget::ExportPng256 => (NID_EXPORT_PNG256, "click", "Export PNG256"),
+            UiTarget::ExportPngPack => (NID_EXPORT_PACK, "click", "Export PNG Pack"),
+            UiTarget::Undo => (NID_UNDO, "click", "Undo"),
+            UiTarget::Redo => (NID_REDO, "click", "Redo"),
+            UiTarget::ClearCanvas => (NID_CLEAR, "click", "Clear Artwork"),
+            UiTarget::GridToggle => (NID_GRID, "toggle", "Pixel Grid"),
+            UiTarget::SymXToggle => (NID_SYM_X, "toggle", "Symmetry X"),
+            UiTarget::SymYToggle => (NID_SYM_Y, "toggle", "Symmetry Y"),
+            UiTarget::FillToggle => (NID_FILL_SHAPES, "toggle", "Fill Shapes"),
+            UiTarget::BadgeToggle => (NID_BADGE, "toggle", "Accent Badge"),
+            UiTarget::Tool(i) => (NID_TOOL_BASE + i as u32, "select", "Tool"),
+            UiTarget::BrushSize(i) => (NID_BRUSH_SIZE_BASE + i as u32, "select", "Brush Size"),
+            UiTarget::Swatch(i) => (NID_SWATCH_BASE + i as u32, "select", "Swatch"),
+            UiTarget::Emblem(i) => (NID_EMBLEM_BASE + i as u32, "stamp", "Emblem"),
+            UiTarget::FlipH => (NID_FLIP_H, "click", "Flip Horizontal"),
+            UiTarget::FlipV => (NID_FLIP_V, "click", "Flip Vertical"),
+            UiTarget::Rot90 => (NID_ROT_90, "click", "Rotate 90 CW"),
+            UiTarget::SwapBg => (NID_SWAP_BG, "click", "Swap Backdrop"),
+            UiTarget::PathInput => (NID_PATH_INPUT, "focus", "Project Path"),
+            UiTarget::Mask(i) => (NID_MASK_BASE + i as u32, "select", "Mask"),
+            UiTarget::BgPreset(i) => (NID_BG_PRESET_BASE + i as u32, "select", "Backdrop"),
+            UiTarget::BorderToggle => (NID_BORDER, "toggle", "Border"),
+            UiTarget::ShadowToggle => (NID_SHADOW, "toggle", "Shadow"),
+            UiTarget::ThemeCycle => (NID_THEME_CYCLE, "click", "Backdrop Theme"),
+            UiTarget::SetBgPrimary => (NID_SET_BG_PRIMARY, "click", "BG Primary"),
+            UiTarget::SetBgSecondary => (NID_SET_BG_SECONDARY, "click", "BG Accent"),
+            UiTarget::Canvas => (NID_CANVAS, "draw", "Canvas"),
+        };
+        let detail = self.doc.status.clone();
+        self.doc.sem_log.log_human(ts, nid, verb, label, &detail);
     }
 
     fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
@@ -184,6 +256,9 @@ impl IconApp {
     }
 
     fn handle_ui_click(&mut self, target: UiTarget) {
+        let ts = now_ms();
+        self.doc.set_clock_ms(ts);
+        self.doc.set_io_actor(LogActor::Human);
         match target {
             UiTarget::NewIcon => self.doc.new_blank_icon(),
             UiTarget::DemoReset => self.doc.reset_showcase_demo(),
@@ -255,9 +330,13 @@ impl IconApp {
             UiTarget::SetBgSecondary => self.doc.apply_swatch_to_bg_secondary(),
             UiTarget::Canvas => {}
         }
+        self.log_human_target(target, ts);
     }
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
+        let ts = now_ms();
+        self.doc.set_clock_ms(ts);
+        self.doc.set_io_actor(LogActor::Human);
         let ctrl = (mods & MOD_CTRL) != 0;
 
         if self.doc.focus == FocusField::FilePath && !ctrl {
@@ -270,6 +349,10 @@ impl IconApp {
                     if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
                         self.doc.status = format!("Save failed: {e}");
                     }
+                    let path = self.doc.file_path.clone();
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_PATH_INPUT, "path.save", "Project Path", &path);
                     self.doc.focus = FocusField::Canvas;
                     return true;
                 }
@@ -301,18 +384,34 @@ impl IconApp {
         if ctrl {
             if let Some(b) = vk_to_ascii(vk, 0) {
                 match b.to_ascii_lowercase() {
-                    b'z' => return self.doc.undo(),
-                    b'y' => return self.doc.redo(),
+                    b'z' => {
+                        let ok = self.doc.undo();
+                        if ok {
+                            self.doc.sem_log.log_human(ts, NID_UNDO, "shortcut", "Ctrl+Z", "Undo");
+                        }
+                        return ok;
+                    }
+                    b'y' => {
+                        let ok = self.doc.redo();
+                        if ok {
+                            self.doc.sem_log.log_human(ts, NID_REDO, "shortcut", "Ctrl+Y", "Redo");
+                        }
+                        return ok;
+                    }
                     b's' => {
                         if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
                             self.doc.status = format!("Save failed: {e}");
                         }
+                        self.doc.sem_log.log_human(ts, NID_SAVE, "shortcut", "Ctrl+S", "Save");
                         return true;
                     }
                     b'e' => {
                         if let Err(e) = self.doc.export_ico_to_fs(&mut self.fs) {
                             self.doc.status = format!("ICO export failed: {e}");
                         }
+                        self.doc
+                            .sem_log
+                            .log_human(ts, NID_EXPORT_ICO, "shortcut", "Ctrl+E", "Export ICO");
                         return true;
                     }
                     _ => {}
@@ -330,50 +429,62 @@ impl IconApp {
             match b.to_ascii_lowercase() {
                 b'b' => {
                     self.doc.set_tool(Tool::Brush);
+                    self.doc.sem_log.log_human(ts, NID_TOOL_BASE, "shortcut", "B", "Brush");
                     return true;
                 }
                 b'e' => {
                     self.doc.set_tool(Tool::Eraser);
+                    self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 1, "shortcut", "E", "Eraser");
                     return true;
                 }
                 b'g' => {
                     self.doc.set_tool(Tool::FloodFill);
+                    self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 2, "shortcut", "G", "Flood Fill");
                     return true;
                 }
                 b'l' => {
                     self.doc.set_tool(Tool::Line);
+                    self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 3, "shortcut", "L", "Line");
                     return true;
                 }
                 b'r' => {
                     self.doc.set_tool(Tool::Rect);
+                    self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 4, "shortcut", "R", "Rect");
                     return true;
                 }
                 b'o' => {
                     self.doc.set_tool(Tool::Ellipse);
+                    self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 5, "shortcut", "O", "Ellipse");
                     return true;
                 }
                 b'1' => {
                     self.doc.set_brush_size(1);
+                    self.doc.sem_log.log_human(ts, NID_BRUSH_SIZE_BASE, "shortcut", "1", "1px");
                     return true;
                 }
                 b'2' => {
                     self.doc.set_brush_size(2);
+                    self.doc.sem_log.log_human(ts, NID_BRUSH_SIZE_BASE + 1, "shortcut", "2", "2px");
                     return true;
                 }
                 b'4' => {
                     self.doc.set_brush_size(4);
+                    self.doc.sem_log.log_human(ts, NID_BRUSH_SIZE_BASE + 2, "shortcut", "4", "4px");
                     return true;
                 }
                 b'x' => {
                     self.doc.toggle_sym_x();
+                    self.doc.sem_log.log_human(ts, NID_SYM_X, "shortcut", "X", "Symmetry X");
                     return true;
                 }
                 b'y' => {
                     self.doc.toggle_sym_y();
+                    self.doc.sem_log.log_human(ts, NID_SYM_Y, "shortcut", "Y", "Symmetry Y");
                     return true;
                 }
                 b'#' => {
                     self.doc.toggle_grid();
+                    self.doc.sem_log.log_human(ts, NID_GRID, "shortcut", "#", "Grid");
                     return true;
                 }
                 _ => {}
@@ -884,6 +995,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
 
     let mut app = IconApp::new_boxed();
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -898,6 +1010,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -911,6 +1024,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -920,10 +1034,22 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                 }
                 UiEvent::SemanticAct(act) => {
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let ts = now_ms();
+                    app.doc.set_clock_ms(ts);
+                    app.doc.set_io_actor(LogActor::Agent);
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let act_id = act.act_id;
+                    let mut dispatch_log = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("iconstudio"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut dispatch_log,
+                        ts,
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -934,6 +1060,9 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let inner_log = core::mem::replace(&mut app.doc.sem_log, dispatch_log);
+                    merge_semantic_log(&mut app.doc.sem_log, &inner_log, act_id);
+                    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
                     if mutated {
                         redraw = true;
                         user_interaction = true;
@@ -943,6 +1072,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -953,7 +1083,18 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             match layout::hit_ui(p.x, p.y) {
                                 Some(UiTarget::Canvas) => {
                                     if let Some((px, py)) = layout::canvas_pixel_at(p.x, p.y) {
+                                        let ts = now_ms();
+                                        let is_fill = app.doc.tool == Tool::FloodFill;
                                         app.doc.begin_canvas_press(px, py);
+                                        if is_fill {
+                                            app.doc.sem_log.log_human(
+                                                ts,
+                                                NID_CANVAS,
+                                                "draw.flood",
+                                                "64x64 Canvas",
+                                                &format!("({px},{py})"),
+                                            );
+                                        }
                                         redraw = true;
                                         user_interaction = true;
                                     }
@@ -1002,6 +1143,14 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_UP => {
                         app.win_drag = None;
                         if app.doc.drag.is_some() && app.doc.finish_canvas_drag() {
+                            let detail = app.doc.status.clone();
+                            app.doc.sem_log.log_human(
+                                now_ms(),
+                                NID_CANVAS,
+                                "draw.commit",
+                                "64x64 Canvas",
+                                &detail,
+                            );
                             redraw = true;
                             user_interaction = true;
                         }
@@ -1021,6 +1170,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             last_win_pos = (win.x, win.y);
         }
 
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {
             return 0;

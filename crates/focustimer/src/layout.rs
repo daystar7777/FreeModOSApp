@@ -13,6 +13,10 @@ pub const WIN_H: i32 = 580;
 
 pub const TITLEBAR_H: i32 = 32;
 
+/// Reserved root `NID_APP_CTL` (`id=1`) semantic command controller rect in the titlebar band
+/// (strictly in-bounds and disjoint from caption buttons and toolbar controls).
+pub const APP_CTL_RECT: Rect = Rect::from_xywh(10, 4, 780, 24);
+
 // Major regions
 pub const TOOLBAR_RECT: Rect = Rect::new(1, TITLEBAR_H, WIN_W - 1, 68);
 pub const STATUS_RECT: Rect = Rect::new(1, 554, WIN_W - 1, WIN_H - 1);
@@ -73,6 +77,7 @@ pub const fn mode_tab_rect(idx: usize) -> Rect {
 }
 
 pub const fn timer_display_rect() -> Rect { Rect::from_xywh(105, 165, 180, 100) }
+pub const fn duration_slider_rect() -> Rect { Rect::from_xywh(20, 302, 350, 14) }
 pub const fn dur_minus_rect() -> Rect { Rect::from_xywh(20, 318, 56, 30) }
 pub const fn start_pause_rect() -> Rect { Rect::from_xywh(82, 318, 148, 30) }
 pub const fn reset_btn_rect() -> Rect { Rect::from_xywh(236, 318, 72, 30) }
@@ -119,6 +124,7 @@ pub const fn project_row_rect(idx: usize) -> Rect {
 }
 
 // Recent sessions card header controls & 4 visible rows
+pub const fn sessions_scroll_rect() -> Rect { Rect::from_xywh(398, 442, 272, 20) }
 pub const fn sess_prev_rect() -> Rect { Rect::from_xywh(676, 442, 44, 20) }
 pub const fn sess_next_rect() -> Rect { Rect::from_xywh(724, 442, 44, 20) }
 pub const fn del_last_rect() -> Rect { Rect::from_xywh(772, 442, 90, 20) }

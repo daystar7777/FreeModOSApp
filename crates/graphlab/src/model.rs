@@ -2,7 +2,20 @@
 //! and lossless `.graph.json` workspace serialization.
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use studio_io::FsBackend;
+
+#[cfg(target_os = "none")]
+#[inline]
+pub fn now_ms() -> u64 {
+    userlib::syscall::clock_ns() / 1_000_000
+}
+
+#[cfg(not(target_os = "none"))]
+#[inline]
+pub fn now_ms() -> u64 {
+    0
+}
 
 use crate::calculus::{compute_analysis, AnalysisSummary};
 use crate::expr::{parse_expr, CompiledExpr, EvalEnv, ParseError};
@@ -149,6 +162,7 @@ pub struct GraphDocument {
     pub status: String,
     pub cursor_world: Option<(Q16, Q16)>,
     pub analysis: AnalysisSummary,
+    pub sem_log: SemanticLogger,
     undo_stack: Vec<GraphSnapshot>,
     redo_stack: Vec<GraphSnapshot>,
 }
@@ -156,6 +170,20 @@ pub struct GraphDocument {
 impl GraphDocument {
     /// Initialize on the curated 3-Function Calculus Showcase (`Trig & Parabola`).
     pub fn new() -> Self {
+        let mut sem_log = SemanticLogger::new("graphlab");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "graphlab",
+            "mode=Cartesian preset=Trig & Parabola",
+        );
         let mut doc = Self {
             mode: CoordMode::Cartesian,
             preset_idx: Some(0),
@@ -184,6 +212,7 @@ impl GraphDocument {
             status: String::from("Ready — Trig & Parabola Calculus Showcase"),
             cursor_world: None,
             analysis: AnalysisSummary::default(),
+            sem_log,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
@@ -455,7 +484,17 @@ impl GraphDocument {
         self.recompute_analysis();
         match &self.slots[idx].compiled {
             Ok(_) => self.status = format!("Updated f{}: {}", idx + 1, self.slots[idx].text),
-            Err(e) => self.status = format!("f{} syntax: {}", idx + 1, e.msg),
+            Err(e) => {
+                let err_msg = e.msg.clone();
+                self.status = format!("f{} syntax: {}", idx + 1, err_msg);
+                self.sem_log.log_error(
+                    now_ms(),
+                    48 + idx as u32,
+                    "expr.parse",
+                    &format!("f{}", idx + 1),
+                    &err_msg,
+                );
+            }
         }
     }
 
@@ -605,6 +644,30 @@ impl GraphDocument {
             fmt_q16_compact(self.x_min),
             fmt_q16_compact(self.x_max)
         );
+    }
+
+    pub fn set_viewport(&mut self, x_min: Q16, x_max: Q16, y_min: Q16, y_max: Q16) -> bool {
+        if x_min >= x_max || y_min >= y_max {
+            return false;
+        }
+        self.push_undo();
+        self.x_min = x_min.clamp(-200 * ONE, 200 * ONE);
+        self.x_max = x_max.clamp(-200 * ONE, 200 * ONE);
+        self.y_min = y_min.clamp(-120 * ONE, 120 * ONE);
+        self.y_max = y_max.clamp(-120 * ONE, 120 * ONE);
+        if self.x_min >= self.x_max || self.y_min >= self.y_max {
+            self.undo();
+            return false;
+        }
+        self.recompute_analysis();
+        self.status = format!(
+            "View [{}, {}] x [{}, {}]",
+            fmt_q16_compact(self.x_min),
+            fmt_q16_compact(self.x_max),
+            fmt_q16_compact(self.y_min),
+            fmt_q16_compact(self.y_max),
+        );
+        true
     }
 
     pub fn reset_view(&mut self) {
@@ -836,8 +899,19 @@ impl GraphDocument {
             self.file_path.trim().into()
         };
         let body = self.to_graph_json();
-        fs.write_file(&path, body.as_bytes())?;
+        if let Err(e) = fs.write_file(&path, body.as_bytes()) {
+            self.sem_log
+                .log_error(now_ms(), 10, "project.save", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Saved {} ({} B)", path, body.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "project.save",
+            &path,
+            &format!("{} B", body.len()),
+        );
         Ok(())
     }
 
@@ -847,31 +921,89 @@ impl GraphDocument {
         } else {
             self.file_path.trim().into()
         };
-        let bytes = fs.read_file(&path, 256 * 1024)?;
-        let txt = core::str::from_utf8(&bytes).map_err(|_| String::from("Invalid UTF-8"))?;
-        self.load_graph_json(txt)?;
+        let bytes = match fs.read_file(&path, 256 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log
+                    .log_error(now_ms(), 11, "project.load", &path, &e);
+                return Err(e);
+            }
+        };
+        let txt = match core::str::from_utf8(&bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                self.sem_log
+                    .log_error(now_ms(), 11, "project.load", &path, "Invalid UTF-8");
+                return Err(String::from("Invalid UTF-8"));
+            }
+        };
+        if let Err(e) = self.load_graph_json(txt) {
+            self.sem_log
+                .log_error(now_ms(), 11, "project.load", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Loaded {}", path);
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "project.load",
+            &path,
+            &format!("{} B", bytes.len()),
+        );
         Ok(())
     }
 
     pub fn export_svg_to_fs<F: FsBackend>(&mut self, fs: &mut F) -> Result<(), String> {
         let svg = crate::export::build_svg(self);
-        fs.write_file(EXPORT_SVG_PATH, svg.as_bytes())?;
+        if let Err(e) = fs.write_file(EXPORT_SVG_PATH, svg.as_bytes()) {
+            self.sem_log
+                .log_error(now_ms(), 13, "export.svg", EXPORT_SVG_PATH, &e);
+            return Err(e);
+        }
         self.status = format!("Exported {} ({} B)", EXPORT_SVG_PATH, svg.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.svg",
+            EXPORT_SVG_PATH,
+            &format!("{} B", svg.len()),
+        );
         Ok(())
     }
 
     pub fn export_png_to_fs<F: FsBackend>(&mut self, fs: &mut F) -> Result<(), String> {
         let png = crate::export::build_png(self);
-        fs.write_file(EXPORT_PNG_PATH, &png)?;
+        if let Err(e) = fs.write_file(EXPORT_PNG_PATH, &png) {
+            self.sem_log
+                .log_error(now_ms(), 14, "export.png", EXPORT_PNG_PATH, &e);
+            return Err(e);
+        }
         self.status = format!("Exported {} ({} B)", EXPORT_PNG_PATH, png.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.png",
+            EXPORT_PNG_PATH,
+            &format!("{} B", png.len()),
+        );
         Ok(())
     }
 
     pub fn export_pdf_to_fs<F: FsBackend>(&mut self, fs: &mut F) -> Result<(), String> {
         let pdf = crate::export::build_pdf(self);
-        fs.write_file(EXPORT_PDF_PATH, &pdf)?;
+        if let Err(e) = fs.write_file(EXPORT_PDF_PATH, &pdf) {
+            self.sem_log
+                .log_error(now_ms(), 15, "export.pdf", EXPORT_PDF_PATH, &e);
+            return Err(e);
+        }
         self.status = format!("Exported {} ({} B)", EXPORT_PDF_PATH, pdf.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.pdf",
+            EXPORT_PDF_PATH,
+            &format!("{} B", pdf.len()),
+        );
         Ok(())
     }
 

@@ -6,6 +6,7 @@
 //! double-entry ledger editor, recurring bill scheduler, `FieldIme`, and OS-Native Semantic UI.
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{appearance::Palette, Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -19,7 +20,7 @@ use winproto::{
     VK_DELETE, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB, VK_UP, WS_VISIBLE,
 };
 
-use crate::engine::LedgerDocument;
+use crate::engine::{now_ms, LedgerDocument};
 use crate::layout::{
     self, UiTarget, CONTENT_RECT, LED_INSPECTOR_PANEL, LED_REGISTER_PANEL, OV_ACCT_PANEL,
     OV_CAT_PANEL, OV_ENV_PANEL, OV_QUICK_PANEL, OV_TREND_PANEL, REC_INSPECTOR_PANEL,
@@ -30,7 +31,22 @@ use crate::model::{
     Category, ChartMode, Currency, FocusField, OverviewMetrics, TxType, ViewTab, ACCOUNT_COUNT,
     ENVELOPE_COUNT, TREND_MONTHS,
 };
-use crate::semantic;
+use crate::semantic::{
+    self, NID_APP_CTL, NID_CUR_BASE, NID_EXPORT_CSV, NID_EXPORT_PDF, NID_IMPORT_BANK,
+    NID_LED_ACCT_FLT_BASE, NID_LED_ADD_TX, NID_LED_CAT_FLT_BASE, NID_LED_DEL_TX, NID_LED_DUP_TX,
+    NID_LED_INSP_ACCT_BASE, NID_LED_INSP_AMT, NID_LED_INSP_CAT, NID_LED_INSP_DATE,
+    NID_LED_INSP_DEST, NID_LED_INSP_MEMO, NID_LED_INSP_PAYEE, NID_LED_INSP_REC,
+    NID_LED_INSP_TYPE_BASE, NID_LED_RESET_FLT, NID_LED_SCROLL_DN, NID_LED_SCROLL_UP,
+    NID_LED_SEARCH, NID_LED_TX_REC_BASE, NID_LED_TX_ROW_BASE, NID_LED_TX_SCROLL,
+    NID_LED_TYPE_FLT_BASE, NID_LED_UNREC_TOGGLE, NID_LOAD_JSON, NID_OV_ACCT_BASE, NID_OV_CAT_BASE,
+    NID_OV_CHART_TOGGLE, NID_OV_ENV_BASE, NID_OV_ENV_DEC_BASE, NID_OV_ENV_INC_BASE,
+    NID_OV_KPI_BASE, NID_OV_QUICK_ACT_BASE, NID_OV_QUICK_ADD, NID_OV_TREND_BASE,
+    NID_REC_ACTIVE_BASE, NID_REC_ADD_BILL, NID_REC_BILL_SCROLL, NID_REC_DEL_BILL,
+    NID_REC_INSP_ACCT_BASE, NID_REC_INSP_ACTIVE, NID_REC_INSP_AMT, NID_REC_INSP_CAT_BASE,
+    NID_REC_INSP_DAY, NID_REC_INSP_NAME, NID_REC_INSP_POSTED, NID_REC_KPI_BASE, NID_REC_POST1_BASE,
+    NID_REC_POST_ALL, NID_REC_RESET_CYCLE, NID_REC_ROW_BASE, NID_REC_SCROLL_DN, NID_REC_SCROLL_UP,
+    NID_REDO, NID_RELOAD_DEMO, NID_SAVE_JSON, NID_TAB_BASE, NID_UNDO,
+};
 
 const COL_EMERALD: u32 = 0x22C55E;
 const COL_CORAL: u32 = 0xEF4444;
@@ -265,52 +281,78 @@ impl App {
         }
     }
 
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "ledgerbook",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
     fn handle_ui_click(&mut self, target: UiTarget) {
+        let ts = now_ms();
         // Focusable textboxes first
         match target {
             UiTarget::LedSearch => {
                 self.set_focus(FocusField::Search);
+                self.doc.sem_log.log_human(ts, NID_LED_SEARCH, "focus", "Search Transactions", "");
                 return;
             }
             UiTarget::LedInspDate => {
                 if self.doc.selected_tx().is_some() {
                     self.set_focus(FocusField::TxDate);
+                    self.doc.sem_log.log_human(ts, NID_LED_INSP_DATE, "focus", "Transaction Date", "");
                 }
                 return;
             }
             UiTarget::LedInspAmount => {
                 if self.doc.selected_tx().is_some() {
                     self.set_focus(FocusField::TxAmount);
+                    self.doc.sem_log.log_human(ts, NID_LED_INSP_AMT, "focus", "Transaction Amount", "");
                 }
                 return;
             }
             UiTarget::LedInspPayee => {
                 if self.doc.selected_tx().is_some() {
                     self.set_focus(FocusField::TxPayee);
+                    self.doc.sem_log.log_human(ts, NID_LED_INSP_PAYEE, "focus", "Transaction Payee", "");
                 }
                 return;
             }
             UiTarget::LedInspMemo => {
                 if self.doc.selected_tx().is_some() {
                     self.set_focus(FocusField::TxMemo);
+                    self.doc.sem_log.log_human(ts, NID_LED_INSP_MEMO, "focus", "Transaction Memo", "");
                 }
                 return;
             }
             UiTarget::RecInspName => {
                 if self.doc.selected_bill().is_some() {
                     self.set_focus(FocusField::BillName);
+                    self.doc.sem_log.log_human(ts, NID_REC_INSP_NAME, "focus", "Bill Name", "");
                 }
                 return;
             }
             UiTarget::RecInspAmount => {
                 if self.doc.selected_bill().is_some() {
                     self.set_focus(FocusField::BillAmount);
+                    self.doc.sem_log.log_human(ts, NID_REC_INSP_AMT, "focus", "Bill Amount", "");
                 }
                 return;
             }
             UiTarget::RecInspDay => {
                 if self.doc.selected_bill().is_some() {
                     self.set_focus(FocusField::BillDay);
+                    self.doc.sem_log.log_human(ts, NID_REC_INSP_DAY, "focus", "Bill Due Day", "");
                 }
                 return;
             }
@@ -319,71 +361,108 @@ impl App {
 
         match target {
             // Persistent Top Toolbar
-            UiTarget::Tab(i) => self.doc.set_tab(ViewTab::from_index(i)),
-            UiTarget::Currency(i) => self.doc.set_currency(Currency::from_index(i)),
-            UiTarget::Undo => { self.doc.undo(); }
-            UiTarget::Redo => { self.doc.redo(); }
+            UiTarget::Tab(i) => {
+                self.doc.set_tab(ViewTab::from_index(i));
+                self.doc.sem_log.log_human(ts, NID_TAB_BASE + i as u32, "select", "Tab", &self.doc.status.clone());
+            }
+            UiTarget::Currency(i) => {
+                let c = Currency::from_index(i);
+                self.doc.set_currency(c);
+                self.doc.sem_log.log_human(ts, NID_CUR_BASE + i as u32, "click", "Currency", c.code());
+            }
+            UiTarget::Undo => {
+                self.doc.undo();
+                self.doc.sem_log.log_human(ts, NID_UNDO, "click", "Undo", &self.doc.status.clone());
+            }
+            UiTarget::Redo => {
+                self.doc.redo();
+                self.doc.sem_log.log_human(ts, NID_REDO, "click", "Redo", &self.doc.status.clone());
+            }
             UiTarget::SaveJson => {
-                if let Err(e) = self.doc.save_json_to_fs(&mut self.fs) {
+                if let Err(e) = self.doc.save_json_to_fs_as(&mut self.fs, LogActor::Human) {
                     self.doc.status = format!("Save failed: {e}");
                 }
+                self.doc.sem_log.log_human(ts, NID_SAVE_JSON, "click", "Save JSON", &self.doc.status.clone());
             }
             UiTarget::LoadJson => {
-                if let Err(e) = self.doc.load_json_from_fs(&self.fs) {
+                if let Err(e) = self.doc.load_json_from_fs_as(&self.fs, LogActor::Human) {
                     self.doc.status = format!("Load failed: {e}");
                 }
+                self.doc.sem_log.log_human(ts, NID_LOAD_JSON, "click", "Load JSON", &self.doc.status.clone());
             }
             UiTarget::ExportCsv => {
-                if let Err(e) = self.doc.export_csv_to_fs(&mut self.fs) {
+                if let Err(e) = self.doc.export_csv_to_fs_as(&mut self.fs, LogActor::Human) {
                     self.doc.status = format!("CSV export failed: {e}");
                 }
+                self.doc.sem_log.log_human(ts, NID_EXPORT_CSV, "click", "Export CSV", &self.doc.status.clone());
             }
             UiTarget::ImportBank => {
-                if let Err(e) = self.doc.import_bank_from_fs(&self.fs) {
+                if let Err(e) = self.doc.import_bank_from_fs_as(&self.fs, LogActor::Human) {
                     self.doc.status = format!("Import: {e}");
                 }
+                self.doc.sem_log.log_human(ts, NID_IMPORT_BANK, "click", "Import Bank", &self.doc.status.clone());
             }
             UiTarget::ExportPdf => {
-                if let Err(e) = self.doc.export_pdf_to_fs(&mut self.fs) {
+                if let Err(e) = self.doc.export_pdf_to_fs_as(&mut self.fs, LogActor::Human) {
                     self.doc.status = format!("PDF export failed: {e}");
                 }
+                self.doc.sem_log.log_human(ts, NID_EXPORT_PDF, "click", "Export PDF", &self.doc.status.clone());
             }
-            UiTarget::ReloadDemo => self.doc.reload_showcase(),
+            UiTarget::ReloadDemo => {
+                self.doc.reload_showcase();
+                self.doc.sem_log.log_human(ts, NID_RELOAD_DEMO, "click", "Reload Demo", "showcase");
+            }
 
             // Tab 1: Overview & Budget
-            UiTarget::OvKpi(i) => match i {
-                0 => self.doc.jump_to_ledger_filtered(None, None, None, false),
-                1 => self.doc.jump_to_ledger_filtered(None, None, Some(TxType::Income), false),
-                2 => self.doc.jump_to_ledger_filtered(None, None, Some(TxType::Expense), false),
-                _ => self.doc.set_tab(ViewTab::Recurring),
-            },
+            UiTarget::OvKpi(i) => {
+                match i {
+                    0 => self.doc.jump_to_ledger_filtered(None, None, None, false),
+                    1 => self.doc.jump_to_ledger_filtered(None, None, Some(TxType::Income), false),
+                    2 => self.doc.jump_to_ledger_filtered(None, None, Some(TxType::Expense), false),
+                    _ => self.doc.set_tab(ViewTab::Recurring),
+                }
+                self.doc.sem_log.log_human(ts, NID_OV_KPI_BASE + i as u32, "click", "KPI", &format!("idx={i}"));
+            }
             UiTarget::OvQuickAddTx => {
                 self.doc.add_transaction();
                 self.set_focus(FocusField::TxPayee);
+                self.doc.sem_log.log_human(ts, NID_OV_QUICK_ADD, "click", "Add Transaction", &self.doc.status.clone());
             }
             UiTarget::OvEnvRow(i) => {
                 if i < self.doc.envelopes.len() {
                     self.doc.selected_envelope = i;
                     let cat = self.doc.envelopes[i].category;
                     self.doc.status = format!("Selected {} envelope (click -$50/+$50 to adjust)", cat.name());
+                    self.doc.sem_log.log_human(ts, NID_OV_ENV_BASE + i as u32, "select", "Envelope", cat.name());
                 }
             }
-            UiTarget::OvEnvDec(i) => self.doc.adjust_envelope_budget(i, -5_000),
-            UiTarget::OvEnvInc(i) => self.doc.adjust_envelope_budget(i, 5_000),
+            UiTarget::OvEnvDec(i) => {
+                self.doc.adjust_envelope_budget(i, -5_000);
+                self.doc.sem_log.log_human(ts, NID_OV_ENV_DEC_BASE + i as u32, "adjust", "Budget", &self.doc.status.clone());
+            }
+            UiTarget::OvEnvInc(i) => {
+                self.doc.adjust_envelope_budget(i, 5_000);
+                self.doc.sem_log.log_human(ts, NID_OV_ENV_INC_BASE + i as u32, "adjust", "Budget", &self.doc.status.clone());
+            }
             UiTarget::OvAccountCard(i) => {
                 if let Some(a) = self.doc.accounts.get(i) {
                     let aid = a.id;
                     let name = a.name.clone();
                     self.doc.jump_to_ledger_filtered(Some(aid), None, None, false);
                     self.doc.status = format!("Filtered ledger to {name}");
+                    self.doc.sem_log.log_human(ts, NID_OV_ACCT_BASE + i as u32, "click", "Account", &name);
                 }
             }
-            UiTarget::OvChartToggle => self.doc.toggle_chart_mode(),
+            UiTarget::OvChartToggle => {
+                self.doc.toggle_chart_mode();
+                self.doc.sem_log.log_human(ts, NID_OV_CHART_TOGGLE, "click", "Chart Mode", &self.doc.status.clone());
+            }
             UiTarget::OvCatRow(i) => {
                 let cat = Category::from_envelope_index(i);
                 self.doc.selected_envelope = i;
                 self.doc.jump_to_ledger_filtered(None, Some(cat), None, false);
                 self.doc.status = format!("Filtered ledger to {}", cat.name());
+                self.doc.sem_log.log_human(ts, NID_OV_CAT_BASE + i as u32, "click", "Category", cat.name());
             }
             UiTarget::OvTrendMonth(i) => {
                 self.doc.selected_trend_month = i;
@@ -397,21 +476,25 @@ impl App {
                         format_money(mt.expense_cents, self.doc.currency),
                         format_money_signed(net, self.doc.currency)
                     );
+                    self.doc.sem_log.log_human(ts, NID_OV_TREND_BASE + i as u32, "select", "Trend Month", &mt.label);
                 }
             }
-            UiTarget::OvQuickAction(i) => match i {
-                0 => {
-                    self.doc.add_transaction();
-                    self.set_focus(FocusField::TxPayee);
-                }
-                1 => { self.doc.post_due_bills(); }
-                2 => {
-                    if let Err(e) = self.doc.export_pdf_to_fs(&mut self.fs) {
-                        self.doc.status = format!("PDF export failed: {e}");
+            UiTarget::OvQuickAction(i) => {
+                match i {
+                    0 => {
+                        self.doc.add_transaction();
+                        self.set_focus(FocusField::TxPayee);
                     }
+                    1 => { self.doc.post_due_bills(); }
+                    2 => {
+                        if let Err(e) = self.doc.export_pdf_to_fs_as(&mut self.fs, LogActor::Human) {
+                            self.doc.status = format!("PDF export failed: {e}");
+                        }
+                    }
+                    _ => self.doc.jump_to_ledger_filtered(None, None, None, true),
                 }
-                _ => self.doc.jump_to_ledger_filtered(None, None, None, true),
-            },
+                self.doc.sem_log.log_human(ts, NID_OV_QUICK_ACT_BASE + i as u32, "click", "Quick Action", &self.doc.status.clone());
+            }
 
             // Tab 2: Transactions Ledger
             UiTarget::LedAcctFilter(i) => {
@@ -423,40 +506,61 @@ impl App {
                 self.doc.tx_scroll = 0;
                 self.doc.ensure_visible_tx_selection();
                 self.doc.sync_editor_buffers();
+                self.doc.sem_log.log_human(ts, NID_LED_ACCT_FLT_BASE + i as u32, "filter", "Account", &format!("idx={i}"));
             }
             UiTarget::LedTypeFilter(i) => {
                 self.doc.filter.tx_type = if i == 0 { None } else { Some(TxType::from_index(i - 1)) };
                 self.doc.tx_scroll = 0;
                 self.doc.ensure_visible_tx_selection();
                 self.doc.sync_editor_buffers();
+                self.doc.sem_log.log_human(ts, NID_LED_TYPE_FLT_BASE + i as u32, "filter", "Type", &format!("idx={i}"));
             }
             UiTarget::LedAddTx => {
                 self.doc.add_transaction();
                 self.set_focus(FocusField::TxPayee);
+                self.doc.sem_log.log_human(ts, NID_LED_ADD_TX, "click", "Add Transaction", &self.doc.status.clone());
             }
-            UiTarget::LedDupTx => { self.doc.duplicate_selected_tx(); }
-            UiTarget::LedDelTx => { self.doc.delete_selected_tx(); }
-            UiTarget::LedResetFilters => self.doc.reset_filters(),
+            UiTarget::LedDupTx => {
+                self.doc.duplicate_selected_tx();
+                self.doc.sem_log.log_human(ts, NID_LED_DUP_TX, "click", "Duplicate Tx", &self.doc.status.clone());
+            }
+            UiTarget::LedDelTx => {
+                self.doc.delete_selected_tx();
+                self.doc.sem_log.log_human(ts, NID_LED_DEL_TX, "click", "Delete Tx", &self.doc.status.clone());
+            }
+            UiTarget::LedResetFilters => {
+                self.doc.reset_filters();
+                self.doc.sem_log.log_human(ts, NID_LED_RESET_FLT, "click", "Reset Filters", "cleared");
+            }
             UiTarget::LedCatFilter(i) => {
                 self.doc.filter.category = if i == 0 { None } else { Category::ALL.get(i - 1).copied() };
                 self.doc.tx_scroll = 0;
                 self.doc.ensure_visible_tx_selection();
                 self.doc.sync_editor_buffers();
+                self.doc.sem_log.log_human(ts, NID_LED_CAT_FLT_BASE + i as u32, "filter", "Category", &format!("idx={i}"));
             }
             UiTarget::LedUnrecToggle => {
                 self.doc.filter.unreconciled_only = !self.doc.filter.unreconciled_only;
                 self.doc.tx_scroll = 0;
                 self.doc.ensure_visible_tx_selection();
                 self.doc.sync_editor_buffers();
+                self.doc.sem_log.log_human(ts, NID_LED_UNREC_TOGGLE, "toggle", "Unreconciled", &format!("{}", self.doc.filter.unreconciled_only));
             }
-            UiTarget::LedScrollUp => self.doc.scroll_tx(-2),
-            UiTarget::LedScrollDown => self.doc.scroll_tx(2),
+            UiTarget::LedScrollUp => {
+                self.doc.scroll_tx(-2);
+                self.doc.sem_log.log_human(ts, NID_LED_SCROLL_UP, "scroll", "Ledger", &format!("offset={}", self.doc.tx_scroll));
+            }
+            UiTarget::LedScrollDown => {
+                self.doc.scroll_tx(2);
+                self.doc.sem_log.log_human(ts, NID_LED_SCROLL_DN, "scroll", "Ledger", &format!("offset={}", self.doc.tx_scroll));
+            }
             UiTarget::LedTxRow(slot) => {
                 let vis = self.doc.visible_tx_indices();
                 if let Some(&ti) = vis.get(slot) {
                     let id = self.doc.transactions[ti].id;
                     self.doc.select_tx(id);
                     self.doc.status = format!("Selected Tx #{id}: {}", self.doc.transactions[ti].payee);
+                    self.doc.sem_log.log_human(ts, NID_LED_TX_ROW_BASE + slot as u32, "select", "Tx", &format!("id={id}"));
                 }
             }
             UiTarget::LedTxReconcile(slot) => {
@@ -464,25 +568,39 @@ impl App {
                 if let Some(&ti) = vis.get(slot) {
                     let id = self.doc.transactions[ti].id;
                     self.doc.toggle_tx_reconcile(id);
+                    self.doc.sem_log.log_human(ts, NID_LED_TX_REC_BASE + slot as u32, "toggle", "Reconcile", &format!("id={id}"));
                 }
             }
-            UiTarget::LedInspType(i) => self.doc.set_selected_tx_type(TxType::from_index(i)),
+            UiTarget::LedInspType(i) => {
+                let ty = TxType::from_index(i);
+                self.doc.set_selected_tx_type(ty);
+                self.doc.sem_log.log_human(ts, NID_LED_INSP_TYPE_BASE + i as u32, "click", "Tx Type", ty.label());
+            }
             UiTarget::LedInspAcct(i) => {
                 if let Some(a) = self.doc.accounts.get(i) {
                     let aid = a.id;
+                    let name = a.name.clone();
                     self.doc.set_selected_tx_account(aid);
+                    self.doc.sem_log.log_human(ts, NID_LED_INSP_ACCT_BASE + i as u32, "click", "Tx Account", &name);
                 }
             }
-            UiTarget::LedInspCatCycle => self.doc.cycle_selected_tx_category(),
-            UiTarget::LedInspDestCycle => self.doc.cycle_selected_tx_transfer_dest(),
+            UiTarget::LedInspCatCycle => {
+                self.doc.cycle_selected_tx_category();
+                self.doc.sem_log.log_human(ts, NID_LED_INSP_CAT, "click", "Tx Category", &self.doc.status.clone());
+            }
+            UiTarget::LedInspDestCycle => {
+                self.doc.cycle_selected_tx_transfer_dest();
+                self.doc.sem_log.log_human(ts, NID_LED_INSP_DEST, "click", "Transfer To", &self.doc.status.clone());
+            }
             UiTarget::LedInspReconcile => {
                 if let Some(id) = self.doc.selected_tx_id {
                     self.doc.toggle_tx_reconcile(id);
+                    self.doc.sem_log.log_human(ts, NID_LED_INSP_REC, "toggle", "Reconciled", &format!("id={id}"));
                 }
             }
 
             // Tab 3: Recurring Bills
-            UiTarget::RecKpi(_) => {
+            UiTarget::RecKpi(i) => {
                 let monthly = self.doc.recurring_monthly_burn_cents();
                 let (due_n, due_sum) = self.doc.recurring_due_summary();
                 self.doc.status = format!(
@@ -491,21 +609,39 @@ impl App {
                     due_n,
                     format_money(due_sum, self.doc.currency)
                 );
+                self.doc.sem_log.log_human(ts, NID_REC_KPI_BASE + i as u32, "click", "Recurring KPI", "");
             }
-            UiTarget::RecPostAll => { self.doc.post_due_bills(); }
-            UiTarget::RecResetCycle => self.doc.reset_recurring_cycle(),
+            UiTarget::RecPostAll => {
+                self.doc.post_due_bills();
+                self.doc.sem_log.log_human(ts, NID_REC_POST_ALL, "click", "Post Due Bills", &self.doc.status.clone());
+            }
+            UiTarget::RecResetCycle => {
+                self.doc.reset_recurring_cycle();
+                self.doc.sem_log.log_human(ts, NID_REC_RESET_CYCLE, "click", "Reset Cycle", "reset");
+            }
             UiTarget::RecAddBill => {
                 self.doc.add_recurring_bill();
                 self.set_focus(FocusField::BillName);
+                self.doc.sem_log.log_human(ts, NID_REC_ADD_BILL, "click", "Add Bill", &self.doc.status.clone());
             }
-            UiTarget::RecDelBill => { self.doc.delete_selected_bill(); }
-            UiTarget::RecScrollUp => self.doc.scroll_bills(-2),
-            UiTarget::RecScrollDown => self.doc.scroll_bills(2),
+            UiTarget::RecDelBill => {
+                self.doc.delete_selected_bill();
+                self.doc.sem_log.log_human(ts, NID_REC_DEL_BILL, "click", "Delete Bill", &self.doc.status.clone());
+            }
+            UiTarget::RecScrollUp => {
+                self.doc.scroll_bills(-2);
+                self.doc.sem_log.log_human(ts, NID_REC_SCROLL_UP, "scroll", "Bills", &format!("offset={}", self.doc.bill_scroll));
+            }
+            UiTarget::RecScrollDown => {
+                self.doc.scroll_bills(2);
+                self.doc.sem_log.log_human(ts, NID_REC_SCROLL_DN, "scroll", "Bills", &format!("offset={}", self.doc.bill_scroll));
+            }
             UiTarget::RecBillRow(slot) => {
                 let vis = self.doc.visible_bill_indices();
                 if let Some(&bi) = vis.get(slot) {
                     let id = self.doc.recurring[bi].id;
                     self.doc.select_bill(id);
+                    self.doc.sem_log.log_human(ts, NID_REC_ROW_BASE + slot as u32, "select", "Bill", &format!("id={id}"));
                 }
             }
             UiTarget::RecBillActive(slot) => {
@@ -513,6 +649,7 @@ impl App {
                 if let Some(&bi) = vis.get(slot) {
                     let id = self.doc.recurring[bi].id;
                     self.doc.toggle_bill_active(id);
+                    self.doc.sem_log.log_human(ts, NID_REC_ACTIVE_BASE + slot as u32, "toggle", "Bill Active", &format!("id={id}"));
                 }
             }
             UiTarget::RecBillPostOne(slot) => {
@@ -520,6 +657,7 @@ impl App {
                 if let Some(&bi) = vis.get(slot) {
                     let id = self.doc.recurring[bi].id;
                     self.doc.post_single_bill(id);
+                    self.doc.sem_log.log_human(ts, NID_REC_POST1_BASE + slot as u32, "click", "Post Bill", &format!("id={id}"));
                 }
             }
             UiTarget::RecInspAcct(i) => {
@@ -532,6 +670,7 @@ impl App {
                             b.account_id = aid;
                         }
                         self.doc.status = format!("Bill account -> {name}");
+                        self.doc.sem_log.log_human(ts, NID_REC_INSP_ACCT_BASE + i as u32, "click", "Bill Account", &name);
                     }
                 }
             }
@@ -543,16 +682,19 @@ impl App {
                         b.category = cat;
                     }
                     self.doc.status = format!("Bill category -> {}", cat.name());
+                    self.doc.sem_log.log_human(ts, NID_REC_INSP_CAT_BASE + i as u32, "click", "Bill Category", cat.name());
                 }
             }
             UiTarget::RecInspActive => {
                 if let Some(id) = self.doc.selected_bill_id {
                     self.doc.toggle_bill_active(id);
+                    self.doc.sem_log.log_human(ts, NID_REC_INSP_ACTIVE, "toggle", "Bill Active", &format!("id={id}"));
                 }
             }
             UiTarget::RecInspPosted => {
                 if let Some(id) = self.doc.selected_bill_id {
                     self.doc.toggle_bill_posted(id);
+                    self.doc.sem_log.log_human(ts, NID_REC_INSP_POSTED, "toggle", "Bill Posted", &format!("id={id}"));
                 }
             }
             _ => {}
@@ -697,36 +839,51 @@ impl App {
     }
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
+        let ts = now_ms();
         let ctrl = (mods & MOD_CTRL) != 0;
 
         if ctrl {
             if let Some(b) = vk_to_ascii(vk, 0) {
                 match b.to_ascii_lowercase() {
-                    b'z' => { self.flush_ime(); return self.doc.undo(); }
-                    b'y' => { self.flush_ime(); return self.doc.redo(); }
+                    b'z' => {
+                        self.flush_ime();
+                        let ok = self.doc.undo();
+                        self.doc.sem_log.log_human(ts, NID_UNDO, "key.shortcut", "Ctrl+Z", &self.doc.status.clone());
+                        return ok;
+                    }
+                    b'y' => {
+                        self.flush_ime();
+                        let ok = self.doc.redo();
+                        self.doc.sem_log.log_human(ts, NID_REDO, "key.shortcut", "Ctrl+Y", &self.doc.status.clone());
+                        return ok;
+                    }
                     b'n' => {
                         self.flush_ime();
                         self.doc.add_transaction();
                         self.set_focus(FocusField::TxPayee);
+                        self.doc.sem_log.log_human(ts, NID_LED_ADD_TX, "key.shortcut", "Ctrl+N", &self.doc.status.clone());
                         return true;
                     }
                     b's' => {
                         self.flush_ime();
-                        if let Err(e) = self.doc.save_json_to_fs(&mut self.fs) {
+                        if let Err(e) = self.doc.save_json_to_fs_as(&mut self.fs, LogActor::Human) {
                             self.doc.status = format!("Save failed: {e}");
                         }
+                        self.doc.sem_log.log_human(ts, NID_SAVE_JSON, "key.shortcut", "Ctrl+S", &self.doc.status.clone());
                         return true;
                     }
                     b'p' => {
                         self.flush_ime();
-                        if let Err(e) = self.doc.export_pdf_to_fs(&mut self.fs) {
+                        if let Err(e) = self.doc.export_pdf_to_fs_as(&mut self.fs, LogActor::Human) {
                             self.doc.status = format!("PDF export failed: {e}");
                         }
+                        self.doc.sem_log.log_human(ts, NID_EXPORT_PDF, "key.shortcut", "Ctrl+P", &self.doc.status.clone());
                         return true;
                     }
                     b'f' => {
                         self.doc.set_tab(ViewTab::Ledger);
                         self.set_focus(FocusField::Search);
+                        self.doc.sem_log.log_human(ts, NID_LED_SEARCH, "key.shortcut", "Ctrl+F", "focus search");
                         return true;
                     }
                     _ => {}
@@ -735,9 +892,21 @@ impl App {
         }
 
         if self.doc.focus != FocusField::None {
+            let field_nid = match self.doc.focus {
+                FocusField::Search => NID_LED_SEARCH,
+                FocusField::TxDate => NID_LED_INSP_DATE,
+                FocusField::TxAmount => NID_LED_INSP_AMT,
+                FocusField::TxPayee => NID_LED_INSP_PAYEE,
+                FocusField::TxMemo => NID_LED_INSP_MEMO,
+                FocusField::BillName => NID_REC_INSP_NAME,
+                FocusField::BillAmount => NID_REC_INSP_AMT,
+                FocusField::BillDay => NID_REC_INSP_DAY,
+                FocusField::None => 0,
+            };
             match vk {
                 VK_ESCAPE | VK_RETURN => {
                     self.set_focus(FocusField::None);
+                    self.doc.sem_log.log_human(ts, field_nid, "edit.commit", "field", "done");
                     return true;
                 }
                 VK_TAB => {
@@ -754,8 +923,20 @@ impl App {
                     self.set_focus(next);
                     return true;
                 }
-                VK_BACK => return self.edit_focused_field(vk, mods, input, true),
-                _ => return self.edit_focused_field(vk, mods, input, false),
+                VK_BACK => {
+                    let ok = self.edit_focused_field(vk, mods, input, true);
+                    if ok {
+                        self.doc.sem_log.log_human(ts, field_nid, "edit.type", "field", "backspace");
+                    }
+                    return ok;
+                }
+                _ => {
+                    let ok = self.edit_focused_field(vk, mods, input, false);
+                    if ok {
+                        self.doc.sem_log.log_human(ts, field_nid, "edit.type", "field", "char");
+                    }
+                    return ok;
+                }
             }
         }
 
@@ -763,9 +944,11 @@ impl App {
             VK_UP => {
                 if self.doc.tab == ViewTab::Ledger {
                     self.doc.scroll_tx(-1);
+                    self.doc.sem_log.log_human(ts, NID_LED_TX_SCROLL, "key.scroll", "Up", &format!("offset={}", self.doc.tx_scroll));
                     return true;
                 } else if self.doc.tab == ViewTab::Recurring {
                     self.doc.scroll_bills(-1);
+                    self.doc.sem_log.log_human(ts, NID_REC_BILL_SCROLL, "key.scroll", "Up", &format!("offset={}", self.doc.bill_scroll));
                     return true;
                 }
                 false
@@ -773,27 +956,45 @@ impl App {
             VK_DOWN => {
                 if self.doc.tab == ViewTab::Ledger {
                     self.doc.scroll_tx(1);
+                    self.doc.sem_log.log_human(ts, NID_LED_TX_SCROLL, "key.scroll", "Down", &format!("offset={}", self.doc.tx_scroll));
                     return true;
                 } else if self.doc.tab == ViewTab::Recurring {
                     self.doc.scroll_bills(1);
+                    self.doc.sem_log.log_human(ts, NID_REC_BILL_SCROLL, "key.scroll", "Down", &format!("offset={}", self.doc.bill_scroll));
                     return true;
                 }
                 false
             }
             VK_DELETE => {
                 if self.doc.tab == ViewTab::Ledger {
-                    return self.doc.delete_selected_tx();
+                    let ok = self.doc.delete_selected_tx();
+                    self.doc.sem_log.log_human(ts, NID_LED_DEL_TX, "key.shortcut", "Delete", &self.doc.status.clone());
+                    return ok;
                 } else if self.doc.tab == ViewTab::Recurring {
-                    return self.doc.delete_selected_bill();
+                    let ok = self.doc.delete_selected_bill();
+                    self.doc.sem_log.log_human(ts, NID_REC_DEL_BILL, "key.shortcut", "Delete", &self.doc.status.clone());
+                    return ok;
                 }
                 false
             }
             _ => {
                 if let Some(ch) = vk_to_ascii(vk, mods) {
                     match ch {
-                        b'1' => { self.doc.set_tab(ViewTab::Overview); return true; }
-                        b'2' => { self.doc.set_tab(ViewTab::Ledger); return true; }
-                        b'3' => { self.doc.set_tab(ViewTab::Recurring); return true; }
+                        b'1' => {
+                            self.doc.set_tab(ViewTab::Overview);
+                            self.doc.sem_log.log_human(ts, NID_TAB_BASE, "key.tab", "Overview", "");
+                            return true;
+                        }
+                        b'2' => {
+                            self.doc.set_tab(ViewTab::Ledger);
+                            self.doc.sem_log.log_human(ts, NID_TAB_BASE + 1, "key.tab", "Ledger", "");
+                            return true;
+                        }
+                        b'3' => {
+                            self.doc.set_tab(ViewTab::Recurring);
+                            self.doc.sem_log.log_human(ts, NID_TAB_BASE + 2, "key.tab", "Recurring", "");
+                            return true;
+                        }
                         _ => {}
                     }
                 }
@@ -2101,6 +2302,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed state guarantees 64 KiB bare-metal user stack safety
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -2115,6 +2317,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -2127,6 +2330,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -2137,10 +2341,19 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::SemanticAct(act) => {
                     app.flush_ime();
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let ts_ms = now_ms();
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let mut log = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("ledgerbook"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log,
+                        ts_ms,
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -2151,6 +2364,9 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let domain_log = core::mem::replace(&mut app.doc.sem_log, log);
+                    semantic::merge_semantic_log(&mut app.doc.sem_log, &domain_log);
+                    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
                     if mutated {
                         redraw = true;
                         user_interaction = true;
@@ -2160,6 +2376,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -2202,10 +2419,24 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         let delta = if p.wheel > 0 { -1 } else { 1 };
                         if app.doc.tab == ViewTab::Ledger && LED_REGISTER_PANEL.contains_point(p.x, p.y) {
                             app.doc.scroll_tx(delta);
+                            app.doc.sem_log.log_human(
+                                now_ms(),
+                                NID_LED_TX_SCROLL,
+                                "wheel.scroll",
+                                "Transactions Register",
+                                &format!("offset={}", app.doc.tx_scroll),
+                            );
                             redraw = true;
                             user_interaction = true;
                         } else if app.doc.tab == ViewTab::Recurring && REC_LIST_PANEL.contains_point(p.x, p.y) {
                             app.doc.scroll_bills(delta);
+                            app.doc.sem_log.log_human(
+                                now_ms(),
+                                NID_REC_BILL_SCROLL,
+                                "wheel.scroll",
+                                "Recurring Bills List",
+                                &format!("offset={}", app.doc.bill_scroll),
+                            );
                             redraw = true;
                             user_interaction = true;
                         }
@@ -2224,6 +2455,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             last_win_pos = (win.x, win.y);
         }
 
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {
             return 0;

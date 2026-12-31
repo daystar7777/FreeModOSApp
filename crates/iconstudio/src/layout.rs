@@ -10,8 +10,12 @@ pub const WIN_Y: i32 = 44;
 pub const WIN_W: i32 = 900;
 pub const WIN_H: i32 = 600;
 
+pub const APP_CTL_RECT: Rect = Rect::from_xywh(0, 0, WIN_W, 28);
 pub const TOOLBAR_RECT: Rect = Rect::from_xywh(6, 30, 888, 34);
 pub const LEFT_RAIL_RECT: Rect = Rect::from_xywh(6, 68, 176, 500);
+pub const BRUSH_SLIDER_RECT: Rect = Rect::from_xywh(12, 70, 160, 16);
+pub const PALETTE_LIST_RECT: Rect = Rect::from_xywh(12, 214, 160, 96);
+pub const EMBLEM_LIST_RECT: Rect = Rect::from_xywh(12, 328, 160, 130);
 pub const CENTER_PANEL_RECT: Rect = Rect::from_xywh(188, 68, 404, 500);
 pub const RIGHT_PANEL_RECT: Rect = Rect::from_xywh(598, 68, 296, 500);
 pub const STATUS_RECT: Rect = Rect::from_xywh(6, 572, 888, 24);

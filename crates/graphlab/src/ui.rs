@@ -6,6 +6,7 @@
 //! and guaranteed zero text overflow/clipping via `uitk::fonts::text_width`.
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut};
 use studio_io::{NativeFs, RgbaImage};
 use uitk::{
@@ -27,7 +28,7 @@ use crate::layout::{
     STATUS_RECT, TOOLBAR_RECT, WIN_H, WIN_W, WIN_X, WIN_Y, WORKSPACE_RECT,
 };
 use crate::model::{
-    CoordMode, FocusField, GraphDocument, PARAM_MAX, PARAM_MIN, PARAM_NAMES, PARAM_STEP,
+    now_ms, CoordMode, FocusField, GraphDocument, PARAM_MAX, PARAM_MIN, PARAM_NAMES, PARAM_STEP,
     PRESET_NAMES,
 };
 use crate::plot::{plot_fingerprint, px_to_world, render_plot_rgba};
@@ -125,6 +126,27 @@ impl App {
         tree.commit_if_changed(client, win, &mut self.semantic_hash);
     }
 
+    fn flush_sem_log(&mut self, client: &mut GuiClient, win: &ShmWindow) {
+        let _ = self.doc.sem_log.flush_to_os(client, win.wid);
+    }
+
+    fn log_exit(&mut self, client: &mut GuiClient, win: &ShmWindow, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "graphlab",
+            reason,
+        );
+        self.flush_sem_log(client, win);
+    }
+
     fn ensure_plot_cache(&mut self, dark_mode: bool) {
         let fp = plot_fingerprint(&self.doc, dark_mode, PLOT_W, PLOT_H);
         let hit = self.plot_cache.as_ref().is_some_and(|(h, _)| *h == fp);
@@ -165,6 +187,7 @@ impl App {
 
     fn handle_click(&mut self, target: UiTarget, secondary: bool, px: i32, py: i32) {
         self.edit_dirty = false;
+        let ts = now_ms();
         match target {
             UiTarget::SaveProj => {
                 if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
@@ -178,6 +201,7 @@ impl App {
             }
             UiTarget::PathInput => {
                 self.doc.focus = FocusField::FilePath;
+                self.doc.sem_log.log_human(ts, semantic::NID_PATH_INPUT, "focus", "File Path", "edit");
             }
             UiTarget::ExportSvg => {
                 if let Err(e) = self.doc.export_svg_to_fs(&mut self.fs) {
@@ -196,66 +220,153 @@ impl App {
             }
             UiTarget::Undo => {
                 self.doc.undo();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_UNDO, "undo", "Document", &st);
             }
             UiTarget::Redo => {
                 self.doc.redo();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_REDO, "redo", "Document", &st);
             }
-            UiTarget::ModeCart => self.doc.set_mode(CoordMode::Cartesian),
-            UiTarget::ModePolar => self.doc.set_mode(CoordMode::Polar),
-            UiTarget::GridToggle => self.doc.toggle_grid(),
-            UiTarget::AxesToggle => self.doc.toggle_axes(),
-            UiTarget::TangentToggle => self.doc.toggle_tangent(),
-            UiTarget::IntegralToggle => self.doc.toggle_integral(),
-            UiTarget::PointsToggle => self.doc.toggle_points(),
-            UiTarget::ResetView | UiTarget::ViewHome => self.doc.reset_view(),
-            UiTarget::ViewFit => self.doc.fit_view_y(),
-            UiTarget::Preset(i) => self.doc.load_preset(i),
-            UiTarget::ExprVis(i) => self.doc.toggle_expr_visible(i),
+            UiTarget::ModeCart => {
+                self.doc.set_mode(CoordMode::Cartesian);
+                self.doc.sem_log.log_human(ts, semantic::NID_MODE_CART, "mode", "Cartesian", "y=f(x)");
+            }
+            UiTarget::ModePolar => {
+                self.doc.set_mode(CoordMode::Polar);
+                self.doc.sem_log.log_human(ts, semantic::NID_MODE_POLAR, "mode", "Polar", "r=f(t)");
+            }
+            UiTarget::GridToggle => {
+                self.doc.toggle_grid();
+                self.doc.sem_log.log_human(ts, semantic::NID_GRID, "toggle", "Grid", if self.doc.show_grid { "on" } else { "off" });
+            }
+            UiTarget::AxesToggle => {
+                self.doc.toggle_axes();
+                self.doc.sem_log.log_human(ts, semantic::NID_AXES, "toggle", "Axes", if self.doc.show_axes { "on" } else { "off" });
+            }
+            UiTarget::TangentToggle => {
+                self.doc.toggle_tangent();
+                self.doc.sem_log.log_human(ts, semantic::NID_TANGENT, "toggle", "Tangent", if self.doc.show_tangent { "on" } else { "off" });
+            }
+            UiTarget::IntegralToggle => {
+                self.doc.toggle_integral();
+                self.doc.sem_log.log_human(ts, semantic::NID_INTEGRAL, "toggle", "Integral", if self.doc.show_integral { "on" } else { "off" });
+            }
+            UiTarget::PointsToggle => {
+                self.doc.toggle_points();
+                self.doc.sem_log.log_human(ts, semantic::NID_POINTS, "toggle", "Key Points", if self.doc.show_points { "on" } else { "off" });
+            }
+            UiTarget::ResetView | UiTarget::ViewHome => {
+                self.doc.reset_view();
+                self.doc.sem_log.log_human(ts, semantic::NID_VIEW_HOME, "view", "Reset", "1:1");
+            }
+            UiTarget::ViewFit => {
+                self.doc.fit_view_y();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_VIEW_FIT, "view", "Auto-Fit", &st);
+            }
+            UiTarget::Preset(i) => {
+                self.doc.load_preset(i);
+                self.doc.sem_log.log_human(ts, semantic::NID_PRESET_BASE + i as u32, "preset", PRESET_NAMES[i], "loaded");
+            }
+            UiTarget::ExprVis(i) => {
+                self.doc.toggle_expr_visible(i);
+                let vis = if self.doc.slots[i].visible { "on" } else { "off" };
+                self.doc.sem_log.log_human(ts, semantic::NID_EXPR_VIS_BASE + i as u32, "toggle", &format!("f{}", i + 1), vis);
+            }
             UiTarget::ExprSel(i) => {
                 self.doc.set_active_fn(i);
                 self.doc.focus = FocusField::None;
+                self.doc.sem_log.log_human(ts, semantic::NID_EXPR_SEL_BASE + i as u32, "select", &format!("f{}", i + 1), "active");
             }
             UiTarget::ExprInput(i) => {
                 self.doc.focus = FocusField::Expr(i);
                 self.doc.set_active_fn(i);
+                self.doc.sem_log.log_human(ts, semantic::NID_EXPR_INPUT_BASE + i as u32, "focus", &format!("f{}", i + 1), "edit");
             }
-            UiTarget::ParamDec(i) => self.doc.nudge_param(i, -PARAM_STEP),
-            UiTarget::ParamInc(i) => self.doc.nudge_param(i, PARAM_STEP),
+            UiTarget::ParamDec(i) => {
+                self.doc.nudge_param(i, -PARAM_STEP);
+                self.doc.sem_log.log_human(ts, semantic::NID_PARAM_DEC_BASE + i as u32, "param", PARAM_NAMES[i], &fmt_q16(self.doc.params[i], 2));
+            }
+            UiTarget::ParamInc(i) => {
+                self.doc.nudge_param(i, PARAM_STEP);
+                self.doc.sem_log.log_human(ts, semantic::NID_PARAM_INC_BASE + i as u32, "param", PARAM_NAMES[i], &fmt_q16(self.doc.params[i], 2));
+            }
             UiTarget::ParamSlider(i) => {
                 self.doc.push_undo();
                 let val = Self::slider_x_to_param(px, layout::param_slider_rect(i));
                 self.doc.set_param(i, val, false);
                 self.drag = DragMode::ParamSlider(i);
                 self.doc.focus = FocusField::None;
+                self.doc.sem_log.log_human(ts, semantic::NID_PARAM_VAL_BASE + i as u32, "slider", PARAM_NAMES[i], &fmt_q16(val, 2));
             }
-            UiTarget::TraceDec => self.doc.nudge_trace(-1),
-            UiTarget::TraceInc => self.doc.nudge_trace(1),
+            UiTarget::TraceDec => {
+                self.doc.nudge_trace(-1);
+                self.doc.sem_log.log_human(ts, semantic::NID_TRACE_DEC, "trace", "x0", &fmt_q16(self.doc.trace_x, 2));
+            }
+            UiTarget::TraceInc => {
+                self.doc.nudge_trace(1);
+                self.doc.sem_log.log_human(ts, semantic::NID_TRACE_INC, "trace", "x0", &fmt_q16(self.doc.trace_x, 2));
+            }
             UiTarget::TraceSlider => {
                 self.doc.push_undo();
                 let val = self.slider_x_to_trace(px, layout::trace_slider_rect());
                 self.doc.set_trace_x(val, false);
                 self.drag = DragMode::TraceSlider;
                 self.doc.focus = FocusField::None;
+                self.doc.sem_log.log_human(ts, semantic::NID_TRACE_VAL, "trace", "x0", &fmt_q16(val, 2));
             }
-            UiTarget::IntADec => self.doc.nudge_int_a(-HALF),
-            UiTarget::IntAInc => self.doc.nudge_int_a(HALF),
-            UiTarget::IntBDec => self.doc.nudge_int_b(-HALF),
-            UiTarget::IntBInc => self.doc.nudge_int_b(HALF),
+            UiTarget::IntADec => {
+                self.doc.nudge_int_a(-HALF);
+                self.doc.sem_log.log_human(ts, semantic::NID_INT_A_DEC, "integral", "a", &fmt_q16(self.doc.int_a, 2));
+            }
+            UiTarget::IntAInc => {
+                self.doc.nudge_int_a(HALF);
+                self.doc.sem_log.log_human(ts, semantic::NID_INT_A_INC, "integral", "a", &fmt_q16(self.doc.int_a, 2));
+            }
+            UiTarget::IntBDec => {
+                self.doc.nudge_int_b(-HALF);
+                self.doc.sem_log.log_human(ts, semantic::NID_INT_B_DEC, "integral", "b", &fmt_q16(self.doc.int_b, 2));
+            }
+            UiTarget::IntBInc => {
+                self.doc.nudge_int_b(HALF);
+                self.doc.sem_log.log_human(ts, semantic::NID_INT_B_INC, "integral", "b", &fmt_q16(self.doc.int_b, 2));
+            }
             UiTarget::IntBounds => {
                 self.doc.set_integral_bounds(0, crate::fixed::PI);
+                self.doc.sem_log.log_human(ts, semantic::NID_INT_BOUNDS, "integral", "bounds", "[0, pi]");
             }
-            UiTarget::PanLeft => self.doc.pan(-1, 0, 5),
-            UiTarget::PanRight => self.doc.pan(1, 0, 5),
-            UiTarget::PanUp => self.doc.pan(0, 1, 5),
-            UiTarget::PanDown => self.doc.pan(0, -1, 5),
-            UiTarget::ZoomOut => self.doc.zoom(false),
-            UiTarget::ZoomIn => self.doc.zoom(true),
+            UiTarget::PanLeft => {
+                self.doc.pan(-1, 0, 5);
+                self.doc.sem_log.log_human(ts, semantic::NID_PAN_LEFT, "pan", "Plot", "left");
+            }
+            UiTarget::PanRight => {
+                self.doc.pan(1, 0, 5);
+                self.doc.sem_log.log_human(ts, semantic::NID_PAN_RIGHT, "pan", "Plot", "right");
+            }
+            UiTarget::PanUp => {
+                self.doc.pan(0, 1, 5);
+                self.doc.sem_log.log_human(ts, semantic::NID_PAN_UP, "pan", "Plot", "up");
+            }
+            UiTarget::PanDown => {
+                self.doc.pan(0, -1, 5);
+                self.doc.sem_log.log_human(ts, semantic::NID_PAN_DOWN, "pan", "Plot", "down");
+            }
+            UiTarget::ZoomOut => {
+                self.doc.zoom(false);
+                self.doc.sem_log.log_human(ts, semantic::NID_ZOOM_OUT, "zoom", "Plot", "out");
+            }
+            UiTarget::ZoomIn => {
+                self.doc.zoom(true);
+                self.doc.sem_log.log_human(ts, semantic::NID_ZOOM_IN, "zoom", "Plot", "in");
+            }
             UiTarget::PlotCanvas => {
                 self.doc.focus = FocusField::None;
                 if secondary {
                     self.doc.push_undo();
                     self.scrub_trace_from_plot(px, py);
                     self.drag = DragMode::PlotTrace;
+                    self.doc.sem_log.log_human(ts, semantic::NID_CANVAS, "trace.scrub", "Plot", &fmt_q16(self.doc.trace_x, 2));
                 } else {
                     self.drag = DragMode::PlotPan {
                         start_x: px,
@@ -386,21 +497,26 @@ impl App {
         }
 
         // Global navigation & calculus hotkeys
+        let ts = now_ms();
         match vk {
             VK_LEFT => {
                 self.doc.pan(-1, 0, 5);
+                self.doc.sem_log.log_human(ts, semantic::NID_PAN_LEFT, "key.pan", "Plot", "left");
                 return true;
             }
             VK_RIGHT => {
                 self.doc.pan(1, 0, 5);
+                self.doc.sem_log.log_human(ts, semantic::NID_PAN_RIGHT, "key.pan", "Plot", "right");
                 return true;
             }
             VK_UP => {
                 self.doc.pan(0, 1, 5);
+                self.doc.sem_log.log_human(ts, semantic::NID_PAN_UP, "key.pan", "Plot", "up");
                 return true;
             }
             VK_DOWN => {
                 self.doc.pan(0, -1, 5);
+                self.doc.sem_log.log_human(ts, semantic::NID_PAN_DOWN, "key.pan", "Plot", "down");
                 return true;
             }
             _ => {}
@@ -414,26 +530,32 @@ impl App {
         match ascii {
             Some(b'+') | Some(b'=') => {
                 self.doc.zoom(true);
+                self.doc.sem_log.log_human(ts, semantic::NID_ZOOM_IN, "key.zoom", "Plot", "in");
                 true
             }
             Some(b'-') | Some(b'_') => {
                 self.doc.zoom(false);
+                self.doc.sem_log.log_human(ts, semantic::NID_ZOOM_OUT, "key.zoom", "Plot", "out");
                 true
             }
             Some(b'0') | Some(b'r') | Some(b'R') => {
                 self.doc.reset_view();
+                self.doc.sem_log.log_human(ts, semantic::NID_VIEW_HOME, "key.view", "Plot", "reset");
                 true
             }
             Some(b'g') | Some(b'G') => {
                 self.doc.toggle_grid();
+                self.doc.sem_log.log_human(ts, semantic::NID_GRID, "key.toggle", "Grid", if self.doc.show_grid { "on" } else { "off" });
                 true
             }
             Some(b't') | Some(b'T') => {
                 self.doc.toggle_tangent();
+                self.doc.sem_log.log_human(ts, semantic::NID_TANGENT, "key.toggle", "Tangent", if self.doc.show_tangent { "on" } else { "off" });
                 true
             }
             Some(b'i') | Some(b'I') => {
                 self.doc.toggle_integral();
+                self.doc.sem_log.log_human(ts, semantic::NID_INTEGRAL, "key.toggle", "Integral", if self.doc.show_integral { "on" } else { "off" });
                 true
             }
             Some(b'p') | Some(b'P') => {
@@ -442,10 +564,12 @@ impl App {
                     CoordMode::Polar => CoordMode::Cartesian,
                 };
                 self.doc.set_mode(next);
+                self.doc.sem_log.log_human(ts, semantic::NID_MODE_POLAR, "key.mode", next.label(), "toggle");
                 true
             }
             Some(b'[') => {
                 self.doc.nudge_trace(-1);
+                self.doc.sem_log.log_human(ts, semantic::NID_TRACE_DEC, "key.trace", "x0", &fmt_q16(self.doc.trace_x, 2));
                 true
             }
             Some(b']') => {
@@ -1140,6 +1264,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed App guarantees 64 KiB bare-metal user stack safety
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    app.flush_sem_log(&mut client, &win);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1154,6 +1279,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, &win, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1167,6 +1293,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, &win, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1176,10 +1303,20 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                 }
                 UiEvent::SemanticAct(act) => {
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let act_id = act.act_id;
+                    let ts = now_ms();
+                    let mut log_for_dispatch = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("graphlab"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log_for_dispatch,
+                        ts,
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -1190,10 +1327,28 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let inner_logs =
+                        core::mem::replace(&mut app.doc.sem_log, log_for_dispatch);
+                    for e in inner_logs.entries() {
+                        app.doc.sem_log.record(
+                            e.ts_ms,
+                            e.node_id,
+                            if e.act_id != 0 { e.act_id } else { act_id },
+                            e.kind,
+                            e.level,
+                            e.actor,
+                            e.sensitive,
+                            e.no_coalesce,
+                            &e.verb,
+                            &e.target,
+                            &e.detail,
+                        );
+                    }
                     if mutated {
                         redraw = true;
                         publish_sem = true;
                     }
+                    app.flush_sem_log(&mut client, &win);
                 }
                 UiEvent::Pointer(p) => match p.kind {
                     POINTER_KIND_DOWN => {
@@ -1201,6 +1356,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         let rbtn = (p.buttons & MK_RBUTTON) != 0;
                         if lbtn || rbtn {
                             if lbtn && win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, &win, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1318,9 +1474,12 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             // Single click inside plot snaps trace cursor x0 cleanly!
                             app.doc.push_undo();
                             app.scrub_trace_from_plot(start_x, start_y);
+                            let v = fmt_q16(app.doc.trace_x, 2);
+                            app.doc.sem_log.log_human(now_ms(), semantic::NID_CANVAS, "trace.click", "Plot", &v);
                             redraw = true;
                             publish_sem = true;
                         } else if app.drag != DragMode::None {
+                            app.doc.sem_log.log_human(now_ms(), semantic::NID_CANVAS, "drag.commit", "Plot", "done");
                             publish_sem = true;
                         }
                         app.drag = DragMode::None;
@@ -1330,10 +1489,12 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         if PLOT_CARD_RECT.contains_point(p.x, p.y) {
                             if p.wheel > 0 {
                                 app.doc.zoom(true);
+                                app.doc.sem_log.log_human(now_ms(), semantic::NID_CANVAS, "wheel.zoom", "Plot", "in");
                                 redraw = true;
                                 publish_sem = true;
                             } else if p.wheel < 0 {
                                 app.doc.zoom(false);
+                                app.doc.sem_log.log_human(now_ms(), semantic::NID_CANVAS, "wheel.zoom", "Plot", "out");
                                 redraw = true;
                                 publish_sem = true;
                             }
@@ -1352,6 +1513,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             app.publish_semantic(&mut client, &win);
             last_win_pos = (win.x, win.y);
         }
+        app.flush_sem_log(&mut client, &win);
 
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {

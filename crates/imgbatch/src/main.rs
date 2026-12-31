@@ -20,7 +20,10 @@ mod app {
     use alloc::string::String;
     use alloc::vec::Vec;
 
-    use app_semantic::{dispatch_semantic_act, is_alt_f4, SemanticOutcome};
+    use app_semantic::{
+        dispatch_semantic_act_logged, is_alt_f4, LogActor, LogKind, LogLevel, SemanticLogger,
+        SemanticOutcome, NID_APP_CTL,
+    };
     use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
     use uitk::{
         fonts, fonts::Weight, theme, vk_to_ascii, widgets, GuiClient, ShmWindow, UiEvent,
@@ -35,11 +38,18 @@ mod app {
 
     use crate::codecs::{decode_image, Image, ImageFormat};
     use crate::engine::{
-        format_bytes, hit_test, layout, savings_pct, slider_value_from_x, AppState, FilterKind,
-        FocusArea, Hit, Layout, Preset, ToneSlider, ViewMode, QUEUE_VISIBLE_ROWS, SCALES, WIN_H,
-        WIN_W, WIN_X, WIN_Y,
+        format_bytes, hit_test, layout, now_ms, savings_pct, slider_value_from_x, AppState,
+        FilterKind, FocusArea, Hit, Layout, Preset, ToneSlider, ViewMode, QUEUE_VISIBLE_ROWS,
+        SCALES, WIN_H, WIN_W, WIN_X, WIN_Y,
     };
-    use crate::semantic::{build_semantic_tree, handle_semantic_act_with_effect, SemanticEffect};
+    use crate::semantic::{
+        build_semantic_tree, handle_semantic_act_with_effect, merge_semantic_log, SemanticEffect,
+        NID_ADD_SAMPLE, NID_EXPORT_BATCH, NID_FILTER_BASE, NID_FILTER_CLEAR, NID_FLIP_H,
+        NID_FORMAT_BASE, NID_OXI_OPT, NID_PRESET_BASE, NID_PREVIEW_SUMMARY, NID_QUEUE_CHECK_BASE,
+        NID_QUEUE_FILTER, NID_QUEUE_ITEM_BASE, NID_QUEUE_SCROLL, NID_REMOVE_ITEM, NID_RESET,
+        NID_ROTATE, NID_SAMPLER, NID_SCALE_BASE, NID_SCAN_HOME, NID_SCROLL_DOWN, NID_SCROLL_UP,
+        NID_SPLIT_POS, NID_TOGGLE_ALL, NID_TONE_BASE, NID_VIEW_TAB_BASE,
+    };
 
     const APP_DATA_ROOT: &str = "/home/.appdata";
     const APP_DATA_DIR: &str = "/home/.appdata/imgbatch";
@@ -97,26 +107,53 @@ mod app {
     }
 
     fn load_saved_config(state: &mut AppState) {
+        let ts = now_ms();
         if let Some(bytes) = read_file_capped(CONFIG_PATH, 16 * 1024) {
             if let Ok(text) = core::str::from_utf8(&bytes) {
                 state.apply_serialized_config(text);
+                state.sem_log.log_file(
+                    ts,
+                    LogActor::App,
+                    "config.load",
+                    CONFIG_PATH,
+                    &format!("{}B", bytes.len()),
+                );
+            } else {
+                state
+                    .sem_log
+                    .log_error(ts, 0, "config.load", CONFIG_PATH, "invalid utf8");
             }
         }
     }
 
-    fn save_config(state: &AppState) {
+    fn save_config(state: &mut AppState, actor: LogActor) {
         ensure_app_dirs();
+        let ts = now_ms();
         let text = state.serialize_config();
-        let _ = write_file_bytes(CONFIG_PATH, text.as_bytes());
+        match write_file_bytes(CONFIG_PATH, text.as_bytes()) {
+            Ok(()) => state.sem_log.log_file(
+                ts,
+                actor,
+                "config.save",
+                CONFIG_PATH,
+                &format!("{}B", text.len()),
+            ),
+            Err(()) => {
+                state
+                    .sem_log
+                    .log_error(ts, 0, "config.save", CONFIG_PATH, "write failed")
+            }
+        }
     }
 
-    fn scan_home_images(state: &mut AppState) {
+    fn scan_home_images(state: &mut AppState, actor: LogActor) {
         const DIRS: [&str; 4] = [
             "/home",
             "/home/Pictures",
             "/home/Downloads",
             "/home/.appdata/imgbatch/out",
         ];
+        let ts = now_ms();
         let mut added = 0usize;
         let mut scanned_dirs = 0usize;
         for dir in DIRS {
@@ -177,15 +214,62 @@ mod app {
                 scanned_dirs
             );
         }
+        state.sem_log.log_file(
+            ts,
+            actor,
+            "scan.home",
+            "/home",
+            &format!("dirs={} added={}", scanned_dirs, added),
+        );
     }
 
-    fn export_batch(state: &mut AppState) {
+    fn export_batch(state: &mut AppState, actor: LogActor) {
         ensure_app_dirs();
-        state.run_batch_export(|filename, bytes| {
+        let ts = now_ms();
+        let (ok, fail, total_bytes) = state.run_batch_export(|filename, bytes| {
             let full = format!("{}/{}", EXPORT_DIR, filename);
             write_file_bytes(&full, bytes)?;
             Ok(full)
         });
+        if fail > 0 {
+            state.sem_log.log_error(
+                ts,
+                NID_EXPORT_BATCH,
+                "batch.export",
+                EXPORT_DIR,
+                &format!("ok={} fail={} {}B", ok, fail, total_bytes),
+            );
+        } else {
+            state.sem_log.log_file(
+                ts,
+                actor,
+                "batch.export",
+                EXPORT_DIR,
+                &format!(
+                    "{} {} files ({}B)",
+                    ok,
+                    state.config.format.label(),
+                    total_bytes
+                ),
+            );
+        }
+    }
+
+    fn log_exit(state: &mut AppState, client: &mut GuiClient, wid: u32, reason: &str) {
+        state.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "imgbatch",
+            reason,
+        );
+        let _ = state.sem_log.flush_to_os(client, wid);
     }
 
     // ========================================================================
@@ -1415,62 +1499,144 @@ mod app {
     }
 
     fn handle_click(state: &mut AppState, hit: Hit, px: i32, l: &Layout) -> bool {
+        let ts = now_ms();
         let mut config_changed = true;
         match hit {
-            Hit::Preset(p) => state.apply_preset(p),
-            Hit::Reset => state.reset_pipeline(),
+            Hit::Preset(p) => {
+                state.apply_preset(p);
+                let idx = Preset::ALL.iter().position(|&x| x == p).unwrap_or(0);
+                state
+                    .sem_log
+                    .log_human(ts, NID_PRESET_BASE + idx as u32, "preset", p.label(), "click");
+            }
+            Hit::Reset => {
+                state.reset_pipeline();
+                state
+                    .sem_log
+                    .log_human(ts, NID_RESET, "reset", "Reset Pipeline", "neutral");
+            }
             Hit::ScanHome => {
-                scan_home_images(state);
+                state
+                    .sem_log
+                    .log_human(ts, NID_SCAN_HOME, "scan", "Scan /home", "click");
+                scan_home_images(state, LogActor::Human);
                 config_changed = false;
             }
             Hit::ToggleAll => {
                 state.toggle_all_enabled();
+                state.sem_log.log_human(
+                    ts,
+                    NID_TOGGLE_ALL,
+                    "toggle_all",
+                    "Toggle All",
+                    &format!("{}/{}", state.enabled_count(), state.queue.len()),
+                );
                 config_changed = false;
             }
             Hit::ExportBatch => {
-                export_batch(state);
+                state
+                    .sem_log
+                    .log_human(ts, NID_EXPORT_BATCH, "export", "Export Batch", "click");
+                export_batch(state, LogActor::Human);
                 config_changed = false;
             }
             Hit::QueueScrollUp => {
                 state.scroll_queue(-1);
+                state.sem_log.log_human(
+                    ts,
+                    NID_SCROLL_UP,
+                    "scroll",
+                    "Batch Queue List",
+                    &format!("up offset={}", state.scroll),
+                );
                 config_changed = false;
             }
             Hit::QueueScrollDown => {
                 state.scroll_queue(1);
+                state.sem_log.log_human(
+                    ts,
+                    NID_SCROLL_DOWN,
+                    "scroll",
+                    "Batch Queue List",
+                    &format!("down offset={}", state.scroll),
+                );
                 config_changed = false;
             }
             Hit::FilterBox => {
                 state.set_focus(FocusArea::QueueFilter);
+                state
+                    .sem_log
+                    .log_human(ts, NID_QUEUE_FILTER, "focus", "Queue Filter", "click");
                 config_changed = false;
             }
             Hit::FilterClear => {
                 state.clear_filter();
                 state.focus = FocusArea::QueueList;
+                state
+                    .sem_log
+                    .log_human(ts, NID_FILTER_CLEAR, "clear", "Queue Filter", "cleared");
                 config_changed = false;
             }
             Hit::QueueCheck(idx) => {
                 state.focus = FocusArea::QueueList;
                 state.toggle_item_enabled(idx);
+                let enabled = state.queue.get(idx).map(|q| q.enabled).unwrap_or(false);
+                state.sem_log.log_human(
+                    ts,
+                    NID_QUEUE_CHECK_BASE,
+                    "toggle",
+                    "Queue Item",
+                    &format!("idx={} enabled={}", idx, enabled),
+                );
                 config_changed = false;
             }
             Hit::QueueRow(idx) => {
                 state.focus = FocusArea::QueueList;
                 state.select_index(idx);
+                let name = state
+                    .selected_item()
+                    .map(|q| q.name.clone())
+                    .unwrap_or_default();
+                state
+                    .sem_log
+                    .log_human(ts, NID_QUEUE_ITEM_BASE, "select", &name, &format!("idx={}", idx));
                 config_changed = false;
             }
             Hit::AddSample => {
                 state.focus = FocusArea::QueueList;
                 state.add_extra_sample();
+                state.sem_log.log_human(
+                    ts,
+                    NID_ADD_SAMPLE,
+                    "queue.add",
+                    "Add Sample",
+                    &format!("len={}", state.queue.len()),
+                );
                 config_changed = false;
             }
             Hit::RemoveItem => {
                 state.focus = FocusArea::QueueList;
                 state.remove_selected();
+                state.sem_log.log_human(
+                    ts,
+                    NID_REMOVE_ITEM,
+                    "queue.remove",
+                    "Remove Selected",
+                    &format!("len={}", state.queue.len()),
+                );
                 config_changed = false;
             }
             Hit::ViewTab(mode) => {
                 state.focus = FocusArea::Preview;
                 state.set_view_mode(mode);
+                let idx = ViewMode::ALL.iter().position(|&m| m == mode).unwrap_or(0);
+                state.sem_log.log_human(
+                    ts,
+                    NID_VIEW_TAB_BASE + idx as u32,
+                    "view",
+                    mode.label(),
+                    "select",
+                );
             }
             Hit::ViewportSplit => {
                 state.focus = FocusArea::Preview;
@@ -1480,41 +1646,136 @@ mod app {
                     state.set_view_mode(ViewMode::Split);
                     state.set_split_from_x(px, l.viewport);
                 }
+                state.sem_log.log_human(
+                    ts,
+                    NID_SPLIT_POS,
+                    "split",
+                    "Split Position (%)",
+                    &format!("{}%", (state.split_permille + 5) / 10),
+                );
             }
-            Hit::Scale(pct) => state.set_scale(pct),
-            Hit::SamplerToggle => state.toggle_bilinear(),
-            Hit::Rotate90 => state.rotate_90(),
-            Hit::FlipH => state.toggle_flip_h(),
-            Hit::Filter(f) => state.toggle_filter(f),
+            Hit::Scale(pct) => {
+                state.set_scale(pct);
+                let idx = SCALES.iter().position(|&s| s == pct).unwrap_or(0);
+                state.sem_log.log_human(
+                    ts,
+                    NID_SCALE_BASE + idx as u32,
+                    "scale",
+                    "Resize",
+                    &format!("{}%", pct),
+                );
+            }
+            Hit::SamplerToggle => {
+                state.toggle_bilinear();
+                state.sem_log.log_human(
+                    ts,
+                    NID_SAMPLER,
+                    "sampler",
+                    "Bilinear Sampler",
+                    if state.config.bilinear { "bilinear" } else { "nearest" },
+                );
+            }
+            Hit::Rotate90 => {
+                state.rotate_90();
+                state.sem_log.log_human(
+                    ts,
+                    NID_ROTATE,
+                    "rotate",
+                    "Rotate 90",
+                    &format!("{}deg", (state.config.rotation as u32) * 90),
+                );
+            }
+            Hit::FlipH => {
+                state.toggle_flip_h();
+                state.sem_log.log_human(
+                    ts,
+                    NID_FLIP_H,
+                    "flip",
+                    "Flip Horizontal",
+                    if state.config.flip_h { "on" } else { "off" },
+                );
+            }
+            Hit::Filter(f) => {
+                state.toggle_filter(f);
+                let idx = FilterKind::ALL.iter().position(|&x| x == f).unwrap_or(0);
+                state.sem_log.log_human(
+                    ts,
+                    NID_FILTER_BASE + idx as u32,
+                    "filter",
+                    f.label(),
+                    if state.config.filter_enabled(f) { "on" } else { "off" },
+                );
+            }
             Hit::SliderMinus(s) => {
                 state.focus = FocusArea::Tone(s);
                 state.nudge_tone(s, -1);
+                let idx = ToneSlider::ALL.iter().position(|&t| t == s).unwrap_or(0);
+                state.sem_log.log_human(
+                    ts,
+                    NID_TONE_BASE + (idx as u32) * 3,
+                    "tone",
+                    s.label(),
+                    &format!("{}", state.config.tone_value(s)),
+                );
             }
             Hit::SliderPlus(s) => {
                 state.focus = FocusArea::Tone(s);
                 state.nudge_tone(s, 1);
+                let idx = ToneSlider::ALL.iter().position(|&t| t == s).unwrap_or(0);
+                state.sem_log.log_human(
+                    ts,
+                    NID_TONE_BASE + (idx as u32) * 3 + 2,
+                    "tone",
+                    s.label(),
+                    &format!("{}", state.config.tone_value(s)),
+                );
             }
             Hit::SliderTrack(s) => {
                 state.focus = FocusArea::Tone(s);
                 let idx = ToneSlider::ALL.iter().position(|&t| t == s).unwrap_or(0);
                 let val = slider_value_from_x(s, l.sliders[idx].track, px);
                 state.set_tone(s, val);
+                state.sem_log.log_human(
+                    ts,
+                    NID_TONE_BASE + (idx as u32) * 3 + 1,
+                    "tone",
+                    s.label(),
+                    &format!("{}", val),
+                );
             }
-            Hit::Format(fmt) => state.set_format(fmt),
+            Hit::Format(fmt) => {
+                state.set_format(fmt);
+                let idx = ImageFormat::ALL.iter().position(|&f| f == fmt).unwrap_or(0);
+                state.sem_log.log_human(
+                    ts,
+                    NID_FORMAT_BASE + idx as u32,
+                    "format",
+                    fmt.label(),
+                    "select",
+                );
+            }
             Hit::OxiToggle => {
                 if state.config.format != ImageFormat::Png {
                     config_changed = false;
                 }
                 state.toggle_oxi_opt();
+                state.sem_log.log_human(
+                    ts,
+                    NID_OXI_OPT,
+                    "oxi",
+                    "PNG OxiOpt",
+                    if state.config.oxi_opt { "on" } else { "off" },
+                );
             }
         }
         if config_changed {
-            save_config(state);
+            save_config(state, LogActor::Human);
         }
         true
     }
 
     fn handle_key(state: &mut AppState, vk: u16, mods: u32) -> bool {
+        let ts = now_ms();
         let ctrl = (mods & MOD_CTRL) != 0;
         let alt = (mods & MOD_ALT) != 0;
         let shift = (mods & MOD_SHIFT) != 0;
@@ -1524,17 +1785,26 @@ mod app {
             match vk {
                 0x53 => {
                     // Ctrl+S: Export Batch
-                    export_batch(state);
+                    state
+                        .sem_log
+                        .log_human(ts, NID_EXPORT_BATCH, "key.export", "Export Batch", "Ctrl+S");
+                    export_batch(state, LogActor::Human);
                     return true;
                 }
                 0x46 => {
                     // Ctrl+F: Focus Queue Filter
                     state.set_focus(FocusArea::QueueFilter);
+                    state
+                        .sem_log
+                        .log_human(ts, NID_QUEUE_FILTER, "key.focus", "Queue Filter", "Ctrl+F");
                     return true;
                 }
                 0x41 => {
                     // Ctrl+A: Toggle All queued items
                     state.toggle_all_enabled();
+                    state
+                        .sem_log
+                        .log_human(ts, NID_TOGGLE_ALL, "key.toggle_all", "Toggle All", "Ctrl+A");
                     return true;
                 }
                 _ => return false,
@@ -1544,6 +1814,9 @@ mod app {
         // Tab / Shift+Tab switches keyboard focus across panes/controls
         if vk == VK_TAB && !alt {
             state.cycle_focus(!shift);
+            state
+                .sem_log
+                .log_human(ts, NID_APP_CTL, "key.focus", state.focus.label(), "Tab");
             return true;
         }
 
@@ -1552,11 +1825,21 @@ mod app {
             match vk {
                 VK_BACK => {
                     state.pop_filter_char();
+                    state.sem_log.log_human(
+                        ts,
+                        NID_QUEUE_FILTER,
+                        "edit",
+                        "Queue Filter",
+                        &state.filter_text.clone(),
+                    );
                     return true;
                 }
                 VK_ESCAPE => {
                     if !state.filter_text.is_empty() {
                         state.clear_filter();
+                        state
+                            .sem_log
+                            .log_human(ts, NID_QUEUE_FILTER, "clear", "Queue Filter", "Esc");
                     } else {
                         state.set_focus(FocusArea::QueueList);
                     }
@@ -1564,6 +1847,13 @@ mod app {
                 }
                 VK_RETURN => {
                     state.set_focus(FocusArea::QueueList);
+                    state.sem_log.log_human(
+                        ts,
+                        NID_QUEUE_FILTER,
+                        "commit",
+                        "Queue Filter",
+                        &state.filter_text.clone(),
+                    );
                     return true;
                 }
                 VK_UP => {
@@ -1579,6 +1869,13 @@ mod app {
                         if let Some(ch) = vk_to_ascii(vk, mods) {
                             if (0x20..=0x7E).contains(&ch) {
                                 state.push_filter_char(ch as char);
+                                state.sem_log.log_human(
+                                    ts,
+                                    NID_QUEUE_FILTER,
+                                    "edit",
+                                    "Queue Filter",
+                                    &state.filter_text.clone(),
+                                );
                                 return true;
                             }
                         }
@@ -1591,29 +1888,71 @@ mod app {
         match vk {
             VK_UP => {
                 state.move_selection(-1);
+                state.sem_log.log_human(
+                    ts,
+                    NID_QUEUE_SCROLL,
+                    "key.nav",
+                    "Batch Queue List",
+                    &format!("sel={}", state.selected),
+                );
                 return true;
             }
             VK_DOWN => {
                 state.move_selection(1);
+                state.sem_log.log_human(
+                    ts,
+                    NID_QUEUE_SCROLL,
+                    "key.nav",
+                    "Batch Queue List",
+                    &format!("sel={}", state.selected),
+                );
                 return true;
             }
             VK_LEFT => {
                 if let FocusArea::Tone(slider) = state.focus {
                     state.nudge_tone(slider, -1);
-                    save_config(state);
+                    save_config(state, LogActor::Human);
+                    state.sem_log.log_human(
+                        ts,
+                        NID_TONE_BASE + 1,
+                        "key.tone",
+                        slider.label(),
+                        &format!("{}", state.config.tone_value(slider)),
+                    );
                 } else {
                     state.set_split_permille(state.split_permille - 50);
-                    save_config(state);
+                    save_config(state, LogActor::Human);
+                    state.sem_log.log_human(
+                        ts,
+                        NID_SPLIT_POS,
+                        "key.split",
+                        "Split Position (%)",
+                        &format!("{}%", (state.split_permille + 5) / 10),
+                    );
                 }
                 return true;
             }
             VK_RIGHT => {
                 if let FocusArea::Tone(slider) = state.focus {
                     state.nudge_tone(slider, 1);
-                    save_config(state);
+                    save_config(state, LogActor::Human);
+                    state.sem_log.log_human(
+                        ts,
+                        NID_TONE_BASE + 1,
+                        "key.tone",
+                        slider.label(),
+                        &format!("{}", state.config.tone_value(slider)),
+                    );
                 } else {
                     state.set_split_permille(state.split_permille + 50);
-                    save_config(state);
+                    save_config(state, LogActor::Human);
+                    state.sem_log.log_human(
+                        ts,
+                        NID_SPLIT_POS,
+                        "key.split",
+                        "Split Position (%)",
+                        &format!("{}%", (state.split_permille + 5) / 10),
+                    );
                 }
                 return true;
             }
@@ -1627,12 +1966,12 @@ mod app {
                     }
                     FocusArea::Preview => {
                         state.set_split_permille(150);
-                        save_config(state);
+                        save_config(state, LogActor::Human);
                     }
                     FocusArea::Tone(slider) => {
                         let (lo, _, _) = slider.range();
                         state.set_tone(slider, lo);
-                        save_config(state);
+                        save_config(state, LogActor::Human);
                     }
                     FocusArea::QueueFilter => {}
                 }
@@ -1648,12 +1987,12 @@ mod app {
                     }
                     FocusArea::Preview => {
                         state.set_split_permille(850);
-                        save_config(state);
+                        save_config(state, LogActor::Human);
                     }
                     FocusArea::Tone(slider) => {
                         let (_, hi, _) = slider.range();
                         state.set_tone(slider, hi);
-                        save_config(state);
+                        save_config(state, LogActor::Human);
                     }
                     FocusArea::QueueFilter => {}
                 }
@@ -1661,6 +2000,9 @@ mod app {
             }
             VK_DELETE => {
                 state.remove_selected();
+                state
+                    .sem_log
+                    .log_human(ts, NID_REMOVE_ITEM, "key.remove", "Batch Queue List", "Del");
                 return true;
             }
             VK_SPACE => {
@@ -1671,11 +2013,18 @@ mod app {
                             .position(|&m| m == state.view_mode)
                             .unwrap_or(0);
                         state.set_view_mode(ViewMode::ALL[(cur + 1) % ViewMode::ALL.len()]);
-                        save_config(state);
+                        save_config(state, LogActor::Human);
+                        state.sem_log.log_human(
+                            ts,
+                            NID_PREVIEW_SUMMARY,
+                            "key.view",
+                            state.view_mode.label(),
+                            "Space",
+                        );
                     }
                     FocusArea::Tone(slider) => {
                         state.set_tone(slider, 0);
-                        save_config(state);
+                        save_config(state, LogActor::Human);
                     }
                     _ => {
                         state.toggle_item_enabled(state.selected);
@@ -1690,12 +2039,18 @@ mod app {
                     state.set_focus(FocusArea::QueueList);
                 } else {
                     state.reset_pipeline();
-                    save_config(state);
+                    save_config(state, LogActor::Human);
+                    state
+                        .sem_log
+                        .log_human(ts, NID_RESET, "key.reset", "Reset Pipeline", "Esc");
                 }
                 return true;
             }
             VK_RETURN => {
-                export_batch(state);
+                state
+                    .sem_log
+                    .log_human(ts, NID_EXPORT_BATCH, "key.export", "Export Batch", "Enter");
+                export_batch(state, LogActor::Human);
                 return true;
             }
             _ => {}
@@ -1729,11 +2084,11 @@ mod app {
                 state.set_format(next);
             }
             b'o' => {
-                scan_home_images(state);
+                scan_home_images(state, LogActor::Human);
                 save = false;
             }
             b'e' => {
-                export_batch(state);
+                export_batch(state, LogActor::Human);
                 save = false;
             }
             b'0' => state.reset_pipeline(),
@@ -1743,8 +2098,15 @@ mod app {
             }
             _ => return false,
         }
+        state.sem_log.log_human(
+            ts,
+            NID_APP_CTL,
+            "key.shortcut",
+            "ImgBatch",
+            &format!("'{}'", low as char),
+        );
         if save {
-            save_config(state);
+            save_config(state, LogActor::Human);
         }
         true
     }
@@ -1772,6 +2134,7 @@ mod app {
 
         draw_app(&mut client, &mut win, &font, &state, hovered);
         build_semantic_tree(&state, &l).commit_if_changed(&mut client, &win, &mut semantic_hash);
+        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -1783,6 +2146,7 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
+                        log_exit(&mut state, &mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1795,26 +2159,50 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::SemanticAct(act) => {
-                        let mutated =
-                            dispatch_semantic_act(act, &win, &mut client, |nid, action| {
-                                let (outcome, effect) =
+                        let ts = now_ms();
+                        let pre_tree = build_semantic_tree(&state, &l);
+                        let mut effect = SemanticEffect::None;
+                        let mut log = core::mem::replace(
+                            &mut state.sem_log,
+                            SemanticLogger::new("imgbatch"),
+                        );
+                        let mutated = dispatch_semantic_act_logged(
+                            act,
+                            &win,
+                            &mut client,
+                            &mut log,
+                            ts,
+                            Some(&pre_tree),
+                            |nid, action| {
+                                let (outcome, eff) =
                                     handle_semantic_act_with_effect(&mut state, nid, action);
                                 if outcome == SemanticOutcome::Ok {
-                                    match effect {
-                                        SemanticEffect::None => {}
-                                        SemanticEffect::PersistConfig => save_config(&state),
-                                        SemanticEffect::ScanHome => scan_home_images(&mut state),
-                                        SemanticEffect::ExportBatch => export_batch(&mut state),
-                                    }
+                                    effect = eff;
                                 }
                                 outcome
-                            });
+                            },
+                        );
+                        let domain_log = core::mem::replace(&mut state.sem_log, log);
+                        merge_semantic_log(&mut state.sem_log, &domain_log);
+                        match effect {
+                            SemanticEffect::None => {}
+                            SemanticEffect::PersistConfig => {
+                                save_config(&mut state, LogActor::Agent);
+                            }
+                            SemanticEffect::ScanHome => {
+                                scan_home_images(&mut state, LogActor::Agent);
+                            }
+                            SemanticEffect::ExportBatch => {
+                                export_batch(&mut state, LogActor::Agent);
+                            }
+                        }
                         if mutated {
                             redraw = true;
                         }
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if is_alt_f4(k.vk, k.modifiers) {
+                            log_exit(&mut state, &mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -1828,6 +2216,7 @@ mod app {
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                log_exit(&mut state, &mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1889,8 +2278,33 @@ mod app {
                             }
                         },
                         POINTER_KIND_UP => {
-                            if let Some(DragMode::Slider(_)) | Some(DragMode::Split) = drag {
-                                save_config(&state);
+                            let ts = now_ms();
+                            match drag {
+                                Some(DragMode::Slider(s)) => {
+                                    save_config(&mut state, LogActor::Human);
+                                    let idx = ToneSlider::ALL
+                                        .iter()
+                                        .position(|&t| t == s)
+                                        .unwrap_or(0);
+                                    state.sem_log.log_human(
+                                        ts,
+                                        NID_TONE_BASE + (idx as u32) * 3 + 1,
+                                        "slider.commit",
+                                        s.label(),
+                                        &format!("{}", state.config.tone_value(s)),
+                                    );
+                                }
+                                Some(DragMode::Split) => {
+                                    save_config(&mut state, LogActor::Human);
+                                    state.sem_log.log_human(
+                                        ts,
+                                        NID_SPLIT_POS,
+                                        "split.commit",
+                                        "Split Position (%)",
+                                        &format!("{}%", (state.split_permille + 5) / 10),
+                                    );
+                                }
+                                _ => {}
                             }
                             drag = None;
                         }
@@ -1898,6 +2312,13 @@ mod app {
                             if l.queue_panel.contains_point(p.x, p.y) {
                                 let step = if p.wheel > 0 { -1 } else { 1 };
                                 state.scroll_queue(step);
+                                state.sem_log.log_human(
+                                    now_ms(),
+                                    NID_QUEUE_SCROLL,
+                                    "wheel.scroll",
+                                    "Batch Queue List",
+                                    &format!("offset={}", state.scroll),
+                                );
                                 redraw = true;
                             }
                         }
@@ -1917,6 +2338,7 @@ mod app {
                     &mut semantic_hash,
                 );
             }
+            let _ = state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -1928,4 +2350,10 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let l = engine::layout();
+        let state = engine::AppState::new();
+        println!("{}", semantic::schema_json(&state, &l));
+    }
+}

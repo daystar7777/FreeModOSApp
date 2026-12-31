@@ -17,8 +17,10 @@ mod ui;
 #[cfg(target_os = "none")]
 mod app {
     use alloc::{format, string::String};
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
     use gui_core::Font8x16;
     use uitk::{vk_to_ascii, GuiClient, ShmWindow, UiEvent};
+    use userlib::syscall;
     use winproto::{
         CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, MOD_SHIFT,
         POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK,
@@ -32,11 +34,27 @@ mod app {
         STRUCT_VISIBLE_ROWS, VISIBLE_ROWS, WIN_H, WIN_W, WIN_X, WIN_Y,
     };
     use crate::fs_os;
-    use crate::semantic::{self, SemanticEffect};
+    use crate::semantic::{
+        self, merge_semantic_log, SemanticEffect, NID_APP_CTL, NODE_APPEND_ROW_BTN, NODE_BIT_BASE,
+        NODE_BMK_ADD_BTN, NODE_BMK_BTN, NODE_BMK_DEL_BTN, NODE_BMK_ROW_BASE, NODE_COPY_BTN,
+        NODE_ENDIAN_BTN, NODE_FILES_HOME_BTN, NODE_FILES_NEW_BTN, NODE_FILES_REFRESH_BTN,
+        NODE_FILES_SAMPLES_BTN, NODE_FILES_SAVEAS_BTN, NODE_FILES_SCROLL, NODE_FILES_UP_BTN,
+        NODE_FILE_ROW_BASE, NODE_FIND_BTN, NODE_HEX_DOCUMENT, NODE_HEX_SCROLLBAR,
+        NODE_INSP_ENDIAN_BTN, NODE_INSP_ROW_BASE, NODE_NEXT_BTN, NODE_PRESET_DATA,
+        NODE_PRESET_ELF64, NODE_PRESET_PE64, NODE_PRESET_PNG, NODE_QUICK_JUMP_0, NODE_QUICK_JUMP_1,
+        NODE_REDO_BTN, NODE_SAVE_BTN, NODE_SEARCH_INPUT, NODE_SEARCH_MODE_BTN, NODE_STRUCT_ROW_BASE,
+        NODE_STRUCT_SCROLL, NODE_TAB_FILES, NODE_TAB_INSPECT, NODE_TAB_STRUCT, NODE_UNDO_BTN,
+        NODE_ZERO_SEL_BTN,
+    };
     use crate::ui::{self, PointerUi};
 
     const VK_F3: u16 = 0x72;
     const VK_F5: u16 = 0x74;
+
+    #[inline]
+    fn now_ms() -> u64 {
+        syscall::clock_ns() / 1_000_000
+    }
 
     struct App {
         state: HexViewState,
@@ -71,10 +89,18 @@ mod app {
 
     impl App {
         fn new() -> Self {
+            let ts = now_ms();
             let _ = fs_os::seed_samples();
-            let mut state = HexViewState::new_default();
+            let mut state = HexViewState::new_default_at(ts);
             if let Some(saved) = fs_os::load_state_text() {
                 state.apply_serialized_state(&saved);
+                state.sem_log.log_file(
+                    ts,
+                    LogActor::App,
+                    "state.load",
+                    crate::engine::STATE_PATH,
+                    &format!("endian={}", state.endian.short()),
+                );
             }
             let mut app = Self {
                 state,
@@ -84,8 +110,25 @@ mod app {
                 drag_scroll: false,
                 semantic_hash: 0,
             };
-            app.refresh_file_list(false);
+            app.refresh_file_list(false, LogActor::App);
             app
+        }
+
+        fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+            self.state.sem_log.record(
+                now_ms(),
+                NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::Human,
+                false,
+                true,
+                "app.exit",
+                "hexview",
+                reason,
+            );
+            let _ = self.state.sem_log.flush_to_os(client, wid);
         }
 
         fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
@@ -96,10 +139,10 @@ mod app {
         fn apply_semantic_effect(&mut self, client: &mut GuiClient, eff: SemanticEffect) {
             match eff {
                 SemanticEffect::PersistState => {
-                    self.persist_state();
+                    self.persist_state(LogActor::Agent);
                 }
                 SemanticEffect::SaveBuffer { force_appdata } => {
-                    self.save_current_buffer(force_appdata);
+                    self.save_current_buffer(force_appdata, LogActor::Agent);
                 }
                 SemanticEffect::CopySelection => {
                     let hex = self.state.selected_hex_string();
@@ -115,46 +158,58 @@ mod app {
                     }
                 }
                 SemanticEffect::RefreshFileList { notify } => {
-                    self.refresh_file_list(notify);
+                    self.refresh_file_list(notify, LogActor::Agent);
                     if self.state.dirty_state_persist {
-                        self.persist_state();
+                        self.persist_state(LogActor::Agent);
                     }
                 }
                 SemanticEffect::NavigateSamplesDir => {
                     let _ = fs_os::seed_samples();
-                    self.refresh_file_list(true);
-                    self.persist_state();
+                    self.refresh_file_list(true, LogActor::Agent);
+                    self.persist_state(LogActor::Agent);
                 }
                 SemanticEffect::OpenFileEntry(idx) => {
-                    self.open_file_entry(idx);
+                    self.open_file_entry(idx, LogActor::Agent);
                 }
             }
         }
 
-        fn persist_state(&mut self) {
+        fn persist_state(&mut self, actor: LogActor) {
+            let ts = now_ms();
             let text = self.state.serialize_state();
             fs_os::save_state_text(&text);
             self.state.dirty_state_persist = false;
+            self.state.sem_log.log_file(
+                ts,
+                actor,
+                "state.save",
+                crate::engine::STATE_PATH,
+                &format!("{}B", text.len()),
+            );
         }
 
-        fn refresh_file_list(&mut self, notify: bool) {
+        fn refresh_file_list(&mut self, notify: bool, actor: LogActor) {
+            let ts = now_ms();
             match fs_os::list_directory(&self.state.browse_dir) {
                 Ok(entries) => {
                     self.state.file_entries = entries;
                     let max_s = self.state.file_entries.len().saturating_sub(FILE_VISIBLE_ROWS);
                     self.state.file_scroll = self.state.file_scroll.min(max_s);
+                    let cnt = self.state.file_entries.len();
+                    let dir = self.state.browse_dir.clone();
+                    self.state
+                        .sem_log
+                        .log_file(ts, actor, "dir.list", &dir, &format!("{cnt} items"));
                     if notify {
-                        self.state.set_status(
-                            StatusTone::Info,
-                            format!(
-                                "Listed {} items in {}",
-                                self.state.file_entries.len(),
-                                self.state.browse_dir
-                            ),
-                        );
+                        self.state
+                            .set_status(StatusTone::Info, format!("Listed {cnt} items in {dir}"));
                     }
                 }
                 Err(_) => {
+                    let prev_dir = self.state.browse_dir.clone();
+                    self.state
+                        .sem_log
+                        .log_error(ts, NODE_FILES_REFRESH_BTN, "dir.list", &prev_dir, "read failed");
                     if self.state.browse_dir != "/home" {
                         self.state.browse_dir = String::from("/home");
                         if let Ok(entries) = fs_os::list_directory("/home") {
@@ -168,7 +223,8 @@ mod app {
             }
         }
 
-        fn save_current_buffer(&mut self, force_appdata: bool) {
+        fn save_current_buffer(&mut self, force_appdata: bool, actor: LogActor) {
+            let ts = now_ms();
             let _ = fs_os::ensure_appdata_dirs();
             let target = if !force_appdata {
                 self.state
@@ -187,19 +243,30 @@ mod app {
                 Ok(()) => {
                     let len = self.state.data.len();
                     self.state.mark_saved(Some(target.clone()));
+                    self.state.sem_log.log_file(
+                        ts,
+                        actor,
+                        "file.save",
+                        &target,
+                        &format!("{len}B"),
+                    );
                     self.state
                         .set_status(StatusTone::Ok, format!("Saved {len} bytes to {target}"));
-                    self.refresh_file_list(false);
-                    self.persist_state();
+                    self.refresh_file_list(false, actor);
+                    self.persist_state(actor);
                 }
                 Err(e) => {
+                    let msg = format!("Save failed ({target}): {e}");
                     self.state
-                        .set_status(StatusTone::Error, format!("Save failed ({target}): {e}"));
+                        .sem_log
+                        .log_error(ts, NODE_SAVE_BTN, "file.save", &target, &msg);
+                    self.state.set_status(StatusTone::Error, msg);
                 }
             }
         }
 
-        fn open_file_entry(&mut self, idx: usize) {
+        fn open_file_entry(&mut self, idx: usize, actor: LogActor) {
+            let ts = now_ms();
             let Some(ent) = self.state.file_entries.get(idx).cloned() else {
                 return;
             };
@@ -207,8 +274,8 @@ mod app {
             if ent.is_dir {
                 self.state.browse_dir = full;
                 self.state.file_scroll = 0;
-                self.refresh_file_list(true);
-                self.persist_state();
+                self.refresh_file_list(true, actor);
+                self.persist_state(actor);
                 return;
             }
             match fs_os::load_binary_file(&full) {
@@ -216,6 +283,13 @@ mod app {
                     let len = bytes.len();
                     self.state.load_buffer(ent.name.clone(), Some(full.clone()), None, bytes);
                     let note = if truncated { " (capped 256 KiB)" } else { "" };
+                    self.state.sem_log.log_file(
+                        ts,
+                        actor,
+                        "file.open",
+                        &full,
+                        &format!("{len}B {}", self.state.analysis.badge),
+                    );
                     self.state.set_status(
                         StatusTone::Ok,
                         format!(
@@ -224,7 +298,12 @@ mod app {
                         ),
                     );
                 }
-                Err(e) => self.state.set_status(StatusTone::Error, e),
+                Err(e) => {
+                    self.state
+                        .sem_log
+                        .log_error(ts, NODE_FILE_ROW_BASE, "file.open", &full, &e);
+                    self.state.set_status(StatusTone::Error, e);
+                }
             }
         }
 
@@ -238,16 +317,75 @@ mod app {
             let rel = (y - sb.top).clamp(0, sb.height().max(1));
             let row = (rel as usize * max_s) / (sb.height().max(1) as usize);
             self.state.scroll_row = row.min(max_s);
+            let sr = self.state.scroll_row;
+            self.state.sem_log.log_human(
+                now_ms(),
+                NODE_HEX_SCROLLBAR,
+                "scroll.drag",
+                "Hex Scrollbar",
+                &format!("row={sr}"),
+            );
+        }
+
+        fn log_human_hit(&mut self, hit: HitTarget, ts: u64) {
+            use crate::formats::PresetKind;
+            let (nid, verb, target) = match hit {
+                HitTarget::Preset(PresetKind::Elf64) => (NODE_PRESET_ELF64, "click", "ELF64"),
+                HitTarget::Preset(PresetKind::Pe64) => (NODE_PRESET_PE64, "click", "PE32+"),
+                HitTarget::Preset(PresetKind::Png) => (NODE_PRESET_PNG, "click", "PNG"),
+                HitTarget::Preset(PresetKind::Vectors) => (NODE_PRESET_DATA, "click", "DATA"),
+                HitTarget::SearchModeBtn => (NODE_SEARCH_MODE_BTN, "toggle", "Search Mode"),
+                HitTarget::SearchInput => (NODE_SEARCH_INPUT, "focus", "Search Input"),
+                HitTarget::FindBtn => (NODE_FIND_BTN, "click", "Find"),
+                HitTarget::NextBtn => (NODE_NEXT_BTN, "click", "Next Match"),
+                HitTarget::EndianBtn => (NODE_ENDIAN_BTN, "toggle", "Endianness"),
+                HitTarget::InspectorEndianBadge => (NODE_INSP_ENDIAN_BTN, "toggle", "Endianness"),
+                HitTarget::UndoBtn => (NODE_UNDO_BTN, "click", "Undo"),
+                HitTarget::RedoBtn => (NODE_REDO_BTN, "click", "Redo"),
+                HitTarget::SaveBtn => (NODE_SAVE_BTN, "click", "Save File"),
+                HitTarget::CopyBtn => (NODE_COPY_BTN, "click", "Copy Hex"),
+                HitTarget::BookmarkBtn => (NODE_BMK_BTN, "toggle", "Bookmark"),
+                HitTarget::BookmarkAddBtn => (NODE_BMK_ADD_BTN, "click", "Add Bookmark"),
+                HitTarget::BookmarkDelBtn => (NODE_BMK_DEL_BTN, "click", "Delete Bookmark"),
+                HitTarget::HexCell(_) => (NODE_HEX_DOCUMENT, "click", "Hex Cell"),
+                HitTarget::AsciiCell(_) => (NODE_HEX_DOCUMENT, "click", "ASCII Cell"),
+                HitTarget::Scrollbar => (NODE_HEX_SCROLLBAR, "scroll", "Hex Scrollbar"),
+                HitTarget::SidebarTab(SidebarTab::Inspect) => (NODE_TAB_INSPECT, "select", "Inspect"),
+                HitTarget::SidebarTab(SidebarTab::Struct) => (NODE_TAB_STRUCT, "select", "Struct"),
+                HitTarget::SidebarTab(SidebarTab::Files) => (NODE_TAB_FILES, "select", "Files"),
+                HitTarget::InspectorBit(b) => {
+                    (NODE_BIT_BASE + (7 - b) as u32, "toggle", "Inspector Bit")
+                }
+                HitTarget::InspectorRow(r) => (NODE_INSP_ROW_BASE + r as u32, "select", "Inspector"),
+                HitTarget::QuickJump(0) => (NODE_QUICK_JUMP_0, "click", "Quick Jump 1"),
+                HitTarget::QuickJump(_) => (NODE_QUICK_JUMP_1, "click", "Quick Jump 2"),
+                HitTarget::AppendRowBtn => (NODE_APPEND_ROW_BTN, "click", "Append +16B"),
+                HitTarget::ZeroSelBtn => (NODE_ZERO_SEL_BTN, "click", "Zero Selection"),
+                HitTarget::StructRow(_) => (NODE_STRUCT_ROW_BASE, "select", "Struct Field"),
+                HitTarget::BookmarkRow(i) => (NODE_BMK_ROW_BASE + i as u32, "select", "Bookmark"),
+                HitTarget::FilesUpBtn => (NODE_FILES_UP_BTN, "click", "Dir Up"),
+                HitTarget::FilesHomeBtn => (NODE_FILES_HOME_BTN, "click", "Dir /home"),
+                HitTarget::FilesSamplesBtn => (NODE_FILES_SAMPLES_BTN, "click", "Dir Samples"),
+                HitTarget::FilesNewBtn => (NODE_FILES_NEW_BTN, "click", "New Buffer"),
+                HitTarget::FileRow(_) => (NODE_FILE_ROW_BASE, "open", "File Entry"),
+                HitTarget::FilesSaveAsBtn => (NODE_FILES_SAVEAS_BTN, "click", "Save to /home"),
+                HitTarget::FilesRefreshBtn => (NODE_FILES_REFRESH_BTN, "click", "Refresh Files"),
+            };
+            self.state
+                .sem_log
+                .log_human(ts, nid, verb, target, &self.state.status_msg.clone());
         }
 
         fn handle_click(&mut self, client: &mut GuiClient, hit: HitTarget, shift: bool) {
+            let ts = now_ms();
+            self.state.set_clock_ms(ts);
             if hit != HitTarget::SearchInput {
                 self.state.search_focused = false;
             }
             match hit {
                 HitTarget::Preset(kind) => {
                     self.state.load_preset(kind, None);
-                    self.persist_state();
+                    self.persist_state(LogActor::Human);
                 }
                 HitTarget::SearchModeBtn => {
                     self.state.search_mode = self.state.search_mode.next();
@@ -281,7 +419,7 @@ mod app {
                         StatusTone::Info,
                         format!("Byte order set to {}", self.state.endian.label()),
                     );
-                    self.persist_state();
+                    self.persist_state(LogActor::Human);
                 }
                 HitTarget::UndoBtn => {
                     let _ = self.state.undo();
@@ -290,7 +428,7 @@ mod app {
                     let _ = self.state.redo();
                 }
                 HitTarget::SaveBtn => {
-                    self.save_current_buffer(false);
+                    self.save_current_buffer(false, LogActor::Human);
                 }
                 HitTarget::CopyBtn => {
                     let hex = self.state.selected_hex_string();
@@ -305,11 +443,11 @@ mod app {
                 }
                 HitTarget::BookmarkBtn | HitTarget::BookmarkAddBtn => {
                     self.state.toggle_bookmark_at_cursor();
-                    self.persist_state();
+                    self.persist_state(LogActor::Human);
                 }
                 HitTarget::BookmarkDelBtn => {
                     self.state.delete_selected_bookmark();
-                    self.persist_state();
+                    self.persist_state(LogActor::Human);
                 }
                 HitTarget::HexCell(off) => {
                     self.state.edit_pane = EditPane::Hex;
@@ -323,7 +461,7 @@ mod app {
                 HitTarget::SidebarTab(tab) => {
                     self.state.sidebar_tab = tab;
                     if tab == SidebarTab::Files {
-                        self.refresh_file_list(false);
+                        self.refresh_file_list(false, LogActor::Human);
                     }
                 }
                 HitTarget::InspectorBit(bit) => {
@@ -380,38 +518,41 @@ mod app {
                 HitTarget::FilesUpBtn => {
                     self.state.browse_dir = parent_home_dir(&self.state.browse_dir);
                     self.state.file_scroll = 0;
-                    self.refresh_file_list(true);
-                    self.persist_state();
+                    self.refresh_file_list(true, LogActor::Human);
+                    self.persist_state(LogActor::Human);
                 }
                 HitTarget::FilesHomeBtn => {
                     self.state.browse_dir = String::from("/home");
                     self.state.file_scroll = 0;
-                    self.refresh_file_list(true);
-                    self.persist_state();
+                    self.refresh_file_list(true, LogActor::Human);
+                    self.persist_state(LogActor::Human);
                 }
                 HitTarget::FilesSamplesBtn => {
                     let _ = fs_os::seed_samples();
                     self.state.browse_dir = String::from(SAMPLES_DIR);
                     self.state.file_scroll = 0;
-                    self.refresh_file_list(true);
-                    self.persist_state();
+                    self.refresh_file_list(true, LogActor::Human);
+                    self.persist_state(LogActor::Human);
                 }
                 HitTarget::FilesNewBtn => {
                     self.state.new_empty_buffer(256);
                 }
                 HitTarget::FileRow(idx) => {
-                    self.open_file_entry(idx);
+                    self.open_file_entry(idx, LogActor::Human);
                 }
                 HitTarget::FilesSaveAsBtn => {
-                    self.save_current_buffer(true);
+                    self.save_current_buffer(true, LogActor::Human);
                 }
                 HitTarget::FilesRefreshBtn => {
-                    self.refresh_file_list(true);
+                    self.refresh_file_list(true, LogActor::Human);
                 }
             }
+            self.log_human_hit(hit, ts);
         }
 
         fn handle_key(&mut self, client: &mut GuiClient, vk: u16, mods: u32) -> bool {
+            let ts = now_ms();
+            self.state.set_clock_ms(ts);
             let ctrl = (mods & MOD_CTRL) != 0;
             let shift = (mods & MOD_SHIFT) != 0;
             let alt = (mods & MOD_ALT) != 0;
@@ -420,15 +561,18 @@ mod app {
                 match vk {
                     0x31 => {
                         self.state.sidebar_tab = SidebarTab::Inspect;
+                        self.state.sem_log.log_human(ts, NODE_TAB_INSPECT, "shortcut", "Alt+1", "Inspect");
                         return true;
                     }
                     0x32 => {
                         self.state.sidebar_tab = SidebarTab::Struct;
+                        self.state.sem_log.log_human(ts, NODE_TAB_STRUCT, "shortcut", "Alt+2", "Struct");
                         return true;
                     }
                     0x33 => {
                         self.state.sidebar_tab = SidebarTab::Files;
-                        self.refresh_file_list(false);
+                        self.refresh_file_list(false, LogActor::Human);
+                        self.state.sem_log.log_human(ts, NODE_TAB_FILES, "shortcut", "Alt+3", "Files");
                         return true;
                     }
                     _ => return false,
@@ -438,31 +582,30 @@ mod app {
             if ctrl {
                 match vk {
                     0x46 => {
-                        // Ctrl+F: Search
                         if self.state.search_mode == SearchMode::Goto {
                             self.state.search_mode = SearchMode::Hex;
                         }
                         self.state.search_focused = true;
                         self.state.set_status(StatusTone::Info, "Search active — enter hex or switch to TXT");
+                        self.state.sem_log.log_human(ts, NODE_SEARCH_INPUT, "shortcut", "Ctrl+F", "Search");
                         return true;
                     }
                     0x47 => {
-                        // Ctrl+G: Goto offset
                         self.state.search_mode = SearchMode::Goto;
                         self.state.search_focused = true;
                         self.state.set_status(StatusTone::Info, "Goto offset — enter 0xHEX or decimal + Enter");
+                        self.state.sem_log.log_human(ts, NODE_SEARCH_INPUT, "shortcut", "Ctrl+G", "Goto");
                         return true;
                     }
                     0x41 => {
-                        // Ctrl+A: Select all bytes (when not typing in search box)
                         if !self.state.search_focused {
                             let _ = self.state.select_all();
+                            self.state.sem_log.log_human(ts, NODE_HEX_DOCUMENT, "shortcut", "Ctrl+A", "Select All");
                             return true;
                         }
                         return false;
                     }
                     0x4D => {
-                        // Ctrl+M: Cycle search mode (HEX / TXT / GOTO)
                         self.state.search_mode = self.state.search_mode.next();
                         self.state.search_matches.clear();
                         self.state.active_match = None;
@@ -474,52 +617,53 @@ mod app {
                                 format!("Search mode: {}", self.state.search_mode.label()),
                             );
                         }
+                        self.state.sem_log.log_human(ts, NODE_SEARCH_MODE_BTN, "shortcut", "Ctrl+M", self.state.search_mode.label());
                         return true;
                     }
                     0x4F => {
-                        // Ctrl+O: Open Files tab & refresh
                         self.state.search_focused = false;
                         self.state.sidebar_tab = SidebarTab::Files;
-                        self.refresh_file_list(true);
+                        self.refresh_file_list(true, LogActor::Human);
+                        self.state.sem_log.log_human(ts, NODE_TAB_FILES, "shortcut", "Ctrl+O", "Files");
                         return true;
                     }
                     0x53 => {
-                        // Ctrl+S: Save
-                        self.save_current_buffer(false);
+                        self.save_current_buffer(false, LogActor::Human);
+                        self.state.sem_log.log_human(ts, NODE_SAVE_BTN, "shortcut", "Ctrl+S", "Save");
                         return true;
                     }
                     0x5A => {
-                        // Ctrl+Z: Undo
                         let _ = self.state.undo();
+                        self.state.sem_log.log_human(ts, NODE_UNDO_BTN, "shortcut", "Ctrl+Z", "Undo");
                         return true;
                     }
                     0x59 => {
-                        // Ctrl+Y: Redo
                         let _ = self.state.redo();
+                        self.state.sem_log.log_human(ts, NODE_REDO_BTN, "shortcut", "Ctrl+Y", "Redo");
                         return true;
                     }
                     0x45 => {
-                        // Ctrl+E: Toggle endianness
                         self.state.endian = self.state.endian.toggle();
                         self.state.set_status(
                             StatusTone::Info,
                             format!("Byte order: {}", self.state.endian.label()),
                         );
-                        self.persist_state();
+                        self.persist_state(LogActor::Human);
+                        self.state.sem_log.log_human(ts, NODE_ENDIAN_BTN, "shortcut", "Ctrl+E", self.state.endian.short());
                         return true;
                     }
                     0x42 => {
-                        // Ctrl+B: Bookmark
                         self.state.toggle_bookmark_at_cursor();
-                        self.persist_state();
+                        self.persist_state(LogActor::Human);
+                        self.state.sem_log.log_human(ts, NODE_BMK_BTN, "shortcut", "Ctrl+B", "Bookmark");
                         return true;
                     }
                     0x43 => {
-                        // Ctrl+C: Copy selected hex
                         let hex = self.state.selected_hex_string();
                         if !hex.is_empty() {
                             copy_text(client, &hex);
                             self.state.set_status(StatusTone::Ok, "Copied selected hex bytes.");
+                            self.state.sem_log.log_human(ts, NODE_COPY_BTN, "shortcut", "Ctrl+C", "Copy");
                         }
                         return true;
                     }
@@ -538,10 +682,12 @@ mod app {
 
             if vk == VK_F3 {
                 self.state.next_match();
+                self.state.sem_log.log_human(ts, NODE_NEXT_BTN, "shortcut", "F3", "Next Match");
                 return true;
             }
             if vk == VK_F5 && self.state.sidebar_tab == SidebarTab::Files {
-                self.refresh_file_list(true);
+                self.refresh_file_list(true, LogActor::Human);
+                self.state.sem_log.log_human(ts, NODE_FILES_REFRESH_BTN, "shortcut", "F5", "Refresh");
                 return true;
             }
 
@@ -641,7 +787,7 @@ mod app {
                             SidebarTab::Files => SidebarTab::Inspect,
                         };
                         if self.state.sidebar_tab == SidebarTab::Files {
-                            self.refresh_file_list(false);
+                            self.refresh_file_list(false, LogActor::Human);
                         }
                         let name = match self.state.sidebar_tab {
                             SidebarTab::Inspect => "Inspect",
@@ -713,13 +859,33 @@ mod app {
                     match self.state.edit_pane {
                         EditPane::Hex => {
                             if let Some(nib) = hex_nibble_from_ascii(ch) {
-                                return self.state.input_hex_nibble(nib);
+                                let ok = self.state.input_hex_nibble(nib);
+                                if ok {
+                                    self.state.sem_log.log_human(
+                                        ts,
+                                        NODE_HEX_DOCUMENT,
+                                        "edit.hex",
+                                        "Hex Buffer",
+                                        &format!("@0x{:04X}", self.state.cursor),
+                                    );
+                                }
+                                return ok;
                             }
                             false
                         }
                         EditPane::Ascii => {
                             if (0x20..=0x7E).contains(&ch) {
-                                return self.state.input_ascii_byte(ch);
+                                let ok = self.state.input_ascii_byte(ch);
+                                if ok {
+                                    self.state.sem_log.log_human(
+                                        ts,
+                                        NODE_HEX_DOCUMENT,
+                                        "edit.ascii",
+                                        "ASCII Buffer",
+                                        &format!("@0x{:04X}", self.state.cursor),
+                                    );
+                                }
+                                return ok;
                             }
                             false
                         }
@@ -729,9 +895,18 @@ mod app {
         }
 
         fn handle_wheel(&mut self, x: i32, y: i32, wheel: i32) -> bool {
+            let ts = now_ms();
             let dir: isize = if wheel > 0 { -3 } else if wheel < 0 { 3 } else { return false };
             if Layout::HEX_PANEL.contains_point(x, y) {
                 self.state.scroll_by(dir);
+                let sr = self.state.scroll_row;
+                self.state.sem_log.log_human(
+                    ts,
+                    NODE_HEX_DOCUMENT,
+                    "wheel.scroll",
+                    "Hex/ASCII Buffer",
+                    &format!("row={sr}"),
+                );
                 return true;
             }
             if Layout::SIDEBAR.contains_point(x, y) {
@@ -745,6 +920,13 @@ mod app {
                             .saturating_sub(STRUCT_VISIBLE_ROWS) as isize;
                         let next = (self.state.struct_scroll as isize + dir).clamp(0, max_s);
                         self.state.struct_scroll = next as usize;
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_STRUCT_SCROLL,
+                            "wheel.scroll",
+                            "Parsed Structure List",
+                            &format!("offset={}", self.state.struct_scroll),
+                        );
                         return true;
                     }
                     SidebarTab::Files => {
@@ -755,6 +937,13 @@ mod app {
                             .saturating_sub(FILE_VISIBLE_ROWS) as isize;
                         let next = (self.state.file_scroll as isize + dir).clamp(0, max_s);
                         self.state.file_scroll = next as usize;
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_FILES_SCROLL,
+                            "wheel.scroll",
+                            "Files Directory List",
+                            &format!("offset={}", self.state.file_scroll),
+                        );
                         return true;
                     }
                     SidebarTab::Inspect => {}
@@ -792,6 +981,7 @@ mod app {
         let mut app = App::new();
         app.draw(&mut client, &mut win, &font);
         app.publish_semantic(&mut client, &win);
+        let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
         let mut last_win_pos = (win.x, win.y);
 
         loop {
@@ -804,14 +994,15 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => {
                         if app.state.dirty_state_persist {
-                            app.persist_state();
+                            app.persist_state(LogActor::App);
                         }
                         return 0;
                     }
                     UiEvent::CloseRequest(_) => {
                         if app.state.dirty_state_persist {
-                            app.persist_state();
+                            app.persist_state(LogActor::Human);
                         }
+                        app.log_exit(&mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -826,11 +1017,22 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::SemanticAct(act) => {
+                        let ts = now_ms();
+                        app.state.set_clock_ms(ts);
+                        let pre_tree = semantic::build_semantic_tree(&app.state);
+                        let act_id = act.act_id;
                         let mut pending_effect: Option<SemanticEffect> = None;
-                        let mutated = app_semantic::dispatch_semantic_act(
+                        let mut dispatch_log = core::mem::replace(
+                            &mut app.state.sem_log,
+                            SemanticLogger::new("hexview"),
+                        );
+                        let mutated = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut dispatch_log,
+                            ts,
+                            Some(&pre_tree),
                             |nid, action| {
                                 let (outcome, eff) = semantic::handle_semantic_act_with_effect(
                                     &mut app.state,
@@ -843,21 +1045,25 @@ mod app {
                                 outcome
                             },
                         );
+                        let inner_log = core::mem::replace(&mut app.state.sem_log, dispatch_log);
+                        merge_semantic_log(&mut app.state.sem_log, &inner_log, act_id);
                         if let Some(eff) = pending_effect {
                             app.apply_semantic_effect(&mut client, eff);
                         }
                         if mutated {
                             if app.state.dirty_state_persist {
-                                app.persist_state();
+                                app.persist_state(LogActor::Agent);
                             }
                             redraw = true;
                         }
+                        let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
                     }
                     UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
                             if app.state.dirty_state_persist {
-                                app.persist_state();
+                                app.persist_state(LogActor::Human);
                             }
+                            app.log_exit(&mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -867,8 +1073,9 @@ mod app {
                         POINTER_KIND_DOWN if (p.buttons & MK_LBUTTON) != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
                                 if app.state.dirty_state_persist {
-                                    app.persist_state();
+                                    app.persist_state(LogActor::Human);
                                 }
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -892,6 +1099,13 @@ mod app {
                                     app.state.edit_pane = EditPane::Hex;
                                     app.state.set_cursor(off, shift);
                                     app.drag_select = Some(EditPane::Hex);
+                                    app.state.sem_log.log_human(
+                                        now_ms(),
+                                        NODE_HEX_DOCUMENT,
+                                        "select.hex",
+                                        "Hex/ASCII Buffer",
+                                        &format!("0x{off:04X}"),
+                                    );
                                     redraw = true;
                                 }
                                 Some(HitTarget::AsciiCell(off)) => {
@@ -899,6 +1113,13 @@ mod app {
                                     app.state.edit_pane = EditPane::Ascii;
                                     app.state.set_cursor(off, shift);
                                     app.drag_select = Some(EditPane::Ascii);
+                                    app.state.sem_log.log_human(
+                                        now_ms(),
+                                        NODE_HEX_DOCUMENT,
+                                        "select.ascii",
+                                        "Hex/ASCII Buffer",
+                                        &format!("0x{off:04X}"),
+                                    );
                                     redraw = true;
                                 }
                                 Some(other) => {
@@ -966,6 +1187,7 @@ mod app {
             if redraw || pos_changed {
                 app.publish_semantic(&mut client, &win);
             }
+            let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -977,4 +1199,9 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let st = engine::HexViewState::new_default();
+        println!("{}", semantic::schema_json(&st));
+    }
+}

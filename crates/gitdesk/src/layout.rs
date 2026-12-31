@@ -87,6 +87,12 @@ pub enum HitTarget {
     ResetDemo,
 }
 
+// ---- Root App Control (Semantic v3 NID_APP_CTL) ----
+
+pub const fn app_control_rect() -> Rect {
+    Rect::from_xywh(0, 0, WIDTH as i32, TITLEBAR_H)
+}
+
 // ---- Top Toolbar Rects ----
 
 pub const fn toolbar_rect() -> Rect {

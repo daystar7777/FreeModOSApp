@@ -6,6 +6,7 @@
 //! - Filesystem I/O via `studio_io::FsBackend` for `.icon.json`, `.ico`, `.icns`, `.svg`, `.png`
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use studio_io::FsBackend;
 
 use crate::emblems::{
@@ -62,10 +63,18 @@ pub struct IconDocument {
     pub previews: MultiSizeCache,
     pub status: String,
     pub last_export: String,
+    pub sem_log: SemanticLogger,
+    pub log_ts_ms: u64,
+    pub io_actor: LogActor,
 }
 
 impl IconDocument {
+    #[cfg_attr(target_os = "none", allow(dead_code))]
     pub fn new() -> Self {
+        Self::new_at(0)
+    }
+
+    pub fn new_at(ts_ms: u64) -> Self {
         let mut canvas = Canvas64::new_transparent();
         populate_showcase_canvas(&mut canvas);
         let (_, bg_primary, bg_secondary) = BACKDROP_THEMES[0];
@@ -79,6 +88,21 @@ impl IconDocument {
             badge_enabled: true,
         };
         let previews = MultiSizeCache::new(&canvas, &style);
+        let art_px = canvas.non_transparent_count();
+        let mut sem_log = SemanticLogger::new("iconstudio");
+        sem_log.record(
+            ts_ms,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "iconstudio",
+            &format!("64x64 art_px={art_px} mask=freemodos"),
+        );
         Self {
             canvas,
             mask: style.mask,
@@ -106,7 +130,18 @@ impl IconDocument {
             previews,
             status: String::from("64x64 Master Icon ready — 7 live sizes | Export ICO/ICNS/SVG/PNG"),
             last_export: String::from("None"),
+            sem_log,
+            log_ts_ms: ts_ms,
+            io_actor: LogActor::App,
         }
+    }
+
+    pub fn set_clock_ms(&mut self, ts_ms: u64) {
+        self.log_ts_ms = ts_ms;
+    }
+
+    pub fn set_io_actor(&mut self, actor: LogActor) {
+        self.io_actor = actor;
     }
 
     #[inline]
@@ -326,8 +361,13 @@ impl IconDocument {
     }
 
     pub fn cycle_backdrop_theme(&mut self) {
+        let next = (self.theme_idx + 1) % BACKDROP_THEMES.len();
+        self.set_backdrop_theme(next);
+    }
+
+    pub fn set_backdrop_theme(&mut self, idx: usize) {
         self.push_undo();
-        self.theme_idx = (self.theme_idx + 1) % BACKDROP_THEMES.len();
+        self.theme_idx = idx % BACKDROP_THEMES.len();
         let (name, p, s) = BACKDROP_THEMES[self.theme_idx];
         self.bg_primary = p;
         self.bg_secondary = s;
@@ -336,6 +376,126 @@ impl IconDocument {
         }
         self.mark_dirty();
         self.status = format!("Backdrop Theme: {name}");
+    }
+
+    pub fn nudge_artwork(&mut self, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        self.push_undo();
+        let w = CANVAS_SIZE as i32;
+        let mut next = Canvas64::new_transparent();
+        for y in 0..w {
+            for x in 0..w {
+                let sx = x - dx;
+                let sy = y - dy;
+                if (0..w).contains(&sx) && (0..w).contains(&sy) {
+                    next.set(x, y, self.canvas.get(sx, sy));
+                }
+            }
+        }
+        self.canvas = next;
+        self.mark_dirty();
+        self.status = format!("Nudged artwork by ({dx},{dy})px");
+    }
+
+    pub fn plot_pixel_at(&mut self, x: i32, y: i32, erase: bool) {
+        let lim = (CANVAS_SIZE as i32) - 1;
+        let cx = x.clamp(0, lim);
+        let cy = y.clamp(0, lim);
+        self.push_undo();
+        self.cursor_px = (cx, cy);
+        let rgba = if erase { 0 } else { palette_rgba(self.swatch_idx) };
+        plot_brush_sym(
+            &mut self.canvas,
+            cx,
+            cy,
+            self.brush_size,
+            rgba,
+            self.sym_x,
+            self.sym_y,
+        );
+        self.mark_dirty();
+        self.status = if erase {
+            format!("Erased pixel ({cx},{cy})")
+        } else {
+            format!("Plotted pixel ({cx},{cy}) {}", palette_name(self.swatch_idx))
+        };
+    }
+
+    pub fn draw_shape_direct(&mut self, tool: Tool, x1: i32, y1: i32, x2: i32, y2: i32) {
+        let lim = (CANVAS_SIZE as i32) - 1;
+        let (sx, sy) = (x1.clamp(0, lim), y1.clamp(0, lim));
+        let (ex, ey) = (x2.clamp(0, lim), y2.clamp(0, lim));
+        self.push_undo();
+        self.cursor_px = (ex, ey);
+        let rgba = palette_rgba(self.swatch_idx);
+        match tool {
+            Tool::Line => draw_line_sym(
+                &mut self.canvas,
+                sx,
+                sy,
+                ex,
+                ey,
+                self.brush_size,
+                rgba,
+                self.sym_x,
+                self.sym_y,
+            ),
+            Tool::Rect => draw_rect_sym(
+                &mut self.canvas,
+                sx,
+                sy,
+                ex,
+                ey,
+                self.brush_size,
+                rgba,
+                self.fill_shapes,
+                self.sym_x,
+                self.sym_y,
+            ),
+            Tool::Ellipse => draw_ellipse_sym(
+                &mut self.canvas,
+                sx,
+                sy,
+                ex,
+                ey,
+                self.brush_size,
+                rgba,
+                self.fill_shapes,
+                self.sym_x,
+                self.sym_y,
+            ),
+            _ => plot_brush_sym(
+                &mut self.canvas,
+                sx,
+                sy,
+                self.brush_size,
+                rgba,
+                self.sym_x,
+                self.sym_y,
+            ),
+        }
+        self.mark_dirty();
+        self.status = format!("{} ({sx},{sy})->({ex},{ey})", tool.name());
+    }
+
+    pub fn flood_fill_at(&mut self, x: i32, y: i32) -> bool {
+        let lim = (CANVAS_SIZE as i32) - 1;
+        let cx = x.clamp(0, lim);
+        let cy = y.clamp(0, lim);
+        self.cursor_px = (cx, cy);
+        self.push_undo();
+        let rgba = palette_rgba(self.swatch_idx);
+        if flood_fill_sym(&mut self.canvas, cx, cy, rgba, self.sym_x, self.sym_y) {
+            self.mark_dirty();
+            self.status = format!("Flood filled at ({cx},{cy})");
+            true
+        } else {
+            self.undo_stack.pop();
+            self.status = String::from("Flood fill: target already matches color");
+            false
+        }
     }
 
     pub fn apply_swatch_to_bg_primary(&mut self) {
@@ -704,24 +864,55 @@ impl IconDocument {
     }
 
     pub fn save_project_to_fs<F: FsBackend>(&mut self, fs: &mut F) -> Result<(), String> {
+        let ts = self.log_ts_ms;
+        let actor = self.io_actor;
         let path = if self.file_path.trim().is_empty() {
             String::from("/home/icon.icon.json")
         } else {
             self.file_path.clone()
         };
         let json = self.serialize_project_json();
-        fs.write_file(&path, json.as_bytes())?;
-        self.last_export = path.clone();
-        self.status = format!("Saved {} ({} B)", path, json.len());
-        Ok(())
+        match fs.write_file(&path, json.as_bytes()) {
+            Ok(()) => {
+                self.last_export = path.clone();
+                self.status = format!("Saved {} ({} B)", path, json.len());
+                self.sem_log
+                    .log_file(ts, actor, "proj.save", &path, &format!("{}B", json.len()));
+                Ok(())
+            }
+            Err(e) => {
+                self.sem_log.log_error(ts, 12, "proj.save", &path, &e);
+                Err(e)
+            }
+        }
     }
 
     pub fn load_project_from_fs<F: FsBackend>(&mut self, fs: &F) -> Result<(), String> {
+        let ts = self.log_ts_ms;
+        let actor = self.io_actor;
         let path = self.file_path.clone();
-        let bytes = fs.read_file(&path, 2 * 1024 * 1024)?;
-        let text = core::str::from_utf8(&bytes).map_err(|_| String::from("Invalid UTF-8"))?;
-        self.load_project_json_str(text)?;
+        let bytes = match fs.read_file(&path, 2 * 1024 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(ts, 13, "proj.load", &path, &e);
+                return Err(e);
+            }
+        };
+        let text = match core::str::from_utf8(&bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                let err = String::from("Invalid UTF-8");
+                self.sem_log.log_error(ts, 13, "proj.load", &path, &err);
+                return Err(err);
+            }
+        };
+        if let Err(e) = self.load_project_json_str(text) {
+            self.sem_log.log_error(ts, 13, "proj.load", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Loaded {}", path);
+        self.sem_log
+            .log_file(ts, actor, "proj.load", &path, &format!("{}B", bytes.len()));
         Ok(())
     }
 
@@ -746,53 +937,124 @@ impl IconDocument {
     }
 
     pub fn export_ico_to_fs<F: FsBackend>(&mut self, fs: &mut F) -> Result<String, String> {
+        let ts = self.log_ts_ms;
+        let actor = self.io_actor;
         let out_path = derive_export_path(&self.file_path, "app.ico");
         let bytes = self.render_ico_bytes();
-        fs.write_file(&out_path, &bytes)?;
-        self.last_export = out_path.clone();
-        self.status = format!("Exported 5-size ICO -> {} ({} B)", out_path, bytes.len());
-        Ok(out_path)
+        match fs.write_file(&out_path, &bytes) {
+            Ok(()) => {
+                self.last_export = out_path.clone();
+                self.status = format!("Exported 5-size ICO -> {} ({} B)", out_path, bytes.len());
+                self.sem_log.log_file(
+                    ts,
+                    actor,
+                    "export.ico",
+                    &out_path,
+                    &format!("{}B 5 sizes", bytes.len()),
+                );
+                Ok(out_path)
+            }
+            Err(e) => {
+                self.sem_log.log_error(ts, 14, "export.ico", &out_path, &e);
+                Err(e)
+            }
+        }
     }
 
     pub fn export_icns_to_fs<F: FsBackend>(&mut self, fs: &mut F) -> Result<String, String> {
+        let ts = self.log_ts_ms;
+        let actor = self.io_actor;
         let out_path = derive_export_path(&self.file_path, "app.icns");
         let bytes = self.render_icns_bytes();
-        fs.write_file(&out_path, &bytes)?;
-        self.last_export = out_path.clone();
-        self.status = format!("Exported 5-chunk ICNS -> {} ({} B)", out_path, bytes.len());
-        Ok(out_path)
+        match fs.write_file(&out_path, &bytes) {
+            Ok(()) => {
+                self.last_export = out_path.clone();
+                self.status = format!("Exported 5-chunk ICNS -> {} ({} B)", out_path, bytes.len());
+                self.sem_log.log_file(
+                    ts,
+                    actor,
+                    "export.icns",
+                    &out_path,
+                    &format!("{}B 5 chunks", bytes.len()),
+                );
+                Ok(out_path)
+            }
+            Err(e) => {
+                self.sem_log.log_error(ts, 15, "export.icns", &out_path, &e);
+                Err(e)
+            }
+        }
     }
 
     pub fn export_svg_to_fs<F: FsBackend>(&mut self, fs: &mut F) -> Result<String, String> {
+        let ts = self.log_ts_ms;
+        let actor = self.io_actor;
         let out_path = derive_export_path(&self.file_path, "icon.svg");
         let svg = self.render_svg_string();
-        fs.write_file(&out_path, svg.as_bytes())?;
-        self.last_export = out_path.clone();
-        self.status = format!("Exported SVG -> {} ({} B)", out_path, svg.len());
-        Ok(out_path)
+        match fs.write_file(&out_path, svg.as_bytes()) {
+            Ok(()) => {
+                self.last_export = out_path.clone();
+                self.status = format!("Exported SVG -> {} ({} B)", out_path, svg.len());
+                self.sem_log
+                    .log_file(ts, actor, "export.svg", &out_path, &format!("{}B", svg.len()));
+                Ok(out_path)
+            }
+            Err(e) => {
+                self.sem_log.log_error(ts, 16, "export.svg", &out_path, &e);
+                Err(e)
+            }
+        }
     }
 
     pub fn export_png256_to_fs<F: FsBackend>(&mut self, fs: &mut F) -> Result<String, String> {
+        let ts = self.log_ts_ms;
+        let actor = self.io_actor;
         let out_path = derive_export_path(&self.file_path, "icon_256.png");
         let bytes = self.render_png_256_bytes();
-        fs.write_file(&out_path, &bytes)?;
-        self.last_export = out_path.clone();
-        self.status = format!("Exported 256x256 PNG -> {} ({} B)", out_path, bytes.len());
-        Ok(out_path)
+        match fs.write_file(&out_path, &bytes) {
+            Ok(()) => {
+                self.last_export = out_path.clone();
+                self.status = format!("Exported 256x256 PNG -> {} ({} B)", out_path, bytes.len());
+                self.sem_log.log_file(
+                    ts,
+                    actor,
+                    "export.png256",
+                    &out_path,
+                    &format!("{}B", bytes.len()),
+                );
+                Ok(out_path)
+            }
+            Err(e) => {
+                self.sem_log.log_error(ts, 17, "export.png256", &out_path, &e);
+                Err(e)
+            }
+        }
     }
 
     pub fn export_png_pack_to_fs<F: FsBackend>(&mut self, fs: &mut F) -> Result<usize, String> {
+        let ts = self.log_ts_ms;
+        let actor = self.io_actor;
         let pack = self.render_png_pack();
         let mut total_bytes = 0usize;
         for (sz, bytes) in &pack {
             let fname = format!("icon_{sz}.png");
             let p = derive_export_path(&self.file_path, &fname);
-            fs.write_file(&p, bytes)?;
+            if let Err(e) = fs.write_file(&p, bytes) {
+                self.sem_log.log_error(ts, 18, "export.pack", &p, &e);
+                return Err(e);
+            }
             total_bytes += bytes.len();
         }
         let sample = derive_export_path(&self.file_path, "icon_16..256.png");
-        self.last_export = sample;
+        self.last_export = sample.clone();
         self.status = format!("Exported {} PNG sizes ({} B total)", pack.len(), total_bytes);
+        self.sem_log.log_file(
+            ts,
+            actor,
+            "export.pack",
+            &sample,
+            &format!("{} files {}B", pack.len(), total_bytes),
+        );
         Ok(pack.len())
     }
 }

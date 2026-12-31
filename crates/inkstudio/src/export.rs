@@ -14,6 +14,7 @@ use crate::model::{
 pub const DEFAULT_PNG_PATH: &str = "/home/illustration.png";
 pub const DEFAULT_BMP_PATH: &str = "/home/illustration.bmp";
 pub const DEFAULT_PDF_PATH: &str = "/home/manga_page.pdf";
+pub const DEFAULT_SVG_PATH: &str = "/home/illustration.svg";
 pub const DEFAULT_PROJECT_PATH: &str = "/home/skyward_ch01.ink.json";
 
 #[derive(Debug, Clone)]
@@ -164,6 +165,89 @@ pub fn export_pdf_file(
 ) -> Result<usize, String> {
     let bytes = build_manga_pdf(img, title, panel_preset, layers);
     fs.write_file(path, &bytes)?;
+    Ok(bytes.len())
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((data.len() + 2) / 3) * 4);
+    let mut i = 0;
+    while i < data.len() {
+        let b0 = data[i] as u32;
+        let b1 = if i + 1 < data.len() { data[i + 1] as u32 } else { 0 };
+        let b2 = if i + 2 < data.len() { data[i + 2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if i + 1 < data.len() {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < data.len() {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+fn escape_xml_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Build a self-contained SVG 1.1 document containing the composited raster illustration
+/// plus crisp vector manga panel frames.
+pub fn build_manga_svg(img: &RgbaImage, title: &str, panel_preset: PanelPreset) -> String {
+    let png = encode_png(img);
+    let b64 = base64_encode(&png);
+    let mut out = String::with_capacity(b64.len() + 512);
+    out.push_str(&format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\">\n",
+        CANVAS_W, CANVAS_H, CANVAS_W, CANVAS_H
+    ));
+    out.push_str(&format!(
+        "  <title>InkStudio Pro - {}</title>\n",
+        escape_xml_text(title)
+    ));
+    out.push_str(&format!(
+        "  <image x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" href=\"data:image/png;base64,{}\"/>\n",
+        CANVAS_W, CANVAS_H, b64
+    ));
+    out.push_str("  <g id=\"manga-panels\" fill=\"none\" stroke=\"#14151C\" stroke-width=\"3\">\n");
+    for p in panel_preset.panels() {
+        out.push_str(&format!(
+            "    <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"/>\n",
+            p.x, p.y, p.w, p.h
+        ));
+    }
+    out.push_str("  </g>\n</svg>\n");
+    out
+}
+
+pub fn export_svg_file(
+    img: &RgbaImage,
+    title: &str,
+    panel_preset: PanelPreset,
+    fs: &mut dyn FsBackend,
+    path: &str,
+) -> Result<usize, String> {
+    let svg = build_manga_svg(img, title, panel_preset);
+    let bytes = svg.as_bytes();
+    fs.write_file(path, bytes)?;
     Ok(bytes.len())
 }
 

@@ -7,17 +7,18 @@ use alloc::{
     vec::Vec,
 };
 use abi::{DirEntryEx, FileStat, O_CREAT, O_DIRECTORY, O_RDONLY, O_TRUNC, O_WRONLY};
+use app_semantic::LogActor;
 use fetch::net::NetClient;
 use userlib::{io::write_all, syscall};
 
 use crate::engine::{
     build_device_info_json, build_http_get, build_http_post_binary_header, build_http_post_json,
-    build_prepare_upload_json, default_starter_samples, format_bytes, join_path, parse_config,
-    parse_endpoint, parse_history, parse_http_response, parse_info_json, parse_ipv4, parse_peers,
-    parse_prepare_download_response, parse_prepare_upload_response, percent_encode_query,
-    sanitize_filename, serialize_config, serialize_history, serialize_peers, sha256_hex,
-    short_hash, AppState, BrowserEntry, InboxEntry, PeerStatus, Protocol, QueueItemStatus,
-    Sha256Hasher, StatusTone, TransferDirection, DATA_DIR, INBOX_DIR, SAMPLES_DIR,
+    build_prepare_upload_json, default_starter_samples, format_bytes, join_path, now_ms,
+    parse_config, parse_endpoint, parse_history, parse_http_response, parse_info_json, parse_ipv4,
+    parse_peers, parse_prepare_download_response, parse_prepare_upload_response,
+    percent_encode_query, sanitize_filename, serialize_config, serialize_history, serialize_peers,
+    sha256_hex, short_hash, AppState, BrowserEntry, InboxEntry, PeerStatus, Protocol,
+    QueueItemStatus, Sha256Hasher, StatusTone, TransferDirection, DATA_DIR, INBOX_DIR, SAMPLES_DIR,
 };
 
 const NET_TIMEOUT_NS: u64 = 5_000_000_000;
@@ -188,11 +189,21 @@ pub fn export_manifest_json(state: &mut AppState) {
     let json = build_prepare_upload_json(&state.identity, &state.queue);
     let path = format!("{}/last_manifest.json", DATA_DIR);
     if write_file_bytes(&path, json.as_bytes()) {
+        state.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "manifest.export",
+            &path,
+            &format!("{} B", json.len()),
+        );
         state.set_status(
             StatusTone::Ok,
             format!("Saved LocalSend v2 manifest ({} B) -> {}", json.len(), path),
         );
     } else {
+        state
+            .sem_log
+            .log_error(now_ms(), 0, "manifest.export", &path, "write failed");
         state.set_status(StatusTone::Warn, "Could not write last_manifest.json");
     }
 }
@@ -202,11 +213,21 @@ pub fn export_history_log(state: &mut AppState) {
     let text = serialize_history(&state.history);
     let path = format!("{}/transfer_audit.log", DATA_DIR);
     if write_file_bytes(&path, text.as_bytes()) {
+        state.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "history.export",
+            &path,
+            &format!("{} records", state.history.len()),
+        );
         state.set_status(
             StatusTone::Ok,
             format!("Exported {} records -> {}", state.history.len(), path),
         );
     } else {
+        state
+            .sem_log
+            .log_error(now_ms(), 0, "history.export", &path, "write failed");
         state.set_status(StatusTone::Warn, "Could not export transfer_audit.log");
     }
 }
@@ -221,6 +242,13 @@ pub fn create_sample_note(state: &mut AppState) {
         state.identity.alias, state.identity.port, tick
     );
     if write_file_bytes(&path, body.as_bytes()) {
+        state.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "sample.create",
+            &path,
+            &format!("{} B", body.len()),
+        );
         state.current_dir = SAMPLES_DIR.to_string();
         refresh_browser(state);
         if let Some(pos) = state.browser_entries.iter().position(|e| e.full_path == path) {
@@ -229,6 +257,9 @@ pub fn create_sample_note(state: &mut AppState) {
         }
         state.set_status(StatusTone::Ok, format!("Created & queued {}", name));
     } else {
+        state
+            .sem_log
+            .log_error(now_ms(), 0, "sample.create", &path, "write failed");
         state.set_status(StatusTone::Warn, "Could not create sample note on disk");
     }
 }
@@ -527,6 +558,12 @@ pub fn probe_active_peer(state: &mut AppState) {
                     );
                     let _ = save_peers_to_disk(state);
                     let _ = save_history_to_disk(state);
+                    state.sem_log.log_net(
+                        now_ms(),
+                        "peer.probe",
+                        &host_hdr,
+                        &format!("online {} v{}", info.alias, info.version),
+                    );
                     state.set_status(
                         StatusTone::Ok,
                         format!("Peer {} online (LocalSend v{})", info.alias, info.version),
@@ -552,6 +589,9 @@ pub fn probe_active_peer(state: &mut AppState) {
                 String::from("Unexpected LocalSend /info response"),
             );
             let _ = save_history_to_disk(state);
+            state
+                .sem_log
+                .log_net(now_ms(), "peer.probe", &host_hdr, &format!("HTTP {}", code));
             state.set_status(
                 StatusTone::Warn,
                 format!("Peer {} returned HTTP {} on /info", host_hdr, code),
@@ -576,6 +616,9 @@ pub fn probe_active_peer(state: &mut AppState) {
                 err.to_string(),
             );
             let _ = save_history_to_disk(state);
+            state
+                .sem_log
+                .log_error(now_ms(), 0, "peer.probe", &host_hdr, err);
             state.set_status(
                 StatusTone::Warn,
                 format!("Peer {} unreachable ({})", host_hdr, err),
@@ -615,6 +658,9 @@ pub fn register_with_active_peer(state: &mut AppState) {
                 format!("Announced '{}' to {}", state.identity.alias, host_hdr),
             );
             let _ = save_history_to_disk(state);
+            state
+                .sem_log
+                .log_net(now_ms(), "peer.register", &host_hdr, &format!("HTTP {}", code));
             state.set_status(
                 StatusTone::Ok,
                 format!("Announced '{}' to {} (HTTP {})", state.identity.alias, host_hdr, code),
@@ -633,6 +679,9 @@ pub fn register_with_active_peer(state: &mut AppState) {
                 String::from("Peer rejected /register"),
             );
             let _ = save_history_to_disk(state);
+            state
+                .sem_log
+                .log_net(now_ms(), "peer.register", &host_hdr, &format!("rejected HTTP {}", code));
             state.set_status(
                 StatusTone::Warn,
                 format!("Register to {} returned HTTP {}", host_hdr, code),
@@ -651,6 +700,9 @@ pub fn register_with_active_peer(state: &mut AppState) {
                 err.to_string(),
             );
             let _ = save_history_to_disk(state);
+            state
+                .sem_log
+                .log_error(now_ms(), 0, "peer.register", &host_hdr, err);
             state.set_status(
                 StatusTone::Warn,
                 format!("Register failed for {} ({})", host_hdr, err),
@@ -761,7 +813,8 @@ pub fn send_queue_now(state: &mut AppState) {
     };
     let body_json = build_prepare_upload_json(&state.identity, &state.queue);
     let req = build_http_post_json(&host_hdr, &prep_path, &body_json);
-    let endpoint = format!("{}://{}{}", proto.as_str(), host_hdr, prep_path);
+    // Never store ?pin=<PIN> in history or semantic logs!
+    let endpoint = format!("{}://{}/api/localsend/v2/prepare-upload", proto.as_str(), host_hdr);
 
     match http_roundtrip(proto, &host, port, &req) {
         Ok((code, resp_body)) if (200..300).contains(&code) => {
@@ -846,6 +899,12 @@ pub fn send_queue_now(state: &mut AppState) {
                 );
             }
             let _ = save_history_to_disk(state);
+            state.sem_log.log_net(
+                now_ms(),
+                "transfer.send",
+                &host_hdr,
+                &format!("{}/{} files ({})", sent_ok, state.queue.len(), format_bytes(total_sent)),
+            );
             state.set_status(
                 if sent_ok > 0 { StatusTone::Ok } else { StatusTone::Warn },
                 format!(
@@ -876,6 +935,9 @@ pub fn send_queue_now(state: &mut AppState) {
                 reason.to_string(),
             );
             let _ = save_history_to_disk(state);
+            state
+                .sem_log
+                .log_error(now_ms(), 0, "transfer.send", &host_hdr, reason);
             state.set_status(StatusTone::Warn, format!("{}: {}", host_hdr, reason));
         }
         Err(err) => {
@@ -891,6 +953,9 @@ pub fn send_queue_now(state: &mut AppState) {
                 format!("{} — manifest ready offline", err),
             );
             let _ = save_history_to_disk(state);
+            state
+                .sem_log
+                .log_error(now_ms(), 0, "transfer.send", &host_hdr, err);
             state.set_status(
                 StatusTone::Warn,
                 format!("Peer {} unreachable ({}) — SHA-256 manifest ready", host_hdr, err),
@@ -922,21 +987,36 @@ pub fn fetch_remote_offer(state: &mut AppState) {
                 state.pull_peer_alias = offer.peer_alias.clone();
                 state.pull_session_id = offer.session_id;
                 state.remote_offers = offer.files;
+                state.sem_log.log_net(
+                    now_ms(),
+                    "offer.fetch",
+                    &host_hdr,
+                    &format!("{} files", count),
+                );
                 state.set_status(
                     StatusTone::Ok,
                     format!("Fetched {} offered file(s) from {}", count, offer.peer_alias),
                 );
             } else {
+                state
+                    .sem_log
+                    .log_error(now_ms(), 0, "offer.fetch", &host_hdr, "invalid offer JSON");
                 state.set_status(StatusTone::Warn, "Peer replied 200 but offer JSON could not be parsed");
             }
         }
         Ok((code, _)) => {
+            state
+                .sem_log
+                .log_net(now_ms(), "offer.fetch", &host_hdr, &format!("HTTP {}", code));
             state.set_status(
                 StatusTone::Warn,
                 format!("Peer {} replied HTTP {} on prepare-download", host_hdr, code),
             );
         }
         Err(err) => {
+            state
+                .sem_log
+                .log_error(now_ms(), 0, "offer.fetch", &host_hdr, err);
             state.set_status(
                 StatusTone::Warn,
                 format!("Could not fetch offer from {} ({})", host_hdr, err),
@@ -982,11 +1062,21 @@ pub fn pull_offer_index(state: &mut AppState, idx: usize) {
             let _ = save_history_to_disk(state);
             refresh_inbox(state);
             verify_all_inbox(state);
+            state.sem_log.log_file(
+                now_ms(),
+                LogActor::App,
+                "offer.pull",
+                &dst_path,
+                &format!("{} {}", format_bytes(sz), if ok { "verified" } else { "sha_err" }),
+            );
             state.set_status(
                 StatusTone::Ok,
                 format!("Received & verified {} ({})", safe_name, format_bytes(sz)),
             );
         } else {
+            state
+                .sem_log
+                .log_error(now_ms(), 0, "offer.pull", &dst_path, "inbox write failed");
             state.set_status(StatusTone::Error, "Failed to write file into inbox");
         }
         return;
@@ -1031,6 +1121,12 @@ pub fn pull_offer_index(state: &mut AppState, idx: usize) {
                 let _ = save_history_to_disk(state);
                 refresh_inbox(state);
                 verify_all_inbox(state);
+                state.sem_log.log_net(
+                    now_ms(),
+                    "offer.download",
+                    &host_hdr,
+                    &format!("{} ({})", safe_name, format_bytes(body.len() as u64)),
+                );
                 state.set_status(
                     if ok { StatusTone::Ok } else { StatusTone::Warn },
                     format!(
@@ -1041,13 +1137,26 @@ pub fn pull_offer_index(state: &mut AppState, idx: usize) {
                     ),
                 );
             } else {
+                state
+                    .sem_log
+                    .log_error(now_ms(), 0, "offer.download", &dst_path, "inbox write failed");
                 state.set_status(StatusTone::Error, "Could not save file to inbox");
             }
         }
         Ok((code, _)) => {
+            state.sem_log.log_error(
+                now_ms(),
+                0,
+                "offer.download",
+                &host_hdr,
+                &format!("HTTP {}", code),
+            );
             state.set_status(StatusTone::Warn, format!("Download failed with HTTP {}", code));
         }
         Err(err) => {
+            state
+                .sem_log
+                .log_error(now_ms(), 0, "offer.download", &host_hdr, err);
             state.set_status(StatusTone::Warn, format!("Download failed: {}", err));
         }
     }
@@ -1087,12 +1196,18 @@ pub fn check_lan_adapter(state: &mut AppState) {
             state.lan_info.dns = dns;
             state.lan_info.mac = mac;
             state.lan_info.note = format!("DHCP lease active on {}", ip);
+            state
+                .sem_log
+                .log_net(now_ms(), "lan.check", &ip, &format!("online gw={}", state.lan_info.gateway));
             state.set_status(StatusTone::Ok, format!("LAN adapter online: {}", ip));
         }
         Err(err) => {
             state.lan_info.online = false;
             state.lan_info.ip = String::from("Offline / No DHCP");
             state.lan_info.note = format!("Adapter query: {}", err);
+            state
+                .sem_log
+                .log_error(now_ms(), 0, "lan.check", "netsrv", err);
             state.set_status(StatusTone::Warn, format!("LAN adapter unavailable ({})", err));
         }
     }

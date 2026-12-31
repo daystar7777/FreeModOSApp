@@ -6,6 +6,7 @@
 //! OS-Native Semantic UI (`app-semantic`).
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -19,7 +20,7 @@ use winproto::{
     VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB, VK_UP, WS_VISIBLE,
 };
 
-use crate::engine::{InvoiceDocument, MAX_VISIBLE_INVOICES, MAX_VISIBLE_ITEMS};
+use crate::engine::{now_ms, InvoiceDocument, MAX_VISIBLE_INVOICES, MAX_VISIBLE_ITEMS};
 use crate::layout::{
     self, UiTarget, EDITOR_PANE_RECT, KPI_BAR_RECT, LIST_PANE_RECT, PAPER_RECT, PREVIEW_PANE_RECT,
     STATUS_RECT, TOOLBAR_RECT, WIN_H, WIN_W, WIN_X, WIN_Y,
@@ -28,7 +29,16 @@ use crate::model::{
     format_bps, format_money, Currency, DocType, FocusField, Invoice, KpiSummary, StatusFilter,
     DISCOUNT_PRESETS_BPS, TAX_PRESETS_BPS,
 };
-use crate::semantic;
+use crate::semantic::{
+    self, NID_ADD_ITEM, NID_CURRENCY_BASE, NID_CYCLE_STATUS, NID_DEL_INV, NID_DEL_ITEM,
+    NID_DISC_BASE, NID_DOCTYPE_BASE, NID_DUP_INV, NID_DUP_ITEM, NID_EDIT_CLIENT, NID_EDIT_DUE,
+    NID_EDIT_EMAIL, NID_EDIT_NOTES, NID_EDIT_TERMS, NID_EXPORT_CSV, NID_EXPORT_MD, NID_EXPORT_PDF,
+    NID_FILTER_STATUS_BASE, NID_INV_LIST_SCROLL, NID_INV_SCROLL_DN, NID_INV_SCROLL_UP,
+    NID_INV_SLOT_BASE, NID_ITEM_DESC, NID_ITEM_LIST_SCROLL, NID_ITEM_PRICE_DEC, NID_ITEM_PRICE_INC,
+    NID_ITEM_PRICE_VAL, NID_ITEM_QTY_DEC, NID_ITEM_QTY_INC, NID_ITEM_QTY_VAL, NID_ITEM_SCROLL_DN,
+    NID_ITEM_SCROLL_UP, NID_ITEM_SLOT_BASE, NID_LOAD_JSON, NID_NEW_INV, NID_REDO, NID_RELOAD_DEMO,
+    NID_SAVE_JSON, NID_SEARCH, NID_TAX_BASE, NID_UNDO,
+};
 
 #[inline]
 fn c(rgb: u32) -> Color {
@@ -221,10 +231,46 @@ impl App {
 
     fn set_focus(&mut self, next: FocusField) {
         if self.doc.focus != next {
+            let prev = self.doc.focus;
             self.flush_ime();
+            if prev != FocusField::None {
+                let ts = now_ms();
+                let (nid, target) = match prev {
+                    FocusField::Search => (NID_SEARCH, "Search Invoices"),
+                    FocusField::ClientName => (NID_EDIT_CLIENT, "Client Name"),
+                    FocusField::DueDate => (NID_EDIT_DUE, "Due Date"),
+                    FocusField::Terms => (NID_EDIT_TERMS, "Payment Terms"),
+                    FocusField::ClientEmail => (NID_EDIT_EMAIL, "Client Email"),
+                    FocusField::Notes => (NID_EDIT_NOTES, "Invoice Notes"),
+                    FocusField::ItemDesc => (NID_ITEM_DESC, "Item Description"),
+                    FocusField::ItemQty => (NID_ITEM_QTY_VAL, "Item Quantity"),
+                    FocusField::ItemPrice => (NID_ITEM_PRICE_VAL, "Item Unit Price"),
+                    FocusField::None => (0, ""),
+                };
+                self.doc
+                    .sem_log
+                    .log_human(ts, nid, "field.commit", target, "blur");
+            }
             self.doc.focus = next;
             self.edit_undo_armed = true;
         }
+    }
+
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "invoicecraft",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
     }
 
     fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
@@ -233,16 +279,23 @@ impl App {
     }
 
     fn handle_ui_click(&mut self, target: UiTarget) {
+        let ts = now_ms();
         match target {
             UiTarget::SearchInput => {
                 self.set_focus(FocusField::Search);
                 self.doc.status = String::from("Searching invoices by number or client...");
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_SEARCH, "focus", "Search Invoices", "click");
                 return;
             }
             UiTarget::EditClient => {
                 if self.doc.selected_invoice().is_some() {
                     self.set_focus(FocusField::ClientName);
                     self.doc.status = String::from("Editing client name (Enter=done, Tab=next)");
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_EDIT_CLIENT, "focus", "Client Name", "click");
                 }
                 return;
             }
@@ -250,6 +303,9 @@ impl App {
                 if self.doc.selected_invoice().is_some() {
                     self.set_focus(FocusField::DueDate);
                     self.doc.status = String::from("Editing due date (YYYY-MM-DD)");
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_EDIT_DUE, "focus", "Due Date", "click");
                 }
                 return;
             }
@@ -257,6 +313,9 @@ impl App {
                 if self.doc.selected_invoice().is_some() {
                     self.set_focus(FocusField::Terms);
                     self.doc.status = String::from("Editing payment terms");
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_EDIT_TERMS, "focus", "Payment Terms", "click");
                 }
                 return;
             }
@@ -264,6 +323,9 @@ impl App {
                 if self.doc.selected_invoice().is_some() {
                     self.set_focus(FocusField::ClientEmail);
                     self.doc.status = String::from("Editing client email");
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_EDIT_EMAIL, "focus", "Client Email", "click");
                 }
                 return;
             }
@@ -271,6 +333,9 @@ impl App {
                 if self.doc.selected_invoice().is_some() {
                     self.set_focus(FocusField::Notes);
                     self.doc.status = String::from("Editing invoice notes");
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_EDIT_NOTES, "focus", "Invoice Notes", "click");
                 }
                 return;
             }
@@ -278,6 +343,9 @@ impl App {
                 if self.doc.selected_item().is_some() {
                     self.set_focus(FocusField::ItemDesc);
                     self.doc.status = String::from("Editing line item description");
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_ITEM_DESC, "focus", "Item Description", "click");
                 }
                 return;
             }
@@ -285,6 +353,9 @@ impl App {
                 if self.doc.selected_item().is_some() {
                     self.set_focus(FocusField::ItemQty);
                     self.doc.status = String::from("Editing quantity (integer 1..9999)");
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_ITEM_QTY_VAL, "focus", "Item Quantity", "click");
                 }
                 return;
             }
@@ -292,6 +363,9 @@ impl App {
                 if self.doc.selected_item().is_some() {
                     self.set_focus(FocusField::ItemPrice);
                     self.doc.status = String::from("Editing unit price (e.g. 145.00 or 1800000)");
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_ITEM_PRICE_VAL, "focus", "Item Unit Price", "click");
                 }
                 return;
             }
@@ -302,113 +376,269 @@ impl App {
 
         match target {
             UiTarget::NewInvoice => {
-                self.doc.new_invoice(DocType::Invoice);
+                let id = self.doc.new_invoice(DocType::Invoice);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_NEW_INV, "invoice.new", "Invoice", &format!("id={id}"));
             }
             UiTarget::DupInvoice => {
                 self.doc.duplicate_selected_invoice();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_DUP_INV, "invoice.dup", "Invoice", &self.doc.status.clone());
             }
             UiTarget::DelInvoice => {
                 self.doc.delete_selected_invoice();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_DEL_INV, "invoice.delete", "Invoice", &self.doc.status.clone());
             }
             UiTarget::Undo => {
                 self.doc.undo();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_UNDO, "undo", "workspace", &self.doc.status.clone());
             }
             UiTarget::Redo => {
                 self.doc.redo();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_REDO, "redo", "workspace", &self.doc.status.clone());
             }
             UiTarget::SaveJson => {
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_SAVE_JSON, "save", "workspace", "click");
                 if let Err(e) = self.doc.save_json_to_fs(&mut self.fs) {
                     self.doc.status = format!("Save failed: {e}");
                 }
             }
             UiTarget::LoadJson => {
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_LOAD_JSON, "load", "workspace", "click");
                 if let Err(e) = self.doc.load_json_from_fs(&self.fs) {
                     self.doc.status = format!("Load failed: {e}");
                 }
             }
             UiTarget::ExportPdf => {
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_EXPORT_PDF, "export.pdf", "invoice", "click");
                 if let Err(e) = self.doc.export_pdf_to_fs(&mut self.fs) {
                     self.doc.status = format!("PDF export failed: {e}");
                 }
             }
             UiTarget::ExportCsv => {
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_EXPORT_CSV, "export.csv", "ledger", "click");
                 if let Err(e) = self.doc.export_csv_to_fs(&mut self.fs) {
                     self.doc.status = format!("CSV export failed: {e}");
                 }
             }
             UiTarget::ExportMd => {
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_EXPORT_MD, "export.md", "invoice", "click");
                 if let Err(e) = self.doc.export_markdown_to_fs(&mut self.fs) {
                     self.doc.status = format!("Markdown export failed: {e}");
                 }
             }
             UiTarget::ReloadDemo => {
                 self.doc.reload_showcase();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_RELOAD_DEMO, "demo", "workspace", "reload");
             }
             UiTarget::DocTypeBtn(i) => {
-                self.doc.set_selected_doc_type(DocType::from_index(i));
+                let dt = DocType::from_index(i);
+                self.doc.set_selected_doc_type(dt);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_DOCTYPE_BASE + i as u32,
+                    "invoice.type",
+                    dt.name(),
+                    "click",
+                );
             }
             UiTarget::FilterStatus(i) => {
                 if let Some(&sf) = StatusFilter::ALL_MODES.get(i) {
                     self.doc.set_status_filter(sf);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_FILTER_STATUS_BASE + i as u32,
+                        "filter",
+                        sf.label(),
+                        "click",
+                    );
                 }
             }
             UiTarget::CurrencyBtn(i) => {
-                self.doc.set_selected_currency(Currency::from_index(i));
+                let cur = Currency::from_index(i);
+                self.doc.set_selected_currency(cur);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_CURRENCY_BASE + i as u32,
+                    "invoice.currency",
+                    cur.code(),
+                    "click",
+                );
             }
             UiTarget::CycleStatus => {
                 self.doc.cycle_selected_status();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_CYCLE_STATUS,
+                    "invoice.status",
+                    "cycle",
+                    &self.doc.status.clone(),
+                );
             }
             UiTarget::InvScrollUp => {
                 self.doc.scroll_invoices(-1);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_INV_SCROLL_UP,
+                    "scroll",
+                    "Invoices List",
+                    &format!("up offset={}", self.doc.inv_scroll),
+                );
             }
             UiTarget::InvScrollDn => {
                 self.doc.scroll_invoices(1);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_INV_SCROLL_DN,
+                    "scroll",
+                    "Invoices List",
+                    &format!("down offset={}", self.doc.inv_scroll),
+                );
             }
             UiTarget::InvSlot(slot) => {
                 let vis = self.doc.visible_invoice_ids();
                 if let Some(&id) = vis.get(slot) {
                     self.doc.select_invoice(id);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_INV_SLOT_BASE + slot as u32,
+                        "invoice.select",
+                        "Invoices List",
+                        &format!("id={id}"),
+                    );
                 }
             }
             UiTarget::AddItem => {
                 self.doc.add_line_item();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_ADD_ITEM, "item.add", "Line Items List", "click");
             }
             UiTarget::DupItem => {
                 self.doc.duplicate_selected_item();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_DUP_ITEM, "item.dup", "Line Items List", "click");
             }
             UiTarget::DelItem => {
                 self.doc.delete_selected_item();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_DEL_ITEM, "item.delete", "Line Items List", "click");
             }
             UiTarget::ItemScrollUp => {
                 self.doc.scroll_items(-1);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_ITEM_SCROLL_UP,
+                    "scroll",
+                    "Line Items List",
+                    &format!("up offset={}", self.doc.item_scroll),
+                );
             }
             UiTarget::ItemScrollDn => {
                 self.doc.scroll_items(1);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_ITEM_SCROLL_DN,
+                    "scroll",
+                    "Line Items List",
+                    &format!("down offset={}", self.doc.item_scroll),
+                );
             }
             UiTarget::ItemSlot(slot) => {
                 let abs = self.doc.item_scroll + slot;
                 self.doc.select_item(abs);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_ITEM_SLOT_BASE + slot as u32,
+                    "item.select",
+                    "Line Items List",
+                    &format!("idx={abs}"),
+                );
             }
             UiTarget::ItemQtyDec => {
                 self.doc.adjust_selected_item_qty(-1);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_ITEM_QTY_DEC,
+                    "item.qty",
+                    "Item Quantity",
+                    &self.doc.qty_buf.clone(),
+                );
             }
             UiTarget::ItemQtyInc => {
                 self.doc.adjust_selected_item_qty(1);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_ITEM_QTY_INC,
+                    "item.qty",
+                    "Item Quantity",
+                    &self.doc.qty_buf.clone(),
+                );
             }
             UiTarget::ItemPriceDec => {
                 self.doc.adjust_selected_item_price(-1);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_ITEM_PRICE_DEC,
+                    "item.price",
+                    "Item Unit Price",
+                    &self.doc.price_buf.clone(),
+                );
             }
             UiTarget::ItemPriceInc => {
                 self.doc.adjust_selected_item_price(1);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_ITEM_PRICE_INC,
+                    "item.price",
+                    "Item Unit Price",
+                    &self.doc.price_buf.clone(),
+                );
             }
             UiTarget::TaxPreset(i) => {
                 if let Some(&bps) = TAX_PRESETS_BPS.get(i) {
                     self.doc.set_selected_tax_bps(bps);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_TAX_BASE + i as u32,
+                        "invoice.tax",
+                        "Tax",
+                        &format_bps(bps),
+                    );
                 }
             }
             UiTarget::DiscPreset(i) => {
                 if let Some(&bps) = DISCOUNT_PRESETS_BPS.get(i) {
                     self.doc.set_selected_discount_bps(bps);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_DISC_BASE + i as u32,
+                        "invoice.discount",
+                        "Discount",
+                        &format_bps(bps),
+                    );
                 }
             }
             UiTarget::SearchInput
@@ -586,6 +816,7 @@ impl App {
     }
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
+        let ts = now_ms();
         let ctrl = (mods & MOD_CTRL) != 0;
 
         if ctrl {
@@ -593,24 +824,52 @@ impl App {
                 match b.to_ascii_lowercase() {
                     b'z' => {
                         self.flush_ime();
-                        return self.doc.undo();
+                        let ok = self.doc.undo();
+                        if ok {
+                            self.doc
+                                .sem_log
+                                .log_human(ts, NID_UNDO, "key.undo", "workspace", "Ctrl+Z");
+                        }
+                        return ok;
                     }
                     b'y' => {
                         self.flush_ime();
-                        return self.doc.redo();
+                        let ok = self.doc.redo();
+                        if ok {
+                            self.doc
+                                .sem_log
+                                .log_human(ts, NID_REDO, "key.redo", "workspace", "Ctrl+Y");
+                        }
+                        return ok;
                     }
                     b'n' => {
                         self.flush_ime();
-                        self.doc.new_invoice(DocType::Invoice);
+                        let id = self.doc.new_invoice(DocType::Invoice);
                         self.set_focus(FocusField::ClientName);
+                        self.doc.sem_log.log_human(
+                            ts,
+                            NID_NEW_INV,
+                            "key.new",
+                            "Invoice",
+                            &format!("id={id}"),
+                        );
                         return true;
                     }
                     b'd' => {
                         self.flush_ime();
-                        return self.doc.duplicate_selected_invoice().is_some();
+                        let ok = self.doc.duplicate_selected_invoice().is_some();
+                        if ok {
+                            self.doc
+                                .sem_log
+                                .log_human(ts, NID_DUP_INV, "key.dup", "Invoice", "Ctrl+D");
+                        }
+                        return ok;
                     }
                     b's' => {
                         self.flush_ime();
+                        self.doc
+                            .sem_log
+                            .log_human(ts, NID_SAVE_JSON, "key.save", "workspace", "Ctrl+S");
                         if let Err(e) = self.doc.save_json_to_fs(&mut self.fs) {
                             self.doc.status = format!("Save failed: {e}");
                         }
@@ -618,6 +877,9 @@ impl App {
                     }
                     b'p' => {
                         self.flush_ime();
+                        self.doc
+                            .sem_log
+                            .log_human(ts, NID_EXPORT_PDF, "key.pdf", "invoice", "Ctrl+P");
                         if let Err(e) = self.doc.export_pdf_to_fs(&mut self.fs) {
                             self.doc.status = format!("PDF export failed: {e}");
                         }
@@ -625,6 +887,9 @@ impl App {
                     }
                     b'e' => {
                         self.flush_ime();
+                        self.doc
+                            .sem_log
+                            .log_human(ts, NID_EXPORT_CSV, "key.csv", "ledger", "Ctrl+E");
                         if let Err(e) = self.doc.export_csv_to_fs(&mut self.fs) {
                             self.doc.status = format!("CSV export failed: {e}");
                         }
@@ -632,6 +897,9 @@ impl App {
                     }
                     b'm' => {
                         self.flush_ime();
+                        self.doc
+                            .sem_log
+                            .log_human(ts, NID_EXPORT_MD, "key.md", "invoice", "Ctrl+M");
                         if let Err(e) = self.doc.export_markdown_to_fs(&mut self.fs) {
                             self.doc.status = format!("Markdown export failed: {e}");
                         }
@@ -2379,6 +2647,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed state guarantees 64 KiB bare-metal user stack safety
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -2393,6 +2662,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -2405,6 +2675,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -2415,10 +2686,19 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::SemanticAct(act) => {
                     app.flush_ime();
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let ts = now_ms();
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let mut log = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("invoicecraft"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log,
+                        ts,
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -2429,6 +2709,8 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let domain_log = core::mem::replace(&mut app.doc.sem_log, log);
+                    semantic::merge_semantic_log(&mut app.doc.sem_log, &domain_log);
                     if mutated {
                         redraw = true;
                         user_interaction = true;
@@ -2438,6 +2720,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -2477,13 +2760,28 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         let _ = client.set_cursor(app.cursor_for_pos(p.x, p.y));
                     }
                     POINTER_KIND_WHEEL => {
+                        let ts = now_ms();
                         let delta = if p.wheel > 0 { -1 } else { 1 };
                         if LIST_PANE_RECT.contains_point(p.x, p.y) {
                             app.doc.scroll_invoices(delta);
+                            app.doc.sem_log.log_human(
+                                ts,
+                                NID_INV_LIST_SCROLL,
+                                "wheel.scroll",
+                                "Invoices List",
+                                &format!("offset={}", app.doc.inv_scroll),
+                            );
                             redraw = true;
                             user_interaction = true;
                         } else if EDITOR_PANE_RECT.contains_point(p.x, p.y) {
                             app.doc.scroll_items(delta);
+                            app.doc.sem_log.log_human(
+                                ts,
+                                NID_ITEM_LIST_SCROLL,
+                                "wheel.scroll",
+                                "Line Items List",
+                                &format!("offset={}", app.doc.item_scroll),
+                            );
                             redraw = true;
                             user_interaction = true;
                         }
@@ -2502,6 +2800,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             last_win_pos = (win.x, win.y);
         }
 
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {
             return 0;

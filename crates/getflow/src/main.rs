@@ -23,7 +23,7 @@ mod app {
     use alloc::format;
     use alloc::string::String;
 
-    use app_semantic::SemanticOutcome;
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, SemanticOutcome, NID_APP_CTL};
     use gui_core::Font8x16;
     use uitk::{clipboard, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use winproto::{
@@ -33,9 +33,18 @@ mod app {
         WS_VISIBLE,
     };
 
-    use crate::engine::{FilterTab, FocusField, InspectorTab, QueueState};
+    use crate::engine::{now_ms, FilterTab, FocusField, InspectorTab, QueueState};
     use crate::layout::{self, HitTarget, HEIGHT, WIDTH, WIN_X, WIN_Y};
-    use crate::semantic::{self, SemanticEffect};
+    use crate::semantic::{
+        self, SemanticEffect, NODE_BTN_CONNS, NODE_BTN_COPY_SHA, NODE_BTN_COPY_URL,
+        NODE_BTN_ENQUEUE, NODE_BTN_FETCH_LIVE, NODE_BTN_MOVE_DOWN, NODE_BTN_MOVE_UP,
+        NODE_BTN_PASTE_SHA, NODE_BTN_PASTE_URL, NODE_BTN_PAUSE_ALL, NODE_BTN_PIN_SHA,
+        NODE_BTN_PRESET_URL, NODE_BTN_PRIORITY, NODE_BTN_REMOVE, NODE_BTN_SAVE,
+        NODE_BTN_SCROLL_DOWN, NODE_BTN_SCROLL_UP, NODE_BTN_SPEED_CAP, NODE_BTN_START_ALL,
+        NODE_BTN_STEP_TICK, NODE_BTN_TOGGLE_PAUSE, NODE_BTN_VERIFY_SHA, NODE_BTN_VERIFY_SHA_PANEL,
+        NODE_BTN_CLEAR_SHA, NODE_FILTER_BASE, NODE_INPUT_EXPECTED_SHA, NODE_INPUT_SEARCH,
+        NODE_INPUT_URL, NODE_INSPECTOR_TAB_BASE, NODE_QUEUE_LIST, NODE_QUEUE_ROW_BASE,
+    };
     use crate::{net_fetch, storage, ui};
 
     const VK_F5: u16 = 0x74;
@@ -70,6 +79,27 @@ mod app {
                 win,
                 &mut self.semantic_hash,
             );
+        }
+
+        fn flush_log(&mut self, client: &mut GuiClient, win: &ShmWindow) {
+            let _ = self.state.sem_log.flush_to_os(client, win.wid);
+        }
+
+        fn log_exit(&mut self, client: &mut GuiClient, win: &ShmWindow, reason: &str) {
+            self.state.sem_log.record(
+                now_ms(),
+                NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::Human,
+                false,
+                true,
+                "app.exit",
+                "getflow",
+                reason,
+            );
+            self.flush_log(client, win);
         }
 
         fn draw(&mut self, client: &mut GuiClient, win: &mut ShmWindow) {
@@ -111,7 +141,8 @@ mod app {
             self.state.verify_selected_checksum(disk_hash);
         }
 
-        fn save_now(&mut self) {
+        fn save_now(&mut self, actor: LogActor) {
+            let ts = now_ms();
             match storage::save_queue(&self.state) {
                 Ok(bytes) => {
                     self.state.dirty = false;
@@ -119,9 +150,23 @@ mod app {
                         "Saved {} downloads ({bytes} B) to /home/.appdata/getflow/queue.gfq",
                         self.state.items.len()
                     );
+                    self.state.sem_log.log_file(
+                        ts,
+                        actor,
+                        "queue.save",
+                        "/home/.appdata/getflow/queue.gfq",
+                        &format!("{} items ({bytes} B)", self.state.items.len()),
+                    );
                 }
                 Err(e) => {
                     self.state.status_msg = format!("Save failed: {e}");
+                    self.state.sem_log.log_error(
+                        ts,
+                        NODE_BTN_SAVE,
+                        "queue.save",
+                        "/home/.appdata/getflow/queue.gfq",
+                        e,
+                    );
                 }
             }
         }
@@ -165,7 +210,7 @@ mod app {
                 SemanticEffect::None => {}
                 SemanticEffect::FetchLive => self.run_live_fetch(client, win),
                 SemanticEffect::VerifySha => self.run_verify_sha(),
-                SemanticEffect::SaveQueue => self.save_now(),
+                SemanticEffect::SaveQueue => self.save_now(LogActor::Agent),
                 SemanticEffect::CopySha => {
                     let digest = self
                         .state
@@ -200,6 +245,7 @@ mod app {
         }
 
         fn handle_click(&mut self, target: HitTarget, client: &mut GuiClient, win: &mut ShmWindow) {
+            let ts = now_ms();
             // Clear text focus unless clicking into an input field
             if !matches!(
                 target,
@@ -213,58 +259,138 @@ mod app {
             }
 
             match target {
-                HitTarget::FetchLive => self.run_live_fetch(client, win),
-                HitTarget::TogglePause => self.state.toggle_pause_selected(),
-                HitTarget::StepTick => self.state.step_simulation(),
+                HitTarget::FetchLive => {
+                    self.state.sem_log.log_human(ts, NODE_BTN_FETCH_LIVE, "click", "Fetch Live", "start");
+                    self.run_live_fetch(client, win);
+                }
+                HitTarget::TogglePause => {
+                    self.state.toggle_pause_selected();
+                    let msg = self.state.status_msg.clone();
+                    self.state.sem_log.log_human(ts, NODE_BTN_TOGGLE_PAUSE, "toggle", "Pause/Resume", &msg);
+                }
+                HitTarget::StepTick => {
+                    self.state.step_simulation();
+                    let msg = self.state.status_msg.clone();
+                    self.state.sem_log.log_human(ts, NODE_BTN_STEP_TICK, "step", "Step +", &msg);
+                }
                 HitTarget::VerifySha | HitTarget::VerifyShaBtn => {
                     self.state.inspector_tab = InspectorTab::Checksum;
                     self.run_verify_sha();
+                    let msg = self.state.status_msg.clone();
+                    let nid = if target == HitTarget::VerifySha {
+                        NODE_BTN_VERIFY_SHA
+                    } else {
+                        NODE_BTN_VERIFY_SHA_PANEL
+                    };
+                    self.state.sem_log.log_human(ts, nid, "verify", "SHA-256", &msg);
                 }
-                HitTarget::MoveUp => self.state.move_selected_order(true),
-                HitTarget::MoveDown => self.state.move_selected_order(false),
-                HitTarget::RemoveItem => self.state.remove_selected(),
-                HitTarget::CycleSpeedCap => self.state.cycle_speed_limit(),
-                HitTarget::CycleConns => self.state.cycle_connections(),
-                HitTarget::SaveQueue => self.save_now(),
+                HitTarget::MoveUp => {
+                    self.state.move_selected_order(true);
+                    let msg = self.state.status_msg.clone();
+                    self.state.sem_log.log_human(ts, NODE_BTN_MOVE_UP, "move", "up", &msg);
+                }
+                HitTarget::MoveDown => {
+                    self.state.move_selected_order(false);
+                    let msg = self.state.status_msg.clone();
+                    self.state.sem_log.log_human(ts, NODE_BTN_MOVE_DOWN, "move", "down", &msg);
+                }
+                HitTarget::RemoveItem => {
+                    self.state.remove_selected();
+                    let msg = self.state.status_msg.clone();
+                    self.state.sem_log.log_human(ts, NODE_BTN_REMOVE, "remove", "selected", &msg);
+                }
+                HitTarget::CycleSpeedCap => {
+                    self.state.cycle_speed_limit();
+                    let lbl = self.state.speed_limit.button_label();
+                    self.state.sem_log.log_human(ts, NODE_BTN_SPEED_CAP, "speed", "Speed Limit", lbl);
+                }
+                HitTarget::CycleConns => {
+                    self.state.cycle_connections();
+                    let d = format!("{} splits", self.state.default_conns);
+                    self.state.sem_log.log_human(ts, NODE_BTN_CONNS, "conns", "Split Connections", &d);
+                }
+                HitTarget::SaveQueue => self.save_now(LogActor::Human),
 
                 HitTarget::UrlInput => {
                     self.state.focus = FocusField::UrlInput;
                     self.state.url_cursor = self.state.url_input.len();
                     self.state.status_msg =
                         String::from("Focus: Download URL (Enter to enqueue, Esc to exit)");
+                    self.state.sem_log.log_human(ts, NODE_INPUT_URL, "focus", "Download URL", "edit");
                 }
                 HitTarget::AddUrl => {
                     self.state.add_url_from_input();
+                    let msg = self.state.status_msg.clone();
+                    self.state.sem_log.log_human(ts, NODE_BTN_ENQUEUE, "enqueue", "URL", &msg);
                 }
                 HitTarget::PasteUrl => {
                     self.state.focus = FocusField::UrlInput;
                     self.state.url_input.clear();
                     self.state.url_cursor = 0;
                     self.paste_into_focus();
+                    self.state.sem_log.log_human(ts, NODE_BTN_PASTE_URL, "paste", "Download URL", "clipboard");
                 }
                 HitTarget::CyclePresetUrl => {
                     self.state.cycle_preset_url();
+                    let msg = self.state.status_msg.clone();
+                    self.state.sem_log.log_human(ts, NODE_BTN_PRESET_URL, "preset", "URL", &msg);
                 }
                 HitTarget::SearchInput => {
                     self.state.focus = FocusField::SearchInput;
                     self.state.search_cursor = self.state.search_query.len();
                     self.state.status_msg =
                         String::from("Focus: Queue Search Filter (type to filter, Esc to clear)");
+                    self.state.sem_log.log_human(ts, NODE_INPUT_SEARCH, "focus", "Queue Search Filter", "edit");
                 }
 
-                HitTarget::FilterTab(i) => self.state.set_filter(FilterTab::from_idx(i)),
-                HitTarget::StartAll => self.state.start_all(),
-                HitTarget::PauseAll => self.state.pause_all(),
+                HitTarget::FilterTab(i) => {
+                    let tab = FilterTab::from_idx(i);
+                    self.state.set_filter(tab);
+                    self.state.sem_log.log_human(ts, NODE_FILTER_BASE + i as u32, "filter", tab.label(), "select");
+                }
+                HitTarget::StartAll => {
+                    self.state.start_all();
+                    let msg = self.state.status_msg.clone();
+                    self.state.sem_log.log_human(ts, NODE_BTN_START_ALL, "start_all", "Queue", &msg);
+                }
+                HitTarget::PauseAll => {
+                    self.state.pause_all();
+                    let msg = self.state.status_msg.clone();
+                    self.state.sem_log.log_human(ts, NODE_BTN_PAUSE_ALL, "pause_all", "Queue", &msg);
+                }
 
-                HitTarget::QueueRow(vis_i) => self.state.select_visible_row(vis_i),
-                HitTarget::QueueScrollUp => self.state.scroll_queue(-1),
-                HitTarget::QueueScrollDown => self.state.scroll_queue(1),
+                HitTarget::QueueRow(vis_i) => {
+                    self.state.select_visible_row(vis_i);
+                    let msg = self.state.status_msg.clone();
+                    self.state.sem_log.log_human(ts, NODE_QUEUE_ROW_BASE + vis_i as u32, "select", "QueueRow", &msg);
+                }
+                HitTarget::QueueScrollUp => {
+                    self.state.scroll_queue(-1);
+                    let d = format!("offset={}", self.state.queue_scroll);
+                    self.state.sem_log.log_human(ts, NODE_BTN_SCROLL_UP, "scroll", "Download Queue", &d);
+                }
+                HitTarget::QueueScrollDown => {
+                    self.state.scroll_queue(1);
+                    let d = format!("offset={}", self.state.queue_scroll);
+                    self.state.sem_log.log_human(ts, NODE_BTN_SCROLL_DOWN, "scroll", "Download Queue", &d);
+                }
 
                 HitTarget::InspectorTab(i) => {
                     self.state.inspector_tab = InspectorTab::from_idx(i);
                     self.state.status_msg = format!("Inspector: {}", self.state.inspector_tab.label());
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_INSPECTOR_TAB_BASE + i as u32,
+                        "tab",
+                        self.state.inspector_tab.label(),
+                        "select",
+                    );
                 }
-                HitTarget::CyclePriority => self.state.cycle_selected_priority(),
+                HitTarget::CyclePriority => {
+                    self.state.cycle_selected_priority();
+                    let msg = self.state.status_msg.clone();
+                    self.state.sem_log.log_human(ts, NODE_BTN_PRIORITY, "priority", "Selected", &msg);
+                }
 
                 HitTarget::CopySha => {
                     let digest = self
@@ -273,6 +399,7 @@ mod app {
                         .map(|i| i.computed_sha256.clone())
                         .unwrap_or_default();
                     self.copy_text(&digest, "SHA-256");
+                    self.state.sem_log.log_human(ts, NODE_BTN_COPY_SHA, "copy", "SHA-256", "clipboard");
                 }
                 HitTarget::ExpectedShaInput => {
                     self.state.focus = FocusField::ExpectedSha;
@@ -284,6 +411,7 @@ mod app {
                     self.state.status_msg = String::from(
                         "Focus: Expected SHA-256 (Enter to verify, Esc to exit)",
                     );
+                    self.state.sem_log.log_human(ts, NODE_INPUT_EXPECTED_SHA, "focus", "Expected SHA-256", "edit");
                 }
                 HitTarget::PasteSha => {
                     self.state.focus = FocusField::ExpectedSha;
@@ -292,9 +420,17 @@ mod app {
                     }
                     self.state.sha_cursor = 0;
                     self.paste_into_focus();
+                    self.state.sem_log.log_human(ts, NODE_BTN_PASTE_SHA, "paste", "Expected SHA-256", "clipboard");
                 }
-                HitTarget::PinExpectedSha => self.state.pin_computed_as_expected(),
-                HitTarget::ClearExpectedSha => self.state.clear_expected_sha(),
+                HitTarget::PinExpectedSha => {
+                    self.state.pin_computed_as_expected();
+                    let msg = self.state.status_msg.clone();
+                    self.state.sem_log.log_human(ts, NODE_BTN_PIN_SHA, "sha.pin", "Expected SHA-256", &msg);
+                }
+                HitTarget::ClearExpectedSha => {
+                    self.state.clear_expected_sha();
+                    self.state.sem_log.log_human(ts, NODE_BTN_CLEAR_SHA, "sha.clear", "Expected SHA-256", "cleared");
+                }
                 HitTarget::CopyUrl => {
                     let url = self
                         .state
@@ -302,6 +438,7 @@ mod app {
                         .map(|i| i.url.clone())
                         .unwrap_or_default();
                     self.copy_text(&url, "URL");
+                    self.state.sem_log.log_human(ts, NODE_BTN_COPY_URL, "copy", "Download URL", "clipboard");
                 }
             }
         }
@@ -322,11 +459,12 @@ mod app {
                 match vk {
                     0x53 => {
                         // Ctrl+S: Save queue
-                        self.save_now();
+                        self.save_now(LogActor::Human);
                         return (true, false);
                     }
                     0x44 => {
                         // Ctrl+D: Live Fetch
+                        self.state.sem_log.log_human(now_ms(), NODE_BTN_FETCH_LIVE, "key.fetch", "Fetch Live", "ctrl+d");
                         self.run_live_fetch(client, win);
                         return (true, false);
                     }
@@ -382,6 +520,7 @@ mod app {
             }
 
             if vk == VK_F5 {
+                self.state.sem_log.log_human(now_ms(), NODE_BTN_FETCH_LIVE, "key.fetch", "Fetch Live", "f5");
                 self.run_live_fetch(client, win);
                 return (true, false);
             }
@@ -484,29 +623,38 @@ mod app {
             }
 
             // Navigation & command shortcuts (when no text input is focused)
+            let ts = now_ms();
             match vk {
                 VK_UP => {
                     self.state.move_selection(-1);
+                    self.state.sem_log.log_human(ts, NODE_QUEUE_LIST, "key.nav", "Download Queue", "up");
                     (true, false)
                 }
                 VK_DOWN => {
                     self.state.move_selection(1);
+                    self.state.sem_log.log_human(ts, NODE_QUEUE_LIST, "key.nav", "Download Queue", "down");
                     (true, false)
                 }
                 VK_HOME => {
                     self.state.select_edge(true);
+                    self.state.sem_log.log_human(ts, NODE_QUEUE_LIST, "key.nav", "Download Queue", "first");
                     (true, false)
                 }
                 VK_END => {
                     self.state.select_edge(false);
+                    self.state.sem_log.log_human(ts, NODE_QUEUE_LIST, "key.nav", "Download Queue", "last");
                     (true, false)
                 }
                 VK_RETURN | VK_SPACE => {
                     self.state.toggle_pause_selected();
+                    let msg = self.state.status_msg.clone();
+                    self.state.sem_log.log_human(ts, NODE_BTN_TOGGLE_PAUSE, "key.toggle", "Pause/Resume", &msg);
                     (true, false)
                 }
                 VK_DELETE => {
                     self.state.remove_selected();
+                    let msg = self.state.status_msg.clone();
+                    self.state.sem_log.log_human(ts, NODE_BTN_REMOVE, "key.remove", "Selected", &msg);
                     (true, false)
                 }
                 _ => {
@@ -516,15 +664,21 @@ mod app {
                     match ch {
                         b's' | b'S' => {
                             self.state.step_simulation();
+                            let msg = self.state.status_msg.clone();
+                            self.state.sem_log.log_human(ts, NODE_BTN_STEP_TICK, "key.step", "Step +", &msg);
                             (true, false)
                         }
                         b'v' | b'V' => {
                             self.state.inspector_tab = InspectorTab::Checksum;
                             self.run_verify_sha();
+                            let msg = self.state.status_msg.clone();
+                            self.state.sem_log.log_human(ts, NODE_BTN_VERIFY_SHA, "key.verify", "SHA-256", &msg);
                             (true, false)
                         }
                         b'p' | b'P' => {
                             self.state.toggle_pause_selected();
+                            let msg = self.state.status_msg.clone();
+                            self.state.sem_log.log_human(ts, NODE_BTN_TOGGLE_PAUSE, "key.toggle", "Pause/Resume", &msg);
                             (true, false)
                         }
                         b'j' => {
@@ -598,6 +752,7 @@ mod app {
 
         let mut rt = Runtime::new();
         rt.draw(&mut client, &mut win);
+        rt.flush_log(&mut client, &win);
 
         loop {
             let mut redraw = false;
@@ -614,6 +769,7 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
+                        rt.log_exit(&mut client, &win, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -627,11 +783,21 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::SemanticAct(act) => {
+                        let pre_tree = semantic::build_semantic_tree(&rt.state);
+                        let act_id = act.act_id;
+                        let ts = now_ms();
                         let mut effect = SemanticEffect::None;
-                        let handled = app_semantic::dispatch_semantic_act(
+                        let mut log_for_dispatch = core::mem::replace(
+                            &mut rt.state.sem_log,
+                            SemanticLogger::new("getflow"),
+                        );
+                        let handled = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut log_for_dispatch,
+                            ts,
+                            Some(&pre_tree),
                             |nid, action| {
                                 let (outcome, eff) = semantic::handle_semantic_act_with_effect(
                                     &mut rt.state,
@@ -644,6 +810,23 @@ mod app {
                                 outcome
                             },
                         );
+                        let inner_logs =
+                            core::mem::replace(&mut rt.state.sem_log, log_for_dispatch);
+                        for e in inner_logs.entries() {
+                            rt.state.sem_log.record(
+                                e.ts_ms,
+                                e.node_id,
+                                if e.act_id != 0 { e.act_id } else { act_id },
+                                e.kind,
+                                e.level,
+                                e.actor,
+                                e.sensitive,
+                                e.no_coalesce,
+                                &e.verb,
+                                &e.target,
+                                &e.detail,
+                            );
+                        }
                         if handled {
                             rt.apply_semantic_effect(effect, &mut client, &mut win);
                             if rt.state.dirty && storage::save_queue(&rt.state).is_ok() {
@@ -651,10 +834,12 @@ mod app {
                             }
                             redraw = true;
                         }
+                        rt.flush_log(&mut client, &win);
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         let (dirty, exit) = rt.handle_key(k.vk, k.modifiers, &mut client, &mut win);
                         if exit {
+                            rt.log_exit(&mut client, &win, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -663,6 +848,7 @@ mod app {
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                rt.log_exit(&mut client, &win, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -704,6 +890,14 @@ mod app {
                             if layout::rect_queue_panel().contains_point(p.x, p.y) {
                                 let delta = if p.wheel > 0 { -1 } else { 1 };
                                 rt.state.scroll_queue(delta);
+                                let d = format!("offset={}", rt.state.queue_scroll);
+                                rt.state.sem_log.log_human(
+                                    now_ms(),
+                                    NODE_QUEUE_LIST,
+                                    "wheel.scroll",
+                                    "Download Queue",
+                                    &d,
+                                );
                                 redraw = true;
                             }
                         }
@@ -717,6 +911,7 @@ mod app {
             } else if pos_changed {
                 rt.sync_semantic(&mut client, &win);
             }
+            rt.flush_log(&mut client, &win);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -728,4 +923,9 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let st = engine::QueueState::new(None);
+        println!("{}", semantic::schema_json(&st));
+    }
+}

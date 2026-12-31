@@ -20,12 +20,21 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::FocusDoc::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use alloc::collections::BTreeSet;
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE,
+        NID_APP_CTL, SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use studio_io::{FsBackend, MemoryFs};
 
     use crate::engine::{
@@ -40,12 +49,13 @@ mod tests {
         MIN_DURATION_SECS, PROJECTS, PROJECT_COUNT, TODAY_IDX,
     };
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_COMPLETE_LOG, NID_DEL_LAST, NID_DEMO,
-        NID_DUR_MINUS, NID_DUR_PLUS, NID_EXPORT_CSV, NID_EXPORT_MD, NID_EXPORT_PDF,
-        NID_GOAL_MINUS, NID_GOAL_PLUS, NID_HEATMAP_WK_BASE, NID_LOAD, NID_MODE_BASE,
-        NID_PROJECT_BASE, NID_QUICK_15, NID_QUICK_25, NID_REDO, NID_RESET, NID_SAVE,
-        NID_SESS_NEXT, NID_SESS_PREV, NID_SESS_ROW_BASE, NID_START_PAUSE, NID_TASK_INPUT,
-        NID_TIMER_DISPLAY, NID_UNDO, NID_WEEKBAR_BASE,
+        build_semantic_tree, handle_semantic_act, merge_semantic_log, schema_json, COMMANDS,
+        NID_COMPLETE_LOG, NID_DEL_LAST, NID_DEMO, NID_DURATION_SLIDER, NID_DUR_MINUS, NID_DUR_PLUS,
+        NID_EXPORT_CSV, NID_EXPORT_MD, NID_EXPORT_PDF, NID_GOAL_MINUS, NID_GOAL_PLUS,
+        NID_GOAL_SLIDER, NID_HEATMAP_WK_BASE, NID_LOAD, NID_MODE_BASE, NID_PROJECT_BASE,
+        NID_QUICK_15, NID_QUICK_25, NID_REDO, NID_RESET, NID_SAVE, NID_SESS_NEXT, NID_SESS_PREV,
+        NID_SESS_ROW_BASE, NID_SESS_SCROLL, NID_START_PAUSE, NID_TASK_INPUT, NID_TIMER_DISPLAY,
+        NID_UNDO, NID_WEEKBAR_BASE,
     };
 
     #[test]
@@ -352,19 +362,33 @@ mod tests {
         let mut doc = FocusDoc::new();
         let tree = build_semantic_tree(&doc);
 
-        // Built-in bounds, non-zero unique IDs, and label invariants
-        tree.assert_valid(WIN_W, WIN_H);
+        // Built-in Semantic Control v3 bounds, NID_APP_CTL, CAP_* bits, parents & label invariants
+        tree.assert_valid_v3(WIN_W, WIN_H);
 
         let nodes = tree.nodes();
-        assert_eq!(nodes.len(), 62, "expected 62 semantic nodes");
+        assert_eq!(nodes.len(), 66, "expected 66 semantic nodes");
         assert!(nodes.len() <= 96, "node count {} exceeds 96", nodes.len());
         let interactive = nodes.iter().filter(|n| (n.states & ST_INTERACTIVE) != 0).count();
-        assert_eq!(interactive, 53, "expected 53 interactive controls");
+        assert_eq!(interactive, 57, "expected 57 interactive controls");
         assert!(
             (35..=80).contains(&interactive),
             "interactive count {} must be in 35..=80",
             interactive
         );
+
+        let ctl = tree.find(NID_APP_CTL).unwrap();
+        assert_eq!(ctl.role, Role::Command);
+        assert_ne!(ctl.states & (CAP_COMMAND | CAP_SET_VALUE), 0);
+        let dur_slider = tree.find(NID_DURATION_SLIDER).unwrap();
+        assert_eq!(dur_slider.role, Role::Slider);
+        assert_ne!(dur_slider.states & (CAP_ADJUST | CAP_SET_VALUE), 0);
+        let goal_slider = tree.find(NID_GOAL_SLIDER).unwrap();
+        assert_eq!(goal_slider.role, Role::Slider);
+        assert_ne!(goal_slider.states & (CAP_ADJUST | CAP_SET_VALUE), 0);
+        let sess_scroll = tree.find(NID_SESS_SCROLL).unwrap();
+        assert_eq!(sess_scroll.role, Role::ScrollArea);
+        assert_ne!(sess_scroll.states & CAP_SCROLL, 0);
+        assert_eq!(tree.find(NID_SESS_ROW_BASE).unwrap().parent_id, NID_SESS_SCROLL);
 
         // Unique non-zero IDs + strictly pairwise non-overlapping rects across ALL nodes
         let mut ids = BTreeSet::new();
@@ -564,7 +588,7 @@ mod tests {
         assert!(!doc.delete_last_session());
 
         let tree = build_semantic_tree(&doc);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
         let interactive = tree
             .nodes()
             .iter()
@@ -573,6 +597,254 @@ mod tests {
         assert!(
             (35..=80).contains(&interactive),
             "empty session tree interactive count {interactive} must still be in 35..=80"
+        );
+    }
+
+    #[test]
+    fn semantic_v3_commands_sliders_scroll_adjust_and_set_value_fallback() {
+        let mut fs = MemoryFs::new();
+        let mut doc = FocusDoc::new();
+
+        // Start, pause, toggle, reset, skip via NID_APP_CTL (Command + SetValue fallback)
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("start")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.running);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("pause")),
+            SemanticOutcome::Ok
+        );
+        assert!(!doc.running);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("toggle")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.running);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("reset")),
+            SemanticOutcome::Ok
+        );
+        assert!(!doc.running);
+        assert_eq!(doc.remaining_secs, doc.duration_secs);
+
+        // Skip transitions Focus (today=4 -> multiple of 4) -> LongBreak -> Focus
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("skip")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.mode, TimerMode::LongBreak);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("skip")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.mode, TimerMode::Focus);
+
+        // Preset, duration, goal, task, project, log, complete, delete_last, undo, redo
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("preset deep_work")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.mode, TimerMode::DeepWork);
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("duration =45")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.duration_secs, 45 * 60);
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("goal =8")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.daily_goal, 8);
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("task Ship Semantic v3")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.task_note, "Ship Semantic v3");
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("project creator")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active_project, 1);
+
+        let before_len = doc.sessions.len();
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("log 20 task=\"Sprint review\"")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.sessions.len(), before_len + 1);
+        assert_eq!(doc.sessions.last().unwrap().duration_min, 20);
+        assert_eq!(doc.sessions.last().unwrap().task, "Sprint review");
+
+        for cmd in [
+            "complete",
+            "delete_last",
+            "undo",
+            "redo",
+            "day 40",
+            "day today",
+            "week 6",
+            "sessions.scroll down",
+            "sessions.scroll top",
+            "sessions.select 0",
+            "save",
+            "demo",
+            "load",
+            "export csv",
+            "export md",
+            "export pdf",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "command failed: {cmd}"
+            );
+        }
+
+        // Slider Adjust + SetValue & ScrollArea Scroll + Adjust + Focus
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_DURATION_SLIDER,
+                SemanticAction::Adjust("+10")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.duration_secs, 55 * 60);
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_DURATION_SLIDER,
+                SemanticAction::SetValue("30")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.duration_secs, 30 * 60);
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_GOAL_SLIDER,
+                SemanticAction::Adjust("inc")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.daily_goal, 9);
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_SESS_SCROLL,
+                SemanticAction::Scroll("down")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_SESS_SCROLL,
+                SemanticAction::Adjust("top")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_SESS_SCROLL, SemanticAction::Focus),
+            SemanticOutcome::Ok
+        );
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "unknown_cmd", "preset laser", "duration bogus", "goal nope", "project nope", "export jpg", "week 99", "day 999"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {bad:?}"
+            );
+        }
+
+        let tree = build_semantic_tree(&doc);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_logger_dispatch_bounded_and_redacted() {
+        let mut fs = MemoryFs::new();
+        let mut doc = FocusDoc::new();
+        let pre_tree = build_semantic_tree(&doc);
+
+        let mut log = core::mem::replace(&mut doc.sem_log, SemanticLogger::new("focustimer"));
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            77,
+            Some(SemanticAction::SetValue("log 15 task=\"Audit ring\"")),
+            &mut log,
+            2000,
+            Some(&pre_tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        let dom = core::mem::replace(&mut doc.sem_log, log);
+        merge_semantic_log(&mut doc.sem_log, &dom);
+
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert!(doc.sem_log.entries().iter().any(|e| e.kind == LogKind::Cmd));
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+    }
+
+    #[test]
+    fn semantic_schema_json_valid_bounded_and_synced() {
+        let doc = FocusDoc::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"focustimer\""));
+        for cmd in COMMANDS {
+            let needle = alloc::format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(json.contains(&needle), "schema missing verb {}", cmd.verb);
+        }
+
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&FocusDoc::new())"
         );
     }
 }

@@ -2,6 +2,7 @@
 //! 12-week (84-day) focus heatmap analytics, streaks, session history, and 16-level Undo/Redo.
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 
 use crate::layout::VISIBLE_SESSION_ROWS;
 use crate::model::{
@@ -10,6 +11,20 @@ use crate::model::{
     HEATMAP_WEEKS, MAX_DAILY_GOAL, MAX_DURATION_SECS, MAX_UNDO, MIN_DAILY_GOAL, MIN_DURATION_SECS,
     PROJECTS, PROJECT_COUNT, TODAY_IDX,
 };
+
+/// Monotonic millisecond timestamp usable on both bare-metal FreeModOS and host tests.
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static HOST_MS: AtomicU64 = AtomicU64::new(1000);
+        HOST_MS.fetch_add(17, Ordering::Relaxed)
+    }
+}
 
 /// Default paths for FocusTimer exports and persistence.
 pub const CSV_EXPORT_PATH: &str = "/home/timesheet.csv";
@@ -35,6 +50,7 @@ pub struct FocusDoc {
     pub session_scroll: usize,
     pub undo_stack: Vec<UndoSnapshot>,
     pub redo_stack: Vec<UndoSnapshot>,
+    pub sem_log: SemanticLogger,
     pub status: String,
     pub dirty: bool,
 }
@@ -47,6 +63,20 @@ impl FocusDoc {
     /// - 12-week emerald focus heatmap with exact 9-day current streak & 12-day best streak
     pub fn new() -> Self {
         let (archive_days, sessions, next_session_id) = build_showcase_data();
+        let mut sem_log = SemanticLogger::new("focustimer");
+        sem_log.record(
+            now_ms(),
+            0,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "focustimer",
+            "18:20/25:00 paused showcase",
+        );
         Self {
             mode: TimerMode::Focus,
             duration_secs: TimerMode::Focus.default_secs(), // 25:00 (1500s)
@@ -64,6 +94,7 @@ impl FocusDoc {
             session_scroll: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            sem_log,
             status: String::from("Ready (Paused) — Space: Start, Enter: Complete & Log"),
             dirty: false,
         }
@@ -241,6 +272,123 @@ impl FocusDoc {
             self.mode.label(),
             format_mmss(self.duration_secs)
         );
+    }
+
+    pub fn set_running(&mut self, run: bool) {
+        self.focus = FocusField::None;
+        if run {
+            if self.remaining_secs == 0 {
+                self.remaining_secs = self.duration_secs;
+            }
+            self.running = true;
+            self.status = format!(
+                "Running {} — {}",
+                self.mode.label(),
+                PROJECTS[self.active_project].name
+            );
+        } else {
+            self.running = false;
+            self.status = format!(
+                "Paused {} at {}",
+                self.mode.label(),
+                format_mmss(self.remaining_secs)
+            );
+        }
+    }
+
+    /// Skip current Pomodoro phase cleanly (Focus/DeepWork -> Break, Break -> Focus).
+    pub fn skip_phase(&mut self) {
+        let next = match self.mode {
+            TimerMode::Focus | TimerMode::DeepWork => {
+                let done = self.today_focus_sessions();
+                if done > 0 && done % 4 == 0 {
+                    TimerMode::LongBreak
+                } else {
+                    TimerMode::ShortBreak
+                }
+            }
+            TimerMode::ShortBreak | TimerMode::LongBreak => TimerMode::Focus,
+        };
+        self.set_mode(next);
+        self.status = format!(
+            "Skipped to {} ({})",
+            next.label(),
+            format_mmss(self.duration_secs)
+        );
+        self.sem_log
+            .log_state(now_ms(), "timer.skip", next.id_str(), &format_mmss(self.duration_secs));
+    }
+
+    pub fn set_duration_minutes(&mut self, mins: u32) {
+        let clamped_secs = (mins * 60).clamp(MIN_DURATION_SECS, MAX_DURATION_SECS);
+        let delta_min = (clamped_secs as i32 - self.duration_secs as i32) / 60;
+        if delta_min != 0 {
+            self.adjust_duration_minutes(delta_min);
+        } else {
+            self.status = format!(
+                "Timer duration: {} (remaining {})",
+                format_mmss(self.duration_secs),
+                format_mmss(self.remaining_secs)
+            );
+        }
+    }
+
+    pub fn set_daily_goal(&mut self, goal: u32) {
+        let clamped = goal.clamp(MIN_DAILY_GOAL, MAX_DAILY_GOAL);
+        let delta = clamped as i32 - self.daily_goal as i32;
+        if delta != 0 {
+            self.adjust_daily_goal(delta);
+        } else {
+            self.status = format!(
+                "Daily goal set to {} sessions ({}/{})",
+                self.daily_goal,
+                self.today_focus_sessions(),
+                self.daily_goal
+            );
+        }
+    }
+
+    pub fn scroll_sessions_arg(&mut self, arg: &str) -> bool {
+        let s = arg.trim();
+        let max_scroll = self.sessions.len().saturating_sub(VISIBLE_SESSION_ROWS);
+        if s.eq_ignore_ascii_case("up") {
+            self.scroll_sessions(-1);
+            return true;
+        }
+        if s.eq_ignore_ascii_case("down") {
+            self.scroll_sessions(1);
+            return true;
+        }
+        if s.eq_ignore_ascii_case("page_up") {
+            self.scroll_sessions(-(VISIBLE_SESSION_ROWS as i32));
+            return true;
+        }
+        if s.eq_ignore_ascii_case("page_down") {
+            self.scroll_sessions(VISIBLE_SESSION_ROWS as i32);
+            return true;
+        }
+        if s.eq_ignore_ascii_case("top") || s.eq_ignore_ascii_case("home") {
+            self.session_scroll = 0;
+            self.scroll_sessions(0);
+            return true;
+        }
+        if s.eq_ignore_ascii_case("bottom") || s.eq_ignore_ascii_case("end") {
+            self.session_scroll = max_scroll;
+            self.scroll_sessions(0);
+            return true;
+        }
+        if let Some(next) = app_semantic::parse_adjust_delta(
+            s,
+            self.session_scroll as i32,
+            1,
+            0,
+            max_scroll as i32,
+        ) {
+            self.session_scroll = next as usize;
+            self.scroll_sessions(0);
+            return true;
+        }
+        false
     }
 
     /// Advance the active Pomodoro countdown by 1 second (called only while `running == true`).

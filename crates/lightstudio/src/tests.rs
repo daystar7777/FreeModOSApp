@@ -3,7 +3,11 @@
 use std::fs;
 use std::path::Path;
 
-use app_semantic::{SemanticAction, SemanticOutcome, ST_CHECKED, ST_INTERACTIVE, ST_SELECTED};
+use app_semantic::{
+    assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+    SemanticOutcome, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE, NID_APP_CTL,
+    SCHEMA_JSON_MAX, ST_CHECKED, ST_INTERACTIVE, ST_SELECTED,
+};
 use studio_io::{decode_image, encode_bmp, encode_png, encode_ppm, FsBackend, MemoryFs, RgbaImage};
 
 use crate::catalog::{CatalogFilter, ColorLabel, Flag, DEMO_H, DEMO_W};
@@ -13,10 +17,12 @@ use crate::develop::{
 };
 use crate::engine::{layout, AppState, InspectorTab, APPDATA_DIR, WIN_H, WIN_W};
 use crate::semantic::{
-    build_semantic_tree, handle_semantic_act, NID_BASIC_INC_BASE, NID_COLOR_LABEL, NID_COPY_SET,
-    NID_CURVE_INC_BASE, NID_EXP_BMP, NID_EXP_PDF, NID_EXP_PNG, NID_EXP_PPM, NID_FILM_NEXT,
-    NID_FILM_SLOT_BASE, NID_FILTER_PICKED, NID_FILTER_RATED3, NID_FLAG_PICK, NID_FLAG_REJECT,
-    NID_HSL_BAND_BASE, NID_HSL_HUE_INC, NID_HSL_SAT_INC, NID_LOAD_XMP, NID_OPEN_HOME,
+    build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_BASIC_INC_BASE,
+    NID_BASIC_SLIDER_BASE, NID_COLOR_LABEL, NID_COPY_SET, NID_CURVE_INC_BASE,
+    NID_CURVE_SLIDER_BASE, NID_EXP_BMP, NID_EXP_PDF, NID_EXP_PNG, NID_EXP_PPM, NID_FILES_SCROLL,
+    NID_FILMSTRIP_SCROLL, NID_FILM_NEXT, NID_FILM_SLOT_BASE, NID_FILTER_PICKED, NID_FILTER_RATED3,
+    NID_FLAG_PICK, NID_FLAG_REJECT, NID_HISTOGRAM, NID_HSL_BAND_BASE, NID_HSL_HUE_INC,
+    NID_HSL_HUE_SLIDER, NID_HSL_SAT_INC, NID_HSL_SAT_SLIDER, NID_LOAD_XMP, NID_OPEN_HOME,
     NID_PASTE_SET, NID_PRESET_BASE, NID_REDO, NID_RESET_CURVE_HSL, NID_RESET_DEV, NID_SAVE_ALL_XMP,
     NID_SAVE_XMP, NID_SPLIT_TOGGLE, NID_STAR_BASE, NID_TAB_BASIC, NID_TAB_CURVE_HSL,
     NID_TAB_FILES, NID_UNDO, NID_VIEWPORT,
@@ -419,7 +425,7 @@ fn semantic_tree_invariants_40_plus_controls_and_full_action_dispatch() {
 
     // Validate Basic tab semantic tree: >= 45 interactive controls, <= 96 total, in-bounds
     let tree_basic = build_semantic_tree(&state, &l);
-    tree_basic.assert_valid(WIN_W, WIN_H);
+    tree_basic.assert_valid_v3(WIN_W, WIN_H);
     let interactive_basic = tree_basic
         .nodes()
         .iter()
@@ -502,7 +508,7 @@ fn semantic_tree_invariants_40_plus_controls_and_full_action_dispatch() {
     );
     assert_eq!(state.inspector_tab, InspectorTab::CurveHsl);
     let tree_curve = build_semantic_tree(&state, &l);
-    tree_curve.assert_valid(WIN_W, WIN_H);
+    tree_curve.assert_valid_v3(WIN_W, WIN_H);
     let interactive_curve = tree_curve
         .nodes()
         .iter()
@@ -607,7 +613,7 @@ fn semantic_tree_invariants_40_plus_controls_and_full_action_dispatch() {
         SemanticOutcome::Ok
     );
     let tree_files = build_semantic_tree(&state, &l);
-    tree_files.assert_valid(WIN_W, WIN_H);
+    tree_files.assert_valid_v3(WIN_W, WIN_H);
 
     // Hidden tab control returns NotFound
     assert_eq!(
@@ -656,4 +662,305 @@ fn write_verified_interop_artifacts_for_v05() {
     fs::write(out_dir.join("developed.png"), &png_bytes).expect("write developed.png");
     fs::write(out_dir.join("photo.xmp"), xmp_text.as_bytes()).expect("write photo.xmp");
     fs::write(out_dir.join("contact_sheet.pdf"), &pdf_bytes).expect("write contact_sheet.pdf");
+}
+
+#[test]
+fn semantic_v3_commands_sliders_scroll_and_all_8_actions() {
+    let l = layout();
+    let mut state = AppState::new();
+    let mut fs = MemoryFs::new();
+
+    // Populate /home with files so file scroll & open work cleanly
+    let img = RgbaImage::new(32, 24, RgbaImage::pack(80, 140, 200, 255)).unwrap();
+    for i in 0..10 {
+        fs.insert_file(&format!("/home/sample_{:02}.png", i), &encode_png(&img));
+    }
+
+    // Check v3 roles, parent links, and capability bits on Basic tab
+    let tree = build_semantic_tree(&state, &l);
+    tree.assert_valid_v3(WIN_W, WIN_H);
+    let ctl = tree.find(NID_APP_CTL).expect("NID_APP_CTL present");
+    assert_eq!(ctl.role, Role::Command);
+    assert_ne!(ctl.states & (CAP_COMMAND | CAP_SET_VALUE), 0);
+    let vp = tree.find(NID_VIEWPORT).expect("NID_VIEWPORT present");
+    assert_eq!(vp.role, Role::Canvas);
+    assert_ne!(vp.states & (CAP_COMMAND | CAP_SCROLL | CAP_ADJUST), 0);
+    let hist = tree.find(NID_HISTOGRAM).expect("NID_HISTOGRAM present");
+    assert_eq!(hist.parent_id, NID_VIEWPORT);
+    let exp_slider = tree.find(NID_BASIC_SLIDER_BASE + 2).expect("Exposure slider");
+    assert_eq!(exp_slider.role, Role::Slider);
+    assert_ne!(exp_slider.states & (CAP_ADJUST | CAP_SET_VALUE), 0);
+    let film_scroll = tree.find(NID_FILMSTRIP_SCROLL).expect("Filmstrip scrollarea");
+    assert_eq!(film_scroll.role, Role::ScrollArea);
+    assert_eq!(
+        tree.find(NID_FILM_SLOT_BASE).unwrap().parent_id,
+        NID_FILMSTRIP_SCROLL
+    );
+
+    // 1. Slider Adjust & SetValue (Basic tab)
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &mut fs,
+            NID_BASIC_SLIDER_BASE + 2,
+            SemanticAction::Adjust("+50")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.active().settings.exposure, 50);
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &mut fs,
+            NID_BASIC_SLIDER_BASE,
+            SemanticAction::SetValue("=30")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.active().settings.temperature, 30);
+
+    // 2. Split toggle Adjust & SetValue + Viewport Adjust & Scroll & Focus
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &mut fs,
+            NID_SPLIT_TOGGLE,
+            SemanticAction::Adjust("70")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert!(state.split_compare && state.split_pct == 70);
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &mut fs,
+            NID_VIEWPORT,
+            SemanticAction::Adjust("-10")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.split_pct, 60);
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &mut fs,
+            NID_FILMSTRIP_SCROLL,
+            SemanticAction::Scroll("next")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.active_idx, 1);
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &mut fs,
+            NID_VIEWPORT,
+            SemanticAction::Scroll("prev")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.active_idx, 0);
+    assert_eq!(
+        handle_semantic_act(&mut state, &mut fs, NID_APP_CTL, SemanticAction::Focus),
+        SemanticOutcome::Ok
+    );
+
+    // 3. NID_APP_CTL Command + SetValue fallback across full command catalog
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::SetValue("slider contrast =40")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.active().settings.contrast, 40);
+
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("tab curve")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.inspector_tab, InspectorTab::CurveHsl);
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &mut fs,
+            NID_CURVE_SLIDER_BASE + 1,
+            SemanticAction::Adjust("+20")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.active().settings.curve_midtones, 20);
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &mut fs,
+            NID_HSL_HUE_SLIDER,
+            SemanticAction::Adjust("+12")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &mut fs,
+            NID_HSL_SAT_SLIDER,
+            SemanticAction::Adjust("-20")
+        ),
+        SemanticOutcome::Ok
+    );
+
+    for cmd in [
+        "curve shadows +15",
+        "hsl green hue=+10 sat=+25",
+        "hsl.reset",
+        "preset golden",
+        "split 55",
+        "photo next",
+        "photo 0",
+        "rate 5",
+        "flag pick",
+        "filter picked",
+        "filter all",
+        "label blue",
+        "copy",
+        "photo 1",
+        "paste",
+        "undo",
+        "redo",
+        "histogram",
+        "xmp.save",
+        "xmp.save all",
+        "xmp.load",
+        "export png",
+        "export bmp",
+        "export ppm",
+        "export pdf",
+        "tab files",
+        "scan",
+        "scroll files down",
+        "scroll filmstrip bottom",
+        "open 0",
+        "reset",
+        "help",
+        "schema",
+        "status",
+    ] {
+        assert_eq!(
+            handle_semantic_act(&mut state, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+            SemanticOutcome::Ok,
+            "command {:?} should succeed",
+            cmd
+        );
+    }
+
+    // Verify Files tab scrollarea parent links & Scroll action
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &mut fs,
+            NID_FILES_SCROLL,
+            SemanticAction::Scroll("down")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert!(state.file_scroll >= 1);
+    let tree_files = build_semantic_tree(&state, &l);
+    tree_files.assert_valid_v3(WIN_W, WIN_H);
+
+    // Malformed commands return Unsupported cleanly
+    for bad in [
+        "",
+        "unknown_verb",
+        "tab bogus",
+        "slider nonexistent +10",
+        "slider exposure bogus",
+        "curve bogus +5",
+        "hsl ultraviolet hue=+5",
+        "preset unknown",
+        "rate 9",
+        "flag maybe",
+        "export gif",
+        "photo 999",
+        "scroll bogus down",
+    ] {
+        assert_eq!(
+            handle_semantic_act(&mut state, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+            SemanticOutcome::Unsupported,
+            "expected Unsupported for {:?}",
+            bad
+        );
+    }
+}
+
+#[test]
+fn semantic_logger_dispatch_bounded_and_redacted() {
+    let l = layout();
+    let mut state = AppState::new();
+    let mut fs = MemoryFs::new();
+
+    // Startup log must be present
+    assert!(
+        state
+            .sem_log
+            .entries()
+            .iter()
+            .any(|e| e.verb == "app.start"),
+        "AppState::new() must log app.start"
+    );
+
+    let tree = build_semantic_tree(&state, &l);
+    let mut dispatch_log = app_semantic::SemanticLogger::new("lightstudio");
+    let out = dispatch_action_logged(
+        NID_APP_CTL,
+        101,
+        Some(SemanticAction::SetValue("preset cinematic")),
+        &mut dispatch_log,
+        1000,
+        Some(&tree),
+        |nid, act| handle_semantic_act(&mut state, &mut fs, nid, act),
+    );
+    assert_eq!(out, SemanticOutcome::Ok);
+    assert_eq!(state.active().preset_label, "Cinematic Matte");
+    assert_eq!(dispatch_log.last().unwrap().kind, LogKind::Cmd);
+    assert_eq!(dispatch_log.last().unwrap().verb, "command");
+    assert_eq!(dispatch_log.last().unwrap().target, "LightStudio Control");
+
+    crate::semantic::merge_semantic_log(&mut state.sem_log, &dispatch_log);
+    assert_logger_bounded_and_redacted(&mut state.sem_log);
+}
+
+#[test]
+fn schema_json_valid_bounded_and_matches_checked_in_artifact() {
+    let l = layout();
+    let state = AppState::new();
+    let json = schema_json(&state, &l);
+
+    assert!(
+        json.len() <= SCHEMA_JSON_MAX,
+        "schema_json exceeded 8 KiB: {} bytes",
+        json.len()
+    );
+    assert!(json.contains("\"app_id\":\"lightstudio\""));
+    for cmd in COMMANDS {
+        let needle = format!("\"verb\":\"{}\"", cmd.verb);
+        assert!(
+            json.contains(&needle),
+            "schema_json missing command verb {}",
+            cmd.verb
+        );
+    }
+
+    let disk = include_str!("../semantic.schema.json").trim();
+    assert!(disk.len() <= SCHEMA_JSON_MAX);
+    assert_eq!(
+        disk, json,
+        "checked-in semantic.schema.json must match schema_json(&AppState::new(), &layout())"
+    );
 }

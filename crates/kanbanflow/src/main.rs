@@ -19,12 +19,21 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::BoardDocument::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use alloc::collections::BTreeSet;
-    use app_semantic::{SemanticAction, SemanticOutcome, MAX_NODES, ST_CHECKED, ST_INTERACTIVE};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE,
+        MAX_NODES, SCHEMA_JSON_MAX, ST_CHECKED, ST_INTERACTIVE,
+    };
     use studio_io::{FsBackend, MemoryFs};
 
     use crate::engine::{BoardDocument, MAX_UNDO};
@@ -38,13 +47,13 @@ mod tests {
         SHOWCASE_INITIAL_CARD_ID, WIP_LIMIT_DEFAULT,
     };
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_ADD_CARD, NID_CARD_SLOT_BASE,
-        NID_COL_ADD_BASE, NID_DEL_CARD, NID_DUP_CARD, NID_EXPORT_CSV, NID_EXPORT_MD,
-        NID_EXPORT_PDF, NID_FILTER_PRI_BASE, NID_FILTER_TAG_BASE, NID_INSP_ASSIGNEE,
-        NID_INSP_DESC, NID_INSP_DUE, NID_INSP_PRI_BASE, NID_INSP_PTS_BASE,
+        build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_ADD_CARD, NID_APP_CTL,
+        NID_CARD_SLOT_BASE, NID_COL_ADD_BASE, NID_COL_SCROLL_AREA_BASE, NID_DEL_CARD, NID_DUP_CARD,
+        NID_EXPORT_CSV, NID_EXPORT_MD, NID_EXPORT_PDF, NID_FILTER_PRI_BASE, NID_FILTER_TAG_BASE,
+        NID_INSP_ASSIGNEE, NID_INSP_DESC, NID_INSP_DUE, NID_INSP_PRI_BASE, NID_INSP_PTS_BASE,
         NID_INSP_SUBTASK_BASE, NID_INSP_TAG_BASE, NID_INSP_TITLE, NID_LOAD_JSON, NID_MOVE_DOWN,
         NID_MOVE_LEFT, NID_MOVE_RIGHT, NID_MOVE_UP, NID_REDO, NID_RESET_FILTERS, NID_SAVE_JSON,
-        NID_SEARCH, NID_UNDO,
+        NID_SEARCH, NID_UNDO, NID_WIP_BADGE,
     };
 
     #[test]
@@ -298,7 +307,7 @@ mod tests {
         let mut fs = MemoryFs::new();
 
         let tree = build_semantic_tree(&doc);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
 
         let total_nodes = tree.len();
         let interactive_count = tree
@@ -307,13 +316,24 @@ mod tests {
             .filter(|n| (n.states & ST_INTERACTIVE) != 0)
             .count();
 
-        assert_eq!(total_nodes, 76, "expected 76 initial semantic nodes");
-        assert_eq!(interactive_count, 69, "expected 69 interactive controls");
+        assert_eq!(total_nodes, 81, "expected 81 initial semantic v3 nodes");
+        assert_eq!(interactive_count, 75, "expected 75 interactive controls");
         assert!(total_nodes <= MAX_NODES, "nodes {total_nodes} > {MAX_NODES}");
         assert!(
-            (35..=80).contains(&interactive_count),
-            "interactive controls {interactive_count} outside 35..=80"
+            (35..=90).contains(&interactive_count),
+            "interactive controls {interactive_count} outside 35..=90"
         );
+
+        let ctl = tree.find(NID_APP_CTL).expect("NID_APP_CTL present");
+        assert_eq!(ctl.role, Role::Command);
+        assert_ne!(ctl.states & (CAP_COMMAND | CAP_SET_VALUE), 0);
+        let wip = tree.find(NID_WIP_BADGE).expect("WIP slider present");
+        assert_eq!(wip.role, Role::Slider);
+        assert_ne!(wip.states & CAP_ADJUST, 0);
+        let sa0 = tree.find(NID_COL_SCROLL_AREA_BASE).expect("Backlog ScrollArea");
+        assert_eq!(sa0.role, Role::ScrollArea);
+        assert_ne!(sa0.states & CAP_SCROLL, 0);
+        assert_eq!(tree.find(NID_CARD_SLOT_BASE).unwrap().parent_id, NID_COL_SCROLL_AREA_BASE);
 
         // Strict pairwise non-overlapping Rect check across ALL semantic nodes!
         let nodes = tree.nodes();
@@ -402,7 +422,7 @@ mod tests {
             }
         }
         let packed = build_semantic_tree(&doc);
-        packed.assert_valid(WIN_W, WIN_H);
+        packed.assert_valid_v3(WIN_W, WIN_H);
         assert!(packed.len() <= MAX_NODES);
         let pnodes = packed.nodes();
         for (i, a) in pnodes.iter().enumerate() {
@@ -410,6 +430,266 @@ mod tests {
                 assert!(a.rect.intersect(b.rect).is_empty());
             }
         }
+    }
+
+    #[test]
+    fn semantic_v3_commands_setvalue_fallback_scroll_and_adjust() {
+        let mut doc = BoardDocument::new();
+        let mut fs = MemoryFs::new();
+
+        // 1. Adjust & SetValue on WIP slider (Role::Slider)
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_WIP_BADGE, SemanticAction::Adjust("+2")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.wip_limit, 5);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_WIP_BADGE, SemanticAction::Adjust("dec")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.wip_limit, 4);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_WIP_BADGE, SemanticAction::SetValue("2")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.wip_limit, 2);
+        assert!(doc.metrics().wip_exceeded);
+
+        // 2. NID_APP_CTL Command + SetValue fallback across board/column/card/move/wip/filter/export/meta
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("board.rename \"Q1 Release Board\"")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.board_name, "Q1 Release Board");
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::SetValue("wip =4")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.wip_limit, 4);
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command(
+                    "card.add col=backlog title=\"Cmd Task\" priority=P0 tag=ai points=5 assignee=\"Ada\""
+                )
+            ),
+            SemanticOutcome::Ok
+        );
+        let added = doc.selected_card().unwrap();
+        assert_eq!(added.title, "Cmd Task");
+        assert_eq!(added.column, Column::Backlog);
+        assert_eq!(added.priority, Priority::P0);
+        assert_eq!(added.tag, Tag::Ai);
+        assert_eq!(added.points, 5);
+        assert_eq!(added.assignee, "Ada");
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("card.move review")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_card().unwrap().column, Column::Review);
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("card.edit title=\"Cmd Task v2\" due=2027-01-15 desc=\"Updated\"")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_card().unwrap().title, "Cmd Task v2");
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("card.subtask 1 on")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.selected_card().unwrap().subtasks[0].done);
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("card.subtask 2 title=\"Ship v3\"")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_card().unwrap().subtasks[1].title, "Ship v3");
+
+        // Adjust story points via NID_INSP_PTS_BASE
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_INSP_PTS_BASE, SemanticAction::Adjust("inc")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_card().unwrap().points, 8);
+
+        // Select by key, navigate, filter, reset
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("card.select FM-104")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_card().unwrap().key, "FM-104");
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("nav down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("filter.priority p0")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("filter.tag ai")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("filter.search \"Cmd\"")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.total_visible_cards(), 1);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("filter.reset")),
+            SemanticOutcome::Ok
+        );
+
+        // Add cards into Backlog & exercise Scroll on ScrollArea + col.scroll command
+        for _ in 0..4 {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("card.add col=backlog")),
+                SemanticOutcome::Ok
+            );
+        }
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_COL_SCROLL_AREA_BASE,
+                SemanticAction::Scroll("top")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.col_scroll[0], 0);
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_COL_SCROLL_AREA_BASE,
+                SemanticAction::Scroll("down")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.col_scroll[0], 1);
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("col.scroll backlog bottom")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.col_scroll[0] >= 2);
+
+        // Duplicate, delete, undo, redo, save, load, export.*, help, schema, status
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("card.duplicate")), SemanticOutcome::Ok);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("card.delete")), SemanticOutcome::Ok);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("undo")), SemanticOutcome::Ok);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("redo")), SemanticOutcome::Ok);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("save")), SemanticOutcome::Ok);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("load")), SemanticOutcome::Ok);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export.md")), SemanticOutcome::Ok);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export.csv")), SemanticOutcome::Ok);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export.pdf")), SemanticOutcome::Ok);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("help")), SemanticOutcome::Ok);
+        assert!(doc.status.contains("card.add"));
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("schema")), SemanticOutcome::Ok);
+        assert!(doc.status.contains("Schema v3"));
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("status")), SemanticOutcome::Ok);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("demo")), SemanticOutcome::Ok);
+        assert_eq!(doc.cards.len(), 10);
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "unknown_cmd", "wip bogus", "card.move nowhere", "col.scroll bad up", "filter.priority p9"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+
+        build_semantic_tree(&doc).assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_logger_bounded_redacted_and_dispatch_logged() {
+        let mut doc = BoardDocument::new();
+        let mut fs = MemoryFs::new();
+        // Startup lifecycle log must exist
+        assert!(!doc.sem_log.is_empty());
+        assert_eq!(doc.sem_log.entries()[0].verb, "app.start");
+
+        // Dispatch via SetValue fallback on NID_APP_CTL through dispatch_action_logged
+        let tree = build_semantic_tree(&doc);
+        let mut logger = SemanticLogger::new("kanbanflow");
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            7,
+            Some(SemanticAction::SetValue("wip =5")),
+            &mut logger,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(doc.wip_limit, 5);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().verb, "command");
+        assert_eq!(logger.last().unwrap().target, "KanbanFlow Control");
+
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+        assert_logger_bounded_and_redacted(&mut logger);
+    }
+
+    #[test]
+    fn semantic_schema_json_valid_bounded_and_synced() {
+        let doc = BoardDocument::new();
+        let json = schema_json(&doc);
+        assert!(json.len() <= SCHEMA_JSON_MAX, "schema exceeded 8 KiB: {}", json.len());
+        assert!(json.contains("\"app_id\":\"kanbanflow\""));
+        for cmd in COMMANDS {
+            let needle = alloc::format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(json.contains(&needle), "missing verb {} in schema_json", cmd.verb);
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&BoardDocument::new())"
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! deterministic pixel layout & hit-testing, and state persistence (`no_std + alloc`).
 
 use alloc::{format, string::String, vec, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::Rect;
 
 use crate::formats::{analyze_buffer, crc32_ieee, FormatAnalysis, PresetKind, StructRegion};
@@ -500,10 +501,17 @@ pub struct HexViewState {
     pub status_msg: String,
     pub status_tone: StatusTone,
     pub dirty_state_persist: bool,
+    pub sem_log: SemanticLogger,
+    pub log_ts_ms: u64,
 }
 
 impl HexViewState {
+    #[cfg_attr(target_os = "none", allow(dead_code))]
     pub fn new_default() -> Self {
+        Self::new_default_at(0)
+    }
+
+    pub fn new_default_at(ts_ms: u64) -> Self {
         let preset = PresetKind::Elf64;
         let bytes = preset.bytes();
         let analysis = analyze_buffer(&bytes);
@@ -524,6 +532,20 @@ impl HexViewState {
                 label: String::from(".rodata Banner"),
             },
         ];
+        let mut sem_log = SemanticLogger::new("hexview");
+        sem_log.record(
+            ts_ms,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "hexview",
+            &format!("preset=elf64 len={}B", bytes.len()),
+        );
         Self {
             saved_snapshot: bytes.clone(),
             data: bytes,
@@ -554,7 +576,13 @@ impl HexViewState {
             status_msg: String::from("Loaded ELF64 sample (384 B) — type hex/ASCII to edit, Ctrl+F search, Tab pane"),
             status_tone: StatusTone::Ok,
             dirty_state_persist: false,
+            sem_log,
+            log_ts_ms: ts_ms,
         }
+    }
+
+    pub fn set_clock_ms(&mut self, ts_ms: u64) {
+        self.log_ts_ms = ts_ms;
     }
 
     pub fn load_preset(&mut self, preset: PresetKind, disk_path: Option<String>) {
@@ -1134,6 +1162,41 @@ impl HexViewState {
         );
     }
 
+    pub fn add_bookmark_labeled(&mut self, custom_label: Option<&str>) {
+        if self.data.is_empty() {
+            return;
+        }
+        let (s, e) = self.selection_range();
+        let len = (e - s + 1).max(1);
+        let label = match custom_label.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(l) => String::from(l),
+            None => self
+                .region_at(s)
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| format!("Mark 0x{s:04X}")),
+        };
+        if let Some(pos) = self.bookmarks.iter().position(|b| b.offset == s) {
+            self.bookmarks[pos].len = len;
+            self.bookmarks[pos].label = label.clone();
+            self.selected_bookmark = Some(pos);
+        } else {
+            if self.bookmarks.len() >= 16 {
+                self.bookmarks.remove(0);
+            }
+            self.bookmarks.push(Bookmark {
+                offset: s,
+                len,
+                label: label.clone(),
+            });
+            self.selected_bookmark = Some(self.bookmarks.len() - 1);
+        }
+        self.dirty_state_persist = true;
+        self.set_status(
+            StatusTone::Ok,
+            format!("Bookmarked '{label}' @ 0x{s:04X} ({len} B)"),
+        );
+    }
+
     pub fn delete_selected_bookmark(&mut self) {
         let Some(idx) = self.selected_bookmark else {
             return;
@@ -1393,6 +1456,7 @@ pub enum HitTarget {
 pub struct Layout;
 
 impl Layout {
+    pub const APP_CTL_RECT: Rect = Rect::from_xywh(0, 0, WIN_W as i32, 32);
     pub const TOOLBAR: Rect = Rect::new(1, 32, 835, 68);
     pub const HEX_PANEL: Rect = Rect::new(8, 72, 580, 536);
     pub const HEX_HEADER: Rect = Rect::new(8, 72, 580, 94);

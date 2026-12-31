@@ -22,7 +22,9 @@ mod app {
     use alloc::format;
     use alloc::string::String;
 
-    use app_semantic::{dispatch_semantic_act, is_alt_f4};
+    use app_semantic::{
+        dispatch_semantic_act_logged, is_alt_f4, LogActor, LogKind, LogLevel, SemanticLogger,
+    };
     use gui_core::Font8x16;
     use studio_io::NativeFs;
     use uitk::{vk_to_ascii, GuiClient, UiEvent};
@@ -33,12 +35,32 @@ mod app {
     };
 
     use crate::engine::{
-        hit_test, layout, AppState, CategoryFilter, FocusArea, Hit, Layout, MainTab, PangramPreset,
-        FONTS_VISIBLE, WIN_H, WIN_W, WIN_X, WIN_Y,
+        hit_test, layout, now_ms, AppState, CategoryFilter, FocusArea, Hit, Layout, MainTab,
+        PangramPreset, FONTS_VISIBLE, WIN_H, WIN_W, WIN_X, WIN_Y,
     };
-    use crate::semantic::{build_semantic_tree, handle_semantic_act};
+    use crate::semantic::{
+        build_semantic_tree, handle_semantic_act, merge_semantic_log, NID_APP_CTL, NID_FONT_LIST,
+        NID_GLYPH_GRID,
+    };
     use crate::sfnt::UnicodeBlock;
     use crate::ui::draw_app;
+
+    fn log_exit(state: &mut AppState, client: &mut GuiClient, wid: u32, reason: &str) {
+        state.sem_log.record(
+            now_ms(),
+            0,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "fontstudio",
+            reason,
+        );
+        let _ = state.sem_log.flush_to_os(client, wid);
+    }
 
     fn handle_click(state: &mut AppState, hit: Hit, fs: &mut NativeFs) -> bool {
         if !matches!(hit, Hit::SearchBox | Hit::SampleBox | Hit::FilenameBox) {
@@ -165,6 +187,13 @@ mod app {
             }
             Hit::Viewport => state.focus = FocusArea::Viewport,
         }
+        state.sem_log.log_human(
+            now_ms(),
+            NID_APP_CTL,
+            "click",
+            &format!("{:?}", hit),
+            "ok",
+        );
         true
     }
 
@@ -316,6 +345,7 @@ mod app {
 
         draw_app(&mut client, &mut win, &font, &state, &l, hovered);
         build_semantic_tree(&state, &l).commit_if_changed(&mut client, &win, &mut semantic_hash);
+        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -327,6 +357,7 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
+                        log_exit(&mut state, &mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -339,24 +370,49 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::SemanticAct(act) => {
-                        let mutated =
-                            dispatch_semantic_act(act, &win, &mut client, |nid, action| {
-                                handle_semantic_act(&mut state, &mut fs, nid, action)
-                            });
+                        let ts_ms = now_ms();
+                        let pre_tree = build_semantic_tree(&state, &l);
+                        let mut log = core::mem::replace(
+                            &mut state.sem_log,
+                            SemanticLogger::new("fontstudio"),
+                        );
+                        let mutated = dispatch_semantic_act_logged(
+                            act,
+                            &win,
+                            &mut client,
+                            &mut log,
+                            ts_ms,
+                            Some(&pre_tree),
+                            |nid, action| handle_semantic_act(&mut state, &mut fs, nid, action),
+                        );
+                        let domain_log = core::mem::replace(&mut state.sem_log, log);
+                        merge_semantic_log(&mut state.sem_log, &domain_log);
+                        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
                         if mutated {
                             redraw = true;
                         }
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if is_alt_f4(k.vk, k.modifiers) {
+                            log_exit(&mut state, &mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
-                        redraw |= handle_key(&mut state, k.vk, k.modifiers, &mut fs);
+                        if handle_key(&mut state, k.vk, k.modifiers, &mut fs) {
+                            state.sem_log.log_human(
+                                now_ms(),
+                                NID_APP_CTL,
+                                "key",
+                                "FontStudio",
+                                &format!("vk=0x{:02x}", k.vk),
+                            );
+                            redraw = true;
+                        }
                     }
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                log_exit(&mut state, &mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -392,6 +448,13 @@ mod app {
                                 } else if p.wheel < 0 {
                                     state.font_scroll = (state.font_scroll + 1).min(max_s);
                                 }
+                                state.sem_log.log_human(
+                                    now_ms(),
+                                    NID_FONT_LIST,
+                                    "wheel",
+                                    "Font Catalog",
+                                    &format!("offset={}", state.font_scroll),
+                                );
                                 redraw = true;
                             } else if state.active_tab == MainTab::Glyphs
                                 && l.glyph_grid_rect.contains_point(p.x, p.y)
@@ -401,6 +464,13 @@ mod app {
                                 } else if p.wheel < 0 {
                                     state.glyph_page_step(1);
                                 }
+                                state.sem_log.log_human(
+                                    now_ms(),
+                                    NID_GLYPH_GRID,
+                                    "wheel",
+                                    "Unicode Glyph Grid",
+                                    &format!("page={}", state.glyph_page + 1),
+                                );
                                 redraw = true;
                             }
                         }
@@ -420,6 +490,7 @@ mod app {
                     &mut semantic_hash,
                 );
             }
+            let _ = state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -431,7 +502,13 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let state = engine::AppState::new();
+        let l = engine::layout();
+        println!("{}", semantic::schema_json(&state, &l));
+    }
+}
 
 #[cfg(all(test, not(target_os = "none")))]
 mod tests;

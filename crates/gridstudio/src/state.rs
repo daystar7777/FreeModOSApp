@@ -1,6 +1,7 @@
 //! Pure application state (`GridState`), effect queue, and `FsBackend`-generic I/O helpers.
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use studio_io::FsBackend;
 
 use crate::{
@@ -56,11 +57,40 @@ pub struct GridState {
     pub files: Vec<FileEntry>,
     pub status_msg: String,
     pub status_tone: StatusTone,
+    pub sem_log: SemanticLogger,
+    pub log_ts_ms: u64,
     pending_effect: Option<AppEffect>,
+    effect_actor: LogActor,
 }
 
 impl GridState {
+    #[cfg_attr(target_os = "none", allow(dead_code))]
     pub fn new(workbook: Workbook, files: Vec<FileEntry>, status_msg: impl Into<String>) -> Self {
+        Self::new_at(workbook, files, status_msg, 0)
+    }
+
+    pub fn new_at(
+        workbook: Workbook,
+        files: Vec<FileEntry>,
+        status_msg: impl Into<String>,
+        ts_ms: u64,
+    ) -> Self {
+        let sheets_len = workbook.sheets.len();
+        let active_name = workbook.active_sheet().name.clone();
+        let mut sem_log = SemanticLogger::new("gridstudio");
+        sem_log.record(
+            ts_ms,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "gridstudio",
+            &format!("sheets={sheets_len} active={active_name}"),
+        );
         let mut s = Self {
             workbook,
             layout: Layout::compute(true),
@@ -76,10 +106,17 @@ impl GridState {
             files,
             status_msg: status_msg.into(),
             status_tone: StatusTone::Ok,
+            sem_log,
+            log_ts_ms: ts_ms,
             pending_effect: None,
+            effect_actor: LogActor::App,
         };
         s.sync_formula_from_cursor();
         s
+    }
+
+    pub fn set_clock_ms(&mut self, ts_ms: u64) {
+        self.log_ts_ms = ts_ms;
     }
 
     pub fn window_title(&self) -> String {
@@ -102,6 +139,11 @@ impl GridState {
     }
 
     pub fn queue_effect(&mut self, eff: AppEffect) {
+        self.pending_effect = Some(eff);
+    }
+
+    pub fn queue_effect_as(&mut self, eff: AppEffect, actor: LogActor) {
+        self.effect_actor = actor;
         self.pending_effect = Some(eff);
     }
 
@@ -431,12 +473,23 @@ impl GridState {
         let Some(eff) = self.take_effect() else {
             return;
         };
+        let ts = self.log_ts_ms;
+        let actor = self.effect_actor;
+        self.effect_actor = LogActor::App;
         match eff {
             AppEffect::RefreshFiles => {
                 self.files = list_spreadsheet_files(fs);
+                let count = self.files.len();
+                self.sem_log.log_file(
+                    ts,
+                    actor,
+                    "files.refresh",
+                    HOME_DIR,
+                    &format!("{count} file(s)"),
+                );
                 self.set_status(
                     StatusTone::Info,
-                    format!("Found {} file(s) in {HOME_DIR}.", self.files.len()),
+                    format!("Found {count} file(s) in {HOME_DIR}."),
                 );
             }
             AppEffect::SaveXlsx => {
@@ -449,12 +502,23 @@ impl GridState {
                     Ok(()) => {
                         self.workbook.dirty = false;
                         self.files = list_spreadsheet_files(fs);
+                        self.sem_log.log_file(
+                            ts,
+                            actor,
+                            "xlsx.save",
+                            &path,
+                            &format!("{}B {} sheets", bytes.len(), self.workbook.sheets.len()),
+                        );
                         self.set_status(
                             StatusTone::Ok,
                             format!("Saved {} ({} bytes).", path, bytes.len()),
                         );
                     }
-                    Err(e) => self.set_status(StatusTone::Error, format!("Save failed: {e}")),
+                    Err(e) => {
+                        let msg = format!("Save failed: {e}");
+                        self.sem_log.log_error(ts, 12, "xlsx.save", &path, &msg);
+                        self.set_status(StatusTone::Error, msg);
+                    }
                 }
             }
             AppEffect::ExportCsv => {
@@ -464,12 +528,23 @@ impl GridState {
                 match fs.write_file(&path, csv.as_bytes()) {
                     Ok(()) => {
                         self.files = list_spreadsheet_files(fs);
+                        self.sem_log.log_file(
+                            ts,
+                            actor,
+                            "csv.export",
+                            &path,
+                            &format!("{}B", csv.len()),
+                        );
                         self.set_status(
                             StatusTone::Ok,
                             format!("Exported CSV {} ({} bytes).", path, csv.len()),
                         );
                     }
-                    Err(e) => self.set_status(StatusTone::Error, format!("CSV export failed: {e}")),
+                    Err(e) => {
+                        let msg = format!("CSV export failed: {e}");
+                        self.sem_log.log_error(ts, 13, "csv.export", &path, &msg);
+                        self.set_status(StatusTone::Error, msg);
+                    }
                 }
             }
             AppEffect::ExportPdf => {
@@ -479,12 +554,23 @@ impl GridState {
                 match fs.write_file(&path, &pdf) {
                     Ok(()) => {
                         self.files = list_spreadsheet_files(fs);
+                        self.sem_log.log_file(
+                            ts,
+                            actor,
+                            "pdf.export",
+                            &path,
+                            &format!("{}B", pdf.len()),
+                        );
                         self.set_status(
                             StatusTone::Ok,
                             format!("Exported PDF {} ({} bytes).", path, pdf.len()),
                         );
                     }
-                    Err(e) => self.set_status(StatusTone::Error, format!("PDF export failed: {e}")),
+                    Err(e) => {
+                        let msg = format!("PDF export failed: {e}");
+                        self.sem_log.log_error(ts, 14, "pdf.export", &path, &msg);
+                        self.set_status(StatusTone::Error, msg);
+                    }
                 }
             }
             AppEffect::OpenPath(path) => {
@@ -501,15 +587,23 @@ impl GridState {
                                     self.side_tab = SideTab::Chart;
                                     self.recompute_layout();
                                     self.sync_formula_from_cursor();
+                                    self.sem_log.log_file(
+                                        ts,
+                                        actor,
+                                        "xlsx.open",
+                                        &path,
+                                        &format!("{}B {} sheets", bytes.len(), sc),
+                                    );
                                     self.set_status(
                                         StatusTone::Ok,
                                         format!("Opened {path} ({sc} sheets)."),
                                     );
                                 }
-                                Err(e) => self.set_status(
-                                    StatusTone::Error,
-                                    format!("XLSX parse error: {e}"),
-                                ),
+                                Err(e) => {
+                                    let msg = format!("XLSX parse error: {e}");
+                                    self.sem_log.log_error(ts, 11, "xlsx.open", &path, &msg);
+                                    self.set_status(StatusTone::Error, msg);
+                                }
                             }
                         } else if low.ends_with(".csv") || low.ends_with(".tsv") {
                             let delim = if low.ends_with(".tsv") { '\t' } else { ',' };
@@ -530,15 +624,25 @@ impl GridState {
                             self.side_tab = SideTab::Chart;
                             self.recompute_layout();
                             self.sync_formula_from_cursor();
+                            self.sem_log.log_file(
+                                ts,
+                                actor,
+                                "csv.open",
+                                &path,
+                                &format!("{}B", bytes.len()),
+                            );
                             self.set_status(StatusTone::Ok, format!("Imported {path}."));
                         } else {
-                            self.set_status(
-                                StatusTone::Warn,
-                                format!("Cannot open non-spreadsheet file: {path}"),
-                            );
+                            let msg = format!("Cannot open non-spreadsheet file: {path}");
+                            self.sem_log.log_error(ts, 11, "file.open", &path, &msg);
+                            self.set_status(StatusTone::Warn, msg);
                         }
                     }
-                    Err(e) => self.set_status(StatusTone::Error, format!("Open failed: {e}")),
+                    Err(e) => {
+                        let msg = format!("Open failed: {e}");
+                        self.sem_log.log_error(ts, 11, "file.open", &path, &msg);
+                        self.set_status(StatusTone::Error, msg);
+                    }
                 }
             }
         }

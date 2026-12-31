@@ -4,6 +4,7 @@
 //! zero text clipping (`fonts::text_width` truncation), and OS-native Semantic UI.
 
 use alloc::{boxed::Box, format, string::String};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::{pack_pixel, Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::{NativeFs, RgbaImage};
 use uitk::{
@@ -17,7 +18,7 @@ use winproto::{
     POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_ESCAPE, VK_RETURN, WS_VISIBLE,
 };
 
-use crate::engine::{InkDocument, MAX_UNDO};
+use crate::engine::{now_ms, InkDocument, MAX_UNDO};
 use crate::layout::{
     self, UiTarget, CANVAS_RECT, LEFT_RAIL_RECT, LEFT_RULER_RECT, RIGHT_RAIL_RECT, STATUS_RECT,
     TOOLBAR_RECT, TOP_RULER_RECT, VIEWPORT_FOOTER_RECT, VIEWPORT_HUD_RECT, VIEWPORT_RECT, WIN_H,
@@ -28,7 +29,14 @@ use crate::model::{
     LAYER_COUNT, LAYER_INK, LAYER_PAPER, LAYER_SKETCH, MAX_BRUSH_OPACITY, MAX_BRUSH_SIZE,
     MAX_STABILIZER, MIN_BRUSH_OPACITY, MIN_BRUSH_SIZE, PALETTE_SLOTS,
 };
-use crate::semantic;
+use crate::semantic::{
+    self, NID_BRUSH_BASE, NID_CANVAS, NID_CLEAR_LAYER, NID_EXPORT_BMP, NID_EXPORT_PDF,
+    NID_EXPORT_PNG, NID_FLIP_H, NID_IMPORT_PNG, NID_LAYER_BLEND_BASE, NID_LAYER_OPACITY_BASE,
+    NID_LAYER_SEL_BASE, NID_LAYER_VIS_BASE, NID_LOAD, NID_NEW, NID_OPACITY_DEC, NID_OPACITY_INC,
+    NID_OPACITY_SLIDER, NID_PANEL_BASE, NID_PATH_INPUT, NID_REDO, NID_RELOAD_DEMO, NID_SAVE,
+    NID_SIZE_DEC, NID_SIZE_INC, NID_SIZE_SLIDER, NID_STAB_BASE, NID_SWATCH_BASE, NID_SWAP_COLOR,
+    NID_SYM_MIRROR, NID_SYM_OFF, NID_SYM_RADIAL, NID_TONE_PATTERN, NID_UNDO,
+};
 
 #[inline]
 fn c(rgb: u32) -> Color {
@@ -90,84 +98,300 @@ impl App {
         tree.commit_if_changed(client, win, &mut self.semantic_hash);
     }
 
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "inkstudio",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
     fn handle_ui_click(&mut self, target: UiTarget, click_x: i32, secondary: bool) {
+        let ts = now_ms();
         match target {
-            UiTarget::NewPage => self.doc.new_blank_page(),
+            UiTarget::NewPage => {
+                self.doc.new_blank_page();
+                self.doc.sem_log.log_human(ts, NID_NEW, "new", "page", "blank");
+            }
             UiTarget::SaveProj => {
+                self.doc.sem_log.log_human(ts, NID_SAVE, "save", "project", "click");
                 if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
                     self.doc.status = format!("Save failed: {e}");
                 }
             }
             UiTarget::LoadProj => {
+                self.doc.sem_log.log_human(ts, NID_LOAD, "load", "project", "click");
                 if let Err(e) = self.doc.load_project_from_fs(&self.fs) {
                     self.doc.status = format!("Load failed: {e}");
                 }
             }
             UiTarget::ImportPng => {
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_IMPORT_PNG, "import", "image", "click");
                 if let Err(e) = self.doc.import_png_from_fs(&self.fs) {
                     self.doc.status = format!("Import failed: {e}");
                 }
             }
             UiTarget::ExportPng => {
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_EXPORT_PNG, "export", "png", "click");
                 if let Err(e) = self.doc.export_png_to_fs(&mut self.fs) {
                     self.doc.status = format!("PNG export failed: {e}");
                 }
             }
             UiTarget::ExportBmp => {
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_EXPORT_BMP, "export", "bmp", "click");
                 if let Err(e) = self.doc.export_bmp_to_fs(&mut self.fs) {
                     self.doc.status = format!("BMP export failed: {e}");
                 }
             }
             UiTarget::ExportPdf => {
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_EXPORT_PDF, "export", "pdf", "click");
                 if let Err(e) = self.doc.export_pdf_to_fs(&mut self.fs) {
                     self.doc.status = format!("PDF export failed: {e}");
                 }
             }
             UiTarget::Undo => {
                 self.doc.undo();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_UNDO, "undo", "canvas", &self.doc.status.clone());
             }
             UiTarget::Redo => {
                 self.doc.redo();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_REDO, "redo", "canvas", &self.doc.status.clone());
             }
-            UiTarget::FlipH => self.doc.flip_canvas_horizontal(),
-            UiTarget::ClearLayer => self.doc.clear_active_layer(),
-            UiTarget::ReloadDemo => self.doc.reload_showcase(),
-            UiTarget::SymOff => self.doc.set_symmetry(SymmetryMode::Off),
-            UiTarget::SymMirror => self.doc.set_symmetry(SymmetryMode::VerticalMirror),
-            UiTarget::SymRadial => self.doc.set_symmetry(SymmetryMode::Radial4Way),
-            UiTarget::TonePattern => self.doc.cycle_tone_pattern(),
+            UiTarget::FlipH => {
+                self.doc.flip_canvas_horizontal();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_FLIP_H,
+                    "flip",
+                    "canvas",
+                    if self.doc.flipped_h { "flipped" } else { "normal" },
+                );
+            }
+            UiTarget::ClearLayer => {
+                self.doc.clear_active_layer();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_CLEAR_LAYER,
+                    "layer.clear",
+                    &self.doc.layers[self.doc.active_layer].name.clone(),
+                    "cleared",
+                );
+            }
+            UiTarget::ReloadDemo => {
+                self.doc.reload_showcase();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_RELOAD_DEMO, "demo", "page", "skyward");
+            }
+            UiTarget::SymOff => {
+                self.doc.set_symmetry(SymmetryMode::Off);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_SYM_OFF, "symmetry", "Off", "click");
+            }
+            UiTarget::SymMirror => {
+                self.doc.set_symmetry(SymmetryMode::VerticalMirror);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_SYM_MIRROR, "symmetry", "Vertical Mirror", "click");
+            }
+            UiTarget::SymRadial => {
+                self.doc.set_symmetry(SymmetryMode::Radial4Way);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_SYM_RADIAL, "symmetry", "Radial 4-Way", "click");
+            }
+            UiTarget::TonePattern => {
+                self.doc.cycle_tone_pattern();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_TONE_PATTERN,
+                    "tone",
+                    self.doc.tone_pattern.label(),
+                    "cycle",
+                );
+            }
 
-            UiTarget::Brush(i) => self.doc.set_brush(BrushKind::from_index(i)),
-            UiTarget::SizeDec => self.doc.adjust_brush_size(-2),
-            UiTarget::SizeBar => self.doc.set_brush_size(layout::size_from_bar_x(click_x)),
-            UiTarget::SizeInc => self.doc.adjust_brush_size(2),
-            UiTarget::OpacityDec => self.doc.adjust_brush_opacity(-15),
-            UiTarget::OpacityBar => self.doc.set_brush_opacity(layout::opacity_from_bar_x(click_x)),
-            UiTarget::OpacityInc => self.doc.adjust_brush_opacity(15),
-            UiTarget::Stabilizer(lv) => self.doc.set_stabilizer(lv),
-            UiTarget::SwapColor => self.doc.swap_fg_bg(),
+            UiTarget::Brush(i) => {
+                let b = BrushKind::from_index(i);
+                self.doc.set_brush(b);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_BRUSH_BASE + i as u32, "brush", b.name(), "select");
+            }
+            UiTarget::SizeDec => {
+                self.doc.adjust_brush_size(-2);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_SIZE_DEC,
+                    "size",
+                    "brush",
+                    &format!("{}px", self.doc.brush_size),
+                );
+            }
+            UiTarget::SizeBar => {
+                self.doc.set_brush_size(layout::size_from_bar_x(click_x));
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_SIZE_SLIDER,
+                    "size",
+                    "brush",
+                    &format!("{}px", self.doc.brush_size),
+                );
+            }
+            UiTarget::SizeInc => {
+                self.doc.adjust_brush_size(2);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_SIZE_INC,
+                    "size",
+                    "brush",
+                    &format!("{}px", self.doc.brush_size),
+                );
+            }
+            UiTarget::OpacityDec => {
+                self.doc.adjust_brush_opacity(-15);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_OPACITY_DEC,
+                    "opacity",
+                    "brush",
+                    &format!("{}%", self.doc.brush_opacity),
+                );
+            }
+            UiTarget::OpacityBar => {
+                self.doc
+                    .set_brush_opacity(layout::opacity_from_bar_x(click_x));
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_OPACITY_SLIDER,
+                    "opacity",
+                    "brush",
+                    &format!("{}%", self.doc.brush_opacity),
+                );
+            }
+            UiTarget::OpacityInc => {
+                self.doc.adjust_brush_opacity(15);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_OPACITY_INC,
+                    "opacity",
+                    "brush",
+                    &format!("{}%", self.doc.brush_opacity),
+                );
+            }
+            UiTarget::Stabilizer(lv) => {
+                self.doc.set_stabilizer(lv);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_STAB_BASE + lv as u32,
+                    "stabilizer",
+                    "brush",
+                    &format!("{}", lv),
+                );
+            }
+            UiTarget::SwapColor => {
+                self.doc.swap_fg_bg();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_SWAP_COLOR, "swap", "color", "fg<->bg");
+            }
             UiTarget::Swatch(i) => {
                 if secondary {
                     self.doc.set_bg_swatch(i);
                 } else {
                     self.doc.set_swatch(i);
                 }
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_SWATCH_BASE + i as u32,
+                    "swatch",
+                    self.doc.palette[i].name,
+                    if secondary { "bg" } else { "fg" },
+                );
             }
 
-            UiTarget::PanelPreset(i) => self.doc.set_panel_preset(PanelPreset::from_index(i)),
-            UiTarget::LayerVis(li) => self.doc.toggle_layer_visible(li),
-            UiTarget::LayerSelect(li) => self.doc.select_layer(li),
-            UiTarget::LayerBlend(li) => self.doc.cycle_layer_blend(li),
-            UiTarget::LayerOpacity(li) => self.doc.cycle_layer_opacity(li),
+            UiTarget::PanelPreset(i) => {
+                let pr = PanelPreset::from_index(i);
+                self.doc.set_panel_preset(pr);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_PANEL_BASE + i as u32, "panel", pr.name(), "select");
+            }
+            UiTarget::LayerVis(li) => {
+                self.doc.toggle_layer_visible(li);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_LAYER_VIS_BASE + li as u32,
+                    "layer.visible",
+                    &self.doc.layers[li].name.clone(),
+                    if self.doc.layers[li].visible { "on" } else { "off" },
+                );
+            }
+            UiTarget::LayerSelect(li) => {
+                self.doc.select_layer(li);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_LAYER_SEL_BASE + li as u32,
+                    "layer.select",
+                    &self.doc.layers[li].name.clone(),
+                    &format!("idx={li}"),
+                );
+            }
+            UiTarget::LayerBlend(li) => {
+                self.doc.cycle_layer_blend(li);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_LAYER_BLEND_BASE + li as u32,
+                    "layer.blend",
+                    &self.doc.layers[li].name.clone(),
+                    self.doc.layers[li].blend.name(),
+                );
+            }
+            UiTarget::LayerOpacity(li) => {
+                self.doc.cycle_layer_opacity(li);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_LAYER_OPACITY_BASE + li as u32,
+                    "layer.opacity",
+                    &self.doc.layers[li].name.clone(),
+                    &format!("{}%", self.doc.layers[li].opacity),
+                );
+            }
             UiTarget::PathInput => {
                 self.doc.focus = FocusField::FilePath;
                 self.doc.status = String::from("Editing path — Enter to save .ink.json");
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_PATH_INPUT, "focus", "FilePath", "click");
             }
             UiTarget::Canvas => {}
         }
     }
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
+        let ts = now_ms();
         let ctrl = (mods & MOD_CTRL) != 0;
 
         if self.doc.focus == FocusField::FilePath && !ctrl {
@@ -177,6 +401,13 @@ impl App {
                     return true;
                 }
                 VK_RETURN => {
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_PATH_INPUT,
+                        "path.commit",
+                        "FilePath",
+                        &self.doc.file_path.clone(),
+                    );
                     if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
                         self.doc.status = format!("Save failed: {e}");
                     }
@@ -211,21 +442,36 @@ impl App {
         if ctrl {
             if let Some(b) = vk_to_ascii(vk, 0) {
                 match b.to_ascii_lowercase() {
-                    b'z' => return self.doc.undo(),
-                    b'y' => return self.doc.redo(),
+                    b'z' => {
+                        let ok = self.doc.undo();
+                        if ok {
+                            self.doc.sem_log.log_human(ts, NID_UNDO, "key.undo", "canvas", "Ctrl+Z");
+                        }
+                        return ok;
+                    }
+                    b'y' => {
+                        let ok = self.doc.redo();
+                        if ok {
+                            self.doc.sem_log.log_human(ts, NID_REDO, "key.redo", "canvas", "Ctrl+Y");
+                        }
+                        return ok;
+                    }
                     b's' => {
+                        self.doc.sem_log.log_human(ts, NID_SAVE, "key.save", "project", "Ctrl+S");
                         if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
                             self.doc.status = format!("Save failed: {e}");
                         }
                         return true;
                     }
                     b'e' => {
+                        self.doc.sem_log.log_human(ts, NID_EXPORT_PNG, "key.export", "png", "Ctrl+E");
                         if let Err(e) = self.doc.export_png_to_fs(&mut self.fs) {
                             self.doc.status = format!("PNG export failed: {e}");
                         }
                         return true;
                     }
                     b'p' => {
+                        self.doc.sem_log.log_human(ts, NID_EXPORT_PDF, "key.export", "pdf", "Ctrl+P");
                         if let Err(e) = self.doc.export_pdf_to_fs(&mut self.fs) {
                             self.doc.status = format!("PDF export failed: {e}");
                         }
@@ -240,6 +486,9 @@ impl App {
         match vk {
             VK_DELETE => {
                 self.doc.clear_active_layer();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_CLEAR_LAYER, "key.clear", "layer", "Del");
                 return true;
             }
             VK_ESCAPE => {
@@ -251,76 +500,87 @@ impl App {
         }
 
         if let Some(b) = vk_to_ascii(vk, 0) {
-            match b.to_ascii_lowercase() {
+            let low = b.to_ascii_lowercase();
+            let handled = match low {
                 b'b' => {
                     self.doc.set_brush(BrushKind::GPen);
-                    return true;
+                    true
                 }
                 b'a' => {
                     self.doc.set_brush(BrushKind::Airbrush);
-                    return true;
+                    true
                 }
                 b'm' => {
                     self.doc.set_brush(BrushKind::Marker);
-                    return true;
+                    true
                 }
                 b'w' => {
                     self.doc.set_brush(BrushKind::Watercolor);
-                    return true;
+                    true
                 }
                 b't' => {
                     self.doc.set_brush(BrushKind::Screentone);
-                    return true;
+                    true
                 }
                 b'e' => {
                     self.doc.set_brush(BrushKind::Eraser);
-                    return true;
+                    true
                 }
                 b'h' => {
                     self.doc.flip_canvas_horizontal();
-                    return true;
+                    true
                 }
                 b'x' => {
                     self.doc.swap_fg_bg();
-                    return true;
+                    true
                 }
                 b's' => {
                     self.doc.cycle_tone_pattern();
-                    return true;
+                    true
                 }
                 b'[' => {
                     self.doc.adjust_brush_size(-2);
-                    return true;
+                    true
                 }
                 b']' => {
                     self.doc.adjust_brush_size(2);
-                    return true;
+                    true
                 }
                 b'-' => {
                     self.doc.adjust_brush_opacity(-15);
-                    return true;
+                    true
                 }
                 b'=' | b'+' => {
                     self.doc.adjust_brush_opacity(15);
-                    return true;
+                    true
                 }
                 b'1' => {
                     self.doc.select_layer(LAYER_INK);
-                    return true;
+                    true
                 }
                 b'2' => {
                     self.doc.select_layer(LAYER_COLOR);
-                    return true;
+                    true
                 }
                 b'3' => {
                     self.doc.select_layer(LAYER_SKETCH);
-                    return true;
+                    true
                 }
                 b'4' => {
                     self.doc.select_layer(LAYER_PAPER);
-                    return true;
+                    true
                 }
-                _ => {}
+                _ => false,
+            };
+            if handled {
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_APP_CTL,
+                    "key.shortcut",
+                    "InkStudio",
+                    &format!("'{}'", low as char),
+                );
+                return true;
             }
         }
         false
@@ -1102,6 +1362,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed App guarantees minimal 64 KiB bare-metal user stack usage
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1116,6 +1377,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1129,6 +1391,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1138,10 +1401,19 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                 }
                 UiEvent::SemanticAct(act) => {
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let ts = now_ms();
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let mut log = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("inkstudio"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log,
+                        ts,
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -1152,6 +1424,8 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let domain_log = core::mem::replace(&mut app.doc.sem_log, log);
+                    semantic::merge_semantic_log(&mut app.doc.sem_log, &domain_log);
                     if mutated {
                         redraw = true;
                         publish_sem = true;
@@ -1163,6 +1437,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         let rbtn = (p.buttons & MK_RBUTTON) != 0;
                         if lbtn || rbtn {
                             if lbtn && win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1226,6 +1501,16 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_UP => {
                         app.win_drag = None;
                         if app.doc.finish_stroke() {
+                            let (cx, cy) = app.doc.cursor_px;
+                            let brush = app.doc.brush.name();
+                            let size = app.doc.brush_size;
+                            app.doc.sem_log.log_human(
+                                now_ms(),
+                                NID_CANVAS,
+                                "stroke.commit",
+                                brush,
+                                &format!("{}px end=({},{})", size, cx, cy),
+                            );
                             redraw = true;
                             publish_sem = true;
                         }
@@ -1235,10 +1520,24 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         if VIEWPORT_RECT.contains_point(p.x, p.y) {
                             if p.wheel > 0 {
                                 app.doc.adjust_brush_size(2);
+                                app.doc.sem_log.log_human(
+                                    now_ms(),
+                                    NID_SIZE_SLIDER,
+                                    "wheel.size",
+                                    "Brush Size",
+                                    &format!("{}px", app.doc.brush_size),
+                                );
                                 redraw = true;
                                 publish_sem = true;
                             } else if p.wheel < 0 {
                                 app.doc.adjust_brush_size(-2);
+                                app.doc.sem_log.log_human(
+                                    now_ms(),
+                                    NID_SIZE_SLIDER,
+                                    "wheel.size",
+                                    "Brush Size",
+                                    &format!("{}px", app.doc.brush_size),
+                                );
                                 redraw = true;
                                 publish_sem = true;
                             }
@@ -1258,6 +1557,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             last_win_pos = (win.x, win.y);
         }
 
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {
             return 0;

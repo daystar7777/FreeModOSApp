@@ -9,6 +9,7 @@ pub const WIN_H: i32 = 580;
 pub const WIN_X: i32 = 68;
 pub const WIN_Y: i32 = 46;
 
+pub const APP_CONTROL_RECT: Rect = Rect::new(0, 0, WIN_W, 32);
 pub const TOOLBAR_RECT: Rect = Rect::new(0, 32, WIN_W, 66);
 pub const SIDEBAR_RECT: Rect = Rect::new(0, 66, 256, 554);
 pub const WORKSPACE_RECT: Rect = Rect::new(256, 66, WIN_W, 554);

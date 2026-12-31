@@ -10,6 +10,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::Rect;
 
 pub const WIN_X: i32 = 90;
@@ -24,6 +25,18 @@ pub const PROTOCOL_VERSION: &str = "2.1";
 pub const DATA_DIR: &str = "/home/.appdata/localdrop";
 pub const INBOX_DIR: &str = "/home/.appdata/localdrop/inbox";
 pub const SAMPLES_DIR: &str = "/home/.appdata/localdrop/samples";
+
+#[inline]
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
 
 // ============================================================================
 // Pure no_std SHA-256 (FIPS 180-4)
@@ -545,6 +558,30 @@ pub enum InputField {
     CfgModel,
     CfgPort,
     CfgPin,
+}
+
+impl InputField {
+    pub const fn is_secret(self) -> bool {
+        matches!(self, Self::SendPin | Self::PullPin | Self::CfgPin)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SendHost => "Peer Host / IP",
+            Self::SendPort => "Peer Port",
+            Self::SendPin => "Send PIN",
+            Self::PeerAlias => "Peer Alias",
+            Self::PeerHost => "Peer Host / IPv4",
+            Self::PeerPort => "Peer Port",
+            Self::PeerModel => "Peer Model",
+            Self::PullEndpoint => "Share Endpoint URL",
+            Self::PullPin => "Download PIN",
+            Self::CfgAlias => "Device Alias",
+            Self::CfgModel => "Device Model",
+            Self::CfgPort => "Default Port",
+            Self::CfgPin => "Default PIN",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1677,6 +1714,7 @@ pub struct AppState {
     pub hover: Option<Hit>,
     pub status_text: String,
     pub status_tone: StatusTone,
+    pub sem_log: SemanticLogger,
 }
 
 impl AppState {
@@ -1686,6 +1724,20 @@ impl AppState {
         let queue = default_starter_samples();
         let history = default_history();
         let next_seq = history.iter().map(|r| r.seq).max().unwrap_or(0) + 1;
+        let mut sem_log = SemanticLogger::new("localdrop");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "localdrop",
+            &format!("{} peers, {} queued", peers.len(), queue.len()),
+        );
 
         let mut s = Self {
             tab: Tab::Send,
@@ -1735,6 +1787,7 @@ impl AppState {
                 "Ready • 3 sample files hashed • Target: Studio-MacBook (192.168.1.42:53317)",
             ),
             status_tone: StatusTone::Ok,
+            sem_log,
         };
         s.seed_fallback_browser_entries();
         s
@@ -2360,6 +2413,10 @@ pub enum Hit {
 pub struct Layout;
 
 impl Layout {
+    pub fn app_control_rect() -> Rect {
+        Rect::from_xywh(8, 4, WIN_W as i32 - 16, 24)
+    }
+
     pub fn sidebar_rect() -> Rect {
         Rect::new(1, TITLEBAR_H, SIDEBAR_W, WIN_H as i32 - STATUSBAR_H)
     }

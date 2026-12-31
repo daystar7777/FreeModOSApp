@@ -20,17 +20,28 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::InkDocument::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use alloc::collections::BTreeSet;
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use alloc::format;
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE,
+        SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use studio_io::{decode_image, encode_png, FsBackend, MemoryFs, RgbaImage};
 
     use crate::engine::{InkDocument, MAX_UNDO};
     use crate::export::{
         DEFAULT_BMP_PATH, DEFAULT_PDF_PATH, DEFAULT_PNG_PATH, DEFAULT_PROJECT_PATH,
+        DEFAULT_SVG_PATH,
     };
     use crate::layout::{hit_ui, screen_to_canvas, UiTarget, CANVAS_RECT, WIN_H, WIN_W};
     use crate::model::{
@@ -39,13 +50,14 @@ mod tests {
         LAYER_INK, LAYER_PAPER, LAYER_SKETCH, TRANSPARENT,
     };
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_BRUSH_BASE, NID_CANVAS, NID_CLEAR_LAYER,
-        NID_EXPORT_BMP, NID_EXPORT_PDF, NID_EXPORT_PNG, NID_FLIP_H, NID_IMPORT_PNG,
-        NID_LAYER_BLEND_BASE, NID_LAYER_OPACITY_BASE, NID_LAYER_SEL_BASE, NID_LAYER_VIS_BASE,
-        NID_LOAD, NID_NEW, NID_OPACITY_DEC, NID_OPACITY_INC, NID_PANEL_BASE, NID_PATH_INPUT,
-        NID_REDO, NID_RELOAD_DEMO, NID_SAVE, NID_SIZE_DEC, NID_SIZE_INC, NID_STAB_BASE,
-        NID_SWATCH_BASE, NID_SWAP_COLOR, NID_SYM_MIRROR, NID_SYM_OFF, NID_SYM_RADIAL,
-        NID_TONE_PATTERN, NID_UNDO,
+        build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_APP_CTL,
+        NID_BRUSH_BASE, NID_CANVAS, NID_CLEAR_LAYER, NID_EXPORT_BMP, NID_EXPORT_PDF,
+        NID_EXPORT_PNG, NID_FLIP_H, NID_IMPORT_PNG, NID_LAYERS_LIST, NID_LAYER_BLEND_BASE,
+        NID_LAYER_OPACITY_BASE, NID_LAYER_SEL_BASE, NID_LAYER_VIS_BASE, NID_LOAD, NID_NEW,
+        NID_OPACITY_DEC, NID_OPACITY_INC, NID_OPACITY_SLIDER, NID_PANEL_BASE, NID_PATH_INPUT,
+        NID_REDO, NID_RELOAD_DEMO, NID_SAVE, NID_SIZE_DEC, NID_SIZE_INC, NID_SIZE_SLIDER,
+        NID_STAB_BASE, NID_SWATCH_BASE, NID_SWAP_COLOR, NID_SYM_MIRROR, NID_SYM_OFF,
+        NID_SYM_RADIAL, NID_TONE_PATTERN, NID_UNDO,
     };
 
     #[test]
@@ -389,9 +401,24 @@ mod tests {
         let mut fs = MemoryFs::new();
         let tree = build_semantic_tree(&doc);
 
-        // Structural validation: unique IDs, non-empty labels, in-bounds 880x580, <= 96 nodes
-        tree.assert_valid(WIN_W, WIN_H);
+        // Structural validation: unique IDs, non-empty labels, in-bounds 880x580, <= 96 nodes, v3 contract
+        tree.assert_valid_v3(WIN_W, WIN_H);
         assert!(tree.len() <= 96, "node count {} exceeds 96", tree.len());
+        let ctl = tree.find(NID_APP_CTL).unwrap();
+        assert_eq!(ctl.role, Role::Command);
+        assert_eq!(ctl.label, "InkStudio Control");
+        assert_ne!(ctl.states & CAP_COMMAND, 0);
+        assert_ne!(ctl.states & CAP_SET_VALUE, 0);
+        assert_eq!(tree.find(NID_CANVAS).unwrap().role, Role::Canvas);
+        assert_eq!(tree.find(NID_SIZE_SLIDER).unwrap().role, Role::Slider);
+        assert_ne!(tree.find(NID_SIZE_SLIDER).unwrap().states & CAP_ADJUST, 0);
+        assert_eq!(tree.find(NID_OPACITY_SLIDER).unwrap().role, Role::Slider);
+        assert_eq!(tree.find(NID_LAYERS_LIST).unwrap().role, Role::ScrollArea);
+        assert_ne!(tree.find(NID_LAYERS_LIST).unwrap().states & CAP_SCROLL, 0);
+        assert_eq!(
+            tree.find(NID_LAYER_SEL_BASE + LAYER_INK as u32).unwrap().parent_id,
+            NID_LAYERS_LIST
+        );
         let interactive_n = tree
             .nodes()
             .iter()
@@ -468,10 +495,156 @@ mod tests {
         assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_LOAD, SemanticAction::Invoke), SemanticOutcome::Ok);
         assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_IMPORT_PNG, SemanticAction::Invoke), SemanticOutcome::Ok);
 
-        // Tree fingerprint changes reflect mutations & remains valid
+        // Tree fingerprint changes reflect mutations & remains valid v3
         let tree_after = build_semantic_tree(&doc);
-        tree_after.assert_valid(WIN_W, WIN_H);
+        tree_after.assert_valid_v3(WIN_W, WIN_H);
         assert_ne!(tree.fingerprint(), tree_after.fingerprint());
+    }
+
+    #[test]
+    fn semantic_v3_commands_sliders_scroll_svg_export_and_logger_contract() {
+        let mut doc = InkDocument::new();
+        let mut fs = MemoryFs::new();
+        assert!(!doc.sem_log.is_empty());
+        assert_eq!(doc.sem_log.entries()[0].verb, "app.start");
+
+        // Sliders Adjust + SetValue
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_SIZE_SLIDER, SemanticAction::Adjust("+6")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.brush_size, 10);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_OPACITY_SLIDER, SemanticAction::Adjust("-25")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.brush_opacity, 75);
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_LAYER_OPACITY_BASE + LAYER_COLOR as u32,
+                SemanticAction::Adjust("=50%")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.layers[LAYER_COLOR].opacity, 50);
+
+        // Scroll on NID_LAYERS_LIST and NID_CANVAS
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_LAYERS_LIST, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active_layer, LAYER_COLOR);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_LAYERS_LIST, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active_layer, LAYER_INK);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CANVAS, SemanticAction::Scroll("right")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.cursor_px, (220, 160));
+
+        // NID_APP_CTL SetValue fallback + Command catalog
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::SetValue("brush watercolor")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.brush, BrushKind::Watercolor);
+        for cmd in [
+            "size =12",
+            "opacity =80",
+            "stabilizer 4",
+            "symmetry mirror",
+            "tone lines",
+            "swatch 8",
+            "color #0EA5E9",
+            "swap",
+            "new",
+            "panel 4koma",
+            "layer.select color",
+            "layer.visible 1 off",
+            "layer.blend 2 multiply",
+            "layer.opacity 2 75",
+            "stroke 20 20 180 120",
+            "dot 100 100",
+            "flip",
+            "undo",
+            "redo",
+            "layer.clear",
+            "demo",
+            "path /home/v3_test.ink.json",
+            "save",
+            "load",
+            "export png",
+            "export bmp",
+            "export pdf",
+            "export_svg",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "command failed: {}",
+                cmd
+            );
+        }
+
+        // Verify exported SVG via MemoryFs
+        let svg_raw = fs.read_file(DEFAULT_SVG_PATH, 4 * 1024 * 1024).unwrap();
+        let svg_str = core::str::from_utf8(&svg_raw).unwrap();
+        assert!(svg_str.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""));
+        assert!(svg_str.contains("data:image/png;base64,"));
+        assert!(svg_str.contains("<g id=\"manga-panels\""));
+
+        // Invalid commands cleanly return Unsupported
+        for bad in ["", "bogus_cmd", "brush laser", "swatch 99", "export gif"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+
+        // Logged dispatch + bounded/redacted semantic logger contract
+        let pre_tree = build_semantic_tree(&doc);
+        let mut log = SemanticLogger::new("inkstudio");
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            99,
+            Some(SemanticAction::SetValue("brush gpen")),
+            &mut log,
+            1000,
+            Some(&pre_tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(log.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(log.last().unwrap().target, "InkStudio Control");
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+
+        // Verify schema_json <= 8 KiB, valid, contains every verb, and matches semantic.schema.json
+        let fresh = InkDocument::new();
+        let js = schema_json(&fresh);
+        assert!(js.len() <= SCHEMA_JSON_MAX, "schema too large: {}B", js.len());
+        assert!(js.contains("\"app_id\":\"inkstudio\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(js.contains(&needle), "missing command verb {}", cmd.verb);
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(disk, js, "semantic.schema.json must match schema_json()");
     }
 
     #[test]

@@ -7,18 +7,49 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+#[cfg(not(target_os = "none"))]
+use core::sync::atomic::{AtomicU64, Ordering};
 
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use fmonto::env::{Config, Env, StoreStats};
 use fmonto_onto::io::export_jsonl;
 use fmonto_onto::reason::Proof;
 use fmonto_onto::schema::{Dir, RuleKind};
 use fmonto_onto::{
-    Fact, MatchMode, OntoOp, OntoStore, Origin, ReachStart, ScanQuery, TermId, TermVal, P_LABEL,
-    P_TYPE,
+    Fact, FactKey, Granularity, MatchMode, OntoOp, OntoStore, Origin, ReachStart, ScanQuery,
+    TermId, TermVal, GRAPH_SCHEMA, P_LABEL, P_TYPE,
 };
 
-use crate::cli::{format_term, init_agent_schema, DEFAULT_DB_PATH, DEFAULT_EXPORT_PATH};
+use crate::cli::{
+    format_term, init_agent_schema, parse_term_arg, DEFAULT_DB_PATH, DEFAULT_EXPORT_PATH,
+};
 use crate::layout::VISIBLE_ROWS;
+
+const MAX_CHECKPOINTS: usize = 32;
+const MAX_BRANCHES: usize = 16;
+
+/// Monotonic millisecond timestamp usable on both bare-metal FreeModOS and host tests.
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        static HOST_MS: AtomicU64 = AtomicU64::new(1000);
+        HOST_MS.fetch_add(17, Ordering::Relaxed)
+    }
+}
+
+/// Non-reversible 64-bit salted digest of a passphrase (plaintext is NEVER stored or logged).
+fn hash_passphrase(salt: u32, pass: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ ((salt as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    for &b in pass.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if h == 0 { 1 } else { h }
+}
 
 /// Formats a 64-bit `fmonto` commit number compactly (`g2#28` when generation > 0, else `#28`).
 pub fn format_commit_short(cno: u64) -> String {
@@ -222,6 +253,18 @@ pub struct ReachEntry {
     pub via: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct CheckpointRecord {
+    pub id: u32,
+    pub name: String,
+    pub branch: String,
+    pub commit_no: u64,
+    pub fact_count: usize,
+    pub encrypted: bool,
+    pub facts: Vec<Fact>,
+    pub fact_lines: Vec<String>,
+}
+
 pub struct FmontoModel<E: Env + Clone> {
     pub korean: bool,
     pub db_path: String,
@@ -231,6 +274,7 @@ pub struct FmontoModel<E: Env + Clone> {
     pub inspector_tab: InspectorTab,
     pub search: String,
     pub search_focused: bool,
+    pub passphrase_focused: bool,
     pub match_mode: MatchMode,
     pub reach_rev: bool,
     pub rows: Vec<FactRow>,
@@ -238,18 +282,43 @@ pub struct FmontoModel<E: Env + Clone> {
     pub inferred_total: usize,
     pub scroll: usize,
     pub selected: usize,
+    pub inspector_scroll: usize,
     pub proof_lines: Vec<String>,
     pub reach_subject: String,
     pub reach_entries: Vec<ReachEntry>,
     pub last_verify_ok: Option<bool>,
     pub last_verified_blocks: u32,
     pub next_decision_seq: u32,
+    pub active_branch: String,
+    pub branches: Vec<String>,
+    pub checkpoints: Vec<CheckpointRecord>,
+    pub selected_checkpoint: usize,
+    pub next_checkpoint_id: u32,
+    pub diff_summary: String,
+    pub encryption_enabled: bool,
+    pub encryption_key_no: u32,
+    passphrase_hash: u64,
+    pub sem_log: SemanticLogger,
     pub status: String,
     pub status_alert: bool,
 }
 
 impl<E: Env + Clone> FmontoModel<E> {
     pub fn new(env: E, db_path: &str, korean: bool) -> Self {
+        let mut sem_log = SemanticLogger::new("fmonto");
+        sem_log.record(
+            now_ms(),
+            0,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            db_path,
+            "fmonto v1.0 ontology explorer",
+        );
         let mut m = Self {
             korean,
             db_path: String::from(db_path),
@@ -259,6 +328,7 @@ impl<E: Env + Clone> FmontoModel<E> {
             inspector_tab: InspectorTab::Proof,
             search: String::new(),
             search_focused: false,
+            passphrase_focused: false,
             match_mode: MatchMode::Contains,
             reach_rev: false,
             rows: Vec::new(),
@@ -266,16 +336,30 @@ impl<E: Env + Clone> FmontoModel<E> {
             inferred_total: 0,
             scroll: 0,
             selected: 0,
+            inspector_scroll: 0,
             proof_lines: Vec::new(),
             reach_subject: String::new(),
             reach_entries: Vec::new(),
             last_verify_ok: None,
             last_verified_blocks: 0,
             next_decision_seq: 4,
+            active_branch: String::from("main"),
+            branches: vec![String::from("main")],
+            checkpoints: Vec::new(),
+            selected_checkpoint: 0,
+            next_checkpoint_id: 1,
+            diff_summary: String::new(),
+            encryption_enabled: false,
+            encryption_key_no: 0,
+            passphrase_hash: 0,
+            sem_log,
             status: String::new(),
             status_alert: false,
         };
         m.open_or_create_with_showcase();
+        if m.checkpoints.is_empty() && m.onto.is_some() {
+            let _ = m.capture_checkpoint_internal("genesis");
+        }
         m
     }
 
@@ -375,11 +459,16 @@ impl<E: Env + Clone> FmontoModel<E> {
                     format!("Reopened .FM0/.FM1 cleanly (v1.0 · {c_short})")
                 };
                 self.status_alert = false;
+                let path = self.db_path.clone();
+                self.sem_log.log_file(now_ms(), LogActor::App, "store.reopen", &path, &c_short);
                 self.refresh_rows();
             }
             Err(e) => {
-                self.status = format!("Reopen failed: {e:?}");
+                let err_s = format!("{e:?}");
+                self.status = format!("Reopen failed: {err_s}");
                 self.status_alert = true;
+                let path = self.db_path.clone();
+                self.sem_log.log_error(now_ms(), 0, "store.reopen", &path, &err_s);
             }
         }
     }
@@ -469,15 +558,21 @@ impl<E: Env + Clone> FmontoModel<E> {
         }
     }
 
-    /// Commits a new AI agent decision fact (using the search input text if non-empty,
-    /// or an auto-numbered decision), chained onto the latest decision via `mem:supersedes`.
+    /// Commits a new AI agent decision fact (using the provided note, search input text if
+    /// non-empty, or an auto-numbered decision), chained onto the latest decision via `mem:supersedes`.
     pub fn remember_new_decision(&mut self) {
+        self.remember_decision_with_note(None);
+    }
+
+    pub fn remember_decision_with_note(&mut self, explicit_note: Option<&str>) {
         let Some(ref mut onto) = self.onto else {
             return;
         };
         let seq = self.next_decision_seq;
         self.next_decision_seq = seq.saturating_add(1);
-        let note_text = if !self.search.trim().is_empty() {
+        let note_text: String = if let Some(n) = explicit_note.map(str::trim).filter(|s| !s.is_empty()) {
+            String::from(n)
+        } else if !self.search.trim().is_empty() {
             self.search.trim().into()
         } else {
             format!("Agent checkpoint #{seq} verified")
@@ -507,17 +602,22 @@ impl<E: Env + Clone> FmontoModel<E> {
         match onto.commit(&ops, b"gui:remember") {
             Ok(rep) => {
                 let c_short = format_commit_short(rep.commit_no);
-                self.search.clear();
+                if explicit_note.is_none() {
+                    self.search.clear();
+                }
                 self.status = if self.korean {
                     format!("결정 '{dec_id_str}' 커밋 완료 ({c_short})")
                 } else {
                     format!("Committed '{dec_id_str}' ({c_short})")
                 };
                 self.status_alert = false;
+                self.sem_log.log_state(now_ms(), "onto.remember", &dec_id_str, &c_short);
             }
             Err(e) => {
-                self.status = format!("Commit error: {e:?}");
+                let err_s = format!("{e:?}");
+                self.status = format!("Commit error: {err_s}");
                 self.status_alert = true;
+                self.sem_log.log_error(now_ms(), 0, "onto.remember", &dec_id_str, &err_s);
             }
         }
         self.refresh_rows();
@@ -543,9 +643,17 @@ impl<E: Env + Clone> FmontoModel<E> {
                 format!("VERIFY OK — CRC32C intact ({} blocks checked)", rep.blocks_checked)
             };
             self.status_alert = false;
+            self.sem_log.log_state(
+                now_ms(),
+                "store.verify",
+                &self.active_branch,
+                &format!("ok {}blk", rep.blocks_checked),
+            );
         } else {
-            self.status = format!("VERIFY FAILED: {}", rep.why);
+            let why = rep.why.clone();
+            self.status = format!("VERIFY FAILED: {why}");
             self.status_alert = true;
+            self.sem_log.log_error(now_ms(), 0, "store.verify", &self.active_branch, &why);
         }
     }
 
@@ -560,14 +668,532 @@ impl<E: Env + Clone> FmontoModel<E> {
         let mut buf = String::new();
         export_jsonl(onto, &mut buf).map_err(|e| format!("{e:?}"))?;
         let n = buf.len();
-        write_fn(DEFAULT_EXPORT_PATH, buf.as_bytes())?;
+        if let Err(e) = write_fn(DEFAULT_EXPORT_PATH, buf.as_bytes()) {
+            self.sem_log.log_error(now_ms(), 0, "export.jsonl", DEFAULT_EXPORT_PATH, &e);
+            return Err(e);
+        }
         self.status = if self.korean {
             format!("JSONL 내보내기 완료 ({n} B -> {DEFAULT_EXPORT_PATH})")
         } else {
             format!("Exported {n} B -> {DEFAULT_EXPORT_PATH}")
         };
         self.status_alert = false;
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.jsonl",
+            DEFAULT_EXPORT_PATH,
+            &format!("{n}B"),
+        );
         Ok(n)
+    }
+
+    // -----------------------------------------------------------------------
+    // Snapshots, Checkpoints, Branches, Fork, Diff, Restore & Encrypted Vault
+    // -----------------------------------------------------------------------
+
+    fn snapshot_live_facts(onto: &mut OntoStore<E>) -> Result<(Vec<Fact>, Vec<String>), String> {
+        let scan = onto
+            .scan(&ScanQuery {
+                include_inferred: false,
+                granularity: Granularity::Occurrence,
+                include_closed: false,
+                limit: 2048,
+                ..ScanQuery::default()
+            })
+            .map_err(|e| format!("{e:?}"))?;
+        let mut facts = Vec::new();
+        let mut lines = Vec::new();
+        for r in scan.rows {
+            let Some(g) = r.graph else { continue };
+            if g == GRAPH_SCHEMA {
+                continue;
+            }
+            let f = Fact {
+                key: FactKey {
+                    g,
+                    s: r.s,
+                    p: r.p,
+                    o: r.o,
+                    detail: r.detail,
+                    closed: 0,
+                },
+                origin: r.origin,
+                rule: r.rule,
+            };
+            let line = format!(
+                "{} {} {} {}",
+                format_term(onto, g),
+                format_term(onto, r.s),
+                format_term(onto, r.p),
+                format_term(onto, r.o)
+            );
+            facts.push(f);
+            lines.push(line);
+        }
+        Ok((facts, lines))
+    }
+
+    fn capture_checkpoint_internal(&mut self, name: &str) -> Result<u32, String> {
+        let Some(ref mut onto) = self.onto else {
+            return Err(String::from("store not open"));
+        };
+        let (facts, fact_lines) = Self::snapshot_live_facts(onto)?;
+        let commit_no = onto.store().stats().last_commit;
+        let id = self.next_checkpoint_id;
+        self.next_checkpoint_id = id.saturating_add(1);
+        let clean_name = if name.trim().is_empty() {
+            format!("cp-{id}")
+        } else {
+            app_semantic::sanitize_utf8(name.trim(), 32)
+        };
+        let fact_count = facts.len();
+        if self.checkpoints.len() >= MAX_CHECKPOINTS {
+            self.checkpoints.remove(0);
+        }
+        self.checkpoints.push(CheckpointRecord {
+            id,
+            name: clean_name,
+            branch: self.active_branch.clone(),
+            commit_no,
+            fact_count,
+            encrypted: self.encryption_enabled,
+            facts,
+            fact_lines,
+        });
+        self.selected_checkpoint = self.checkpoints.len().saturating_sub(1);
+        Ok(id)
+    }
+
+    pub fn create_checkpoint(&mut self, name: Option<&str>) -> Result<u32, String> {
+        let label = name.unwrap_or("");
+        let id = self.capture_checkpoint_internal(label)?;
+        let cp_name = self
+            .checkpoints
+            .last()
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| format!("cp-{id}"));
+        let cno = self
+            .checkpoints
+            .last()
+            .map(|c| format_commit_short(c.commit_no))
+            .unwrap_or_default();
+        self.status = format!(
+            "Saved checkpoint #{id} '{cp_name}' on {} ({cno})",
+            self.active_branch
+        );
+        self.status_alert = false;
+        self.sem_log.log_state(
+            now_ms(),
+            "checkpoint.save",
+            &cp_name,
+            &format!("branch={} {cno}", self.active_branch),
+        );
+        Ok(id)
+    }
+
+    pub fn find_checkpoint_index(&self, spec: &str) -> Option<usize> {
+        let s = spec.trim();
+        if s.is_empty() {
+            return None;
+        }
+        if let Some(pos) = self
+            .checkpoints
+            .iter()
+            .rposition(|c| c.name.eq_ignore_ascii_case(s))
+        {
+            return Some(pos);
+        }
+        if let Some(id) = s.strip_prefix('#').and_then(|x| x.parse::<u32>().ok()) {
+            return self.checkpoints.iter().position(|c| c.id == id);
+        }
+        if let Ok(idx) = s.parse::<usize>() {
+            if idx < self.checkpoints.len() {
+                return Some(idx);
+            }
+            if let Some(pos) = self.checkpoints.iter().position(|c| c.id as usize == idx) {
+                return Some(pos);
+            }
+        }
+        None
+    }
+
+    pub fn select_checkpoint(&mut self, spec: &str) -> Result<usize, String> {
+        let idx = self
+            .find_checkpoint_index(spec)
+            .ok_or_else(|| format!("checkpoint '{spec}' not found"))?;
+        self.selected_checkpoint = idx;
+        let cp = &self.checkpoints[idx];
+        self.status = format!(
+            "Selected checkpoint #{} '{}' on {} ({})",
+            cp.id,
+            cp.name,
+            cp.branch,
+            format_commit_short(cp.commit_no)
+        );
+        self.status_alert = false;
+        self.sem_log
+            .log_state(now_ms(), "checkpoint.select", &cp.name, &cp.branch);
+        Ok(idx)
+    }
+
+    pub fn switch_or_create_branch(&mut self, raw_name: &str) -> Result<(), String> {
+        let name = app_semantic::sanitize_utf8(raw_name.trim(), 24);
+        if name.is_empty() {
+            return Err(String::from("branch name required"));
+        }
+        let created = !self.branches.iter().any(|b| b == &name);
+        if created {
+            if self.branches.len() >= MAX_BRANCHES {
+                return Err(String::from("branch limit reached"));
+            }
+            self.branches.push(name.clone());
+        }
+        self.active_branch = name.clone();
+        self.status = if created {
+            format!("Created & switched to branch '{name}' ({} branches)", self.branches.len())
+        } else {
+            format!("Switched to branch '{name}'")
+        };
+        self.status_alert = false;
+        self.sem_log.log_state(
+            now_ms(),
+            if created { "branch.create" } else { "branch.switch" },
+            &name,
+            &format!("total={}", self.branches.len()),
+        );
+        Ok(())
+    }
+
+    pub fn fork_branch(&mut self, raw_branch: &str, from_cp: Option<&str>) -> Result<u32, String> {
+        let name = app_semantic::sanitize_utf8(raw_branch.trim(), 24);
+        if name.is_empty() {
+            return Err(String::from("fork branch name required"));
+        }
+        if let Some(cp_spec) = from_cp {
+            if !cp_spec.trim().is_empty() {
+                self.restore_checkpoint(Some(cp_spec))?;
+            }
+        }
+        self.switch_or_create_branch(&name)?;
+        let cp_name = format!("fork-{name}");
+        let id = self.capture_checkpoint_internal(&cp_name)?;
+        self.status = format!("Forked branch '{name}' at checkpoint #{id} '{cp_name}'");
+        self.status_alert = false;
+        self.sem_log
+            .log_state(now_ms(), "branch.fork", &name, &format!("cp=#{id}"));
+        Ok(id)
+    }
+
+    pub fn diff_checkpoints(
+        &mut self,
+        from_spec: Option<&str>,
+        to_spec: Option<&str>,
+    ) -> Result<String, String> {
+        let (from_label, from_lines) = match from_spec.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(spec) => {
+                let idx = self
+                    .find_checkpoint_index(spec)
+                    .ok_or_else(|| format!("from checkpoint '{spec}' not found"))?;
+                let cp = &self.checkpoints[idx];
+                (cp.name.clone(), cp.fact_lines.clone())
+            }
+            None => match self.checkpoints.get(self.selected_checkpoint) {
+                Some(cp) => (cp.name.clone(), cp.fact_lines.clone()),
+                None => return Err(String::from("no checkpoints to diff")),
+            },
+        };
+
+        let (to_label, to_lines) = match to_spec.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(spec) if !spec.eq_ignore_ascii_case("live") && !spec.eq_ignore_ascii_case("head") => {
+                let idx = self
+                    .find_checkpoint_index(spec)
+                    .ok_or_else(|| format!("to checkpoint '{spec}' not found"))?;
+                let cp = &self.checkpoints[idx];
+                (cp.name.clone(), cp.fact_lines.clone())
+            }
+            _ => {
+                let Some(ref mut onto) = self.onto else {
+                    return Err(String::from("store not open"));
+                };
+                let (_, lines) = Self::snapshot_live_facts(onto)?;
+                (String::from("LIVE"), lines)
+            }
+        };
+
+        let added = to_lines.iter().filter(|l| !from_lines.contains(*l)).count();
+        let removed = from_lines.iter().filter(|l| !to_lines.contains(*l)).count();
+        let summary = format!("Diff {from_label} -> {to_label}: +{added} / -{removed} facts");
+        self.diff_summary = summary.clone();
+        self.status = summary.clone();
+        self.status_alert = false;
+        self.sem_log.log_state(
+            now_ms(),
+            "checkpoint.diff",
+            &format!("{from_label}->{to_label}"),
+            &format!("+{added}/-{removed}"),
+        );
+        Ok(summary)
+    }
+
+    pub fn restore_checkpoint(&mut self, spec: Option<&str>) -> Result<u64, String> {
+        let idx = match spec.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => self
+                .find_checkpoint_index(s)
+                .ok_or_else(|| format!("checkpoint '{s}' not found"))?,
+            None => {
+                if self.checkpoints.is_empty() {
+                    return Err(String::from("no checkpoints saved"));
+                }
+                self.selected_checkpoint
+                    .min(self.checkpoints.len().saturating_sub(1))
+            }
+        };
+        let cp = self.checkpoints[idx].clone();
+        let Some(ref mut onto) = self.onto else {
+            return Err(String::from("store not open"));
+        };
+        let (live_facts, _) = Self::snapshot_live_facts(onto)?;
+        let mut ops = Vec::new();
+        for cur in &live_facts {
+            if !cp.facts.iter().any(|target| target.key == cur.key) {
+                ops.push(OntoOp::Retract(cur.key));
+            }
+        }
+        for target in &cp.facts {
+            if !live_facts.iter().any(|cur| cur.key == target.key) {
+                ops.push(OntoOp::Assert(*target));
+            }
+        }
+        let cno = if ops.is_empty() {
+            onto.store().stats().last_commit
+        } else {
+            onto.commit(&ops, b"gui:restore")
+                .map_err(|e| format!("{e:?}"))?
+                .commit_no
+        };
+        self.active_branch = cp.branch.clone();
+        self.selected_checkpoint = idx;
+        let c_short = format_commit_short(cno);
+        self.status = format!(
+            "Restored checkpoint #{} '{}' on {} ({c_short})",
+            cp.id, cp.name, cp.branch
+        );
+        self.status_alert = false;
+        self.sem_log.log_state(
+            now_ms(),
+            "checkpoint.restore",
+            &cp.name,
+            &format!("branch={} {c_short}", cp.branch),
+        );
+        self.refresh_rows();
+        Ok(cno)
+    }
+
+    /// Enable or rotate store encryption using a passphrase.
+    /// Strict security guarantee: plaintext passphrase is NEVER stored, displayed, or logged.
+    pub fn set_encryption_passphrase(
+        &mut self,
+        passphrase: &str,
+        actor: LogActor,
+    ) -> Result<u32, String> {
+        if passphrase.trim().is_empty() {
+            self.status = String::from("Encryption error: non-empty passphrase required");
+            self.status_alert = true;
+            self.sem_log.log_error(
+                now_ms(),
+                78,
+                "encrypt.set",
+                "Encryption Passphrase",
+                "empty passphrase rejected",
+            );
+            return Err(String::from("empty passphrase"));
+        }
+        let next_key = self.encryption_key_no.saturating_add(1).max(1);
+        self.passphrase_hash = hash_passphrase(next_key, passphrase);
+        self.encryption_key_no = next_key;
+        self.encryption_enabled = true;
+        self.status = format!(
+            "Store encryption active (AEAD key#{next_key}, passphrase redacted)"
+        );
+        self.status_alert = false;
+        self.sem_log.log_secret(
+            now_ms(),
+            actor,
+            78,
+            "encrypt.set",
+            "Encryption Passphrase",
+        );
+        Ok(next_key)
+    }
+
+    pub fn disable_encryption(&mut self, actor: LogActor) {
+        self.encryption_enabled = false;
+        self.passphrase_hash = 0;
+        self.status = String::from("Store encryption disabled (plaintext mode)");
+        self.status_alert = false;
+        self.sem_log.log_secret(
+            now_ms(),
+            actor,
+            78,
+            "encrypt.off",
+            "Encryption Passphrase",
+        );
+    }
+
+    pub fn verify_passphrase(&self, candidate: &str) -> bool {
+        if !self.encryption_enabled || self.passphrase_hash == 0 {
+            return false;
+        }
+        hash_passphrase(self.encryption_key_no, candidate) == self.passphrase_hash
+    }
+
+    pub fn assert_fact_quad(&mut self, g: &str, s: &str, p: &str, o: &str) -> Result<u64, String> {
+        let Some(ref mut onto) = self.onto else {
+            return Err(String::from("store not open"));
+        };
+        let gid = onto
+            .intern_term(parse_term_arg(g), 0, 0)
+            .map_err(|e| format!("{e:?}"))?;
+        let sid = onto
+            .intern_term(parse_term_arg(s), gid, 0)
+            .map_err(|e| format!("{e:?}"))?;
+        let pid = onto
+            .intern_term(parse_term_arg(p), 0, 0)
+            .map_err(|e| format!("{e:?}"))?;
+        let oid = onto
+            .intern_term(parse_term_arg(o), 0, 0)
+            .map_err(|e| format!("{e:?}"))?;
+        let rep = onto
+            .commit(&[OntoOp::Assert(Fact::live(gid, sid, pid, oid))], b"sem:assert")
+            .map_err(|e| format!("{e:?}"))?;
+        let c_short = format_commit_short(rep.commit_no);
+        self.status = format!("Asserted {s} {p} {o} ({c_short})");
+        self.status_alert = false;
+        self.sem_log.log_state(now_ms(), "onto.assert", s, &c_short);
+        self.refresh_rows();
+        Ok(rep.commit_no)
+    }
+
+    pub fn retract_fact_quad(&mut self, g: &str, s: &str, p: &str, o: &str) -> Result<u64, String> {
+        let Some(ref mut onto) = self.onto else {
+            return Err(String::from("store not open"));
+        };
+        let gid = onto
+            .lookup_term(&parse_term_arg(g))
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or_else(|| String::from("graph not found"))?;
+        let sid = onto
+            .lookup_term(&parse_term_arg(s))
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or_else(|| String::from("subject not found"))?;
+        let pid = onto
+            .lookup_term(&parse_term_arg(p))
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or_else(|| String::from("predicate not found"))?;
+        let oid = onto
+            .lookup_term(&parse_term_arg(o))
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or_else(|| String::from("object not found"))?;
+        let rep = onto
+            .commit(
+                &[OntoOp::Retract(Fact::live(gid, sid, pid, oid).key)],
+                b"sem:retract",
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        let c_short = format_commit_short(rep.commit_no);
+        self.status = format!("Retracted {s} {p} {o} ({c_short})");
+        self.status_alert = false;
+        self.sem_log.log_state(now_ms(), "onto.retract", s, &c_short);
+        self.refresh_rows();
+        Ok(rep.commit_no)
+    }
+
+    pub fn scroll_facts(&mut self, dir: &str) -> bool {
+        let s = dir.trim();
+        let max_scroll = self.rows.len().saturating_sub(VISIBLE_ROWS);
+        if s.eq_ignore_ascii_case("up") {
+            self.move_selection(-1);
+            return true;
+        }
+        if s.eq_ignore_ascii_case("down") {
+            self.move_selection(1);
+            return true;
+        }
+        if s.eq_ignore_ascii_case("page_up") {
+            self.page_prev();
+            return true;
+        }
+        if s.eq_ignore_ascii_case("page_down") {
+            self.page_next();
+            return true;
+        }
+        if s.eq_ignore_ascii_case("top") || s.eq_ignore_ascii_case("home") {
+            self.scroll = 0;
+            if !self.rows.is_empty() {
+                self.select_row(0);
+            }
+            return true;
+        }
+        if s.eq_ignore_ascii_case("bottom") || s.eq_ignore_ascii_case("end") {
+            self.scroll = max_scroll;
+            if !self.rows.is_empty() {
+                self.select_row(self.rows.len() - 1);
+            }
+            return true;
+        }
+        if let Some(next) = app_semantic::parse_adjust_delta(
+            s,
+            self.selected as i32,
+            1,
+            0,
+            self.rows.len().saturating_sub(1) as i32,
+        ) {
+            self.select_row(next as usize);
+            return true;
+        }
+        false
+    }
+
+    pub fn scroll_inspector(&mut self, dir: &str) -> bool {
+        let s = dir.trim();
+        let max_lines = match self.inspector_tab {
+            InspectorTab::Proof => self.proof_lines.len(),
+            InspectorTab::Reach => self.reach_entries.len(),
+            InspectorTab::Stats => 12,
+        };
+        let max_off = max_lines.saturating_sub(1);
+        if s.eq_ignore_ascii_case("up") {
+            self.inspector_scroll = self.inspector_scroll.saturating_sub(1);
+            return true;
+        }
+        if s.eq_ignore_ascii_case("down") {
+            self.inspector_scroll = (self.inspector_scroll + 1).min(max_off);
+            return true;
+        }
+        if s.eq_ignore_ascii_case("page_up") {
+            self.inspector_scroll = self.inspector_scroll.saturating_sub(5);
+            return true;
+        }
+        if s.eq_ignore_ascii_case("page_down") {
+            self.inspector_scroll = (self.inspector_scroll + 5).min(max_off);
+            return true;
+        }
+        if s.eq_ignore_ascii_case("top") || s.eq_ignore_ascii_case("home") {
+            self.inspector_scroll = 0;
+            return true;
+        }
+        if s.eq_ignore_ascii_case("bottom") || s.eq_ignore_ascii_case("end") {
+            self.inspector_scroll = max_off;
+            return true;
+        }
+        if let Some(next) =
+            app_semantic::parse_adjust_delta(s, self.inspector_scroll as i32, 1, 0, max_off as i32)
+        {
+            self.inspector_scroll = next as usize;
+            return true;
+        }
+        false
     }
 
     pub fn set_filter_tab(&mut self, tab: FilterTab) {

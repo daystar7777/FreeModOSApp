@@ -6,6 +6,7 @@
 //! zero-CPU idle when paused.
 
 use alloc::{boxed::Box, format, string::String};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -20,7 +21,9 @@ use winproto::{
     VK_DELETE, VK_ESCAPE, VK_RETURN, VK_SPACE, WS_VISIBLE,
 };
 
-use crate::engine::FocusDoc;
+use crate::engine::{
+    now_ms, FocusDoc, CSV_EXPORT_PATH, HISTORY_JSON_PATH, MD_EXPORT_PATH, PDF_EXPORT_PATH,
+};
 use crate::export;
 use crate::layout::{
     self, UiTarget, GOAL_CARD_RECT, HEATMAP_CARD_RECT, POMO_CARD_RECT, PROJECTS_CARD_RECT,
@@ -141,76 +144,313 @@ impl App {
     }
 
     fn handle_click(&mut self, target: UiTarget) {
+        let ts = now_ms();
         let was_running = self.doc.running;
         match target {
             UiTarget::SaveHistory => {
                 if let Err(e) = export::save_history_json(&mut self.doc, &mut self.fs) {
                     self.doc.status = format!("Save failed: {e}");
+                    self.doc
+                        .sem_log
+                        .log_error(ts, semantic::NID_SAVE, "save.json", HISTORY_JSON_PATH, &e);
+                } else {
+                    self.doc.sem_log.log_file(
+                        ts,
+                        LogActor::Human,
+                        "save.json",
+                        HISTORY_JSON_PATH,
+                        "ok",
+                    );
                 }
             }
             UiTarget::LoadHistory => {
-                if let Err(e) = export::load_history_json(&mut self.doc, &self.fs) {
+                if let Err(e) = export::load_history_json(&mut self.doc, &mut self.fs) {
                     self.doc.status = format!("Load failed: {e}");
+                    self.doc
+                        .sem_log
+                        .log_error(ts, semantic::NID_LOAD, "load.json", HISTORY_JSON_PATH, &e);
+                } else {
+                    self.doc.sem_log.log_file(
+                        ts,
+                        LogActor::Human,
+                        "load.json",
+                        HISTORY_JSON_PATH,
+                        "ok",
+                    );
                 }
             }
-            UiTarget::ReloadDemo => self.doc.reload_showcase(),
+            UiTarget::ReloadDemo => {
+                self.doc.reload_showcase();
+                self.doc
+                    .sem_log
+                    .log_human(ts, semantic::NID_DEMO, "click", "Reload Demo", "ok");
+            }
             UiTarget::Undo => {
                 self.doc.undo();
+                self.doc
+                    .sem_log
+                    .log_human(ts, semantic::NID_UNDO, "click", "Undo", "ok");
             }
             UiTarget::Redo => {
                 self.doc.redo();
+                self.doc
+                    .sem_log
+                    .log_human(ts, semantic::NID_REDO, "click", "Redo", "ok");
             }
-            UiTarget::QuickLog15 => self.doc.quick_log(15),
-            UiTarget::QuickLog25 => self.doc.quick_log(25),
+            UiTarget::QuickLog15 => {
+                self.doc.quick_log(15);
+                self.doc
+                    .sem_log
+                    .log_human(ts, semantic::NID_QUICK_15, "click", "Quick Log", "+15m");
+            }
+            UiTarget::QuickLog25 => {
+                self.doc.quick_log(25);
+                self.doc
+                    .sem_log
+                    .log_human(ts, semantic::NID_QUICK_25, "click", "Quick Log", "+25m");
+            }
             UiTarget::ExportCsv => {
                 if let Err(e) = export::save_timesheet_csv(&mut self.doc, &mut self.fs) {
                     self.doc.status = format!("CSV export failed: {e}");
+                    self.doc.sem_log.log_error(
+                        ts,
+                        semantic::NID_EXPORT_CSV,
+                        "export.csv",
+                        CSV_EXPORT_PATH,
+                        &e,
+                    );
+                } else {
+                    self.doc.sem_log.log_file(
+                        ts,
+                        LogActor::Human,
+                        "export.csv",
+                        CSV_EXPORT_PATH,
+                        "ok",
+                    );
                 }
             }
             UiTarget::ExportMd => {
                 if let Err(e) = export::save_weekly_markdown(&mut self.doc, &mut self.fs) {
                     self.doc.status = format!("Markdown export failed: {e}");
+                    self.doc.sem_log.log_error(
+                        ts,
+                        semantic::NID_EXPORT_MD,
+                        "export.md",
+                        MD_EXPORT_PATH,
+                        &e,
+                    );
+                } else {
+                    self.doc.sem_log.log_file(
+                        ts,
+                        LogActor::Human,
+                        "export.md",
+                        MD_EXPORT_PATH,
+                        "ok",
+                    );
                 }
             }
             UiTarget::ExportPdf => {
                 if let Err(e) = export::save_summary_pdf(&mut self.doc, &mut self.fs) {
                     self.doc.status = format!("PDF export failed: {e}");
+                    self.doc.sem_log.log_error(
+                        ts,
+                        semantic::NID_EXPORT_PDF,
+                        "export.pdf",
+                        PDF_EXPORT_PATH,
+                        &e,
+                    );
+                } else {
+                    self.doc.sem_log.log_file(
+                        ts,
+                        LogActor::Human,
+                        "export.pdf",
+                        PDF_EXPORT_PATH,
+                        "ok",
+                    );
                 }
             }
-            UiTarget::ModeTab(i) => self.doc.set_mode(TimerMode::from_index(i)),
-            UiTarget::DurMinus => self.doc.adjust_duration_minutes(-5),
-            UiTarget::StartPause => self.doc.toggle_running(),
-            UiTarget::ResetTimer => self.doc.reset_timer(),
-            UiTarget::DurPlus => self.doc.adjust_duration_minutes(5),
-            UiTarget::CompleteLog => self.doc.complete_and_log(),
+            UiTarget::ModeTab(i) => {
+                let m = TimerMode::from_index(i);
+                self.doc.set_mode(m);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_MODE_BASE + i as u32,
+                    "tab",
+                    m.label(),
+                    "select",
+                );
+            }
+            UiTarget::DurMinus => {
+                self.doc.adjust_duration_minutes(-5);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_DUR_MINUS,
+                    "adjust",
+                    "Duration",
+                    &format!("{}m", self.doc.duration_secs / 60),
+                );
+            }
+            UiTarget::StartPause => {
+                self.doc.toggle_running();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_START_PAUSE,
+                    "click",
+                    "Start/Pause",
+                    if self.doc.running { "running" } else { "paused" },
+                );
+            }
+            UiTarget::ResetTimer => {
+                self.doc.reset_timer();
+                self.doc
+                    .sem_log
+                    .log_human(ts, semantic::NID_RESET, "click", "Reset", "ok");
+            }
+            UiTarget::DurPlus => {
+                self.doc.adjust_duration_minutes(5);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_DUR_PLUS,
+                    "adjust",
+                    "Duration",
+                    &format!("{}m", self.doc.duration_secs / 60),
+                );
+            }
+            UiTarget::CompleteLog => {
+                self.doc.complete_and_log();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_COMPLETE_LOG,
+                    "click",
+                    "Complete & Log",
+                    "logged",
+                );
+            }
             UiTarget::TaskInput => {
                 self.doc.focus = FocusField::TaskNote;
                 self.doc.status = String::from("Editing task note — Enter or Esc to finish");
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_TASK_INPUT,
+                    "focus",
+                    "Task Note",
+                    "editing",
+                );
             }
-            UiTarget::GoalMinus => self.doc.adjust_daily_goal(-1),
-            UiTarget::GoalPlus => self.doc.adjust_daily_goal(1),
+            UiTarget::GoalMinus => {
+                self.doc.adjust_daily_goal(-1);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_GOAL_MINUS,
+                    "adjust",
+                    "Daily Goal",
+                    &format!("{}", self.doc.daily_goal),
+                );
+            }
+            UiTarget::GoalPlus => {
+                self.doc.adjust_daily_goal(1);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_GOAL_PLUS,
+                    "adjust",
+                    "Daily Goal",
+                    &format!("{}", self.doc.daily_goal),
+                );
+            }
             UiTarget::HeatmapDay(day) => {
                 self.doc.focus = FocusField::None;
                 self.doc.select_day(day);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_HEATMAP_WK_BASE + (day / 7) as u32,
+                    "select",
+                    "Heatmap Day",
+                    &format!("day={day}"),
+                );
             }
             UiTarget::WeekBar(offset) => {
                 self.doc.focus = FocusField::None;
                 self.doc.select_day(HEATMAP_DAYS - 7 + offset);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_WEEKBAR_BASE + offset as u32,
+                    "select",
+                    "Week Bar",
+                    &format!("offset={offset}"),
+                );
             }
-            UiTarget::ProjectRow(idx) => self.doc.select_project(idx),
-            UiTarget::SessPrev => self.doc.scroll_sessions(-1),
-            UiTarget::SessNext => self.doc.scroll_sessions(1),
+            UiTarget::ProjectRow(idx) => {
+                self.doc.select_project(idx);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_PROJECT_BASE + idx as u32,
+                    "select",
+                    PROJECTS[idx].short_name,
+                    "active",
+                );
+            }
+            UiTarget::SessPrev => {
+                self.doc.scroll_sessions(-1);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_SESS_PREV,
+                    "scroll",
+                    "Recent Sessions",
+                    "up",
+                );
+            }
+            UiTarget::SessNext => {
+                self.doc.scroll_sessions(1);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_SESS_NEXT,
+                    "scroll",
+                    "Recent Sessions",
+                    "down",
+                );
+            }
             UiTarget::DelLast => {
                 self.doc.delete_last_session();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_DEL_LAST,
+                    "click",
+                    "Delete Last",
+                    "ok",
+                );
             }
             UiTarget::SessionRow(vis_row) => {
                 self.doc.focus = FocusField::None;
                 self.doc.select_visible_session(vis_row);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_SESS_ROW_BASE + vis_row as u32,
+                    "select",
+                    "Session Row",
+                    &format!("row={vis_row}"),
+                );
             }
         }
         if self.doc.running && !was_running {
             self.arm_tick_timer();
         }
+    }
+
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            0,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "focustimer",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
     }
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
@@ -1520,6 +1760,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed state guarantees minimal bare-metal 64 KiB user stack usage
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1534,6 +1775,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1546,20 +1788,38 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
                     if app.handle_key(k.vk, k.modifiers, k.input) {
+                        let ts = now_ms();
+                        app.doc.sem_log.log_human(
+                            ts,
+                            semantic::NID_APP_CTL,
+                            "key",
+                            "FocusTimer",
+                            &format!("vk=0x{:02x}", k.vk),
+                        );
                         redraw = true;
                         publish_sem = true;
                     }
                 }
                 UiEvent::SemanticAct(act) => {
                     let was_running = app.doc.running;
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let ts_ms = now_ms();
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let mut log = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("focustimer"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log,
+                        ts_ms,
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -1570,6 +1830,9 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let domain_log = core::mem::replace(&mut app.doc.sem_log, log);
+                    semantic::merge_semantic_log(&mut app.doc.sem_log, &domain_log);
+                    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
                     if mutated {
                         if app.doc.running && !was_running {
                             app.arm_tick_timer();
@@ -1582,6 +1845,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1624,12 +1888,27 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                     POINTER_KIND_WHEEL => {
                         if SESSIONS_CARD_RECT.contains_point(p.x, p.y) {
+                            let ts = now_ms();
                             if p.wheel < 0 {
                                 app.doc.scroll_sessions(1);
+                                app.doc.sem_log.log_human(
+                                    ts,
+                                    semantic::NID_SESS_SCROLL,
+                                    "wheel",
+                                    "Recent Sessions",
+                                    "down",
+                                );
                                 redraw = true;
                                 publish_sem = true;
                             } else if p.wheel > 0 {
                                 app.doc.scroll_sessions(-1);
+                                app.doc.sem_log.log_human(
+                                    ts,
+                                    semantic::NID_SESS_SCROLL,
+                                    "wheel",
+                                    "Recent Sessions",
+                                    "up",
+                                );
                                 redraw = true;
                                 publish_sem = true;
                             }
@@ -1667,6 +1946,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             last_win_pos = (win.x, win.y);
         }
 
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() {
             return 0;
