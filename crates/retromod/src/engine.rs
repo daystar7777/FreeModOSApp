@@ -6,6 +6,7 @@
 //! and complete permanent Execution & Failure History diagnostics.
 
 use alloc::{format, string::String, vec, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 
 use crate::builtin_roms::{builtin_roms, BuiltinRom};
 use crate::cores::{ActiveCore, CoreInput, VideoFilter};
@@ -21,6 +22,22 @@ pub const WIN_H: u32 = 620;
 
 pub const MAX_SAVE_SLOTS: usize = 8;
 pub const REWIND_RING_CAP: usize = 45;
+pub const VISIBLE_LIST_ROWS: usize = 12;
+
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarFilter {
@@ -122,7 +139,9 @@ pub struct RetroModEngine {
     pub search: String,
     pub search_focused: bool,
     pub selected_visible: usize,
+    pub list_scroll: usize,
     pub selected_history_row: usize,
+    pub history_scroll: usize,
     pub selected_action_row: usize,
     pub per_game_keymap: bool,
     pub video_filter: VideoFilter,
@@ -137,6 +156,7 @@ pub struct RetroModEngine {
     pub history_needs_flush: bool,
     pub keymap_needs_flush: bool,
     pub last_audit_summary: String,
+    pub sem_log: SemanticLogger,
 }
 
 impl RetroModEngine {
@@ -149,7 +169,9 @@ impl RetroModEngine {
             search: String::new(),
             search_focused: false,
             selected_visible: 0,
+            list_scroll: 0,
             selected_history_row: 0,
+            history_scroll: 0,
             selected_action_row: 0,
             per_game_keymap: false,
             video_filter: VideoFilter::Nearest,
@@ -164,9 +186,23 @@ impl RetroModEngine {
             history_needs_flush: false,
             keymap_needs_flush: false,
             last_audit_summary: String::new(),
+            sem_log: SemanticLogger::new("retromod"),
         };
         eng.load_builtin_roms();
         eng.run_audit();
+        eng.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "retromod",
+            &format!("roms={} {}", eng.roms.len(), eng.last_audit_summary),
+        );
         eng
     }
 
@@ -227,6 +263,13 @@ impl RetroModEngine {
             patch_bytes: Vec::new(),
             raw_bytes: bytes,
         });
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "rom.discover",
+            full_path,
+            &format!("{} CRC:{:08X} {}", sys.short_label(), c, audit.symbol()),
+        );
     }
 
     /// Attaches an `.ips` or `.bps` soft patch to a ROM matched by stem (non-destructive).
@@ -371,6 +414,118 @@ impl RetroModEngine {
             ok_cnt, warn_cnt, err_cnt, dup_cnt
         );
         self.status_msg = self.last_audit_summary.clone();
+        self.sem_log.log_state(
+            now_ms(),
+            "audit.run",
+            "roms",
+            &self.last_audit_summary,
+        );
+    }
+
+    pub fn ensure_scroll_bounds(&mut self) {
+        let rom_len = self.visible_rom_indices().len();
+        if rom_len == 0 {
+            self.selected_visible = 0;
+            self.list_scroll = 0;
+        } else {
+            self.selected_visible = self.selected_visible.min(rom_len - 1);
+            let max_s = rom_len.saturating_sub(VISIBLE_LIST_ROWS);
+            self.list_scroll = self.list_scroll.min(max_s);
+            if self.selected_visible < self.list_scroll {
+                self.list_scroll = self.selected_visible;
+            } else if self.selected_visible >= self.list_scroll + VISIBLE_LIST_ROWS {
+                self.list_scroll = (self.selected_visible + 1 - VISIBLE_LIST_ROWS).min(max_s);
+            }
+        }
+        let hist_len = if self.filter == SidebarFilter::Stats {
+            self.history.stats.len()
+        } else {
+            self.visible_history_indices().len()
+        };
+        if hist_len == 0 {
+            self.selected_history_row = 0;
+            self.history_scroll = 0;
+        } else {
+            self.selected_history_row = self.selected_history_row.min(hist_len - 1);
+            let max_h = hist_len.saturating_sub(VISIBLE_LIST_ROWS);
+            self.history_scroll = self.history_scroll.min(max_h);
+            if self.selected_history_row < self.history_scroll {
+                self.history_scroll = self.selected_history_row;
+            } else if self.selected_history_row >= self.history_scroll + VISIBLE_LIST_ROWS {
+                self.history_scroll = (self.selected_history_row + 1 - VISIBLE_LIST_ROWS).min(max_h);
+            }
+        }
+    }
+
+    pub fn scroll_active_list(&mut self, arg: &str) -> bool {
+        let s = arg.trim();
+        if s.is_empty() {
+            return false;
+        }
+        let (total, cur_scroll, cur_sel) = if self.is_history_view() {
+            let len = if self.filter == SidebarFilter::Stats {
+                self.history.stats.len()
+            } else {
+                self.visible_history_indices().len()
+            };
+            (len, self.history_scroll, self.selected_history_row)
+        } else {
+            (
+                self.visible_rom_indices().len(),
+                self.list_scroll,
+                self.selected_visible,
+            )
+        };
+        let max_s = total.saturating_sub(VISIBLE_LIST_ROWS);
+        let next_scroll = if s.eq_ignore_ascii_case("up") {
+            cur_scroll.saturating_sub(1)
+        } else if s.eq_ignore_ascii_case("down") {
+            (cur_scroll + 1).min(max_s)
+        } else if s.eq_ignore_ascii_case("page_up") || s.eq_ignore_ascii_case("pgup") {
+            cur_scroll.saturating_sub(VISIBLE_LIST_ROWS)
+        } else if s.eq_ignore_ascii_case("page_down") || s.eq_ignore_ascii_case("pgdn") {
+            (cur_scroll + VISIBLE_LIST_ROWS).min(max_s)
+        } else if s.eq_ignore_ascii_case("top") || s.eq_ignore_ascii_case("home") {
+            0
+        } else if s.eq_ignore_ascii_case("bottom") || s.eq_ignore_ascii_case("end") {
+            max_s
+        } else if let Some(rest) = s.strip_prefix('+') {
+            let Ok(d) = rest.parse::<usize>() else {
+                return false;
+            };
+            cur_scroll.saturating_add(d).min(max_s)
+        } else if let Some(rest) = s.strip_prefix('-') {
+            let Ok(d) = rest.parse::<usize>() else {
+                return false;
+            };
+            cur_scroll.saturating_sub(d)
+        } else if let Some(rest) = s.strip_prefix('=') {
+            let Ok(v) = rest.trim().parse::<usize>() else {
+                return false;
+            };
+            v.min(max_s)
+        } else if let Ok(v) = s.parse::<usize>() {
+            v.min(max_s)
+        } else {
+            return false;
+        };
+        let next_sel = if total == 0 {
+            0
+        } else if cur_sel < next_scroll {
+            next_scroll
+        } else if cur_sel >= next_scroll + VISIBLE_LIST_ROWS {
+            (next_scroll + VISIBLE_LIST_ROWS - 1).min(total - 1)
+        } else {
+            cur_sel.min(total - 1)
+        };
+        if self.is_history_view() {
+            self.history_scroll = next_scroll;
+            self.selected_history_row = next_sel;
+        } else {
+            self.list_scroll = next_scroll;
+            self.selected_visible = next_sel;
+        }
+        true
     }
 
     pub fn is_history_view(&self) -> bool {
@@ -498,6 +653,13 @@ impl RetroModEngine {
                 "Install RetroMod 3D from FreeModOS App Store (recommended on win-runner FMVK).",
             );
             self.history_needs_flush = true;
+            self.sem_log.log_error(
+                now_ms,
+                NID_APP_CTL,
+                "rom.launch",
+                &rom.title,
+                "REQUIRES_RETROMOD_3D",
+            );
             self.status_msg = format!(
                 "FAIL [REQUIRES_RETROMOD_3D]: {} logged to Failure History",
                 rom.title
@@ -520,6 +682,13 @@ impl RetroModEngine {
                 "Wait for RetroMod Phase 2/3 core update or select a CHIP-8 / GB / NES ROM.",
             );
             self.history_needs_flush = true;
+            self.sem_log.log_error(
+                now_ms,
+                NID_APP_CTL,
+                "rom.launch",
+                &rom.title,
+                "CORE_NOT_INSTALLED",
+            );
             self.status_msg = format!(
                 "FAIL [CORE_NOT_INSTALLED]: {} logged to Failure History",
                 rom.title
@@ -547,6 +716,13 @@ impl RetroModEngine {
                         "Disable the IPS/BPS patch or check ROM CRC32 compatibility.",
                     );
                     self.history_needs_flush = true;
+                    self.sem_log.log_error(
+                        now_ms,
+                        NID_APP_CTL,
+                        "rom.patch",
+                        &rom.title,
+                        &e.describe(),
+                    );
                     self.status_msg = format!("Patch failed: {} (logged)", e.describe());
                     return false;
                 }
@@ -579,6 +755,13 @@ impl RetroModEngine {
                     &fault.recovery_hint(),
                 );
                 self.history_needs_flush = true;
+                self.sem_log.log_error(
+                    now_ms,
+                    NID_APP_CTL,
+                    "rom.load",
+                    &rom.title,
+                    &fault.error_code(),
+                );
                 self.status_msg = format!("Launch failed [{}]: {}", fault.error_code(), fault.detail());
                 return false;
             }
@@ -624,6 +807,18 @@ impl RetroModEngine {
         let _ = sess.core.step_frame(init_in, &mut sess.fb_rgbx, &mut sess.audio_pcm);
         self.active = Some(sess);
         self.screen = ScreenMode::Playing;
+        self.sem_log.log_state(
+            now_ms,
+            "rom.launch",
+            &rom.title,
+            &format!(
+                "{} CRC:{} resume={} audio={}",
+                rom.system.short_label(),
+                format_crc32(rom.crc32),
+                resume_auto,
+                audio_ok
+            ),
+        );
         self.status_msg = format!(
             "Playing {} [{}] — Esc: Quick Menu | 5: Coin | 1: Start | Bksp: Rewind | Tab: Fast",
             rom.title,
@@ -696,6 +891,12 @@ impl RetroModEngine {
         });
         self.active_slot = slot;
         self.status_msg = format!("Saved State Slot {} (Undo ready)", slot);
+        self.sem_log.log_state(
+            now_ms(),
+            "state.save",
+            &format!("slot {slot}"),
+            "ok",
+        );
         true
     }
 
@@ -707,10 +908,24 @@ impl RetroModEngine {
         };
         let Some(ref sl) = self.save_slots[slot] else {
             self.status_msg = format!("Save Slot {} is empty", slot);
+            self.sem_log.log_error(
+                now_ms(),
+                NID_APP_CTL,
+                "state.load",
+                &format!("slot {slot}"),
+                "empty",
+            );
             return false;
         };
         if sl.crc32 != sess.rom_crc {
             self.status_msg = format!("Save Slot {} belongs to another ROM", slot);
+            self.sem_log.log_error(
+                now_ms(),
+                NID_APP_CTL,
+                "state.load",
+                &format!("slot {slot}"),
+                "crc mismatch",
+            );
             return false;
         }
         let prev_live = sess.core.save_state();
@@ -718,10 +933,23 @@ impl RetroModEngine {
             Ok(()) => {
                 sess.undo_state = Some(prev_live);
                 self.status_msg = format!("Loaded State Slot {} (Ctrl+Z Undo available)", slot);
+                self.sem_log.log_state(
+                    now_ms(),
+                    "state.load",
+                    &format!("slot {slot}"),
+                    "ok",
+                );
                 true
             }
             Err(e) => {
                 self.status_msg = format!("Load failed: {e}");
+                self.sem_log.log_error(
+                    now_ms(),
+                    NID_APP_CTL,
+                    "state.load",
+                    &format!("slot {slot}"),
+                    &e,
+                );
                 false
             }
         }
@@ -739,8 +967,10 @@ impl RetroModEngine {
         if sess.core.load_state(&prev).is_ok() {
             sess.undo_state = Some(current);
             self.status_msg = String::from("State Undo restored!");
+            self.sem_log.log_state(now_ms(), "state.undo", "emulator", "restored");
             true
         } else {
+            self.sem_log.log_error(now_ms(), NID_APP_CTL, "state.undo", "emulator", "failed");
             false
         }
     }
@@ -804,6 +1034,22 @@ impl RetroModEngine {
         self.history_needs_flush = true;
         self.input.release_all_keys();
         self.screen = ScreenMode::Library;
+        if final_status.is_failure() {
+            self.sem_log.log_error(
+                now_ms,
+                NID_APP_CTL,
+                "rom.crash",
+                &sess.rom_title,
+                &format!("{}: {}", err_code, err_detail),
+            );
+        } else {
+            self.sem_log.log_state(
+                now_ms,
+                "rom.stop",
+                &sess.rom_title,
+                &format!("{} {}s {}c", final_status.code(), dur_sec, coins),
+            );
+        }
         self.status_msg = format!(
             "Ended {} [{}] ({}s, {} coins) — Auto-Resume saved",
             sess.rom_title,
@@ -845,11 +1091,25 @@ impl RetroModEngine {
                 let fname = format!("retromod_share_{}.rmpack", format_crc32(crc));
                 self.last_export_summary = format!("{} ({} B, {})", fname, bytes.len(), summarize_entries(&entries));
                 self.status_msg = format!("Legal .rmpack ready: {}", self.last_export_summary);
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "rmpack.build",
+                    &fname,
+                    &format!("{}B", bytes.len()),
+                );
                 self.pending_export_bytes = Some((fname, bytes));
                 true
             }
             Err(e) => {
                 self.status_msg = format!("Share blocked: {}", e.describe());
+                self.sem_log.log_error(
+                    now_ms(),
+                    NID_APP_CTL,
+                    "rmpack.build",
+                    "share",
+                    e.describe(),
+                );
                 false
             }
         }

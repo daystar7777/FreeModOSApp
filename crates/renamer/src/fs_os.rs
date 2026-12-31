@@ -56,10 +56,10 @@ pub fn read_file_text(path: &str, max_bytes: usize) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-pub fn save_state_text(data: &str) {
+pub fn save_state_text(data: &str) -> bool {
     let _ = ensure_dir("/home/.appdata");
     let _ = ensure_dir(APPDATA_DIR);
-    let _ = write_file_bytes(STATE_PATH, data.as_bytes());
+    write_file_bytes(STATE_PATH, data.as_bytes()).is_ok()
 }
 
 pub fn load_state_text() -> Option<String> {

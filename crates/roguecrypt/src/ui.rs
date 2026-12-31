@@ -4,6 +4,7 @@
 //! live tactical minimap, and zero text overflow via `uitk::fonts::text_width`.
 
 use alloc::{boxed::Box, format, string::String};
+use app_semantic::{LogActor, LogKind as SemLogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -11,10 +12,12 @@ use uitk::{
     fonts::{self, Weight},
     vk_to_ascii, widgets, GuiClient, ShmWindow, UiEvent,
 };
+use userlib::syscall;
 use winproto::{
     CLIENT_FLAG_NONE, CURSOR_ARROW, CURSOR_CROSS, CURSOR_HAND, CURSOR_IBEAM, KEY_FLAG_DOWN,
-    MK_LBUTTON, MOD_CTRL, POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP, VK_BACK,
-    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP, WS_VISIBLE,
+    MK_LBUTTON, MOD_CTRL, POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP,
+    POINTER_KIND_WHEEL, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE,
+    VK_TAB, VK_UP, WS_VISIBLE,
 };
 
 use crate::game::GameDoc;
@@ -24,12 +27,24 @@ use crate::layout::{
     WIN_H, WIN_W, WIN_X, WIN_Y,
 };
 use crate::model::{
-    map_idx, FocusField, LogKind, RunOutcome, SideTab, Tile, INV_CAP, MAP_H, MAP_W, MAX_DEPTH,
-    MAX_HALL,
+    map_idx, FocusField, LogKind, RunOutcome, SideTab, Tile, HALL_PATH, INV_CAP, MAP_H, MAP_W,
+    MAX_DEPTH, MAX_HALL, SAVE_PATH,
 };
 use crate::persist;
-use crate::semantic;
+use crate::semantic::{
+    self, NID_AUTO_EXPLORE, NID_BAG_BASE, NID_BTN_HALL, NID_BTN_HELP, NID_CYCLE_TARGET,
+    NID_DESCEND, NID_DUNGEON_MAP, NID_EQUIP_ARMOR, NID_EQUIP_WEAPON, NID_INFO_ROW_BASE,
+    NID_INTERACT, NID_LOAD, NID_LOG_SCROLL, NID_MOVE_E, NID_MOVE_N, NID_MOVE_NE, NID_MOVE_NW,
+    NID_MOVE_S, NID_MOVE_SE, NID_MOVE_SW, NID_MOVE_W, NID_NEW_RUN, NID_NEW_SEED, NID_SAVE,
+    NID_SEED_INPUT, NID_SKILL_DASH, NID_SKILL_FIREBALL, NID_SKILL_SHIELD, NID_TAB_NEARBY,
+    NID_TOGGLE_GRID, NID_TOGGLE_TORCH, NID_USE_POTION, NID_USE_SCROLL, NID_WAIT,
+};
 use crate::sprites;
+
+#[inline]
+fn now_ms() -> u64 {
+    syscall::clock_ns() / 1_000_000
+}
 
 #[inline]
 fn c(rgb: u32) -> Color {
@@ -76,7 +91,30 @@ impl App {
     pub fn new() -> Self {
         let mut doc = GameDoc::new();
         let fs = NativeFs::new();
+        let ts = now_ms();
         persist::load_hall(&mut doc, &fs);
+        if !doc.hall.is_empty() {
+            doc.sem_log.log_file(
+                ts,
+                LogActor::App,
+                "hall.load",
+                HALL_PATH,
+                &format!("{} runs", doc.hall.len()),
+            );
+        }
+        doc.sem_log.record(
+            ts,
+            NID_APP_CTL,
+            0,
+            SemLogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "roguecrypt",
+            &format!("seed={} D{}/{}", doc.seed, doc.depth, MAX_DEPTH),
+        );
         Self {
             doc,
             fs,
@@ -88,6 +126,23 @@ impl App {
         }
     }
 
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            SemLogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "roguecrypt",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
     fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
         let tree = semantic::build_semantic_tree(&self.doc);
         tree.commit_if_changed(client, win, &mut self.semantic_hash);
@@ -95,49 +150,116 @@ impl App {
 
     fn sync_hall(&mut self) {
         if self.doc.hall_recorded {
-            let _ = persist::save_hall(&self.doc.hall, &mut self.fs);
+            let ts = now_ms();
+            if let Err(e) = persist::save_hall(&self.doc.hall, &mut self.fs) {
+                self.doc.sem_log.log_error(ts, 0, "hall.save", HALL_PATH, &e);
+            } else {
+                self.doc.sem_log.log_file(
+                    ts,
+                    LogActor::App,
+                    "hall.save",
+                    HALL_PATH,
+                    &format!("{} runs", self.doc.hall.len()),
+                );
+            }
         }
     }
 
     fn handle_ui_click(&mut self, target: UiTarget) {
+        let ts = now_ms();
         if target != UiTarget::SeedInput {
             self.doc.focus = FocusField::None;
         }
         match target {
-            UiTarget::NewRun => self.doc.start_new_run(self.doc.seed),
+            UiTarget::NewRun => {
+                self.doc.start_new_run(self.doc.seed);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_NEW_RUN,
+                    "new_run",
+                    "Dungeon",
+                    &format!("seed={}", self.doc.seed),
+                );
+            }
             UiTarget::SeedInput => {
                 self.doc.focus = FocusField::SeedInput;
                 self.doc.status = String::from("Editing Seed — press Enter or New Seed to launch");
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_SEED_INPUT, "focus", "Dungeon Seed", "editing");
             }
             UiTarget::NewSeed => {
                 self.doc.apply_or_roll_seed();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_NEW_SEED,
+                    "new_seed",
+                    "Dungeon",
+                    &format!("seed={}", self.doc.seed),
+                );
             }
-            UiTarget::Save => {
-                if let Err(e) = persist::save_game(&mut self.doc, &mut self.fs) {
+            UiTarget::Save => match persist::save_game(&mut self.doc, &mut self.fs) {
+                Ok(()) => {
+                    self.doc.sem_log.log_file(
+                        ts,
+                        LogActor::Human,
+                        "save",
+                        SAVE_PATH,
+                        &format!("seed={} D{} T{}", self.doc.seed, self.doc.depth, self.doc.turn),
+                    );
+                }
+                Err(e) => {
                     self.doc.status = format!("Save failed: {e}");
+                    self.doc.sem_log.log_error(ts, NID_SAVE, "save", SAVE_PATH, &e);
                 }
-            }
-            UiTarget::Load => {
-                if let Err(e) = persist::load_game(&mut self.doc, &self.fs) {
+            },
+            UiTarget::Load => match persist::load_game(&mut self.doc, &self.fs) {
+                Ok(()) => {
+                    self.doc.sem_log.log_file(
+                        ts,
+                        LogActor::Human,
+                        "load",
+                        SAVE_PATH,
+                        &format!("seed={} D{} T{}", self.doc.seed, self.doc.depth, self.doc.turn),
+                    );
+                }
+                Err(e) => {
                     self.doc.status = format!("Load failed: {e}");
+                    self.doc.sem_log.log_error(ts, NID_LOAD, "load", SAVE_PATH, &e);
                 }
-            }
+            },
             UiTarget::AutoExplore => {
                 self.doc.auto_explore_step();
                 self.sync_hall();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_AUTO_EXPLORE, "auto_explore", "Dungeon Map", &self.doc.status);
             }
             UiTarget::Descend => {
                 self.doc.descend_stairs();
                 self.sync_hall();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_DESCEND, "descend", "Stairs", &self.doc.status);
             }
             UiTarget::CycleTarget => {
                 self.doc.cycle_target();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_CYCLE_TARGET, "target", "Enemy", &self.doc.status);
             }
             UiTarget::ToggleTorch => {
                 self.doc.torch_glow = !self.doc.torch_glow;
                 self.doc.status = format!(
                     "Torchlight Glow: {}",
                     if self.doc.torch_glow { "ON" } else { "OFF" }
+                );
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_TOGGLE_TORCH,
+                    "toggle",
+                    "Torchlight Glow",
+                    if self.doc.torch_glow { "on" } else { "off" },
                 );
             }
             UiTarget::ToggleGrid => {
@@ -146,38 +268,83 @@ impl App {
                     "Tile Grid: {}",
                     if self.doc.show_grid { "ON" } else { "OFF" }
                 );
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_TOGGLE_GRID,
+                    "toggle",
+                    "Tile Grid Overlay",
+                    if self.doc.show_grid { "on" } else { "off" },
+                );
             }
             UiTarget::BtnHall | UiTarget::TabHall => {
                 self.doc.side_tab = SideTab::Hall;
                 self.doc.status = format!("Hall of Fame ({} runs)", self.doc.hall.len());
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_BTN_HALL, "tab", "Hall of Fame", "select");
             }
             UiTarget::BtnHelp | UiTarget::TabLegend => {
                 self.doc.side_tab = SideTab::Legend;
                 self.doc.status = String::from("Legend & Controls");
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_BTN_HELP, "tab", "Legend", "select");
             }
             UiTarget::TabNearby => {
                 self.doc.side_tab = SideTab::Nearby;
                 self.doc.status = String::from("Nearby threats & loot");
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_TAB_NEARBY, "tab", "Nearby", "select");
             }
             UiTarget::MoveDir(dx, dy) => {
                 self.doc.step_dir(dx, dy);
                 self.sync_hall();
+                let nid = match (dx, dy) {
+                    (-1, -1) => NID_MOVE_NW,
+                    (0, -1) => NID_MOVE_N,
+                    (1, -1) => NID_MOVE_NE,
+                    (-1, 0) => NID_MOVE_W,
+                    (1, 0) => NID_MOVE_E,
+                    (-1, 1) => NID_MOVE_SW,
+                    (0, 1) => NID_MOVE_S,
+                    _ => NID_MOVE_SE,
+                };
+                self.doc.sem_log.log_human(
+                    ts,
+                    nid,
+                    "move",
+                    "Hero",
+                    &format!("({},{})->({},{})", dx, dy, self.doc.hero.x, self.doc.hero.y),
+                );
             }
             UiTarget::Wait => {
                 self.doc.wait_turn();
                 self.sync_hall();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_WAIT, "wait", "Hero", &self.doc.status);
             }
             UiTarget::SkillFireball => {
                 self.doc.cast_fireball();
                 self.sync_hall();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_SKILL_FIREBALL, "skill.fireball", "Fireball", &self.doc.status);
             }
             UiTarget::SkillShield => {
                 self.doc.cast_iron_shield();
                 self.sync_hall();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_SKILL_SHIELD, "skill.shield", "Iron Shield", &self.doc.status);
             }
             UiTarget::SkillDash => {
                 self.doc.cast_blink_step();
                 self.sync_hall();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_SKILL_DASH, "skill.dash", "Blink Step", &self.doc.status);
             }
             UiTarget::EquipWeapon => {
                 self.doc.status = format!(
@@ -186,6 +353,9 @@ impl App {
                     self.doc.hero.weapon.power,
                     self.doc.hero.total_atk()
                 );
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_EQUIP_WEAPON, "inspect", "Weapon", &self.doc.hero.weapon.name);
             }
             UiTarget::EquipArmor => {
                 self.doc.status = format!(
@@ -194,22 +364,41 @@ impl App {
                     self.doc.hero.armor.power,
                     self.doc.hero.total_def()
                 );
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_EQUIP_ARMOR, "inspect", "Armor", &self.doc.hero.armor.name);
             }
             UiTarget::UsePotion => {
                 self.doc.use_potion();
                 self.sync_hall();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_USE_POTION, "use.potion", "Health Potion", &self.doc.status);
             }
             UiTarget::UseScroll => {
                 self.doc.use_mana_scroll();
                 self.sync_hall();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_USE_SCROLL, "use.scroll", "Mana Scroll", &self.doc.status);
             }
             UiTarget::Interact => {
                 self.doc.interact();
                 self.sync_hall();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_INTERACT, "interact", "Dungeon", &self.doc.status);
             }
             UiTarget::BagSlot(idx) => {
                 self.doc.use_bag_slot(idx);
                 self.sync_hall();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_BAG_BASE + idx as u32,
+                    "bag.use",
+                    &format!("Bag {}", idx + 1),
+                    &self.doc.status,
+                );
             }
             UiTarget::InfoRow(row) => match self.doc.side_tab {
                 SideTab::Nearby => {
@@ -221,12 +410,26 @@ impl App {
                             self.doc.click_map_tile(ent.x, ent.y);
                             self.sync_hall();
                         }
+                        self.doc.sem_log.log_human(
+                            ts,
+                            NID_INFO_ROW_BASE + row as u32,
+                            "nearby.select",
+                            &ent.label,
+                            &self.doc.status,
+                        );
                     }
                 }
                 SideTab::Hall => {
                     if let Some(ent) = self.doc.hall.get(row) {
                         let s = ent.seed;
                         self.doc.start_new_run(s);
+                        self.doc.sem_log.log_human(
+                            ts,
+                            NID_INFO_ROW_BASE + row as u32,
+                            "hall.replay",
+                            &format!("Seed {s}"),
+                            "started",
+                        );
                     }
                 }
                 SideTab::Legend => {}
@@ -236,6 +439,7 @@ impl App {
     }
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
+        let ts = now_ms();
         let ctrl = (mods & MOD_CTRL) != 0;
 
         if self.doc.focus == FocusField::SeedInput {
@@ -243,6 +447,13 @@ impl App {
                 VK_RETURN => {
                     self.doc.focus = FocusField::None;
                     self.doc.apply_or_roll_seed();
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_SEED_INPUT,
+                        "seed.commit",
+                        "Dungeon Seed",
+                        &format!("seed={}", self.doc.seed),
+                    );
                     return true;
                 }
                 VK_ESCAPE => {
@@ -281,19 +492,50 @@ impl App {
             if let Some(b) = vk_to_ascii(vk, 0) {
                 match b.to_ascii_lowercase() {
                     b's' => {
-                        if let Err(e) = persist::save_game(&mut self.doc, &mut self.fs) {
-                            self.doc.status = format!("Save failed: {e}");
+                        match persist::save_game(&mut self.doc, &mut self.fs) {
+                            Ok(()) => {
+                                self.doc.sem_log.log_file(
+                                    ts,
+                                    LogActor::Human,
+                                    "save",
+                                    SAVE_PATH,
+                                    &format!("seed={} D{} T{}", self.doc.seed, self.doc.depth, self.doc.turn),
+                                );
+                            }
+                            Err(e) => {
+                                self.doc.status = format!("Save failed: {e}");
+                                self.doc.sem_log.log_error(ts, NID_SAVE, "save", SAVE_PATH, &e);
+                            }
                         }
                         return true;
                     }
                     b'l' => {
-                        if let Err(e) = persist::load_game(&mut self.doc, &self.fs) {
-                            self.doc.status = format!("Load failed: {e}");
+                        match persist::load_game(&mut self.doc, &self.fs) {
+                            Ok(()) => {
+                                self.doc.sem_log.log_file(
+                                    ts,
+                                    LogActor::Human,
+                                    "load",
+                                    SAVE_PATH,
+                                    &format!("seed={} D{} T{}", self.doc.seed, self.doc.depth, self.doc.turn),
+                                );
+                            }
+                            Err(e) => {
+                                self.doc.status = format!("Load failed: {e}");
+                                self.doc.sem_log.log_error(ts, NID_LOAD, "load", SAVE_PATH, &e);
+                            }
                         }
                         return true;
                     }
                     b'n' => {
                         self.doc.start_new_run(self.doc.seed);
+                        self.doc.sem_log.log_human(
+                            ts,
+                            NID_NEW_RUN,
+                            "key.new_run",
+                            "Dungeon",
+                            &format!("seed={}", self.doc.seed),
+                        );
                         return true;
                     }
                     _ => {}
@@ -359,6 +601,13 @@ impl App {
         };
 
         if acted {
+            self.doc.sem_log.log_human(
+                ts,
+                NID_DUNGEON_MAP,
+                "key.act",
+                "Dungeon Map",
+                &format!("T{} @({},{}) {}", self.doc.turn, self.doc.hero.x, self.doc.hero.y, self.doc.status),
+            );
             self.sync_hall();
         }
         acted
@@ -842,10 +1091,8 @@ impl App {
             LOG_RECT,
         );
 
-        // Latest 4 log rows neatly inside LOG_RECT
-        let count = self.doc.logs.len();
-        let start = count.saturating_sub(4);
-        for (i, entry) in self.doc.logs[start..].iter().enumerate() {
+        // Visible 4 log rows neatly inside LOG_RECT (honoring log_scroll)
+        for (i, entry) in self.doc.visible_log_slice(4).iter().enumerate() {
             let ry = LOG_RECT.top + 24 + (i as i32) * 19;
             let row_rect = Rect::from_xywh(LOG_RECT.left + 8, ry, LOG_RECT.width() - 16, 18);
             let col = match entry.kind {
@@ -1474,6 +1721,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed state guarantees 64 KiB bare-metal user stack safety
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1488,6 +1736,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1500,6 +1749,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1509,10 +1759,19 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                 }
                 UiEvent::SemanticAct(act) => {
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let ts = now_ms();
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let mut log = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("roguecrypt"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log,
+                        ts,
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -1523,6 +1782,9 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let domain_log = core::mem::replace(&mut app.doc.sem_log, log);
+                    semantic::merge_semantic_log(&mut app.doc.sem_log, &domain_log);
+                    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
                     if mutated {
                         redraw = true;
                         publish = true;
@@ -1532,6 +1794,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1544,6 +1807,13 @@ pub fn run_main(_args: &[u8]) -> i32 {
                                     app.doc.focus = FocusField::None;
                                     if let Some((tx, ty)) = layout::screen_to_tile(p.x, p.y) {
                                         app.doc.click_map_tile(tx, ty);
+                                        app.doc.sem_log.log_human(
+                                            now_ms(),
+                                            NID_DUNGEON_MAP,
+                                            "tile.click",
+                                            &format!("({tx},{ty})"),
+                                            &app.doc.status,
+                                        );
                                         app.sync_hall();
                                         redraw = true;
                                         publish = true;
@@ -1586,6 +1856,21 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         app.win_drag = None;
                         let _ = client.set_cursor(app.cursor_for_pos(p.x, p.y));
                     }
+                    POINTER_KIND_WHEEL => {
+                        if LOG_RECT.contains_point(p.x, p.y) && p.wheel != 0 {
+                            let delta = if p.wheel > 0 { 1 } else { -1 };
+                            app.doc.scroll_log(delta, 4);
+                            app.doc.sem_log.log_human(
+                                now_ms(),
+                                NID_LOG_SCROLL,
+                                "wheel.scroll",
+                                "Combat Log",
+                                &format!("scroll={}", app.doc.log_scroll),
+                            );
+                            redraw = true;
+                            publish = true;
+                        }
+                    }
                     _ => {}
                 },
                 _ => {}
@@ -1599,6 +1884,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             app.publish_semantic(&mut client, &win);
             last_win_pos = (win.x, win.y);
         }
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
 
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {

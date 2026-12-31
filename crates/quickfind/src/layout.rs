@@ -8,6 +8,10 @@ pub const WIN_Y: i32 = 55;
 pub const WIN_W: u32 = 840;
 pub const WIN_H: u32 = 560;
 
+/// Reserved titlebar rect for `NID_APP_CTL` (`id=1`), strictly in-bounds.
+pub const APP_CTL_RECT: Rect = Rect::from_xywh(0, 0, 420, 32);
+pub const HEADING_TITLE_RECT: Rect = Rect::from_xywh(428, 4, 340, 24);
+
 pub const ROW_H: i32 = 36;
 pub const VISIBLE_ROWS: usize = 10;
 pub const PRESET_ROW_H: i32 = 24;

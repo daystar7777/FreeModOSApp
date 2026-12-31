@@ -23,7 +23,12 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = game::GameDoc::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -42,9 +47,10 @@ mod tests {
     };
     use crate::persist;
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_AUTO_EXPLORE, NID_DESCEND, NID_DUNGEON_MAP,
-        NID_INTERACT, NID_LOAD, NID_MOVE_E, NID_MOVE_N, NID_MOVE_S, NID_MOVE_W, NID_NEW_RUN,
-        NID_NEW_SEED, NID_SAVE, NID_SEED_INPUT, NID_SKILL_DASH, NID_SKILL_FIREBALL,
+        build_semantic_tree, handle_semantic_act, merge_semantic_log, schema_json, COMMANDS,
+        NID_APP_CTL, NID_AUTO_EXPLORE, NID_CYCLE_TARGET, NID_DESCEND, NID_DUNGEON_MAP,
+        NID_INTERACT, NID_LOAD, NID_LOG_SCROLL, NID_MOVE_E, NID_MOVE_N, NID_MOVE_S, NID_MOVE_W,
+        NID_NEW_RUN, NID_NEW_SEED, NID_SAVE, NID_SEED_INPUT, NID_SKILL_DASH, NID_SKILL_FIREBALL,
         NID_SKILL_SHIELD, NID_TAB_HALL, NID_TAB_LEGEND, NID_TAB_NEARBY, NID_TOGGLE_GRID,
         NID_TOGGLE_TORCH, NID_USE_POTION, NID_USE_SCROLL, NID_WAIT,
     };
@@ -353,7 +359,7 @@ mod tests {
                 });
             }
             let tree = build_semantic_tree(&doc);
-            tree.assert_valid(WIN_W, WIN_H);
+            tree.assert_valid_v3(WIN_W, WIN_H);
 
             let interactive = tree
                 .nodes()
@@ -386,9 +392,9 @@ mod tests {
                 }
             }
 
-            // Dungeon Map Role::Document exists and has structured readout
+            // Dungeon Map Role::Canvas exists and has structured readout
             let map_node = tree.find(NID_DUNGEON_MAP).expect("NID_DUNGEON_MAP missing");
-            assert_eq!(map_node.role, Role::Document);
+            assert_eq!(map_node.role, Role::Canvas);
             assert!(map_node.value.contains("D1/5"));
             assert!(map_node.value.contains("@("));
             assert!(map_node.value.contains("HP"));
@@ -605,5 +611,166 @@ mod tests {
         let mut doc = GameDoc::new();
         assert!(persist::deserialize_save_json(&mut doc, "{corrupt json").is_err());
         assert!(persist::deserialize_hall_json("invalid").is_empty());
+    }
+
+    #[test]
+    fn semantic_v3_commands_set_value_fallback_scroll_and_adjust() {
+        let mut doc = GameDoc::new();
+        let mut fs = MemoryFs::new();
+
+        // NID_APP_CTL Command + SetValue fallback
+        let t0 = doc.turn;
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("move e")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.turn, t0 + 1);
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("wait")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.turn, t0 + 2);
+
+        // Skills, consumables, attack, descend, auto, bag, torch, grid, tab, save, load, seed, new
+        for cmd in [
+            "shield",
+            "fireball",
+            "scroll",
+            "potion",
+            "dash n",
+            "interact",
+            "auto",
+            "descend",
+            "target next",
+            "target prev",
+            "attack",
+            "torch off",
+            "torch toggle",
+            "grid on",
+            "grid off",
+            "tab hall",
+            "tab legend",
+            "tab nearby",
+            "save",
+            "seed 55123",
+            "load",
+            "new",
+            "log.scroll up",
+            "log.scroll top",
+            "log.scroll bottom",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "command '{cmd}' should return Ok"
+            );
+        }
+
+        // Scroll on NID_DUNGEON_MAP moves hero; Scroll & Adjust on NID_LOG_SCROLL scroll log
+        let turn_before = doc.turn;
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_DUNGEON_MAP, SemanticAction::Scroll("e")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.turn, turn_before + 1);
+
+        for i in 0..8 {
+            doc.push_log(crate::model::LogKind::Info, &format!("Extra log line {i}"));
+        }
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_LOG_SCROLL, SemanticAction::Scroll("up")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.log_scroll, 1);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_LOG_SCROLL, SemanticAction::Adjust("+2")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.log_scroll, 3);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_LOG_SCROLL, SemanticAction::Scroll("bottom")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.log_scroll, 0);
+
+        // Adjust on NID_SEED_INPUT & NID_CYCLE_TARGET
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_SEED_INPUT, SemanticAction::Adjust("+10")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.seed_input, format!("{}", SHOWCASE_SEED + 10));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CYCLE_TARGET, SemanticAction::Adjust("inc")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CYCLE_TARGET, SemanticAction::Adjust("dec")),
+            SemanticOutcome::Ok
+        );
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "unknown_verb", "bag 9", "tab invalid", "torch maybe", "log.scroll bogus"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for '{bad}'"
+            );
+        }
+
+        build_semantic_tree(&doc).assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_logger_bounded_redacted_and_dispatch_logged() {
+        let mut doc = GameDoc::new();
+        let mut fs = MemoryFs::new();
+        let tree = build_semantic_tree(&doc);
+        let mut log = core::mem::replace(
+            &mut doc.sem_log,
+            app_semantic::SemanticLogger::new("roguecrypt"),
+        );
+
+        let out = app_semantic::dispatch_action_logged(
+            NID_APP_CTL,
+            7,
+            Some(SemanticAction::SetValue("wait")),
+            &mut log,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        let domain_log = core::mem::replace(&mut doc.sem_log, log);
+        merge_semantic_log(&mut doc.sem_log, &domain_log);
+        assert!(doc.sem_log.len() >= 2);
+        assert_eq!(doc.sem_log.entries()[0].kind, app_semantic::LogKind::Cmd);
+
+        app_semantic::assert_logger_bounded_and_redacted(&mut doc.sem_log);
+    }
+
+    #[test]
+    fn schema_json_is_valid_bounded_and_synced_with_disk() {
+        let doc = GameDoc::new();
+        let generated = schema_json(&doc);
+        assert!(
+            generated.len() <= app_semantic::SCHEMA_JSON_MAX,
+            "roguecrypt schema exceeded 8 KiB: {}B",
+            generated.len()
+        );
+        assert!(generated.contains("\"app_id\":\"roguecrypt\""));
+        for c in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", c.verb);
+            assert!(generated.contains(&needle), "missing verb {}", c.verb);
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= app_semantic::SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, generated,
+            "checked-in roguecrypt/semantic.schema.json is out of sync with schema_json(&GameDoc::new())"
+        );
     }
 }

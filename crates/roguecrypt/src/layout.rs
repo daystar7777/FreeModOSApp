@@ -72,8 +72,11 @@ pub enum UiTarget {
 }
 
 // ============================================================================
-// Top Toolbar (`y = 37..63`, `h = 26`, strictly inside `0..880`, zero overlap)
+// Root Command Controller & Top Toolbar (strictly inside `0..880`, zero overlap)
 // ============================================================================
+
+pub fn app_control_rect() -> Rect { Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H) }
+pub fn log_header_rect() -> Rect { Rect::from_xywh(16, 446, 512, 18) }
 
 pub fn new_run_rect() -> Rect { Rect::from_xywh(8, 37, 62, 26) }
 pub fn seed_input_rect() -> Rect { Rect::from_xywh(74, 37, 88, 26) }

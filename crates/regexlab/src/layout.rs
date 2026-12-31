@@ -86,6 +86,12 @@ pub enum UiTarget {
 }
 
 // ============================================================================
+// Root App Command Controller (`NID_APP_CTL = 1`) in titlebar band
+// ============================================================================
+
+pub fn app_control_rect() -> Rect { Rect::from_xywh(8, 4, 800, 24) }
+
+// ============================================================================
 // Row 1: Top Action Toolbar (`y = 37..63`, `h = 26`)
 // ============================================================================
 
@@ -108,6 +114,8 @@ pub fn clear_rect() -> Rect { Rect::from_xywh(812, 37, 60, 26) }
 // ============================================================================
 // Row 2: Curated Preset Strip & Telemetry (`y = 71..95`, `h = 24`)
 // ============================================================================
+
+pub fn preset_list_rect() -> Rect { Rect::from_xywh(8, 71, 52, 24) }
 
 pub fn preset_rect(idx: usize) -> Rect {
     match idx {
@@ -182,6 +190,7 @@ pub fn quick_chip_rect(i: usize) -> Rect {
 }
 
 // Tab 1: Full AST Explanation
+pub fn explain_list_rect() -> Rect { Rect::from_xywh(518, 168, 246, 20) }
 pub fn explain_up_rect() -> Rect { Rect::from_xywh(768, 168, 50, 20) }
 pub fn explain_dn_rect() -> Rect { Rect::from_xywh(822, 168, 50, 20) }
 
@@ -214,6 +223,8 @@ pub fn test_input_rect(i: usize) -> Rect {
 }
 
 // Tab 3: Interactive Cheat Sheet (2 cols x 6 rows)
+pub fn cheat_list_rect() -> Rect { Rect::from_xywh(518, 168, 354, 20) }
+
 pub fn cheat_card_rect(i: usize) -> Rect {
     let col = (i % 2) as i32;
     let row = (i / 2) as i32;

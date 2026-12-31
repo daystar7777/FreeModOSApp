@@ -5,6 +5,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::Rect;
 use studio_io::{decode_image, encode_png, FsBackend, RgbaImage};
 
@@ -394,6 +395,7 @@ pub struct AppState {
     pub files: Vec<CaptureFileEntry>,
     pub drag_preview: Option<(Tool, i32, i32, i32, i32)>,
     pub cursor_capture: Option<(i32, i32)>,
+    pub sem_log: SemanticLogger,
 }
 
 impl AppState {
@@ -414,7 +416,31 @@ impl AppState {
             files: Vec::new(),
             drag_preview: None,
             cursor_capture: None,
+            sem_log: SemanticLogger::new("shotcraft"),
         }
+    }
+
+    pub fn record_startup(&mut self, ts_ms: u64) {
+        let detail = format!(
+            "{}x{} ann={} files={}",
+            self.doc.capture.width,
+            self.doc.capture.height,
+            self.doc.annotations.len(),
+            self.files.len()
+        );
+        self.sem_log.record(
+            ts_ms,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "shotcraft",
+            &detail,
+        );
     }
 
     pub fn recomposite(&mut self) {
@@ -475,6 +501,11 @@ impl AppState {
 
     pub fn adjust_stroke(&mut self, delta: i32) {
         let next = (self.doc.stroke_width as i32 + delta).clamp(MIN_STROKE as i32, MAX_STROKE as i32) as u8;
+        self.set_stroke(next);
+    }
+
+    pub fn set_stroke(&mut self, width: u8) {
+        let next = width.clamp(MIN_STROKE, MAX_STROKE);
         self.doc.stroke_width = next;
         if self.select_mode {
             if let Some(sel_idx) = self.doc.selected_index() {
@@ -484,6 +515,63 @@ impl AppState {
             }
         }
         self.status = format!("Stroke width: {}px", next);
+    }
+
+    pub fn set_zoom(&mut self, pct: i32) {
+        self.zoom_fit = false;
+        self.zoom_pct = pct.clamp(25, 300);
+        self.status = format!("Zoom {}%", self.zoom_pct);
+    }
+
+    /// Crop the underlying capture image to `[x..x+w, y..y+h]` (pure integer, clamped in bounds)
+    /// and translate existing annotations into the cropped coordinate space.
+    pub fn crop_capture(&mut self, x: i32, y: i32, w: i32, h: i32) -> Result<(), String> {
+        let cap_w = self.doc.capture.width as i32;
+        let cap_h = self.doc.capture.height as i32;
+        let x0 = x.clamp(0, cap_w.saturating_sub(1));
+        let y0 = y.clamp(0, cap_h.saturating_sub(1));
+        if w < 16 || h < 16 {
+            return Err(String::from("Crop dimensions must be >= 16x16"));
+        }
+        let cw = w.min(cap_w - x0);
+        let ch = h.min(cap_h - y0);
+        if cw < 16 || ch < 16 {
+            return Err(String::from("Crop region out of capture bounds"));
+        }
+        let mut cropped = RgbaImage::new(cw as u32, ch as u32, 0)
+            .ok_or_else(|| String::from("Failed to allocate cropped image"))?;
+        for py in 0..ch {
+            for px in 0..cw {
+                let p = self.doc.capture.get((x0 + px) as u32, (y0 + py) as u32);
+                cropped.set(px as u32, py as u32, p);
+            }
+        }
+        self.doc.capture = cropped;
+        self.doc.annotations.retain_mut(|a| {
+            a.x0 -= x0;
+            a.y0 -= y0;
+            a.x1 -= x0;
+            a.y1 -= y0;
+            let (bx0, by0, bx1, by1) = a.normalized_bounds();
+            let intersects = bx1 > 0 && by1 > 0 && bx0 < cw && by0 < ch;
+            if intersects {
+                a.x0 = a.x0.clamp(0, cw - 1);
+                a.y0 = a.y0.clamp(0, ch - 1);
+                a.x1 = a.x1.clamp(0, cw - 1);
+                a.y1 = a.y1.clamp(0, ch - 1);
+            }
+            intersects
+        });
+        if let Some(sid) = self.doc.selected_id {
+            if !self.doc.annotations.iter().any(|a| a.id == sid) {
+                self.doc.selected_id = self.doc.annotations.first().map(|a| a.id);
+            }
+        }
+        self.doc.clear_history();
+        self.ann_scroll = 0;
+        self.recomposite();
+        self.status = format!("Cropped capture to {}x{} from ({},{})", cw, ch, x0, y0);
+        Ok(())
     }
 
     pub fn set_backdrop(&mut self, bg: Backdrop) {

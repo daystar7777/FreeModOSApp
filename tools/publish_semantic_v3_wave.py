@@ -278,10 +278,14 @@ with eng.connect() as c:
         dev_uid = c.execute(sa.select(db.developers.c.user_id).where(db.developers.c.status == "approved").limit(1)).scalar()
     assert admin_uid is not None and dev_uid is not None
 
-summary = {{"updated_apps": 0, "submitted_versions": 0, "approved_versions": 0, "media_uploaded": 0}}
+summary = {{"updated_apps": 0, "created_apps": 0, "submitted_versions": 0, "approved_versions": 0, "media_uploaded": 0}}
 
 for it in payload["items"]:
     aid = it["id"]
+    ko = it["ko"]
+    en = it["en"]
+    langs = services.normalize_languages(it.get("languages", "common,ko,en"))
+    scope = services.normalize_scope(it["target_scope"], it["category"])
     req = urllib.request.Request(it["mirror_url"], headers={{"User-Agent": "FreeModOS-Store-Importer/1.0"}})
     with urllib.request.urlopen(req, timeout=180) as resp:
         data = resp.read()
@@ -292,9 +296,27 @@ for it in payload["items"]:
 
     with eng.begin() as c:
         existing_app = c.execute(sa.select(db.apps).where(db.apps.c.app_id == aid)).mappings().first()
-        assert existing_app is not None, f"App not registered in store DB: {{aid}}"
-        app_pk = existing_app["id"]
-        summary["updated_apps"] += 1
+        if existing_app is None:
+            app_pk = services.create_app(
+                c,
+                dev_uid,
+                aid,
+                ko["name"].strip(),
+                ko["summary"].strip(),
+                ko["description"].strip(),
+                it["category"],
+                it["homepage"],
+                target_scope=scope,
+                languages=langs.split(","),
+            )
+            app_status = "pending"
+            summary["created_apps"] += 1
+            for lang_code, tr in (("ko", ko), ("en", en)):
+                services.upsert_translation(c, dev_uid, aid, lang_code, tr["name"], tr["summary"], tr["description"])
+        else:
+            app_pk = existing_app["id"]
+            app_status = existing_app["status"]
+            summary["updated_apps"] += 1
 
         for m in it["media"]:
             mp = STAGE / m["arc"]
@@ -315,9 +337,13 @@ for it in payload["items"]:
             ver_status = "pending"
             summary["submitted_versions"] += 1
 
+        if app_status != "approved":
+            services.decide_app(c, admin_uid, app_pk, True, f"Approved {{aid}} (Semantic Control v3 + Bounded Log {{payload['tag']}})")
         if ver_status != "approved":
             services.decide_version(c, admin_uid, ver_pk, True, f"Approved {{aid}} v{{it['version']}} (Semantic Control v3 + Bounded Log {{payload['tag']}})")
             summary["approved_versions"] += 1
+        if existing_app is None:
+            services.set_app_featured(c, admin_uid, app_pk, bool(it.get("featured", False)))
 
 with eng.begin() as c:
     total_approved = c.execute(sa.select(sa.func.count()).select_from(db.apps).where(db.apps.c.status == "approved")).scalar()

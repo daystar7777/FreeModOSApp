@@ -19,12 +19,21 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = model::RegexDocument::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use alloc::{format, string::String, vec::Vec};
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE,
+        NID_APP_CTL, SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use gui_core::Rect;
     use studio_io::{FsBackend, MemoryFs};
 
@@ -36,13 +45,14 @@ mod tests {
     use crate::presets::{PRESET_COUNT, REDOS_PATTERN, REDOS_TEXT};
     use crate::regex::{apply_replacement, CompiledRegex, RegexFlags, RunStatus, MAX_STEPS};
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_APPLY_REPLACE, NID_CHEAT_BASE, NID_CLEAR,
-        NID_EXPLAIN_DN, NID_EXPLAIN_ROW_BASE, NID_EXPORT_CSV, NID_EXPORT_MD, NID_FLAG_G,
-        NID_FLAG_I, NID_FLAG_M, NID_FLAG_S, NID_GROUP_ROW_BASE, NID_LOAD, NID_MATCH_CHIP_BASE,
-        NID_NEXT_MATCH, NID_PATH_INPUT, NID_PATTERN_INPUT, NID_PRESET_BASE, NID_PREV_MATCH,
-        NID_QUICK_CHIP_BASE, NID_REDO, NID_REDOS_DEMO, NID_REPLACE_INPUT, NID_RESET,
-        NID_RESET_TESTS, NID_RUN_TESTS, NID_SAVE, NID_TAB_BASE, NID_TEST_EXPECT_BASE,
-        NID_TEST_INPUT_BASE, NID_TEST_LOAD_BASE, NID_TEST_TEXT, NID_UNDO,
+        build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_APPLY_REPLACE,
+        NID_CHEAT_BASE, NID_CHEAT_LIST, NID_CLEAR, NID_EXPLAIN_DN, NID_EXPLAIN_LIST,
+        NID_EXPLAIN_ROW_BASE, NID_EXPORT_CSV, NID_EXPORT_MD, NID_FLAG_G, NID_FLAG_I, NID_FLAG_M,
+        NID_FLAG_S, NID_GROUP_ROW_BASE, NID_LOAD, NID_MATCH_CHIP_BASE, NID_NEXT_MATCH,
+        NID_PATH_INPUT, NID_PATTERN_INPUT, NID_PRESET_BASE, NID_PRESET_LIST, NID_PREV_MATCH,
+        NID_QUICK_CHIP_BASE, NID_REDO, NID_REDOS_DEMO, NID_REPLACE_INPUT, NID_REPLACE_PREVIEW,
+        NID_RESET, NID_RESET_TESTS, NID_RUN_TESTS, NID_SAVE, NID_STAT_MATCHES, NID_TAB_BASE,
+        NID_TEST_EXPECT_BASE, NID_TEST_INPUT_BASE, NID_TEST_LOAD_BASE, NID_TEST_TEXT, NID_UNDO,
     };
 
     fn rects_overlap(a: Rect, b: Rect) -> bool {
@@ -452,8 +462,21 @@ mod tests {
             );
             assert_eq!(doc.active_tab, tab);
             let tree = build_semantic_tree(&doc);
-            tree.assert_valid(WIN_W, WIN_H);
+            tree.assert_valid_v3(WIN_W, WIN_H);
             assert_strictly_non_overlapping(&tree);
+            assert_eq!(tree.find(NID_APP_CTL).unwrap().role, Role::Command);
+            assert_ne!(tree.find(NID_APP_CTL).unwrap().states & (CAP_COMMAND | CAP_SET_VALUE), 0);
+            assert_eq!(tree.find(NID_PRESET_BASE).unwrap().parent_id, NID_PRESET_LIST);
+            assert_eq!(tree.find(NID_STAT_MATCHES).unwrap().role, Role::Slider);
+            assert_eq!(tree.find(NID_TEST_TEXT).unwrap().role, Role::Document);
+            assert_eq!(tree.find(NID_REPLACE_PREVIEW).unwrap().role, Role::ScrollArea);
+            if tab == InspectorTab::Explain {
+                assert_eq!(tree.find(NID_EXPLAIN_LIST).unwrap().role, Role::ScrollArea);
+                assert_eq!(tree.find(NID_EXPLAIN_ROW_BASE).unwrap().parent_id, NID_EXPLAIN_LIST);
+            }
+            if tab == InspectorTab::Cheat {
+                assert_eq!(tree.find(NID_CHEAT_BASE).unwrap().parent_id, NID_CHEAT_LIST);
+            }
             let interactive = tree
                 .nodes()
                 .iter()
@@ -467,8 +490,8 @@ mod tests {
                 tree.len()
             );
             if tab == InspectorTab::Groups {
-                assert_eq!(tree.len(), 55, "default Groups tab total semantic nodes");
-                assert_eq!(interactive, 49, "default Groups tab interactive controls");
+                assert_eq!(tree.len(), 57, "default Groups tab total semantic v3 nodes");
+                assert_eq!(interactive, 52, "default Groups tab interactive v3 controls");
             }
         }
 
@@ -597,7 +620,7 @@ mod tests {
         );
         assert_eq!(doc.run_status, RunStatus::StepLimitExceeded);
         let redos_tree = build_semantic_tree(&doc);
-        redos_tree.assert_valid(WIN_W, WIN_H);
+        redos_tree.assert_valid_v3(WIN_W, WIN_H);
         assert_strictly_non_overlapping(&redos_tree);
 
         // Quick chip, Preset, Reset, Explain tab, Tests tab, Cheat tab actions
@@ -685,7 +708,7 @@ mod tests {
         for tab in InspectorTab::ALL {
             doc.active_tab = tab;
             let tree = build_semantic_tree(&doc);
-            tree.assert_valid(WIN_W, WIN_H);
+            tree.assert_valid_v3(WIN_W, WIN_H);
             assert_strictly_non_overlapping(&tree);
             let interactive = tree
                 .nodes()
@@ -708,7 +731,9 @@ mod tests {
             doc.active_tab = tab;
             let tree = build_semantic_tree(&doc);
             for node in tree.nodes() {
-                if (node.states & ST_INTERACTIVE) != 0 {
+                if (node.states & ST_INTERACTIVE) != 0
+                    && !matches!(node.role, Role::Command | Role::ScrollArea | Role::Slider)
+                {
                     let cx = (node.rect.left + node.rect.right) / 2;
                     let cy = (node.rect.top + node.rect.bottom) / 2;
                     assert!(
@@ -721,5 +746,179 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn semantic_v3_commands_set_value_fallback_scroll_and_adjust() {
+        let mut doc = RegexDocument::new();
+        let mut fs = MemoryFs::new();
+
+        let tree = build_semantic_tree(&doc);
+        assert_ne!(tree.find(NID_STAT_MATCHES).unwrap().states & CAP_ADJUST, 0);
+        assert_ne!(tree.find(NID_TEST_TEXT).unwrap().states & CAP_SCROLL, 0);
+        assert_ne!(tree.find(NID_REPLACE_PREVIEW).unwrap().states & CAP_SCROLL, 0);
+
+        // 1. Adjust on Match Navigator slider + Scroll on Document / ScrollAreas
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_STAT_MATCHES, SemanticAction::Adjust("+2")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_match, 2);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_STAT_MATCHES, SemanticAction::Adjust("max")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_match, 4);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_STAT_MATCHES, SemanticAction::SetValue("1")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_match, 0);
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_TEST_TEXT, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.text_scroll > 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_REPLACE_PREVIEW, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.text_scroll, 0);
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("tab explain")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_EXPLAIN_LIST, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.explain_scroll > 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_EXPLAIN_LIST, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.explain_scroll, 0);
+
+        // 2. NID_APP_CTL Command + SetValue fallback across full feature surface
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("preset email")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.preset_idx, Some(1));
+
+        for cmd in [
+            "pattern ([a-z]+)=(\\d+)",
+            "append \\b",
+            "flags +i",
+            "flags -s",
+            "flags toggle:m",
+            "flags gm",
+            "text \"cpu=8\\nram=64\\ndisk=512\"",
+            "replace \"$1:$2\"",
+            "match next",
+            "match prev",
+            "match 2",
+            "group 1",
+            "scroll.text down",
+            "scroll.text top",
+            "tab explain",
+            "scroll.explain down",
+            "explain.select 0",
+            "tab tests",
+            "test.run",
+            "test.set idx=1 input=\"cpu=16\"",
+            "test.expect idx=1 match",
+            "test.load 1",
+            "test.reset",
+            "tab cheat",
+            "cheat 0",
+            "chip 1",
+            "replace.apply",
+            "undo",
+            "redo",
+            "preset 0",
+            "path /home/v3_regex.regex.json",
+            "save",
+            "clear",
+            "load /home/v3_regex.regex.json",
+            "export.csv",
+            "export.md",
+            "redos",
+            "reset",
+            "tab groups",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "command '{cmd}' must succeed"
+            );
+        }
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "unknown_cmd", "flags xyz", "preset 99", "tab bogus", "match bogus", "group 99", "cheat 99", "chip 99", "test.load 9"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "command '{bad}' should return Unsupported"
+            );
+        }
+
+        let final_tree = build_semantic_tree(&doc);
+        final_tree.assert_valid_v3(WIN_W, WIN_H);
+        assert_strictly_non_overlapping(&final_tree);
+    }
+
+    #[test]
+    fn semantic_logger_bounded_and_redacted_contract() {
+        let mut doc = RegexDocument::new();
+        let mut fs = MemoryFs::new();
+        assert!(!doc.sem_log.is_empty(), "startup must emit app.start log");
+        assert_eq!(doc.sem_log.entries()[0].verb, "app.start");
+
+        let tree = build_semantic_tree(&doc);
+        let mut logger = SemanticLogger::new("regexlab");
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            11,
+            Some(SemanticAction::SetValue("preset ipv4")),
+            &mut logger,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(doc.preset_idx, Some(2));
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().target, "RegexLab Control");
+
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+        assert_logger_bounded_and_redacted(&mut logger);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_matches_checked_in_artifact() {
+        let doc = RegexDocument::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"regexlab\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(json.contains(&needle), "schema missing verb {}", cmd.verb);
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&RegexDocument::new())"
+        );
     }
 }

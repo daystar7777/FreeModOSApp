@@ -7,6 +7,7 @@ use crate::{
     layout::{FocusTarget, Hit, Layout, SideTab, VISIBLE_COLS, VISIBLE_ROWS},
 };
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 
 pub const FILTER_MAX_BYTES: usize = 48;
 pub const FORMULA_MAX_BYTES: usize = 160;
@@ -43,6 +44,7 @@ pub struct SheetState {
     pub status_tone: StatusTone,
     pub fx_cycle: usize,
     pub pending_effect: Option<AppEffect>,
+    pub sem_log: SemanticLogger,
 }
 
 impl SheetState {
@@ -69,10 +71,27 @@ impl SheetState {
             status_tone: StatusTone::Ok,
             fx_cycle: 0,
             pending_effect: None,
+            sem_log: SemanticLogger::new("sheetlite"),
         }
     }
 
-    #[cfg(test)]
+    pub fn record_startup(&mut self, ts_ms: u64, detail: &str) {
+        self.sem_log.record(
+            ts_ms,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "sheetlite",
+            detail,
+        );
+    }
+
+    #[cfg(not(target_os = "none"))]
     pub fn starter_for_test() -> Self {
         let files = alloc::vec![
             SavedFileEntry {
@@ -377,6 +396,46 @@ impl SheetState {
         } else {
             self.set_status(StatusTone::Warn, "Nothing to undo.");
         }
+    }
+
+    pub fn set_scroll_row(&mut self, next_row: usize) -> usize {
+        let s = self.workbook.active_sheet_mut();
+        let max_scroll = s.visible_rows.len().saturating_sub(VISIBLE_ROWS);
+        s.scroll_row = next_row.min(max_scroll);
+        let cur = s.scroll_row;
+        self.set_status(
+            StatusTone::Info,
+            format!("Grid rows scroll {}/{}.", cur, max_scroll),
+        );
+        cur
+    }
+
+    pub fn set_scroll_col(&mut self, next_col: usize) -> usize {
+        let s = self.workbook.active_sheet_mut();
+        let max_sc = COLS.saturating_sub(VISIBLE_COLS);
+        s.scroll_col = next_col.min(max_sc);
+        let cur = s.scroll_col;
+        let first = col_to_letters(cur);
+        let last = col_to_letters((cur + VISIBLE_COLS - 1).min(COLS - 1));
+        self.set_status(StatusTone::Info, format!("Columns {first}..{last} visible."));
+        cur
+    }
+
+    pub fn clear_cell_direct(&mut self, col: usize, row: usize) {
+        let col = col.min(COLS - 1);
+        let row = row.min(ROWS - 1);
+        self.commit_formula_edit();
+        {
+            let s = self.workbook.active_sheet_mut();
+            s.cursor_col = col;
+            s.cursor_row = row;
+            s.clear_cell(col, row);
+            s.ensure_cursor_visible(VISIBLE_COLS, VISIBLE_ROWS);
+        }
+        self.focus = FocusTarget::Grid;
+        self.sync_formula_from_cursor();
+        let addr = CellAddr { col, row }.format_a1();
+        self.set_status(StatusTone::Info, format!("Cleared {addr}."));
     }
 
     pub fn cycle_focus_pane(&mut self, reverse: bool) {

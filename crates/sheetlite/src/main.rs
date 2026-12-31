@@ -27,25 +27,37 @@ mod ui;
 mod app {
     use crate::{
         csv_io::format_bytes,
-        engine::{NumberFormat, Workbook, APPDATA_DIR, COLS},
+        engine::{NumberFormat, Workbook, APPDATA_DIR, COLS, WORKBOOK_PATH},
         formula::CellAddr,
         fs_os,
         layout::{
             FocusTarget, Hit, SideTab, VISIBLE_COLS, VISIBLE_ROWS, WIN_H, WIN_W, WIN_X, WIN_Y,
         },
-        semantic::{build_semantic_tree, handle_semantic_act},
+        semantic::{
+            self, build_semantic_tree, handle_semantic_act, merge_semantic_log, NID_APP_CTL,
+            NODE_BTN_BOLD, NODE_BTN_CSV, NODE_BTN_SAVE, NODE_BTN_TSV, NODE_BTN_UNDO,
+            NODE_HSCROLL_BAR, NODE_INPUT_FILTER, NODE_INPUT_FORMULA, NODE_OUT_GRID_SUMMARY,
+            NODE_SHEET_ADD, NODE_VSCROLL,
+        },
         state::{AppEffect, SheetState, StatusTone, FILTER_MAX_BYTES, FORMULA_MAX_BYTES},
         ui::{self, UiSnapshot},
     };
     use alloc::{format, string::String};
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
     use gui_core::Font8x16;
     use uitk::{clipboard, key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
+    use userlib::syscall;
     use winproto::{
         CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, MOD_SHIFT,
         POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK,
         VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN,
         VK_RIGHT, VK_TAB, VK_UP, WS_VISIBLE,
     };
+
+    #[inline]
+    fn now_ms() -> u64 {
+        syscall::clock_ns() / 1_000_000
+    }
 
     const VK_F2: u16 = 0x71;
     const VK_F6: u16 = 0x75;
@@ -68,8 +80,11 @@ mod app {
 
     impl App {
         fn new() -> Self {
+            let ts = now_ms();
             let seeded = fs_os::seed_starter_csvs(false);
+            let mut loaded_saved = false;
             let (workbook, status_msg) = if let Some(saved) = fs_os::load_workbook() {
+                loaded_saved = true;
                 (saved, format!("Loaded saved workbook from {APPDATA_DIR}"))
             } else {
                 let wb = Workbook::starter();
@@ -81,7 +96,23 @@ mod app {
                 (wb, msg)
             };
             let files = fs_os::list_spreadsheet_files();
-            let state = SheetState::new(workbook, files, status_msg);
+            let mut state = SheetState::new(workbook, files, status_msg);
+            if loaded_saved {
+                state.sem_log.log_file(
+                    ts,
+                    LogActor::App,
+                    "workbook.load",
+                    WORKBOOK_PATH,
+                    &format!("{} sheets", state.workbook.sheets.len()),
+                );
+            }
+            let start_detail = format!(
+                "sheets={} active={} files={}",
+                state.workbook.sheets.len(),
+                state.workbook.active_sheet().name,
+                state.files.len()
+            );
+            state.record_startup(ts, &start_detail);
             let last_title = state.window_title();
             Self {
                 state,
@@ -91,6 +122,23 @@ mod app {
                 semantic_hash: 0,
                 last_title,
             }
+        }
+
+        fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+            self.state.sem_log.record(
+                now_ms(),
+                NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::Human,
+                false,
+                true,
+                "app.exit",
+                "sheetlite",
+                reason,
+            );
+            let _ = self.state.sem_log.flush_to_os(client, wid);
         }
 
         fn sync_title(&mut self, client: &mut GuiClient, win: &ShmWindow) {
@@ -106,7 +154,8 @@ mod app {
             tree.commit_if_changed(client, win, &mut self.semantic_hash);
         }
 
-        fn save_all(&mut self) {
+        fn save_all(&mut self, actor: LogActor) {
+            let ts = now_ms();
             self.state.commit_formula_edit();
             match fs_os::save_workbook(&self.state.workbook) {
                 Ok(bytes) => {
@@ -121,20 +170,37 @@ mod app {
                             format_bytes(bytes)
                         ),
                     );
+                    self.state.sem_log.log_file(
+                        ts,
+                        actor,
+                        "workbook.save",
+                        WORKBOOK_PATH,
+                        &format!("{}B {} sheets", bytes, self.state.workbook.sheets.len()),
+                    );
                 }
                 Err(e) => {
                     self.state
                         .set_status(StatusTone::Warn, format!("Save note: {e}"));
+                    self.state.sem_log.log_error(
+                        ts,
+                        NODE_BTN_SAVE,
+                        "workbook.save",
+                        WORKBOOK_PATH,
+                        &e,
+                    );
                 }
             }
         }
 
-        fn export_file(&mut self, delimiter: char, ext: &str) {
+        fn export_file(&mut self, delimiter: char, ext: &str, actor: LogActor) {
+            let ts = now_ms();
             self.state.commit_formula_edit();
             let (slug, content) = {
                 let s = self.state.workbook.active_sheet();
                 (s.slug.clone(), s.export_delimited(delimiter, true))
             };
+            let verb = if ext == "tsv" { "export.tsv" } else { "export.csv" };
+            let nid = if ext == "tsv" { NODE_BTN_TSV } else { NODE_BTN_CSV };
             match fs_os::export_sheet_file(&slug, ext, &content) {
                 Ok((name, bytes)) => {
                     self.state.files = fs_os::list_spreadsheet_files();
@@ -145,22 +211,31 @@ mod app {
                             format_bytes(bytes)
                         ),
                     );
+                    self.state.sem_log.log_file(
+                        ts,
+                        actor,
+                        verb,
+                        &name,
+                        &format!("{}B", bytes),
+                    );
                 }
                 Err(e) => {
                     self.state
                         .set_status(StatusTone::Error, format!("Export failed: {e}"));
+                    self.state.sem_log.log_error(ts, nid, verb, &slug, &e);
                 }
             }
         }
 
-        fn flush_pending_effect(&mut self) {
+        fn flush_pending_effect(&mut self, actor: LogActor) {
             let Some(eff) = self.state.take_effect() else {
                 return;
             };
+            let ts = now_ms();
             match eff {
-                AppEffect::SaveWorkbook => self.save_all(),
-                AppEffect::ExportCsv => self.export_file(',', "csv"),
-                AppEffect::ExportTsv => self.export_file('\t', "tsv"),
+                AppEffect::SaveWorkbook => self.save_all(actor),
+                AppEffect::ExportCsv => self.export_file(',', "csv", actor),
+                AppEffect::ExportTsv => self.export_file('\t', "tsv", actor),
                 AppEffect::RefreshFiles => {
                     self.state.files = fs_os::list_spreadsheet_files();
                     if self.state.side_tab == SideTab::Files
@@ -171,6 +246,13 @@ mod app {
                             format!("Found {} CSV/TSV files.", self.state.files.len()),
                         );
                     }
+                    self.state.sem_log.log_file(
+                        ts,
+                        actor,
+                        "files.refresh",
+                        APPDATA_DIR,
+                        &format!("{} files", self.state.files.len()),
+                    );
                 }
                 AppEffect::ResetStarter => {
                     let n = fs_os::seed_starter_csvs(true);
@@ -179,6 +261,13 @@ mod app {
                     self.state.set_status(
                         StatusTone::Ok,
                         format!("Restored 3 starter sheets ({n} CSV files refreshed)."),
+                    );
+                    self.state.sem_log.log_file(
+                        ts,
+                        actor,
+                        "starter.reset",
+                        APPDATA_DIR,
+                        &format!("{n} csv files"),
                     );
                 }
                 AppEffect::OpenFile(i) => {
@@ -193,10 +282,24 @@ mod app {
                                 StatusTone::Ok,
                                 format!("Opened {} ({rows} rows).", entry.name),
                             );
+                            self.state.sem_log.log_file(
+                                ts,
+                                actor,
+                                "file.open",
+                                &entry.path,
+                                &format!("{rows} rows"),
+                            );
                         } else {
                             self.state.set_status(
                                 StatusTone::Error,
                                 format!("Could not read {}.", entry.name),
+                            );
+                            self.state.sem_log.log_error(
+                                ts,
+                                0,
+                                "file.open",
+                                &entry.path,
+                                "read failed",
                             );
                         }
                     }
@@ -205,6 +308,7 @@ mod app {
         }
 
         fn handle_scrollbar_click(&mut self, hit: Hit, px: i32, py: i32) {
+            let ts = now_ms();
             match hit {
                 Hit::VScrollTrack => {
                     let track = self.state.layout.vscroll_track;
@@ -214,6 +318,14 @@ mod app {
                         let rel = (py - track.top).clamp(0, track.height() - 1);
                         s.scroll_row =
                             ((rel as usize) * max_scroll) / (track.height() as usize - 1);
+                        let row_pos = s.scroll_row;
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_VSCROLL,
+                            "scroll.v",
+                            "Grid Vertical Scroll",
+                            &format!("row={row_pos}"),
+                        );
                     }
                 }
                 Hit::HScrollTrack => {
@@ -223,10 +335,57 @@ mod app {
                     if max_sc > 0 && track.width() > 1 {
                         let rel = (px - track.left).clamp(0, track.width() - 1);
                         s.scroll_col = ((rel as usize) * max_sc) / (track.width() as usize - 1);
+                        let col_pos = s.scroll_col;
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_HSCROLL_BAR,
+                            "scroll.h",
+                            "Column Scroll",
+                            &format!("col={col_pos}"),
+                        );
                     }
                 }
                 _ => {}
             }
+        }
+
+        fn log_human_hit(&mut self, target: Hit) {
+            let ts = now_ms();
+            let (nid, verb, tgt) = match target {
+                Hit::BtnSave => (NODE_BTN_SAVE, "click.save", "Save Workbook"),
+                Hit::BtnCsv => (NODE_BTN_CSV, "click.csv", "Export CSV"),
+                Hit::BtnTsv => (NODE_BTN_TSV, "click.tsv", "Export TSV"),
+                Hit::BtnFiles => (semantic::NODE_BTN_FILES, "click.files", "Files Panel"),
+                Hit::BtnSortAsc => (semantic::NODE_BTN_SORT_ASC, "click.sort", "Sort A-Z"),
+                Hit::BtnSortDesc => (semantic::NODE_BTN_SORT_DESC, "click.sort", "Sort Z-A"),
+                Hit::BtnFormat(_) => (semantic::NODE_BTN_FMT_AUTO, "click.format", "Number Format"),
+                Hit::BtnBold => (NODE_BTN_BOLD, "click.bold", "Bold Cell"),
+                Hit::BtnAddRow => (semantic::NODE_BTN_ADD_ROW, "click.add_row", "Insert Row"),
+                Hit::BtnUndo => (NODE_BTN_UNDO, "click.undo", "Undo Edit"),
+                Hit::FilterInput => (NODE_INPUT_FILTER, "focus.filter", "Filter Rows"),
+                Hit::FilterClear => (semantic::NODE_BTN_FILTER_CLEAR, "click.clear_filter", "Clear Filter"),
+                Hit::BtnFx => (semantic::NODE_BTN_FX, "click.fx", "Insert Formula"),
+                Hit::FormulaInput => (NODE_INPUT_FORMULA, "focus.formula", "Formula Bar"),
+                Hit::BtnFormulaApply => (semantic::NODE_BTN_FORMULA_APPLY, "formula.apply", "Formula Bar"),
+                Hit::BtnFormulaCancel => (semantic::NODE_BTN_FORMULA_CANCEL, "formula.cancel", "Formula Bar"),
+                Hit::ColHeader(vc) => (semantic::NODE_COL_HDR_BASE + vc as u32, "click.col", "Column Header"),
+                Hit::RowHeader(vr) => (semantic::NODE_ROW_BASE + vr as u32, "click.row", "Row Header"),
+                Hit::Cell(_, _) => (NODE_OUT_GRID_SUMMARY, "click.cell", "Active Sheet Grid"),
+                Hit::HScrollLeft => (semantic::NODE_HSCROLL_LEFT, "scroll.left", "Column Scroll"),
+                Hit::HScrollRight => (semantic::NODE_HSCROLL_RIGHT, "scroll.right", "Column Scroll"),
+                Hit::SideTabInspector => (semantic::NODE_SIDE_TAB_INSPECTOR, "tab.inspector", "Inspector Tab"),
+                Hit::SideTabFiles => (semantic::NODE_SIDE_TAB_FILES, "tab.files", "Files Tab"),
+                Hit::QuickFormula(_) => (semantic::NODE_QF_BASE, "click.quick_fx", "Quick Formula"),
+                Hit::BtnFileRefresh => (semantic::NODE_BTN_FILE_REFRESH, "click.refresh", "Refresh Files"),
+                Hit::BtnNewSheet => (semantic::NODE_BTN_FILE_NEW, "click.new_sheet", "New Blank Sheet"),
+                Hit::BtnFileReset => (semantic::NODE_BTN_FILE_RESET, "click.reset", "Reset Starter"),
+                Hit::FileRow(i) => (semantic::NODE_FILE_ROW_BASE + i as u32, "click.file", "Files List"),
+                Hit::SheetTab(idx) => (semantic::NODE_SHEET_TAB_BASE + idx as u32, "tab.sheet", "Sheet Tab"),
+                Hit::SheetAdd => (NODE_SHEET_ADD, "click.sheet_add", "New Sheet"),
+                Hit::VScrollTrack | Hit::HScrollTrack => return,
+            };
+            let detail = self.state.status_msg.clone();
+            self.state.sem_log.log_human(ts, nid, verb, tgt, &detail);
         }
 
         fn keyboard(&mut self, vk: u16, mods: u32, input: u32) -> bool {
@@ -247,30 +406,65 @@ mod app {
             }
 
             // Global Ctrl shortcuts
+            let ts = now_ms();
             if ctrl {
                 match vk {
                     VK_S => {
-                        self.save_all();
+                        self.save_all(LogActor::Human);
                         return true;
                     }
                     VK_Z => {
                         self.state.undo_last_edit();
+                        let msg = self.state.status_msg.clone();
+                        self.state
+                            .sem_log
+                            .log_human(ts, NODE_BTN_UNDO, "key.undo", "Undo Edit", &msg);
                         return true;
                     }
                     VK_F => {
                         self.state.handle_hit(Hit::FilterInput);
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_INPUT_FILTER,
+                            "key.filter",
+                            "Filter Rows",
+                            "focus",
+                        );
                         return true;
                     }
                     VK_B => {
                         self.state.toggle_bold_cursor();
+                        let msg = self.state.status_msg.clone();
+                        self.state
+                            .sem_log
+                            .log_human(ts, NODE_BTN_BOLD, "key.bold", "Bold Cell", &msg);
                         return true;
                     }
                     VK_N => {
                         self.state.add_blank_sheet();
+                        let msg = self.state.status_msg.clone();
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_SHEET_ADD,
+                            "key.new_sheet",
+                            "New Sheet",
+                            &msg,
+                        );
                         return true;
                     }
                     VK_TAB => {
-                        return self.state.step_sheet_tab(if shift { -1 } else { 1 });
+                        let ok = self.state.step_sheet_tab(if shift { -1 } else { 1 });
+                        if ok {
+                            let name = self.state.workbook.active_sheet().name.clone();
+                            self.state.sem_log.log_human(
+                                ts,
+                                NID_APP_CTL,
+                                "key.sheet",
+                                "Sheet Tab",
+                                &name,
+                            );
+                        }
+                        return ok;
                     }
                     VK_C => {
                         let (payload, label) = match self.state.focus {
@@ -761,6 +955,7 @@ mod app {
         let font = Font8x16::embedded();
         app.draw(&mut client, &mut win, &font);
         app.publish_semantic(&mut client, &win);
+        let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
         let mut last_win_pos = (win.x, win.y);
 
         loop {
@@ -774,6 +969,7 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
+                        app.log_exit(&mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -787,16 +983,25 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::SemanticAct(act) => {
-                        let mutated = app_semantic::dispatch_semantic_act(
+                        let ts = now_ms();
+                        let pre_tree = build_semantic_tree(&app.state);
+                        let mut log = core::mem::replace(
+                            &mut app.state.sem_log,
+                            SemanticLogger::new("sheetlite"),
+                        );
+                        let mutated = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
-                            |nid, action| {
-                                let outcome = handle_semantic_act(&mut app.state, nid, action);
-                                app.flush_pending_effect();
-                                outcome
-                            },
+                            &mut log,
+                            ts,
+                            Some(&pre_tree),
+                            |nid, action| handle_semantic_act(&mut app.state, nid, action),
                         );
+                        let domain_log = core::mem::replace(&mut app.state.sem_log, log);
+                        merge_semantic_log(&mut app.state.sem_log, &domain_log);
+                        app.flush_pending_effect(LogActor::Agent);
+                        let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
                         if mutated {
                             persist_dirty = true;
                             redraw = true;
@@ -804,11 +1009,26 @@ mod app {
                     }
                     UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            app.log_exit(&mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
+                        let prev_focus = app.state.focus;
+                        let prev_status = app.state.status_msg.clone();
                         if app.keyboard(k.vk, k.modifiers, k.input) {
-                            app.flush_pending_effect();
+                            if (prev_focus == FocusTarget::FormulaBar && app.state.focus == FocusTarget::Grid)
+                                || (prev_focus == FocusTarget::Grid && app.state.status_msg != prev_status)
+                            {
+                                let msg = app.state.status_msg.clone();
+                                app.state.sem_log.log_human(
+                                    now_ms(),
+                                    NODE_OUT_GRID_SUMMARY,
+                                    "key.edit",
+                                    "Active Sheet Grid",
+                                    &msg,
+                                );
+                            }
+                            app.flush_pending_effect(LogActor::Human);
                             redraw = true;
                         }
                     }
@@ -821,6 +1041,7 @@ mod app {
                         match p.kind {
                             POINTER_KIND_DOWN if (p.buttons & MK_LBUTTON) != 0 => {
                                 if win.close_btn_rect().contains_point(p.x, p.y) {
+                                    app.log_exit(&mut client, win.wid, "close_button");
                                     let _ = client.destroy_window(win.wid);
                                     return 0;
                                 }
@@ -879,7 +1100,8 @@ mod app {
                                     app.hover = now;
                                     if now == Some(target) {
                                         app.state.handle_hit(target);
-                                        app.flush_pending_effect();
+                                        app.log_human_hit(target);
+                                        app.flush_pending_effect(LogActor::Human);
                                     }
                                     redraw = true;
                                 }
@@ -895,6 +1117,14 @@ mod app {
                                     } else if p.wheel > 0 {
                                         s.scroll_row = s.scroll_row.saturating_sub(3);
                                     }
+                                    let row_pos = s.scroll_row;
+                                    app.state.sem_log.log_human(
+                                        now_ms(),
+                                        NODE_OUT_GRID_SUMMARY,
+                                        "wheel.scroll",
+                                        "Active Sheet Grid",
+                                        &format!("row={row_pos}"),
+                                    );
                                     redraw = true;
                                 }
                             }
@@ -914,8 +1144,17 @@ mod app {
                 last_win_pos = (win.x, win.y);
             }
             if persist_dirty && app.state.workbook.any_dirty() {
-                let _ = fs_os::save_workbook(&app.state.workbook);
+                if let Ok(bytes) = fs_os::save_workbook(&app.state.workbook) {
+                    app.state.sem_log.log_file(
+                        now_ms(),
+                        LogActor::App,
+                        "workbook.autosave",
+                        WORKBOOK_PATH,
+                        &format!("{}B", bytes),
+                    );
+                }
             }
+            let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -927,4 +1166,9 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let state = state::SheetState::starter_for_test();
+        println!("{}", semantic::schema_json(&state));
+    }
+}

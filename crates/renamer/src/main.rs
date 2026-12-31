@@ -9,6 +9,8 @@ mod engine;
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod layout;
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod semantic;
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod state;
 #[cfg(target_os = "none")]
 mod fs_os;
@@ -18,13 +20,15 @@ mod app {
     use crate::{
         engine::{
             deserialize_state, serialize_state, ApplyScope, CaseMode, NumberPos, PresetKind,
-            PreviewStatus, SAMPLES_DIR,
+            PreviewStatus, SAMPLES_DIR, STATE_PATH,
         },
         fs_os,
         layout::{Hit, InputField, ROW_H, VISIBLE_ROWS, WIN_H, WIN_W, WIN_X, WIN_Y},
-        state::{AppState, StatusTone},
+        semantic::{self, NID_APP_CTL, NID_BTN_APPLY, NID_BTN_REFRESH, NID_BTN_UNDO, NID_CHK_SELECT_ALL, NID_INPUT_FIND, NID_INPUT_PATH, NID_LIST_PREVIEW},
+        state::{now_ms, AppState, StatusTone},
     };
     use alloc::{format, string::String};
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
     use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
     use uitk::{
         desktop_theme, fonts, fonts::Weight, key_char, theme, vk_to_ascii, widgets, GuiClient,
@@ -57,8 +61,29 @@ mod app {
     impl App {
         fn new() -> Self {
             let mut backend = fs_os::OsBackend;
-            let saved = fs_os::load_state_text().and_then(|txt| deserialize_state(&txt));
-            let state = AppState::new(&mut backend, saved, syscall::ticks().max(1));
+            let raw_saved = fs_os::load_state_text();
+            let had_saved_file = raw_saved.is_some();
+            let saved = raw_saved.and_then(|txt| deserialize_state(&txt));
+            let saved_ok = saved.is_some();
+            let mut state = AppState::new(&mut backend, saved, syscall::ticks().max(1));
+            let ts = now_ms();
+            if saved_ok {
+                state.sem_log.log_file(
+                    ts,
+                    LogActor::App,
+                    "state.load",
+                    STATE_PATH,
+                    "restored rules & undo stack",
+                );
+            } else if had_saved_file {
+                state.sem_log.log_error(
+                    ts,
+                    0,
+                    "state.load",
+                    STATE_PATH,
+                    "corrupt saved state",
+                );
+            }
             Self {
                 state,
                 backend,
@@ -69,42 +94,82 @@ mod app {
             }
         }
 
+        fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+            self.state.sem_log.record(
+                now_ms(),
+                NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::Human,
+                false,
+                true,
+                "app.exit",
+                "renamer",
+                reason,
+            );
+            let _ = self.state.sem_log.flush_to_os(client, wid);
+        }
+
         fn flush_persist(&mut self) {
             if self.state.persist_dirty {
                 self.state.persist_dirty = false;
                 let snap = self.state.persisted_snapshot();
-                fs_os::save_state_text(&serialize_state(&snap));
+                let data = serialize_state(&snap);
+                let ts = now_ms();
+                if fs_os::save_state_text(&data) {
+                    self.state.sem_log.log_file(
+                        ts,
+                        LogActor::App,
+                        "state.save",
+                        STATE_PATH,
+                        &format!("{}B", data.len()),
+                    );
+                } else {
+                    self.state.sem_log.log_error(
+                        ts,
+                        0,
+                        "state.save",
+                        STATE_PATH,
+                        "write failed",
+                    );
+                }
             }
         }
 
         fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
-            self.state
-                .build_semantic_tree()
+            semantic::build_semantic_tree(&self.state)
                 .commit_if_changed(client, win, &mut self.semantic_hash);
         }
 
         fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
             let ctrl = (mods & MOD_CTRL) != 0;
             let shift = (mods & MOD_SHIFT) != 0;
+            let ts = now_ms();
 
             if ctrl && vk == VK_Z {
                 self.state.undo_last(&mut self.backend);
+                self.state.sem_log.log_human(ts, NID_BTN_UNDO, "shortcut", "Ctrl+Z", "undo");
                 return true;
             }
             if ctrl && vk == VK_RETURN {
                 self.state.apply_rename(&mut self.backend);
+                self.state.sem_log.log_human(ts, NID_BTN_APPLY, "shortcut", "Ctrl+Enter", "apply");
                 return true;
             }
             if ctrl && vk == VK_F {
                 self.state.focus_input(InputField::Find);
+                self.state.sem_log.log_human(ts, NID_INPUT_FIND, "shortcut", "Ctrl+F", "focus find");
                 return true;
             }
             if ctrl && vk == VK_L {
                 self.state.focus_input(InputField::Path);
+                self.state.sem_log.log_human(ts, NID_INPUT_PATH, "shortcut", "Ctrl+L", "focus path");
                 return true;
             }
             if vk == VK_F5 {
                 self.state.load_current_dir(&mut self.backend, true);
+                self.state.sem_log.log_human(ts, NID_BTN_REFRESH, "shortcut", "F5", "refresh");
                 return true;
             }
             if vk == VK_TAB {
@@ -115,6 +180,8 @@ mod app {
                     (None, true) => InputField::Suffix,
                 };
                 self.state.focus_input(next);
+                let (nid, lbl) = semantic::hit_node_info(Hit::Input(next));
+                self.state.sem_log.log_human(ts, nid, "key.focus", lbl, "tab");
                 return true;
             }
             if vk == VK_ESCAPE {
@@ -124,6 +191,8 @@ mod app {
                         self.state.set_status(StatusTone::Info, "Path edit cancelled.");
                     }
                     self.state.focused_input = None;
+                    let (nid, lbl) = semantic::hit_node_info(Hit::Input(field));
+                    self.state.sem_log.log_human(ts, nid, "key.blur", lbl, "esc");
                     return true;
                 }
                 if self.state.filter_changed_only {
@@ -134,6 +203,7 @@ mod app {
                         StatusTone::Info,
                         format!("Filter cleared: showing all {} items.", self.state.summary.total),
                     );
+                    self.state.sem_log.log_human(ts, semantic::NID_FILTER_ALL, "key.filter", "Filter: All", "esc");
                     return true;
                 }
                 return false;
@@ -145,6 +215,13 @@ mod app {
 
             if ctrl && vk == VK_A {
                 self.state.toggle_select_all();
+                self.state.sem_log.log_human(
+                    ts,
+                    NID_CHK_SELECT_ALL,
+                    "shortcut",
+                    "Ctrl+A",
+                    &format!("{} selected", self.state.summary.selected),
+                );
                 return true;
             }
 
@@ -158,6 +235,13 @@ mod app {
                         if next < self.state.scroll {
                             self.state.scroll = next;
                         }
+                        self.state.sem_log.log_human(
+                            ts,
+                            NID_LIST_PREVIEW,
+                            "key.nav",
+                            "Live Preview Table",
+                            &format!("row={next}"),
+                        );
                         return true;
                     }
                 }
@@ -169,6 +253,13 @@ mod app {
                         if next >= self.state.scroll + VISIBLE_ROWS {
                             self.state.scroll = next + 1 - VISIBLE_ROWS;
                         }
+                        self.state.sem_log.log_human(
+                            ts,
+                            NID_LIST_PREVIEW,
+                            "key.nav",
+                            "Live Preview Table",
+                            &format!("row={next}"),
+                        );
                         return true;
                     }
                 }
@@ -176,6 +267,7 @@ mod app {
                     if vis_len > 0 {
                         self.state.focused_row = Some(0);
                         self.state.scroll = 0;
+                        self.state.sem_log.log_human(ts, NID_LIST_PREVIEW, "key.nav", "Live Preview Table", "home");
                         return true;
                     }
                 }
@@ -184,6 +276,7 @@ mod app {
                         let last = vis_len - 1;
                         self.state.focused_row = Some(last);
                         self.state.scroll = vis_len.saturating_sub(VISIBLE_ROWS);
+                        self.state.sem_log.log_human(ts, NID_LIST_PREVIEW, "key.nav", "Live Preview Table", "end");
                         return true;
                     }
                 }
@@ -191,6 +284,7 @@ mod app {
                     if vis_len > 0 {
                         self.state.scroll = self.state.scroll.saturating_sub(VISIBLE_ROWS);
                         self.state.focused_row = Some(self.state.scroll);
+                        self.state.sem_log.log_human(ts, NID_LIST_PREVIEW, "key.scroll", "Live Preview Table", "pgup");
                         return true;
                     }
                 }
@@ -199,20 +293,38 @@ mod app {
                         let max_s = vis_len.saturating_sub(VISIBLE_ROWS);
                         self.state.scroll = (self.state.scroll + VISIBLE_ROWS).min(max_s);
                         self.state.focused_row = Some(self.state.scroll.min(vis_len - 1));
+                        self.state.sem_log.log_human(ts, NID_LIST_PREVIEW, "key.scroll", "Live Preview Table", "pgdn");
                         return true;
                     }
                 }
                 VK_SPACE => {
                     if let Some(row_pos) = self.state.focused_row {
                         let _ = self.state.toggle_row_at_visible_pos(row_pos);
+                        self.state.sem_log.log_human(
+                            ts,
+                            NID_LIST_PREVIEW,
+                            "key.toggle",
+                            "Live Preview Table",
+                            &format!("row={row_pos}"),
+                        );
                         return true;
                     }
                 }
                 VK_RETURN => {
                     if let Some(row_pos) = self.state.focused_row {
-                        return self
+                        let ok = self
                             .state
                             .activate_row_at_visible_pos(&mut self.backend, row_pos);
+                        if ok {
+                            self.state.sem_log.log_human(
+                                ts,
+                                NID_LIST_PREVIEW,
+                                "key.activate",
+                                "Live Preview Table",
+                                &format!("row={row_pos}"),
+                            );
+                        }
+                        return ok;
                     }
                 }
                 _ => {}
@@ -223,6 +335,8 @@ mod app {
         fn handle_input_key(&mut self, field: InputField, vk: u16, mods: u32, input: u32) -> bool {
             let ctrl = (mods & MOD_CTRL) != 0;
             let max_len = if field == InputField::Path { 180 } else { 80 };
+            let (nid, lbl) = semantic::hit_node_info(Hit::Input(field));
+            let ts = now_ms();
             let mut changed = false;
 
             if ctrl && vk == VK_U {
@@ -232,11 +346,14 @@ mod app {
                     self.state.caret = 0;
                     changed = true;
                 }
-                if changed && field != InputField::Path {
-                    self.state.active_preset = None;
-                    self.state.recompute();
-                    self.state.refresh_default_status();
-                    self.state.persist_dirty = true;
+                if changed {
+                    if field != InputField::Path {
+                        self.state.active_preset = None;
+                        self.state.recompute();
+                        self.state.refresh_default_status();
+                        self.state.persist_dirty = true;
+                    }
+                    self.state.sem_log.log_human(ts, nid, "text.clear", lbl, "");
                 }
                 return changed;
             }
@@ -247,8 +364,11 @@ mod app {
                         let target = self.state.path_edit.clone();
                         self.state.focused_input = None;
                         self.state.navigate_to(&mut self.backend, &target);
+                        self.state.sem_log.log_human(ts, nid, "text.commit", lbl, &target);
                     } else {
+                        let cur = String::from(self.state.active_text_ref(field));
                         self.state.focused_input = None;
+                        self.state.sem_log.log_human(ts, nid, "text.commit", lbl, &cur);
                     }
                     return true;
                 }
@@ -328,11 +448,15 @@ mod app {
                 }
             }
 
-            if changed && field != InputField::Path {
-                self.state.active_preset = None;
-                self.state.recompute();
-                self.state.refresh_default_status();
-                self.state.persist_dirty = true;
+            if changed {
+                if field != InputField::Path {
+                    self.state.active_preset = None;
+                    self.state.recompute();
+                    self.state.refresh_default_status();
+                    self.state.persist_dirty = true;
+                }
+                let cur = String::from(self.state.active_text_ref(field));
+                self.state.sem_log.log_human(ts, nid, "text.edit", lbl, &cur);
             }
             changed
         }
@@ -1366,6 +1490,7 @@ mod app {
         let font = Font8x16::embedded();
         app.draw(&mut client, &mut win, &font);
         app.publish_semantic(&mut client, &win);
+        let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -1378,18 +1503,38 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
+                        app.log_exit(&mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
                     UiEvent::SemanticAct(act) => {
-                        let state = &mut app.state;
-                        let backend = &mut app.backend;
-                        if app_semantic::dispatch_semantic_act(
+                        let pre_tree = semantic::build_semantic_tree(&app.state);
+                        let ts = now_ms();
+                        let mut log_for_dispatch = core::mem::replace(
+                            &mut app.state.sem_log,
+                            SemanticLogger::new("renamer"),
+                        );
+                        let mutated = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
-                            |nid, action| state.handle_semantic_act(backend, nid, action),
-                        ) {
+                            &mut log_for_dispatch,
+                            ts,
+                            Some(&pre_tree),
+                            |nid, action| {
+                                semantic::handle_semantic_act(
+                                    &mut app.state,
+                                    &mut app.backend,
+                                    nid,
+                                    action,
+                                )
+                            },
+                        );
+                        let inner_logs =
+                            core::mem::replace(&mut app.state.sem_log, log_for_dispatch);
+                        semantic::merge_semantic_log(&mut app.state.sem_log, &inner_logs);
+                        let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
+                        if mutated {
                             app.flush_persist();
                             redraw = true;
                         }
@@ -1404,6 +1549,7 @@ mod app {
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            app.log_exit(&mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -1421,6 +1567,7 @@ mod app {
                         match p.kind {
                             POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                                 if win.close_btn_rect().contains_point(p.x, p.y) {
+                                    app.log_exit(&mut client, win.wid, "close_button");
                                     let _ = client.destroy_window(win.wid);
                                     return 0;
                                 }
@@ -1459,6 +1606,15 @@ mod app {
                                     app.hover = h;
                                     if h == Some(target) {
                                         app.state.handle_click(&mut app.backend, target);
+                                        let (nid, lbl) = semantic::hit_node_info(target);
+                                        let detail = app.state.status_msg.clone();
+                                        app.state.sem_log.log_human(
+                                            now_ms(),
+                                            nid,
+                                            "click",
+                                            lbl,
+                                            &detail,
+                                        );
                                         app.flush_persist();
                                     }
                                     redraw = true;
@@ -1467,7 +1623,17 @@ mod app {
                             }
                             POINTER_KIND_WHEEL => {
                                 if app.state.layout.right_panel.contains_point(p.x, p.y) {
-                                    redraw |= app.state.handle_wheel(p.wheel);
+                                    if app.state.handle_wheel(p.wheel) {
+                                        let off = app.state.scroll;
+                                        app.state.sem_log.log_human(
+                                            now_ms(),
+                                            NID_LIST_PREVIEW,
+                                            "wheel.scroll",
+                                            "Live Preview Table",
+                                            &format!("offset={off}"),
+                                        );
+                                        redraw = true;
+                                    }
                                 }
                             }
                             _ => {}
@@ -1482,6 +1648,7 @@ mod app {
             if redraw || (win.x, win.y) != prev_pos {
                 app.publish_semantic(&mut client, &win);
             }
+            let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -1493,4 +1660,33 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        struct SchemaBackend;
+        impl state::RenamerBackend for SchemaBackend {
+            fn list_dir(
+                &mut self,
+                _dir: &str,
+                ascending: bool,
+            ) -> Result<alloc::vec::Vec<engine::FileItem>, alloc::string::String> {
+                let mut items = engine::default_sample_items();
+                engine::sort_items(&mut items, ascending);
+                Ok(items)
+            }
+            fn seed_samples(&mut self, _reset: bool) -> bool {
+                true
+            }
+            fn rename_batch(
+                &mut self,
+                _dir: &str,
+                _ops: &[(alloc::string::String, alloc::string::String)],
+                _nonce: u64,
+            ) -> Result<usize, alloc::string::String> {
+                Ok(0)
+            }
+        }
+        let mut backend = SchemaBackend;
+        let st = state::AppState::new(&mut backend, None, 1);
+        println!("{}", semantic::schema_json(&st));
+    }
+}

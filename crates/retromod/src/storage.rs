@@ -15,8 +15,9 @@ use audioproto::{
 };
 use userlib::syscall;
 
+use app_semantic::{LogActor, NID_APP_CTL};
 use crate::cores::AUDIO_RATE_HZ;
-use crate::engine::RetroModEngine;
+use crate::engine::{now_ms, RetroModEngine};
 
 pub const ROMS_DIR: &str = "/home/roms";
 pub const APPDATA_ROOT: &str = "/home/.appdata";
@@ -141,12 +142,26 @@ pub fn scan_user_roms(eng: &mut RetroModEngine) {
             }
         }
     }
+    eng.sem_log.log_file(
+        now_ms(),
+        LogActor::App,
+        "roms.scan",
+        ROMS_DIR,
+        &format!("{} files scanned, {} total ROMs", names.len(), eng.roms.len()),
+    );
 }
 
 pub fn load_history(eng: &mut RetroModEngine) {
     if let Some(bytes) = read_file_bounded(SESSIONS_JSONL, MAX_HISTORY_BYTES) {
         if let Ok(text) = core::str::from_utf8(&bytes) {
             eng.history.load_jsonl(text);
+            eng.sem_log.log_file(
+                now_ms(),
+                LogActor::App,
+                "history.load",
+                SESSIONS_JSONL,
+                &format!("{} records", eng.history.records.len()),
+            );
         }
     }
 }
@@ -156,9 +171,27 @@ pub fn save_history(eng: &mut RetroModEngine) {
     let all = eng.history.serialize_sessions_jsonl();
     let fails = eng.history.serialize_failures_jsonl();
     let diag = eng.history.export_diagnostic_report();
-    let _ = write_file_all(SESSIONS_JSONL, all.as_bytes());
-    let _ = write_file_all(FAILURES_JSONL, fails.as_bytes());
-    let _ = write_file_all(DIAGNOSTIC_TXT, diag.as_bytes());
+    let ts = now_ms();
+    let r1 = write_file_all(SESSIONS_JSONL, all.as_bytes());
+    let r2 = write_file_all(FAILURES_JSONL, fails.as_bytes());
+    let r3 = write_file_all(DIAGNOSTIC_TXT, diag.as_bytes());
+    if r1.is_ok() && r2.is_ok() && r3.is_ok() {
+        eng.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "history.save",
+            SESSIONS_JSONL,
+            &format!("{} runs, {} fails", eng.history.records.len(), eng.history.failure_count()),
+        );
+    } else {
+        eng.sem_log.log_error(
+            ts,
+            NID_APP_CTL,
+            "history.save",
+            SESSIONS_JSONL,
+            "write failed",
+        );
+    }
     eng.history_needs_flush = false;
     eng.history.dirty = false;
 }
@@ -167,9 +200,28 @@ pub fn flush_pending_export(eng: &mut RetroModEngine) {
     if let Some((fname, bytes)) = eng.pending_export_bytes.take() {
         ensure_dirs();
         let path = format!("{EXPORTS_DIR}/{fname}");
+        let ts = now_ms();
         match write_file_all(&path, &bytes) {
-            Ok(()) => eng.status_msg = format!("Exported legal bundle: {path}"),
-            Err(_) => eng.status_msg = format!("Export write failed: {path}"),
+            Ok(()) => {
+                eng.status_msg = format!("Exported legal bundle: {path}");
+                eng.sem_log.log_file(
+                    ts,
+                    LogActor::App,
+                    "rmpack.export",
+                    &path,
+                    &format!("{}B", bytes.len()),
+                );
+            }
+            Err(_) => {
+                eng.status_msg = format!("Export write failed: {path}");
+                eng.sem_log.log_error(
+                    ts,
+                    NID_APP_CTL,
+                    "rmpack.export",
+                    &path,
+                    "write failed",
+                );
+            }
         }
     }
 }

@@ -5,6 +5,7 @@
 //! `uitk::fonts::text_width` zero-overflow measurement.
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut};
 use studio_io::NativeFs;
 use uitk::{
@@ -24,10 +25,18 @@ use crate::layout::{
     VISIBLE_GROUP_ROWS, VISIBLE_MATCH_CHIPS, VISIBLE_REPLACE_LINES, VISIBLE_TEST_CARDS,
     VISIBLE_TEXT_LINES, WIN_H, WIN_W, WIN_X, WIN_Y,
 };
-use crate::model::{FocusField, InspectorTab, RegexDocument};
+use crate::model::{now_ms, FocusField, InspectorTab, RegexDocument};
 use crate::presets::{presets, CHEAT_ENTRIES, PRESET_COUNT, QUICK_CHIPS, REDOS_PATTERN};
 use crate::regex::{RunStatus, MAX_STEPS};
-use crate::semantic;
+use crate::semantic::{
+    self, NID_APP_CTL, NID_APPLY_REPLACE, NID_CHEAT_BASE, NID_CLEAR, NID_EXPLAIN_DN,
+    NID_EXPLAIN_LIST, NID_EXPLAIN_ROW_BASE, NID_EXPLAIN_UP, NID_EXPORT_CSV, NID_EXPORT_MD,
+    NID_FLAG_G, NID_GROUP_ROW_BASE, NID_LOAD, NID_MATCH_CHIP_BASE, NID_NEXT_MATCH, NID_PATH_INPUT,
+    NID_PATTERN_INPUT, NID_PRESET_BASE, NID_PREV_MATCH, NID_QUICK_CHIP_BASE, NID_REDO,
+    NID_REDOS_DEMO, NID_REPLACE_INPUT, NID_RESET, NID_RESET_TESTS, NID_RUN_TESTS, NID_SAVE,
+    NID_TAB_BASE, NID_TEST_EXPECT_BASE, NID_TEST_INPUT_BASE, NID_TEST_LOAD_BASE, NID_TEST_TEXT,
+    NID_TEXT_SCROLL_DN, NID_TEXT_SCROLL_UP, NID_UNDO,
+};
 
 // High-contrast developer dark-glass syntax & capture group palette
 const COL_SKY: Color = Color::rgb(56, 189, 248);
@@ -215,6 +224,23 @@ impl App {
         }
     }
 
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "regexlab",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
     fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
         let tree = semantic::build_semantic_tree(&self.doc);
         tree.commit_if_changed(client, win, &mut self.semantic_hash);
@@ -235,15 +261,18 @@ impl App {
     }
 
     fn handle_ui_click(&mut self, target: UiTarget, click_y: i32) {
+        let ts = now_ms();
         match target {
             UiTarget::PathInput => {
                 self.set_focus(FocusField::FilePath);
                 self.doc.status = String::from("Edit .regex.json path — Enter to load");
+                self.doc.sem_log.log_human(ts, NID_PATH_INPUT, "focus", "Project File Path", "editing");
                 return;
             }
             UiTarget::PatternInput => {
                 self.set_focus(FocusField::Pattern);
                 self.doc.status = String::from("Editing pattern — live matching & AST explain");
+                self.doc.sem_log.log_human(ts, NID_PATTERN_INPUT, "focus", "Pattern", "editing");
                 return;
             }
             UiTarget::TestTextEditor => {
@@ -259,19 +288,23 @@ impl App {
                     .position(|m| m.line == clicked_line)
                 {
                     self.doc.select_match(mi);
+                    self.doc.sem_log.log_human(ts, NID_TEST_TEXT, "match.select", "Test Text", &format!("#{}", mi + 1));
                 } else {
                     self.doc.status = String::from("Editing multi-line test text (Enter adds newline)");
+                    self.doc.sem_log.log_human(ts, NID_TEST_TEXT, "focus", "Test Text", "editing");
                 }
                 return;
             }
             UiTarget::ReplaceInput => {
                 self.set_focus(FocusField::Replace);
                 self.doc.status = String::from("Edit replacement template ($0..$9, $$)");
+                self.doc.sem_log.log_human(ts, NID_REPLACE_INPUT, "focus", "Replacement", "editing");
                 return;
             }
             UiTarget::TestInput(i) => {
                 self.set_focus(FocusField::TestCase(i));
                 self.doc.status = format!("Editing Unit Test #{} input string", i + 1);
+                self.doc.sem_log.log_human(ts, NID_TEST_INPUT_BASE + i as u32, "focus", &format!("Test #{}", i + 1), "editing");
                 return;
             }
             _ => {
@@ -283,73 +316,142 @@ impl App {
             UiTarget::SaveProj => {
                 if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
                     self.doc.status = format!("Save failed: {e}");
+                } else {
+                    let p = self.doc.file_path.clone();
+                    self.doc.sem_log.log_human(ts, NID_SAVE, "save", "project", &p);
                 }
             }
             UiTarget::LoadProj => {
                 if let Err(e) = self.doc.load_project_from_fs(&self.fs) {
                     self.doc.status = format!("Load failed: {e}");
+                } else {
+                    let p = self.doc.file_path.clone();
+                    self.doc.sem_log.log_human(ts, NID_LOAD, "load", "project", &p);
                 }
             }
             UiTarget::ExportCsv => {
                 if let Err(e) = self.doc.export_csv_to_fs(&mut self.fs) {
                     self.doc.status = format!("CSV export failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_EXPORT_CSV, "export.csv", "regex_matches.csv", "ok");
                 }
             }
             UiTarget::ExportMd => {
                 if let Err(e) = self.doc.export_markdown_to_fs(&mut self.fs) {
                     self.doc.status = format!("MD export failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_EXPORT_MD, "export.md", "regex_report.md", "ok");
                 }
             }
             UiTarget::Undo => {
                 self.doc.undo();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, NID_UNDO, "undo", "history", &st);
             }
             UiTarget::Redo => {
                 self.doc.redo();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, NID_REDO, "redo", "history", &st);
             }
-            UiTarget::PrevMatch => self.doc.prev_match(),
-            UiTarget::NextMatch => self.doc.next_match(),
-            UiTarget::RedosDemo => self.doc.load_redos_demo(),
-            UiTarget::ResetPreset => self.doc.reset_current_preset(),
-            UiTarget::ClearAll => self.doc.clear_workspace(),
-            UiTarget::Preset(i) => self.doc.load_preset(i),
-            UiTarget::Flag(i) => self.doc.toggle_flag(i),
+            UiTarget::PrevMatch => {
+                self.doc.prev_match();
+                self.doc.sem_log.log_human(ts, NID_PREV_MATCH, "match.prev", "matches", &format!("#{}", self.doc.selected_match + 1));
+            }
+            UiTarget::NextMatch => {
+                self.doc.next_match();
+                self.doc.sem_log.log_human(ts, NID_NEXT_MATCH, "match.next", "matches", &format!("#{}", self.doc.selected_match + 1));
+            }
+            UiTarget::RedosDemo => {
+                self.doc.load_redos_demo();
+                self.doc.sem_log.log_human(ts, NID_REDOS_DEMO, "redos", "guard", &format!("{} steps", self.doc.steps));
+            }
+            UiTarget::ResetPreset => {
+                self.doc.reset_current_preset();
+                self.doc.sem_log.log_human(ts, NID_RESET, "reset", "preset", "ok");
+            }
+            UiTarget::ClearAll => {
+                self.doc.clear_workspace();
+                self.doc.sem_log.log_human(ts, NID_CLEAR, "clear", "workspace", "cleared");
+            }
+            UiTarget::Preset(i) => {
+                self.doc.load_preset(i);
+                let nm = self.doc.preset_name.clone();
+                self.doc.sem_log.log_human(ts, NID_PRESET_BASE + i as u32, "preset", &nm, &format!("idx={i}"));
+            }
+            UiTarget::Flag(i) => {
+                self.doc.toggle_flag(i);
+                let fs_s = self.doc.flags.as_str();
+                self.doc.sem_log.log_human(ts, NID_FLAG_G + i as u32, "flag.toggle", "flags", &fs_s);
+            }
             UiTarget::TextScrollUp => {
                 self.doc.scroll_text(-2);
+                self.doc.sem_log.log_human(ts, NID_TEXT_SCROLL_UP, "scroll", "Test Text", &format!("line={}", self.doc.text_scroll));
             }
             UiTarget::TextScrollDn => {
                 self.doc.scroll_text(2);
+                self.doc.sem_log.log_human(ts, NID_TEXT_SCROLL_DN, "scroll", "Test Text", &format!("line={}", self.doc.text_scroll));
             }
-            UiTarget::ApplyReplace => self.doc.apply_replacement_to_text(),
+            UiTarget::ApplyReplace => {
+                self.doc.apply_replacement_to_text();
+                self.doc.sem_log.log_human(ts, NID_APPLY_REPLACE, "replace.apply", "editor", "applied");
+            }
             UiTarget::Tab(i) => {
                 self.doc.active_tab = InspectorTab::from_index(i);
                 self.doc.status = format!("Inspector tab: {}", self.doc.active_tab.label());
+                self.doc.sem_log.log_human(ts, NID_TAB_BASE + i as u32, "tab", "inspector", self.doc.active_tab.label());
             }
             UiTarget::MatchChip(i) => {
                 let mi = self.doc.match_chip_offset() + i;
                 if mi < self.doc.matches.len() {
                     self.doc.select_match(mi);
+                    self.doc.sem_log.log_human(ts, NID_MATCH_CHIP_BASE + i as u32, "match.select", "matches", &format!("#{}", mi + 1));
                 }
             }
-            UiTarget::GroupRow(g) => self.doc.select_group(g),
-            UiTarget::QuickChip(i) => self.doc.insert_quick_chip(i),
+            UiTarget::GroupRow(g) => {
+                self.doc.select_group(g);
+                self.doc.sem_log.log_human(ts, NID_GROUP_ROW_BASE + g as u32, "group.select", "captures", &format!("${g}"));
+            }
+            UiTarget::QuickChip(i) => {
+                self.doc.insert_quick_chip(i);
+                self.doc.sem_log.log_human(ts, NID_QUICK_CHIP_BASE + i as u32, "chip.insert", "pattern", QUICK_CHIPS[i].0);
+            }
             UiTarget::ExplainUp => {
                 self.doc.scroll_explain(-3);
+                self.doc.sem_log.log_human(ts, NID_EXPLAIN_UP, "scroll", "AST", &format!("row={}", self.doc.explain_scroll));
             }
             UiTarget::ExplainDn => {
                 self.doc.scroll_explain(3);
+                self.doc.sem_log.log_human(ts, NID_EXPLAIN_DN, "scroll", "AST", &format!("row={}", self.doc.explain_scroll));
             }
             UiTarget::ExplainRow(r) => {
                 let idx = self.doc.explain_scroll + r;
                 if let Some(st) = self.doc.explain_steps.get(idx) {
+                    let tok = st.token.clone();
                     self.doc.selected_explain = idx;
                     self.doc.status = format!("AST `{}` -> {}", st.token, st.summary);
+                    self.doc.sem_log.log_human(ts, NID_EXPLAIN_ROW_BASE + r as u32, "explain.select", &tok, &format!("idx={idx}"));
                 }
             }
-            UiTarget::RunTests => self.doc.run_all_tests(),
-            UiTarget::ResetTests => self.doc.reset_tests_from_preset(),
-            UiTarget::TestExpect(i) => self.doc.toggle_test_expect(i),
-            UiTarget::TestLoad(i) => self.doc.load_test_into_editor(i),
-            UiTarget::CheatCard(i) => self.doc.insert_cheat_entry(i),
+            UiTarget::RunTests => {
+                self.doc.run_all_tests();
+                self.doc.sem_log.log_human(ts, NID_RUN_TESTS, "test.run", "tests", &format!("{}/{}", self.doc.tests_passed(), self.doc.tests.len()));
+            }
+            UiTarget::ResetTests => {
+                self.doc.reset_tests_from_preset();
+                self.doc.sem_log.log_human(ts, NID_RESET_TESTS, "test.reset", "tests", "reset");
+            }
+            UiTarget::TestExpect(i) => {
+                self.doc.toggle_test_expect(i);
+                self.doc.sem_log.log_human(ts, NID_TEST_EXPECT_BASE + i as u32, "test.expect", &format!("Test #{}", i + 1), "toggle");
+            }
+            UiTarget::TestLoad(i) => {
+                self.doc.load_test_into_editor(i);
+                self.doc.sem_log.log_human(ts, NID_TEST_LOAD_BASE + i as u32, "test.load", &format!("Test #{}", i + 1), "loaded");
+            }
+            UiTarget::CheatCard(i) => {
+                self.doc.insert_cheat_entry(i);
+                self.doc.sem_log.log_human(ts, NID_CHEAT_BASE + i as u32, "cheat.insert", "pattern", CHEAT_ENTRIES[i].token);
+            }
             UiTarget::PathInput
             | UiTarget::PatternInput
             | UiTarget::TestTextEditor
@@ -359,6 +461,7 @@ impl App {
     }
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
+        let ts = now_ms();
         let ctrl = (mods & MOD_CTRL) != 0;
         let shift = (mods & MOD_SHIFT) != 0;
 
@@ -367,20 +470,39 @@ impl App {
                 match b.to_ascii_lowercase() {
                     b'z' => {
                         self.flush_ime();
-                        if shift {
-                            return self.doc.redo();
+                        let ok = if shift {
+                            self.doc.redo()
                         } else {
-                            return self.doc.undo();
+                            self.doc.undo()
+                        };
+                        if ok {
+                            let st = self.doc.status.clone();
+                            self.doc.sem_log.log_human(
+                                ts,
+                                if shift { NID_REDO } else { NID_UNDO },
+                                if shift { "key.redo" } else { "key.undo" },
+                                "history",
+                                &st,
+                            );
                         }
+                        return ok;
                     }
                     b'y' => {
                         self.flush_ime();
-                        return self.doc.redo();
+                        let ok = self.doc.redo();
+                        if ok {
+                            let st = self.doc.status.clone();
+                            self.doc.sem_log.log_human(ts, NID_REDO, "key.redo", "history", &st);
+                        }
+                        return ok;
                     }
                     b's' => {
                         self.flush_ime();
                         if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
                             self.doc.status = format!("Save failed: {e}");
+                        } else {
+                            let p = self.doc.file_path.clone();
+                            self.doc.sem_log.log_human(ts, NID_SAVE, "key.save", "project", &p);
                         }
                         return true;
                     }
@@ -388,6 +510,9 @@ impl App {
                         self.flush_ime();
                         if let Err(e) = self.doc.load_project_from_fs(&self.fs) {
                             self.doc.status = format!("Load failed: {e}");
+                        } else {
+                            let p = self.doc.file_path.clone();
+                            self.doc.sem_log.log_human(ts, NID_LOAD, "key.load", "project", &p);
                         }
                         return true;
                     }
@@ -395,6 +520,8 @@ impl App {
                         self.flush_ime();
                         if let Err(e) = self.doc.export_csv_to_fs(&mut self.fs) {
                             self.doc.status = format!("CSV export failed: {e}");
+                        } else {
+                            self.doc.sem_log.log_human(ts, NID_EXPORT_CSV, "key.export_csv", "regex_matches.csv", "ok");
                         }
                         return true;
                     }
@@ -402,15 +529,19 @@ impl App {
                         self.flush_ime();
                         if let Err(e) = self.doc.export_markdown_to_fs(&mut self.fs) {
                             self.doc.status = format!("MD export failed: {e}");
+                        } else {
+                            self.doc.sem_log.log_human(ts, NID_EXPORT_MD, "key.export_md", "regex_report.md", "ok");
                         }
                         return true;
                     }
                     b'n' => {
                         self.doc.next_match();
+                        self.doc.sem_log.log_human(ts, NID_NEXT_MATCH, "key.next_match", "matches", &format!("#{}", self.doc.selected_match + 1));
                         return true;
                     }
                     b'p' => {
                         self.doc.prev_match();
+                        self.doc.sem_log.log_human(ts, NID_PREV_MATCH, "key.prev_match", "matches", &format!("#{}", self.doc.selected_match + 1));
                         return true;
                     }
                     _ => {}
@@ -1956,6 +2087,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed state guarantees minimal bare-metal 64 KiB user stack usage
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1970,6 +2102,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1982,6 +2115,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1992,10 +2126,19 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::SemanticAct(act) => {
                     app.flush_ime();
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let ts = now_ms();
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let mut log = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("regexlab"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log,
+                        ts,
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -2006,6 +2149,9 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let inner_log = core::mem::replace(&mut app.doc.sem_log, log);
+                    semantic::merge_semantic_log(&mut app.doc.sem_log, &inner_log);
+                    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
                     if mutated {
                         redraw = true;
                         publish_sem = true;
@@ -2015,6 +2161,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -2054,26 +2201,35 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         let _ = client.set_cursor(app.cursor_for_pos(p.x, p.y));
                     }
                     POINTER_KIND_WHEEL => {
+                        let ts = now_ms();
                         let changed = if layout::test_text_rect().contains_point(p.x, p.y)
                             || layout::replace_preview_rect().contains_point(p.x, p.y)
                         {
-                            if p.wheel > 0 {
+                            let ok = if p.wheel > 0 {
                                 app.doc.scroll_text(-2)
                             } else if p.wheel < 0 {
                                 app.doc.scroll_text(2)
                             } else {
                                 false
+                            };
+                            if ok {
+                                app.doc.sem_log.log_human(ts, NID_TEST_TEXT, "wheel.scroll", "Test Text", &format!("line={}", app.doc.text_scroll));
                             }
+                            ok
                         } else if app.doc.active_tab == InspectorTab::Explain
                             && RIGHT_PANE_RECT.contains_point(p.x, p.y)
                         {
-                            if p.wheel > 0 {
+                            let ok = if p.wheel > 0 {
                                 app.doc.scroll_explain(-2)
                             } else if p.wheel < 0 {
                                 app.doc.scroll_explain(2)
                             } else {
                                 false
+                            };
+                            if ok {
+                                app.doc.sem_log.log_human(ts, NID_EXPLAIN_LIST, "wheel.scroll", "AST", &format!("row={}", app.doc.explain_scroll));
                             }
+                            ok
                         } else {
                             false
                         };
@@ -2095,6 +2251,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             app.publish_semantic(&mut client, &win);
             last_win_pos = (win.x, win.y);
         }
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
 
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {

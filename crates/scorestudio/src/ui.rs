@@ -7,6 +7,7 @@
 //! - Guaranteed ZERO text overflow/clipping via `uitk::fonts::text_width` truncation
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut};
 use studio_io::NativeFs;
 use uitk::{
@@ -30,9 +31,16 @@ use crate::layout::{
     THEORY_INFO_RECT, TOOLBAR_RECT, WIN_H, WIN_W, WIN_X, WIN_Y,
 };
 use crate::model::{
-    EntryTool, NoteDuration, ProgressionPreset, ScoreDoc, BEATS_PER_BAR, NUM_BARS, NUM_STEPS,
+    EntryTool, NoteDuration, ProgressionPreset, ScoreDoc, BEATS_PER_BAR, DEFAULT_JSON_PATH,
+    DEFAULT_MIDI_PATH, DEFAULT_PDF_PATH, DEFAULT_WAV_PATH, NUM_BARS, NUM_STEPS,
 };
-use crate::semantic;
+use crate::semantic::{
+    self, NID_APPEND_NOTE, NID_APP_CTL, NID_BAR_BASE, NID_BPM_DOWN, NID_BPM_UP, NID_CLEAR_STEP,
+    NID_CYCLE_CHORD, NID_DUR_BASE, NID_EXPORT_MID, NID_EXPORT_PDF, NID_EXPORT_WAV, NID_FRETBOARD,
+    NID_IMPORT_MID, NID_KEY_BASE, NID_LOAD_JSON, NID_PIANO_BASE, NID_PLAY_PAUSE, NID_PROG_BASE,
+    NID_REDO, NID_RELOAD_DEMO, NID_SAVE_JSON, NID_SCALE_BASE, NID_STAFF, NID_STEP_NEXT,
+    NID_STEP_PREV, NID_TRANSPOSE_DOWN, NID_TRANSPOSE_UP, NID_UNDO,
+};
 use crate::synth::{midi_to_hz_rounded, render_note_preview, SAMPLE_RATE};
 use crate::theory::{
     chord_guitar_voicing_low_to_high, circle_offset, diatonic_pos_and_accidental,
@@ -64,6 +72,11 @@ const FRET_WOOD_DARK: Color = Color::rgb(32, 21, 16);
 const FRET_NUT: Color = Color::rgb(236, 228, 210);
 const FRET_WIRE: Color = Color::rgb(164, 158, 148);
 const FRET_INLAY: Color = Color::rgb(194, 186, 170);
+
+#[inline]
+fn now_ms() -> u64 {
+    syscall::clock_ns() / 1_000_000
+}
 
 #[inline]
 fn c(rgb: u32) -> Color {
@@ -308,9 +321,28 @@ pub struct App {
 
 impl App {
     pub fn new() -> Self {
-        let doc = ScoreDoc::new();
+        let mut doc = ScoreDoc::new();
         let now = syscall::clock_ns();
+        let ts = now / 1_000_000;
         let interval = doc.beat_interval_ns();
+        doc.sem_log.record(
+            ts,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "scorestudio",
+            &format!(
+                "title={} key={} bpm={}",
+                doc.title,
+                key_name(doc.key_pc),
+                doc.bpm
+            ),
+        );
         Self {
             doc,
             fs: NativeFs::new(),
@@ -323,6 +355,23 @@ impl App {
             audio_buf: Vec::new(),
             audio_pos: 0,
         }
+    }
+
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "scorestudio",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
     }
 
     fn reset_playhead_timer(&mut self) {
@@ -364,49 +413,150 @@ impl App {
     }
 
     fn handle_target(&mut self, target: UiTarget, right_click: bool) {
+        let ts = now_ms();
         match target {
-            UiTarget::ImportMid => {
-                if let Err(e) = self.doc.import_midi_from_fs(&self.fs) {
+            UiTarget::ImportMid => match self.doc.import_midi_from_fs(&self.fs) {
+                Ok(n) => self.doc.sem_log.log_file(
+                    ts,
+                    LogActor::Human,
+                    "midi.import",
+                    DEFAULT_MIDI_PATH,
+                    &format!("{} notes {} BPM", n, self.doc.bpm),
+                ),
+                Err(e) => {
                     self.doc.status = format!("MIDI import failed: {e}");
+                    self.doc
+                        .sem_log
+                        .log_error(ts, NID_IMPORT_MID, "midi.import", DEFAULT_MIDI_PATH, &e);
                 }
-            }
-            UiTarget::ExportMid => {
-                if let Err(e) = self.doc.export_midi_to_fs(&mut self.fs) {
+            },
+            UiTarget::ExportMid => match self.doc.export_midi_to_fs(&mut self.fs) {
+                Ok(n) => self.doc.sem_log.log_file(
+                    ts,
+                    LogActor::Human,
+                    "midi.export",
+                    DEFAULT_MIDI_PATH,
+                    &format!("{}B", n),
+                ),
+                Err(e) => {
                     self.doc.status = format!("MIDI export failed: {e}");
+                    self.doc
+                        .sem_log
+                        .log_error(ts, NID_EXPORT_MID, "midi.export", DEFAULT_MIDI_PATH, &e);
                 }
-            }
-            UiTarget::ExportWav => {
-                if let Err(e) = self.doc.export_wav_to_fs(&mut self.fs) {
+            },
+            UiTarget::ExportWav => match self.doc.export_wav_to_fs(&mut self.fs) {
+                Ok(n) => self.doc.sem_log.log_file(
+                    ts,
+                    LogActor::Human,
+                    "wav.export",
+                    DEFAULT_WAV_PATH,
+                    &format!("{}B", n),
+                ),
+                Err(e) => {
                     self.doc.status = format!("WAV export failed: {e}");
+                    self.doc
+                        .sem_log
+                        .log_error(ts, NID_EXPORT_WAV, "wav.export", DEFAULT_WAV_PATH, &e);
                 }
-            }
-            UiTarget::ExportPdf => {
-                if let Err(e) = self.doc.export_pdf_to_fs(&mut self.fs) {
+            },
+            UiTarget::ExportPdf => match self.doc.export_pdf_to_fs(&mut self.fs) {
+                Ok(n) => self.doc.sem_log.log_file(
+                    ts,
+                    LogActor::Human,
+                    "pdf.export",
+                    DEFAULT_PDF_PATH,
+                    &format!("{}B", n),
+                ),
+                Err(e) => {
                     self.doc.status = format!("PDF export failed: {e}");
+                    self.doc
+                        .sem_log
+                        .log_error(ts, NID_EXPORT_PDF, "pdf.export", DEFAULT_PDF_PATH, &e);
                 }
-            }
-            UiTarget::SaveJson => {
-                if let Err(e) = self.doc.save_json_to_fs(&mut self.fs) {
+            },
+            UiTarget::SaveJson => match self.doc.save_json_to_fs(&mut self.fs) {
+                Ok(n) => self.doc.sem_log.log_file(
+                    ts,
+                    LogActor::Human,
+                    "score.save",
+                    DEFAULT_JSON_PATH,
+                    &format!("{}B", n),
+                ),
+                Err(e) => {
                     self.doc.status = format!("Save failed: {e}");
+                    self.doc
+                        .sem_log
+                        .log_error(ts, NID_SAVE_JSON, "score.save", DEFAULT_JSON_PATH, &e);
                 }
-            }
-            UiTarget::LoadJson => {
-                if let Err(e) = self.doc.load_json_from_fs(&self.fs) {
+            },
+            UiTarget::LoadJson => match self.doc.load_json_from_fs(&self.fs) {
+                Ok(()) => {
+                    let title = self.doc.title.clone();
+                    self.doc.sem_log.log_file(
+                        ts,
+                        LogActor::Human,
+                        "score.load",
+                        DEFAULT_JSON_PATH,
+                        &title,
+                    );
+                }
+                Err(e) => {
                     self.doc.status = format!("Load failed: {e}");
+                    self.doc
+                        .sem_log
+                        .log_error(ts, NID_LOAD_JSON, "score.load", DEFAULT_JSON_PATH, &e);
                 }
+            },
+            UiTarget::ReloadDemo => {
+                self.doc.reload_demo();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_RELOAD_DEMO, "reload_demo", "Score", "Dawn Prelude");
             }
-            UiTarget::ReloadDemo => self.doc.reload_demo(),
             UiTarget::Undo => {
                 self.doc.undo();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, NID_UNDO, "undo", "Score", &st);
             }
             UiTarget::Redo => {
                 self.doc.redo();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, NID_REDO, "redo", "Score", &st);
             }
-            UiTarget::TransposeDown => self.doc.transpose(-1),
-            UiTarget::TransposeUp => self.doc.transpose(1),
-            UiTarget::StepPrev => self.doc.step_prev(),
+            UiTarget::TransposeDown => {
+                self.doc.transpose(-1);
+                let st = self.doc.status.clone();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_TRANSPOSE_DOWN, "transpose", "Score", &st);
+            }
+            UiTarget::TransposeUp => {
+                self.doc.transpose(1);
+                let st = self.doc.status.clone();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_TRANSPOSE_UP, "transpose", "Score", &st);
+            }
+            UiTarget::StepPrev => {
+                self.doc.step_prev();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_STEP_PREV,
+                    "step",
+                    "Staff",
+                    &format!("step={}", self.doc.selected_step),
+                );
+            }
             UiTarget::PlayPause => {
                 self.doc.toggle_play();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_PLAY_PAUSE,
+                    "playback",
+                    "Transport",
+                    if self.doc.playing { "play" } else { "pause" },
+                );
                 if self.doc.playing {
                     self.reset_playhead_timer();
                     if let Some(p) = self.doc.steps[self.doc.playhead_step].pitch {
@@ -419,37 +569,120 @@ impl App {
                     }
                 }
             }
-            UiTarget::StepNext => self.doc.step_next(),
-            UiTarget::BpmDown => self.doc.adjust_bpm(-4),
-            UiTarget::BpmUp => self.doc.adjust_bpm(4),
+            UiTarget::StepNext => {
+                self.doc.step_next();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_STEP_NEXT,
+                    "step",
+                    "Staff",
+                    &format!("step={}", self.doc.selected_step),
+                );
+            }
+            UiTarget::BpmDown => {
+                self.doc.adjust_bpm(-4);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_BPM_DOWN,
+                    "tempo",
+                    "Tempo",
+                    &format!("{} BPM", self.doc.bpm),
+                );
+            }
+            UiTarget::BpmUp => {
+                self.doc.adjust_bpm(4);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_BPM_UP,
+                    "tempo",
+                    "Tempo",
+                    &format!("{} BPM", self.doc.bpm),
+                );
+            }
             UiTarget::Duration(i) => {
                 if let Some(&tool) = EntryTool::ALL.get(i) {
                     self.doc.set_entry_tool(tool);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_DUR_BASE + i as u32,
+                        "tool",
+                        tool.name(),
+                        "select",
+                    );
                 }
             }
             UiTarget::AppendNote => {
                 self.doc.append_note();
+                let st = self.doc.status.clone();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_APPEND_NOTE, "append", "Staff", &st);
                 if let Some(p) = self.doc.active_step_pitch() {
                     self.trigger_note_audition(p, None);
                 }
             }
-            UiTarget::ClearStep => self.doc.clear_current_step(),
-            UiTarget::Scale(i) => self.doc.set_scale(ScaleKind::from_index(i)),
+            UiTarget::ClearStep => {
+                self.doc.clear_current_step();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_CLEAR_STEP,
+                    "clear_step",
+                    "Staff",
+                    &format!("step={}", self.doc.selected_step),
+                );
+            }
+            UiTarget::Scale(i) => {
+                let sc = ScaleKind::from_index(i);
+                self.doc.set_scale(sc);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_SCALE_BASE + i as u32,
+                    "scale",
+                    sc.name(),
+                    "select",
+                );
+            }
             UiTarget::Progression(i) => {
                 if let Some(&preset) = ProgressionPreset::ALL.get(i) {
                     self.doc.apply_progression(preset);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_PROG_BASE + i as u32,
+                        "progression",
+                        preset.title(),
+                        &self.doc.chords_summary(),
+                    );
                 }
             }
             UiTarget::CycleChord => {
                 let b = self.doc.active_bar();
                 self.doc.cycle_bar_chord_quality(b);
+                let st = self.doc.status.clone();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_CYCLE_CHORD, "chord.cycle", "Harmony", &st);
             }
             UiTarget::BarSelect(b) => {
                 if right_click {
                     self.doc.cycle_bar_chord_quality(b);
+                    let st = self.doc.status.clone();
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_BAR_BASE + b as u32,
+                        "chord.cycle",
+                        &format!("Bar {}", b + 1),
+                        &st,
+                    );
                 } else {
                     self.doc.select_bar(b);
                     let chord = self.doc.chords[b.min(NUM_BARS - 1)];
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_BAR_BASE + b as u32,
+                        "bar.select",
+                        &format!("Bar {}", b + 1),
+                        &chord.symbol(self.doc.flats()),
+                    );
                     let root_m = 60 + chord.root_pc;
                     self.trigger_note_audition(root_m, Some(chord));
                 }
@@ -457,20 +690,46 @@ impl App {
             UiTarget::CircleKey(slot) => {
                 let pc = FIFTHS_ORDER[slot % 12];
                 self.doc.set_key(pc);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_KEY_BASE + (slot % 12) as u32,
+                    "key",
+                    key_name(pc),
+                    "select",
+                );
             }
             UiTarget::StaffNote(step, dpos) => {
                 self.doc.click_staff(step, dpos, right_click);
+                let st = self.doc.status.clone();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_STAFF, "staff.edit", "Treble Staff", &st);
                 if let Some(p) = self.doc.steps[step.min(NUM_STEPS - 1)].pitch {
                     self.trigger_note_audition(p, None);
                 }
             }
             UiTarget::PianoKey(midi) => {
                 self.doc.click_piano_key(midi);
+                let name = midi_note_name(midi, self.doc.flats());
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_PIANO_BASE + (midi.saturating_sub(MIN_MIDI)) as u32,
+                    "piano.key",
+                    &name,
+                    &format!("step={}", self.doc.selected_step),
+                );
                 self.trigger_note_audition(midi, None);
             }
             UiTarget::FretDot(row, fret) => {
                 let raw = guitar_midi(row, fret);
                 self.doc.click_fretboard(raw);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_FRETBOARD,
+                    "fret.edit",
+                    "Guitar Fretboard",
+                    &format!("str={} fret={}", row, fret),
+                );
                 if let Some(p) = self.doc.active_step_pitch() {
                     self.trigger_note_audition(p, None);
                 }
@@ -479,6 +738,7 @@ impl App {
     }
 
     fn handle_key(&mut self, vk: u16, modifiers: u32, ch_input: u32) -> bool {
+        let ts = now_ms();
         let ctrl = (modifiers & MOD_CTRL) != 0;
         let ch = if ch_input >= 0x20 && ch_input <= 0x7E {
             Some(ch_input as u8 as char)
@@ -491,18 +751,26 @@ impl App {
                 match c_ch.to_ascii_lowercase() {
                     'z' => {
                         self.doc.undo();
+                        let st = self.doc.status.clone();
+                        self.doc
+                            .sem_log
+                            .log_human(ts, NID_UNDO, "key.undo", "Score", &st);
                         return true;
                     }
                     'y' => {
                         self.doc.redo();
+                        let st = self.doc.status.clone();
+                        self.doc
+                            .sem_log
+                            .log_human(ts, NID_REDO, "key.redo", "Score", &st);
                         return true;
                     }
                     's' => {
-                        let _ = self.doc.save_json_to_fs(&mut self.fs);
+                        self.handle_target(UiTarget::SaveJson, false);
                         return true;
                     }
                     'e' => {
-                        let _ = self.doc.export_midi_to_fs(&mut self.fs);
+                        self.handle_target(UiTarget::ExportMid, false);
                         return true;
                     }
                     _ => {}
@@ -517,22 +785,51 @@ impl App {
             }
             VK_LEFT => {
                 self.doc.step_prev();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_STEP_PREV,
+                    "key.step",
+                    "Staff",
+                    &format!("step={}", self.doc.selected_step),
+                );
                 return true;
             }
             VK_RIGHT => {
                 self.doc.step_next();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_STEP_NEXT,
+                    "key.step",
+                    "Staff",
+                    &format!("step={}", self.doc.selected_step),
+                );
                 return true;
             }
             VK_UP => {
                 self.doc.transpose(1);
+                let st = self.doc.status.clone();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_TRANSPOSE_UP, "key.transpose", "Score", &st);
                 return true;
             }
             VK_DOWN => {
                 self.doc.transpose(-1);
+                let st = self.doc.status.clone();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_TRANSPOSE_DOWN, "key.transpose", "Score", &st);
                 return true;
             }
             VK_BACK | VK_DELETE => {
                 self.doc.clear_current_step();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_CLEAR_STEP,
+                    "key.clear_step",
+                    "Staff",
+                    &format!("step={}", self.doc.selected_step),
+                );
                 return true;
             }
             _ => {}
@@ -541,19 +838,19 @@ impl App {
         if let Some(k) = ch {
             match k.to_ascii_lowercase() {
                 '1' => {
-                    self.doc.set_entry_tool(EntryTool::Half);
+                    self.handle_target(UiTarget::Duration(0), false);
                     return true;
                 }
                 '2' => {
-                    self.doc.set_entry_tool(EntryTool::Quarter);
+                    self.handle_target(UiTarget::Duration(1), false);
                     return true;
                 }
                 '3' => {
-                    self.doc.set_entry_tool(EntryTool::Eighth);
+                    self.handle_target(UiTarget::Duration(2), false);
                     return true;
                 }
                 '4' => {
-                    self.doc.set_entry_tool(EntryTool::Rest);
+                    self.handle_target(UiTarget::Duration(3), false);
                     return true;
                 }
                 // 2-octave computer keyboard piano mapping
@@ -1589,6 +1886,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed App guarantees minimal bare-metal 64 KiB user stack usage
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1608,6 +1906,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     return 0;
                 }
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     if let Some(ao) = app.audio_out.take() {
                         ao.close();
                     }
@@ -1623,6 +1922,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         if let Some(ao) = app.audio_out.take() {
                             ao.close();
                         }
@@ -1636,20 +1936,49 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::SemanticAct(act) => {
                     let was_playing = app.doc.playing;
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let ts = now_ms();
+                    let act_nid = act.node_id;
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let mut io_log = None;
+                    let mut logger = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("scorestudio"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut logger,
+                        ts,
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
-                            semantic::handle_semantic_act(
+                            let (outcome, io) = semantic::handle_semantic_act_with_io(
                                 &mut app_ref.doc,
                                 &mut app_ref.fs,
                                 nid,
                                 action,
-                            )
+                            );
+                            io_log = io;
+                            outcome
                         },
                     );
+                    app.doc.sem_log = logger;
+                    if let Some(io) = io_log {
+                        if io.ok {
+                            app.doc.sem_log.log_file(
+                                ts,
+                                LogActor::Agent,
+                                io.verb,
+                                io.path,
+                                &io.detail,
+                            );
+                        } else {
+                            app.doc
+                                .sem_log
+                                .log_error(ts, act_nid, io.verb, io.path, &io.detail);
+                        }
+                    }
                     if mutated {
                         if app.doc.playing && !was_playing {
                             app.reset_playhead_timer();
@@ -1664,6 +1993,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         let rbtn = (p.buttons & MK_RBUTTON) != 0;
                         if lbtn || rbtn {
                             if lbtn && win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 if let Some(ao) = app.audio_out.take() {
                                     ao.close();
                                 }
@@ -1738,6 +2068,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             last_win_pos = (win.x, win.y);
         }
 
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() {
             if let Some(ao) = app.audio_out.take() {

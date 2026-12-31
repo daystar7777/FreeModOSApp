@@ -5,6 +5,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use app_semantic::SemanticLogger;
 use gui_core::Rect;
 
 use crate::io_formats::{
@@ -771,6 +772,10 @@ pub enum HitTarget {
 pub struct Layout;
 
 impl Layout {
+    pub fn app_control_rect() -> Rect {
+        Rect::from_xywh(0, 0, WIN_W as i32, 32)
+    }
+
     pub fn toolbar_bar() -> Rect {
         Rect::from_xywh(1, 32, 898, 41)
     }
@@ -970,6 +975,7 @@ pub struct RuleBoxState {
     pub status_msg: String,
     pub status_is_err: bool,
     pub dirty_rules: bool,
+    pub sem_log: SemanticLogger,
 }
 
 impl RuleBoxState {
@@ -999,6 +1005,7 @@ impl RuleBoxState {
             status_msg: String::from("Ready — Click Dry-Run Scan to preview rules safely"),
             status_is_err: false,
             dirty_rules: false,
+            sem_log: SemanticLogger::new("rulebox"),
         };
         st.sync_size_buffers_from_selected();
         // Run initial read-only dry-run against Sandbox sample so the UI opens immediately rich.
@@ -1153,6 +1160,44 @@ impl RuleBoxState {
         } else {
             false
         }
+    }
+
+    /// Move selected rule to an explicit 0-based priority index.
+    pub fn move_selected_rule_to(&mut self, target_idx: usize) -> bool {
+        if self.rules.is_empty() || self.selected_rule >= self.rules.len() {
+            return false;
+        }
+        let dest = target_idx.min(self.rules.len() - 1);
+        if dest == self.selected_rule {
+            return true;
+        }
+        let rule = self.rules.remove(self.selected_rule);
+        self.rules.insert(dest, rule);
+        self.select_rule(dest);
+        self.dirty_rules = true;
+        self.set_status(format!("Moved rule to priority #{}", dest + 1), false);
+        true
+    }
+
+    /// Resolve a rule by 1-based index, rule ID, or case-insensitive name substring.
+    pub fn resolve_rule_index(&self, arg: &str) -> Option<usize> {
+        let s = arg.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let cleaned = s.strip_prefix('#').unwrap_or(s);
+        if let Ok(n) = cleaned.parse::<usize>() {
+            if n >= 1 && n <= self.rules.len() {
+                return Some(n - 1);
+            }
+            if let Some(pos) = self.rules.iter().position(|r| r.id == n as u32) {
+                return Some(pos);
+            }
+        }
+        let low = s.to_ascii_lowercase();
+        self.rules
+            .iter()
+            .position(|r| r.name.to_ascii_lowercase().contains(&low))
     }
 
     pub fn delete_selected_rule(&mut self) -> bool {

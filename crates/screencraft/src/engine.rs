@@ -3,6 +3,7 @@
 //! 24-level Undo/Redo, timeline scrolling, capture/import, and all industry exports.
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::SemanticLogger;
 use studio_io::{FsBackend, RgbaImage};
 
 use crate::compositor::{composite_frame, ZoomCrop};
@@ -41,6 +42,7 @@ pub struct ScreenCraftDoc {
     pub next_capture_seq: u16,
     pub undo_stack: Vec<DocSnapshot>,
     pub redo_stack: Vec<DocSnapshot>,
+    pub sem_log: SemanticLogger,
 }
 
 impl ScreenCraftDoc {
@@ -68,6 +70,7 @@ impl ScreenCraftDoc {
             next_capture_seq: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            sem_log: SemanticLogger::new("screencraft"),
         }
     }
 
@@ -519,6 +522,35 @@ impl ScreenCraftDoc {
         self.trim_in = 0;
         self.trim_out = self.frames.len().saturating_sub(1);
         self.status = format!("Trim reset: Full F1..F{}", self.frames.len());
+    }
+
+    pub fn set_trim_range(&mut self, start_idx: usize, end_idx: usize) {
+        if self.frames.is_empty() {
+            return;
+        }
+        let last = self.frames.len() - 1;
+        let a = start_idx.min(last);
+        let b = end_idx.min(last);
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        self.push_undo();
+        self.trim_in = lo;
+        self.trim_out = hi;
+        self.status = format!(
+            "Trim range: F{}..F{} ({}f)",
+            self.trim_in + 1,
+            self.trim_out + 1,
+            self.trimmed_frame_count()
+        );
+    }
+
+    pub fn set_frame_label(&mut self, label: &str) {
+        let clean = app_semantic::sanitize_utf8(label.trim(), 24);
+        if clean.is_empty() {
+            return;
+        }
+        self.push_undo();
+        self.active_frame_mut().label = clean.clone();
+        self.status = format!("Frame {} label -> {clean}", self.current_frame + 1);
     }
 
     pub fn capture_new_frame(&mut self) -> bool {

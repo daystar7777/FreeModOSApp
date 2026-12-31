@@ -87,10 +87,10 @@ pub fn load_state_text() -> Option<String> {
     read_file_text(STATE_PATH, 16 * 1024)
 }
 
-pub fn save_state_text(data: &str) {
+pub fn save_state_text(data: &str) -> bool {
     let _ = ensure_dir("/home/.appdata");
     let _ = ensure_dir(APPDATA_DIR);
-    let _ = write_file_bytes(STATE_PATH, data.as_bytes());
+    write_file_bytes(STATE_PATH, data.as_bytes()).is_ok()
 }
 
 /// Seeds `/home/.appdata/quickfind/workspace` with rich real files if not yet present.

@@ -22,32 +22,42 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = model::ScoreDoc::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use alloc::collections::BTreeSet;
-    use alloc::vec::Vec;
-    use app_semantic::{SemanticAction, SemanticOutcome, MAX_NODES, ST_INTERACTIVE};
+    use alloc::{format, string::String, vec::Vec};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, SemanticAction,
+        SemanticLogger, SemanticOutcome, MAX_NODES, SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use studio_io::{decode_midi, decode_wav, FsBackend, MemoryFs};
 
     use crate::export::{
-        export_midi_bytes, export_pdf_bytes, export_wav_bytes, import_midi_bytes,
+        export_abc_text, export_midi_bytes, export_pdf_bytes, export_wav_bytes, import_midi_bytes,
         parse_score_json, serialize_score_json, MIDI_PPQ,
     };
     use crate::layout::{
         self, hit_fretboard, hit_piano_key, hit_staff_note, WIN_H, WIN_W,
     };
     use crate::model::{
-        EntryTool, NoteDuration, ProgressionPreset, ScoreDoc, StepEvent, DEFAULT_JSON_PATH,
-        DEFAULT_MIDI_PATH, DEFAULT_PDF_PATH, DEFAULT_WAV_PATH, MAX_UNDO, NUM_BARS, NUM_STEPS,
+        EntryTool, NoteDuration, ProgressionPreset, ScoreDoc, StepEvent, DEFAULT_ABC_PATH,
+        DEFAULT_JSON_PATH, DEFAULT_MIDI_PATH, DEFAULT_PDF_PATH, DEFAULT_WAV_PATH, MAX_UNDO,
+        NUM_BARS, NUM_STEPS,
     };
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_APPEND_NOTE, NID_BAR_BASE, NID_BPM_DOWN,
-        NID_BPM_UP, NID_CLEAR_STEP, NID_CYCLE_CHORD, NID_DUR_BASE, NID_EXPORT_MID, NID_EXPORT_PDF,
-        NID_EXPORT_WAV, NID_FRETBOARD, NID_IMPORT_MID, NID_KEY_BASE, NID_LOAD_JSON, NID_PIANO_BASE,
-        NID_PLAY_PAUSE, NID_PROG_BASE, NID_REDO, NID_RELOAD_DEMO, NID_SAVE_JSON, NID_SCALE_BASE,
-        NID_STAFF, NID_STEP_NEXT, NID_STEP_PREV, NID_TRANSPOSE_DOWN, NID_TRANSPOSE_UP, NID_UNDO,
+        build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_APPEND_NOTE,
+        NID_APP_CTL, NID_BAR_BASE, NID_BPM_DOWN, NID_BPM_UP, NID_BPM_VAL, NID_CLEAR_STEP,
+        NID_CYCLE_CHORD, NID_DUR_BASE, NID_EXPORT_MID, NID_EXPORT_PDF, NID_EXPORT_WAV,
+        NID_FRETBOARD, NID_IMPORT_MID, NID_KEY_BASE, NID_LOAD_JSON, NID_PIANO_BASE, NID_PLAY_PAUSE,
+        NID_PROG_BASE, NID_REDO, NID_RELOAD_DEMO, NID_SAVE_JSON, NID_SCALE_BASE, NID_STAFF,
+        NID_STEP_NEXT, NID_STEP_PREV, NID_TRANSPOSE_DOWN, NID_TRANSPOSE_UP, NID_UNDO,
     };
     use crate::synth::{midi_to_hz_rounded, render_note_preview, render_score_pcm, MIDI_HZ_Q16, SAMPLE_RATE, SINE_LUT};
     use crate::theory::{
@@ -355,7 +365,7 @@ mod tests {
     fn semantic_tree_invariants_zero_overlap_and_semantic_actions_mutate_state() {
         let mut doc = ScoreDoc::new();
         let tree = build_semantic_tree(&doc);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
 
         // Verify node bounds (`<= 96`, `35..=80` interactive controls)
         assert!(tree.len() <= MAX_NODES, "node count {} > {}", tree.len(), MAX_NODES);
@@ -536,5 +546,316 @@ mod tests {
             let br = layout::bar_btn_rect(i);
             assert_eq!(layout::hit_ui(br.left + 4, br.top + 4), Some(layout::UiTarget::BarSelect(i)));
         }
+    }
+
+    fn validate_json(s: &str) -> Result<(), String> {
+        struct Parser<'a> {
+            b: &'a [u8],
+            i: usize,
+        }
+        impl<'a> Parser<'a> {
+            fn ws(&mut self) {
+                while self.i < self.b.len()
+                    && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t')
+                {
+                    self.i += 1;
+                }
+            }
+            fn peek(&self) -> Option<u8> {
+                self.b.get(self.i).copied()
+            }
+            fn value(&mut self) -> Result<(), String> {
+                self.ws();
+                match self.peek() {
+                    Some(b'{') => self.object(),
+                    Some(b'[') => self.array(),
+                    Some(b'"') => self.string(),
+                    Some(b'0'..=b'9' | b'-') => self.number(),
+                    Some(b't') if self.b[self.i..].starts_with(b"true") => {
+                        self.i += 4;
+                        Ok(())
+                    }
+                    Some(b'f') if self.b[self.i..].starts_with(b"false") => {
+                        self.i += 5;
+                        Ok(())
+                    }
+                    Some(b'n') if self.b[self.i..].starts_with(b"null") => {
+                        self.i += 4;
+                        Ok(())
+                    }
+                    other => Err(format!("unexpected {:?} at {}", other, self.i)),
+                }
+            }
+            fn object(&mut self) -> Result<(), String> {
+                self.i += 1;
+                self.ws();
+                if self.peek() == Some(b'}') {
+                    self.i += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.ws();
+                    self.string()?;
+                    self.ws();
+                    if self.peek() != Some(b':') {
+                        return Err(format!("expected ':' at {}", self.i));
+                    }
+                    self.i += 1;
+                    self.value()?;
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b'}') => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        other => return Err(format!("expected ',' or '}}' at {}: {:?}", self.i, other)),
+                    }
+                }
+            }
+            fn array(&mut self) -> Result<(), String> {
+                self.i += 1;
+                self.ws();
+                if self.peek() == Some(b']') {
+                    self.i += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.value()?;
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b']') => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        other => return Err(format!("expected ',' or ']' at {}: {:?}", self.i, other)),
+                    }
+                }
+            }
+            fn string(&mut self) -> Result<(), String> {
+                if self.peek() != Some(b'"') {
+                    return Err(format!("expected '\"' at {}", self.i));
+                }
+                self.i += 1;
+                while self.i < self.b.len() {
+                    match self.b[self.i] {
+                        b'"' => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        b'\\' => {
+                            self.i += 1;
+                            match self.peek() {
+                                Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
+                                    self.i += 1;
+                                }
+                                Some(b'u') => {
+                                    self.i += 1;
+                                    if self.i + 4 > self.b.len()
+                                        || !self.b[self.i..self.i + 4]
+                                            .iter()
+                                            .all(|c| c.is_ascii_hexdigit())
+                                    {
+                                        return Err(format!("bad \\u escape at {}", self.i));
+                                    }
+                                    self.i += 4;
+                                }
+                                other => return Err(format!("bad escape {:?} at {}", other, self.i)),
+                            }
+                        }
+                        c if c < 0x20 => {
+                            return Err(format!("unescaped control byte {} at {}", c, self.i));
+                        }
+                        _ => self.i += 1,
+                    }
+                }
+                Err(String::from("unterminated string"))
+            }
+            fn number(&mut self) -> Result<(), String> {
+                if self.peek() == Some(b'-') {
+                    self.i += 1;
+                }
+                let start = self.i;
+                while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                    self.i += 1;
+                }
+                if self.i == start {
+                    return Err(format!("bad number at {}", self.i));
+                }
+                Ok(())
+            }
+        }
+        let mut p = Parser { b: s.as_bytes(), i: 0 };
+        p.value()?;
+        p.ws();
+        if p.i != p.b.len() {
+            return Err(format!("trailing bytes at {}", p.i));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn semantic_v3_commands_set_value_fallback_scroll_adjust_and_abc_export() {
+        let mut doc = ScoreDoc::new();
+        let mut fs = MemoryFs::new();
+
+        // NID_APP_CTL Command & SetValue fallback
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("tempo =128")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.bpm, 128);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_BPM_VAL, SemanticAction::Adjust("+8")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.bpm, 136);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_BPM_VAL, SemanticAction::SetValue("120 BPM")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.bpm, 120);
+
+        // Staff Scroll & Adjust
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_STAFF, SemanticAction::Scroll("right")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_step, 1);
+        let p_before = doc.steps[1].pitch.unwrap();
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_STAFF, SemanticAction::Adjust("+2")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.steps[1].pitch, Some(p_before + 2));
+
+        // Fretboard Scroll switches bars
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_FRETBOARD, SemanticAction::Scroll("right")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active_bar(), 1);
+
+        // Notation commands: key, scale, transpose, progression, note, chord, piano, fret, title, play/pause
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("key G")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.key_pc, 7);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("scale dorian")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.scale, ScaleKind::Dorian);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("note step=0 pitch=C5 dur=half")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.steps[0], StepEvent::note(72, NoteDuration::Half));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("chord bar=2 root=D quality=min7")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.chords[1], ChordSpec::new(2, ChordQuality::Min7));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("title \"Nocturne No. 1\"")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.title, "Nocturne No. 1");
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("play")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.playing);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("pause")),
+            SemanticOutcome::Ok
+        );
+        assert!(!doc.playing);
+
+        // ABC export command & content verification
+        let abc_preview = export_abc_text(&doc);
+        assert!(abc_preview.starts_with("X:1\nT:Nocturne No. 1\n"));
+        assert!(abc_preview.contains("K:Gdor\n"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export_abc")),
+            SemanticOutcome::Ok
+        );
+        let abc_bytes = fs.read_file(DEFAULT_ABC_PATH, 64 * 1024).expect("score.abc written");
+        assert_eq!(abc_bytes, abc_preview.as_bytes());
+
+        // Help, schema, status
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("help")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("export_abc"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("schema")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("Schema v3"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("status")),
+            SemanticOutcome::Ok
+        );
+
+        let tree = build_semantic_tree(&doc);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_logger_dispatch_bounded_and_redacted() {
+        let mut doc = ScoreDoc::new();
+        let mut fs = MemoryFs::new();
+        let mut logger = SemanticLogger::new("scorestudio");
+        let tree = build_semantic_tree(&doc);
+
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            19,
+            Some(SemanticAction::SetValue("tempo =132")),
+            &mut logger,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(doc.bpm, 132);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().target, "ScoreStudio Control");
+
+        assert_logger_bounded_and_redacted(&mut logger);
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_matches_checked_in_artifact() {
+        let doc = ScoreDoc::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        validate_json(&json).expect("schema_json must be strictly valid JSON");
+        assert!(json.contains("\"app_id\":\"scorestudio\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                json.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+
+        let disk = include_str!("../semantic.schema.json").trim();
+        validate_json(disk).expect("checked-in semantic.schema.json must be valid JSON");
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&ScoreDoc::new())"
+        );
     }
 }

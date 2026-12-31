@@ -3,6 +3,7 @@
 //! eyedropper sampling, palette auto-extraction, image import, and exports.
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use studio_io::{decode_image, FsBackend, RgbaImage};
 
 use crate::layout::{
@@ -24,6 +25,22 @@ use crate::studies::{extract_board_palette, fit_imported_image, generate_study};
 pub const MAX_UNDO: usize = 24;
 pub const MAX_CARDS: usize = 32;
 pub const PAN_KEY_STEP: i32 = 40;
+
+/// Cross-target monotonic/wall timestamp in milliseconds (pure integer, zero float).
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DragState {
@@ -70,6 +87,7 @@ pub struct RefBoardDoc {
     pub next_note_tone_idx: usize,
     pub next_home_img_idx: usize,
     pub drag: Option<DragState>,
+    pub sem_log: SemanticLogger,
     undo_stack: Vec<BoardSnapshot>,
     redo_stack: Vec<BoardSnapshot>,
 }
@@ -101,10 +119,24 @@ impl RefBoardDoc {
             next_note_tone_idx: 1,
             next_home_img_idx: 0,
             drag: None,
+            sem_log: SemanticLogger::new("refboard"),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
         doc.init_showcase_board();
+        doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "refboard",
+            &format!("cards={} zoom={}%", doc.cards.len(), doc.zoom_pct),
+        );
         doc
     }
 
@@ -393,6 +425,40 @@ impl RefBoardDoc {
         self.select_card_by_id(id);
     }
 
+    /// Scroll selection through the Z-ordered card stack (topmost = 0).
+    pub fn scroll_card_selection(&mut self, dir: &str) -> bool {
+        let mut order = self.cards_z_ascending();
+        order.reverse();
+        if order.is_empty() {
+            return false;
+        }
+        let cur_pos = self
+            .selected_id
+            .and_then(|sid| order.iter().position(|&i| self.cards[i].id == sid))
+            .unwrap_or(0);
+        let last = order.len() - 1;
+        let s = dir.trim();
+        let next_pos = if s.eq_ignore_ascii_case("up") || s.eq_ignore_ascii_case("prev") {
+            cur_pos.saturating_sub(1)
+        } else if s.eq_ignore_ascii_case("down") || s.eq_ignore_ascii_case("next") {
+            (cur_pos + 1).min(last)
+        } else if s.eq_ignore_ascii_case("page_up") || s.eq_ignore_ascii_case("pageup") {
+            cur_pos.saturating_sub(MAX_VISIBLE_CARD_LIST)
+        } else if s.eq_ignore_ascii_case("page_down") || s.eq_ignore_ascii_case("pagedown") {
+            (cur_pos + MAX_VISIBLE_CARD_LIST).min(last)
+        } else if s.eq_ignore_ascii_case("top") || s.eq_ignore_ascii_case("home") || s.eq_ignore_ascii_case("first") {
+            0
+        } else if s.eq_ignore_ascii_case("bottom") || s.eq_ignore_ascii_case("end") || s.eq_ignore_ascii_case("last") {
+            last
+        } else if let Some(v) = app_semantic::parse_adjust_delta(s, cur_pos as i32, 1, 0, last as i32) {
+            v.max(0) as usize
+        } else {
+            return false;
+        };
+        let id = self.cards[order[next_pos]].id;
+        self.select_card_by_id(id)
+    }
+
     /// Hit-test topmost card at screen coordinates `(sx, sy)`.
     pub fn hit_card_at_screen(&self, sx: i32, sy: i32) -> Option<u32> {
         let order = self.cards_z_ascending();
@@ -537,6 +603,32 @@ impl RefBoardDoc {
         if target == card.scale_pct {
             self.status = format!("Card scale at limit ({target}%)");
             return false;
+        }
+        self.push_undo();
+        if let Some(c) = self.selected_card_mut() {
+            c.scale_pct = target;
+            let title = c.title.clone();
+            self.status = format!("Scaled '{title}' to {target}%");
+            return true;
+        }
+        false
+    }
+
+    pub fn set_selected_scale_pct(&mut self, target_pct: i32) -> bool {
+        let Some(card) = self.selected_card() else {
+            self.status = String::from("Select a card to scale");
+            return false;
+        };
+        if card.locked {
+            let title = card.title.clone();
+            self.status = format!("'{title}' is locked — unlock (L) to scale");
+            self.sem_log.log_error(now_ms(), 0, "card.scale", &title, "card is locked");
+            return false;
+        }
+        let target = target_pct.clamp(MIN_CARD_SCALE, MAX_CARD_SCALE);
+        if target == card.scale_pct {
+            self.status = format!("Card scale at {target}%");
+            return true;
         }
         self.push_undo();
         if let Some(c) = self.selected_card_mut() {
@@ -902,8 +994,20 @@ impl RefBoardDoc {
             chosen
         };
 
-        let bytes = fs.read_file(&target_path, 4 * 1024 * 1024)?;
-        let decoded = decode_image(&bytes)?;
+        let bytes = match fs.read_file(&target_path, 4 * 1024 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "image.import", &target_path, &e);
+                return Err(e);
+            }
+        };
+        let decoded = match decode_image(&bytes) {
+            Ok(d) => d,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "image.decode", &target_path, &e);
+                return Err(e);
+            }
+        };
         let fitted = fit_imported_image(&decoded, 220);
         let w = fitted.width as i32;
         let h = fitted.height as i32;
@@ -942,6 +1046,13 @@ impl RefBoardDoc {
         self.status = format!(
             "Imported {} ({}x{} -> {}x{})",
             target_path, decoded.width, decoded.height, w, h
+        );
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "image.import",
+            &target_path,
+            &format!("{}x{} -> {}x{}", decoded.width, decoded.height, w, h),
         );
         Ok(id)
     }
@@ -1320,6 +1431,7 @@ impl RefBoardDoc {
     // ========================================================================
 
     pub fn export_moodboard_png(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
+        let ts = now_ms();
         let png = encode_flattened_moodboard_png(
             &self.cards,
             &self.images,
@@ -1327,24 +1439,56 @@ impl RefBoardDoc {
             self.global_grayscale,
         );
         let len = png.len();
-        fs.write_file(DEFAULT_PNG_EXPORT_PATH, &png)?;
+        if let Err(e) = fs.write_file(DEFAULT_PNG_EXPORT_PATH, &png) {
+            self.sem_log.log_error(ts, 0, "export.png", DEFAULT_PNG_EXPORT_PATH, &e);
+            return Err(e);
+        }
         self.status = format!("Exported {} ({} B)", DEFAULT_PNG_EXPORT_PATH, len);
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.png",
+            DEFAULT_PNG_EXPORT_PATH,
+            &format!("{} B", len),
+        );
         Ok(len)
     }
 
     pub fn export_palette_gpl_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
+        let ts = now_ms();
         let gpl = export_palette_gpl(&self.board_title, &self.palette);
         let len = gpl.len();
-        fs.write_file(DEFAULT_GPL_EXPORT_PATH, gpl.as_bytes())?;
+        if let Err(e) = fs.write_file(DEFAULT_GPL_EXPORT_PATH, gpl.as_bytes()) {
+            self.sem_log.log_error(ts, 0, "export.gpl", DEFAULT_GPL_EXPORT_PATH, &e);
+            return Err(e);
+        }
         self.status = format!("Exported GIMP palette {} ({} B)", DEFAULT_GPL_EXPORT_PATH, len);
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.gpl",
+            DEFAULT_GPL_EXPORT_PATH,
+            &format!("{} B", len),
+        );
         Ok(len)
     }
 
     pub fn export_palette_hex_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
+        let ts = now_ms();
         let hex = export_palette_hex(&self.palette);
         let len = hex.len();
-        fs.write_file(DEFAULT_HEX_EXPORT_PATH, hex.as_bytes())?;
+        if let Err(e) = fs.write_file(DEFAULT_HEX_EXPORT_PATH, hex.as_bytes()) {
+            self.sem_log.log_error(ts, 0, "export.hex", DEFAULT_HEX_EXPORT_PATH, &e);
+            return Err(e);
+        }
         self.status = format!("Exported Hex palette {} ({} B)", DEFAULT_HEX_EXPORT_PATH, len);
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.hex",
+            DEFAULT_HEX_EXPORT_PATH,
+            &format!("{} B", len),
+        );
         Ok(len)
     }
 
@@ -1358,6 +1502,7 @@ impl RefBoardDoc {
     }
 
     pub fn save_board_json(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
+        let ts = now_ms();
         let path = self.board_json_path();
         let json = serialize_board_json(
             &self.board_title,
@@ -1369,24 +1514,54 @@ impl RefBoardDoc {
             &self.cards,
         );
         let len = json.len();
-        fs.write_file(&path, json.as_bytes())?;
+        if let Err(e) = fs.write_file(&path, json.as_bytes()) {
+            self.sem_log.log_error(ts, 0, "board.save", &path, &e);
+            return Err(e);
+        }
         self.dirty = false;
         self.status = format!("Saved {} ({} cards, {} B)", path, self.cards.len(), len);
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "board.save",
+            &path,
+            &format!("{} B ({} cards)", len, self.cards.len()),
+        );
         Ok(len)
     }
 
     pub fn load_board_json(&mut self, fs: &dyn FsBackend) -> Result<usize, String> {
+        let ts = now_ms();
         let trimmed = String::from(self.file_path.trim());
         let lower = trimmed.to_ascii_lowercase();
         // Also support loading `.gpl` or `.hex` palettes directly into the 8-slot Board Palette
         if lower.ends_with(".gpl") || lower.ends_with(".hex") {
-            let bytes = fs.read_file(&trimmed, 256 * 1024)?;
-            let text = core::str::from_utf8(&bytes)
-                .map_err(|_| String::from("Invalid UTF-8 palette file"))?;
+            let bytes = match fs.read_file(&trimmed, 256 * 1024) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.sem_log.log_error(ts, 0, "palette.load", &trimmed, &e);
+                    return Err(e);
+                }
+            };
+            let text = match core::str::from_utf8(&bytes) {
+                Ok(t) => t,
+                Err(_) => {
+                    let err = String::from("Invalid UTF-8 palette file");
+                    self.sem_log.log_error(ts, 0, "palette.load", &trimmed, &err);
+                    return Err(err);
+                }
+            };
             let parsed = if lower.ends_with(".gpl") {
-                parse_palette_gpl(text)?
+                parse_palette_gpl(text)
             } else {
-                parse_palette_hex(text)?
+                parse_palette_hex(text)
+            };
+            let parsed = match parsed {
+                Ok(p) => p,
+                Err(e) => {
+                    self.sem_log.log_error(ts, 0, "palette.load", &trimmed, &e);
+                    return Err(e);
+                }
             };
             self.push_undo();
             let count = parsed.len().min(PALETTE_SLOTS);
@@ -1396,13 +1571,39 @@ impl RefBoardDoc {
             let sw = &self.palette[self.active_swatch];
             self.sampled_rgb = (sw.r, sw.g, sw.b);
             self.status = format!("Loaded {count} swatches from {trimmed}");
+            self.sem_log.log_file(
+                ts,
+                LogActor::App,
+                "palette.load",
+                &trimmed,
+                &format!("{} swatches", count),
+            );
             return Ok(count);
         }
 
         let path = self.board_json_path();
-        let bytes = fs.read_file(&path, 2 * 1024 * 1024)?;
-        let text = core::str::from_utf8(&bytes).map_err(|_| String::from("Invalid UTF-8 JSON"))?;
-        let loaded = deserialize_board_json(text, fs)?;
+        let bytes = match fs.read_file(&path, 2 * 1024 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(ts, 0, "board.load", &path, &e);
+                return Err(e);
+            }
+        };
+        let text = match core::str::from_utf8(&bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                let err = String::from("Invalid UTF-8 JSON");
+                self.sem_log.log_error(ts, 0, "board.load", &path, &err);
+                return Err(err);
+            }
+        };
+        let loaded = match deserialize_board_json(text, fs) {
+            Ok(l) => l,
+            Err(e) => {
+                self.sem_log.log_error(ts, 0, "board.load", &path, &e);
+                return Err(e);
+            }
+        };
         self.board_title = loaded.board_title;
         self.cam_x = loaded.cam_x;
         self.cam_y = loaded.cam_y;
@@ -1421,6 +1622,13 @@ impl RefBoardDoc {
         self.dirty = false;
         let count = self.cards.len();
         self.status = format!("Loaded {} ({} cards)", path, count);
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "board.load",
+            &path,
+            &format!("{} cards", count),
+        );
         Ok(count)
     }
 }

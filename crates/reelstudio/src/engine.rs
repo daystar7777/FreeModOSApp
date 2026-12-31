@@ -3,6 +3,7 @@
 //! `FsBackend` project save/load/export integration.
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use studio_io::{parent_dir, FsBackend};
 
 use crate::export::{
@@ -18,6 +19,22 @@ use crate::model::{
 use crate::showcase::{build_blank_project, build_launch_showcase, make_new_clip};
 
 pub const MAX_UNDO: usize = 24;
+
+/// Cross-target monotonic/wall timestamp in milliseconds (pure integer, zero float).
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 
 #[derive(Debug, Clone)]
 struct UndoSnapshot {
@@ -37,6 +54,7 @@ pub struct ReelDocument {
     pub dirty: bool,
     pub status: String,
     pub last_export: String,
+    pub sem_log: SemanticLogger,
     undo_stack: Vec<UndoSnapshot>,
     redo_stack: Vec<UndoSnapshot>,
 }
@@ -46,6 +64,25 @@ impl ReelDocument {
     /// with YouTube Shorts safe-zone ON and playhead mid-Scene 1 for an immediate vibrant preview.
     pub fn new() -> Self {
         let project = build_launch_showcase();
+        let mut sem_log = SemanticLogger::new("reelstudio");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "reelstudio",
+            &format!(
+                "clips={} bpm={} safe={}",
+                project.clips.len(),
+                project.bpm,
+                project.safe_zone.short_label()
+            ),
+        );
         Self {
             project,
             active_clip: 0,
@@ -56,6 +93,7 @@ impl ReelDocument {
             dirty: false,
             status: String::from("Ready — FreeModOS 60s Launch Reel (Shorts Safe ON, 128 BPM)"),
             last_export: String::from("GIF · PNG · SRT · FFmpeg ready"),
+            sem_log,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -305,6 +343,13 @@ impl ReelDocument {
     pub fn add_clip(&mut self) {
         if self.project.clips.len() >= MAX_CLIPS {
             self.status = format!("Maximum {} clips reached", MAX_CLIPS);
+            self.sem_log.log_error(
+                now_ms(),
+                0,
+                "clip.add",
+                "timeline",
+                &format!("max {} clips reached", MAX_CLIPS),
+            );
             return;
         }
         self.push_undo();
@@ -321,6 +366,13 @@ impl ReelDocument {
     pub fn duplicate_active_clip(&mut self) {
         if self.project.clips.len() >= MAX_CLIPS {
             self.status = format!("Maximum {} clips reached", MAX_CLIPS);
+            self.sem_log.log_error(
+                now_ms(),
+                0,
+                "clip.dup",
+                "timeline",
+                &format!("max {} clips reached", MAX_CLIPS),
+            );
             return;
         }
         self.push_undo();
@@ -343,6 +395,8 @@ impl ReelDocument {
     pub fn delete_active_clip(&mut self) {
         if self.project.clips.len() <= 1 {
             self.status = String::from("Cannot delete the last clip");
+            self.sem_log
+                .log_error(now_ms(), 0, "clip.delete", "timeline", "cannot delete last clip");
             return;
         }
         self.push_undo();
@@ -590,19 +644,54 @@ impl ReelDocument {
     }
 
     pub fn save_project_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
+        let ts = now_ms();
         let json = serialize_project_json(&self.project);
         let bytes = json.as_bytes();
-        Self::write_with_dirs(fs, &self.project_path, bytes)?;
+        if let Err(e) = Self::write_with_dirs(fs, &self.project_path, bytes) {
+            self.sem_log
+                .log_error(ts, 0, "project.save", &self.project_path, &e);
+            return Err(e);
+        }
         self.dirty = false;
         self.status = format!("Saved {} ({} B)", self.project_path, bytes.len());
         self.last_export = format!("Saved .reel.json ({} B)", bytes.len());
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "project.save",
+            &self.project_path,
+            &format!("{} B ({} clips)", bytes.len(), self.project.clips.len()),
+        );
         Ok(bytes.len())
     }
 
     pub fn load_project_from_fs(&mut self, fs: &dyn FsBackend) -> Result<usize, String> {
-        let raw = fs.read_file(&self.project_path, 256 * 1024)?;
-        let text = core::str::from_utf8(&raw).map_err(|_| String::from("Invalid UTF-8 project file"))?;
-        let parsed = parse_project_json(text)?;
+        let ts = now_ms();
+        let raw = match fs.read_file(&self.project_path, 256 * 1024) {
+            Ok(r) => r,
+            Err(e) => {
+                self.sem_log
+                    .log_error(ts, 0, "project.load", &self.project_path, &e);
+                return Err(e);
+            }
+        };
+        let text = match core::str::from_utf8(&raw) {
+            Ok(t) => t,
+            Err(_) => {
+                let err = String::from("Invalid UTF-8 project file");
+                self.sem_log
+                    .log_error(ts, 0, "project.load", &self.project_path, &err);
+                return Err(err);
+            }
+        };
+        let parsed = match parse_project_json(text) {
+            Ok(p) => p,
+            Err(e) => {
+                self.sem_log
+                    .log_error(ts, 0, "project.load", &self.project_path, &e);
+                return Err(e);
+            }
+        };
         self.push_undo();
         self.project = parsed;
         self.active_clip = 0;
@@ -614,40 +703,95 @@ impl ReelDocument {
             self.project_path,
             self.project.clips.len()
         );
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "project.load",
+            &self.project_path,
+            &format!("{} B ({} clips)", raw.len(), self.project.clips.len()),
+        );
         Ok(raw.len())
     }
 
     pub fn export_gif_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
+        let ts = now_ms();
         let bytes = export_animated_gif_bytes(&self.project);
-        Self::write_with_dirs(fs, EXPORT_GIF_PATH, &bytes)?;
+        if let Err(e) = Self::write_with_dirs(fs, EXPORT_GIF_PATH, &bytes) {
+            self.sem_log
+                .log_error(ts, 0, "export.gif", EXPORT_GIF_PATH, &e);
+            return Err(e);
+        }
         self.status = format!("Exported GIF89a: {} ({} B)", EXPORT_GIF_PATH, bytes.len());
         self.last_export = format!("GIF89a -> {} ({} KB)", EXPORT_GIF_PATH, (bytes.len() + 512) / 1024);
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.gif",
+            EXPORT_GIF_PATH,
+            &format!("{} B", bytes.len()),
+        );
         Ok(bytes.len())
     }
 
     pub fn export_cover_png_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
+        let ts = now_ms();
         let bytes = export_cover_png_bytes(&self.project, self.playhead_ms);
-        Self::write_with_dirs(fs, EXPORT_PNG_PATH, &bytes)?;
+        if let Err(e) = Self::write_with_dirs(fs, EXPORT_PNG_PATH, &bytes) {
+            self.sem_log
+                .log_error(ts, 0, "export.png", EXPORT_PNG_PATH, &e);
+            return Err(e);
+        }
         self.status = format!("Exported Cover PNG: {} ({} B)", EXPORT_PNG_PATH, bytes.len());
         self.last_export = format!("PNG -> {} ({} KB)", EXPORT_PNG_PATH, (bytes.len() + 512) / 1024);
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.png",
+            EXPORT_PNG_PATH,
+            &format!("{} B", bytes.len()),
+        );
         Ok(bytes.len())
     }
 
     pub fn export_srt_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
+        let ts = now_ms();
         let text = export_srt_string(&self.project);
         let bytes = text.as_bytes();
-        Self::write_with_dirs(fs, EXPORT_SRT_PATH, bytes)?;
+        if let Err(e) = Self::write_with_dirs(fs, EXPORT_SRT_PATH, bytes) {
+            self.sem_log
+                .log_error(ts, 0, "export.srt", EXPORT_SRT_PATH, &e);
+            return Err(e);
+        }
         self.status = format!("Exported SRT: {} ({} B)", EXPORT_SRT_PATH, bytes.len());
         self.last_export = format!("SRT -> {} ({} B)", EXPORT_SRT_PATH, bytes.len());
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.srt",
+            EXPORT_SRT_PATH,
+            &format!("{} B", bytes.len()),
+        );
         Ok(bytes.len())
     }
 
     pub fn export_ffmpeg_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
+        let ts = now_ms();
         let text = export_ffmpeg_script(&self.project);
         let bytes = text.as_bytes();
-        Self::write_with_dirs(fs, EXPORT_FFMPEG_PATH, bytes)?;
+        if let Err(e) = Self::write_with_dirs(fs, EXPORT_FFMPEG_PATH, bytes) {
+            self.sem_log
+                .log_error(ts, 0, "export.ffmpeg", EXPORT_FFMPEG_PATH, &e);
+            return Err(e);
+        }
         self.status = format!("Exported FFmpeg script: {} ({} B)", EXPORT_FFMPEG_PATH, bytes.len());
         self.last_export = format!("FFmpeg -> {} ({} B)", EXPORT_FFMPEG_PATH, bytes.len());
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.ffmpeg",
+            EXPORT_FFMPEG_PATH,
+            &format!("{} B", bytes.len()),
+        );
         Ok(bytes.len())
     }
 }

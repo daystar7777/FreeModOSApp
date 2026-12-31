@@ -21,13 +21,21 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::QrDocument::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use alloc::collections::BTreeSet;
     use alloc::{format, string::String, vec::Vec};
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, SCHEMA_JSON_MAX, ST_INTERACTIVE, ST_SECRET,
+    };
     use studio_io::{decode_image, FsBackend, MemoryFs};
 
     use crate::barcode::{
@@ -50,11 +58,13 @@ mod tests {
         version_info_bits, version_spec, QrEcc,
     };
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_CAPTION_INPUT, NID_CAPTION_TOGGLE,
-        NID_ECC_BASE, NID_LOAD, NID_MODE_BASE, NID_PANEL_PDF, NID_PANEL_PNG, NID_PANEL_SVG,
-        NID_QUIET_2, NID_QUIET_4, NID_REDO, NID_SAVE, NID_SLOT_BASE, NID_STYLE_ROUNDED,
-        NID_TB_PDF, NID_TB_PNG, NID_TB_SVG, NID_TEMPLATE_BASE, NID_THEME_BASE, NID_UNDO,
-        NID_VERIFY_ISO,
+        build_semantic_tree, build_tree_for_dispatch, handle_semantic_act,
+        handle_semantic_act_with_effect, schema_json, SemanticEffect, COMMANDS, NID_APP_CTL,
+        NID_CAPTION_INPUT, NID_CAPTION_TOGGLE, NID_ECC_BASE, NID_LOAD, NID_MODE_BASE,
+        NID_PANEL_PDF, NID_PANEL_PNG, NID_PANEL_SVG, NID_PAYLOAD_PREVIEW, NID_PREVIEW_STAGE,
+        NID_QUIET_2, NID_QUIET_4, NID_QUIET_SLIDER, NID_REDO, NID_SAVE, NID_SLOT_BASE,
+        NID_STYLE_ROUNDED, NID_TB_PDF, NID_TB_PNG, NID_TB_SVG, NID_TEMPLATE_BASE, NID_THEME_BASE,
+        NID_UNDO, NID_VERIFY_ISO,
     };
 
     #[test]
@@ -380,11 +390,11 @@ mod tests {
         let mut doc = QrDocument::new();
         let mut fs = MemoryFs::new();
 
-        // Check semantic tree invariants across ALL 5 payload templates!
+        // Check semantic tree v3 invariants across ALL 5 payload templates!
         for tpl in PayloadTemplate::ALL {
             doc.set_template(tpl);
             let tree = build_semantic_tree(&doc);
-            tree.assert_valid(WIN_W, WIN_H);
+            tree.assert_valid_v3(WIN_W, WIN_H);
 
             let interactive_cnt = tree
                 .nodes()
@@ -557,12 +567,236 @@ mod tests {
 
         // Verify hit_ui hits all toolbar & right panel controls accurately
         let tree = build_semantic_tree(&doc);
+        tree.assert_valid_v3(WIN_W, WIN_H);
         let interactive = tree
             .nodes()
             .iter()
             .filter(|n| (n.states & ST_INTERACTIVE) != 0)
             .count();
-        assert_eq!(tree.len(), 51);
-        assert_eq!(interactive, 47);
+        assert_eq!(tree.len(), 53);
+        assert_eq!(interactive, 49);
+    }
+
+    #[test]
+    fn semantic_v3_commands_set_value_fallback_scroll_adjust_and_wifi_redaction() {
+        let mut doc = QrDocument::new();
+        let mut fs = MemoryFs::new();
+
+        // 1. Verify NID_APP_CTL, Canvas, and Quiet Zone Slider roles
+        let tree0 = build_semantic_tree(&doc);
+        tree0.assert_valid_v3(WIN_W, WIN_H);
+        assert_eq!(tree0.find(NID_APP_CTL).unwrap().role, Role::Command);
+        assert_eq!(tree0.find(NID_PREVIEW_STAGE).unwrap().role, Role::Canvas);
+        assert_eq!(tree0.find(NID_QUIET_SLIDER).unwrap().role, Role::Slider);
+
+        // 2. Commands on NID_APP_CTL (Command + SetValue fallback)
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("ecc h")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.state.ecc, QrEcc::H);
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::SetValue("theme emerald")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.state.theme, ColorTheme::EmeraldStudio);
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("style rounded")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.state.module_style, ModuleStyle::Rounded);
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("url https://docs.freemodos.com ref=v3")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.payload, "https://docs.freemodos.com?ref=v3");
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::Command("caption FreeModOS QR v3")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.state.caption, "FreeModOS QR v3");
+
+        // Export SVG, PNG, PDF & Save/Load via NID_APP_CTL commands
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export svg")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export png")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("export pdf")),
+            SemanticOutcome::Ok
+        );
+        assert!(fs.read_file(DEFAULT_SVG_PATH, 256 * 1024).is_ok());
+        assert!(fs.read_file(DEFAULT_PNG_PATH, 2 * 1024 * 1024).is_ok());
+        assert!(fs.read_file(DEFAULT_PDF_PATH, 2 * 1024 * 1024).is_ok());
+
+        let (out_copy, eff_copy) = handle_semantic_act_with_effect(
+            &mut doc,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("copy"),
+        );
+        assert_eq!((out_copy, eff_copy), (SemanticOutcome::Ok, SemanticEffect::CopyPayload));
+
+        // 3. Scroll & Adjust on Canvas and Slider
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_QUIET_SLIDER, SemanticAction::Adjust("min")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.state.quiet_modules, 2);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_QUIET_SLIDER, SemanticAction::Adjust("+2")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.state.quiet_modules, 4);
+
+        let prev_theme = doc.state.theme;
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_PREVIEW_STAGE, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_ne!(doc.state.theme, prev_theme);
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_PREVIEW_STAGE, SemanticAction::Adjust("dec")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.state.ecc, QrEcc::Q);
+
+        // 4. Wi-Fi password redaction in SemanticTree AND SemanticLogger
+        let secret_pass = "SuperSecretWifi9876!";
+        let wifi_cmd = format!("wifi ssid=StudioLab password={secret_pass} sec=wpa hidden=true");
+        let pre_tree = build_tree_for_dispatch(&doc, NID_APP_CTL, &wifi_cmd);
+        let mut logger = SemanticLogger::new("qrstudio");
+        let out_wifi = dispatch_action_logged(
+            NID_APP_CTL,
+            7,
+            Some(SemanticAction::SetValue(&wifi_cmd)),
+            &mut logger,
+            1000,
+            Some(&pre_tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out_wifi, SemanticOutcome::Ok);
+        assert_eq!(doc.state.template, PayloadTemplate::Wifi);
+        assert_eq!(doc.state.wifi_password, secret_pass);
+        assert!(doc.payload.contains(secret_pass), "real QR payload must encode actual passphrase");
+
+        // Verify semantic tree redacts Wi-Fi passphrase EVERYWHERE
+        let wifi_tree = build_semantic_tree(&doc);
+        wifi_tree.assert_valid_v3(WIN_W, WIN_H);
+        let pass_node = wifi_tree.find(NID_SLOT_BASE + 1).expect("Wi-Fi password node");
+        assert_eq!(pass_node.role, Role::Password);
+        assert_ne!(pass_node.states & ST_SECRET, 0);
+        assert!(pass_node.value.is_empty());
+        for node in wifi_tree.nodes() {
+            assert!(
+                !node.value.contains(secret_pass) && !node.label.contains(secret_pass),
+                "Wi-Fi passphrase leaked in semantic node {}: {:?}",
+                node.id,
+                node
+            );
+        }
+        assert!(wifi_tree.find(NID_PAYLOAD_PREVIEW).unwrap().value.contains("P:[REDACTED]"));
+        assert!(wifi_tree.find(NID_PREVIEW_STAGE).unwrap().value.contains("P:[REDACTED]"));
+
+        // Also test direct SetValue on password node via dispatch_action_logged
+        let out_slot = dispatch_action_logged(
+            NID_SLOT_BASE + 1,
+            8,
+            Some(SemanticAction::SetValue("AnotherPlainPass42")),
+            &mut logger,
+            1200,
+            Some(&wifi_tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out_slot, SemanticOutcome::Ok);
+        for e in logger.entries() {
+            assert!(!e.detail.contains(secret_pass));
+            assert!(!e.detail.contains("AnotherPlainPass42"));
+        }
+        assert_eq!(logger.last().unwrap().detail, "[REDACTED]");
+        assert!(logger.last().unwrap().sensitive);
+        for e in doc.sem_log.entries() {
+            assert!(!e.detail.contains(secret_pass));
+            assert!(!e.detail.contains("AnotherPlainPass42"));
+        }
+
+        // 5. help, schema, status & malformed commands
+        for verb in ["help", "schema", "status", "verify", "vcard name=Ada org=Labs", "email to=a@b.c plain=on", "ean 880123456789 product=Kit", "preset 0", "undo", "redo", "reset"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(verb)),
+                SemanticOutcome::Ok,
+                "expected Ok for command: {verb}"
+            );
+        }
+        for bad in ["", "nope", "mode unknown", "ecc z", "theme rainbow", "export bmp", "preset 99"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for command: {bad}"
+            );
+        }
+
+        // 6. Verify strict ring bound & redaction on logger
+        let mut dispatch_log = SemanticLogger::new("qrstudio");
+        let tree_ctl = build_semantic_tree(&doc);
+        assert_eq!(
+            dispatch_action_logged(
+                NID_APP_CTL,
+                99,
+                Some(SemanticAction::SetValue("status")),
+                &mut dispatch_log,
+                500,
+                Some(&tree_ctl),
+                |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(dispatch_log.last().unwrap().kind, LogKind::Cmd);
+        assert_logger_bounded_and_redacted(&mut dispatch_log);
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_synced_with_file() {
+        let doc = QrDocument::new();
+        let json = schema_json(&doc);
+        assert!(json.len() <= SCHEMA_JSON_MAX, "schema exceeds 8 KiB: {}", json.len());
+        assert!(json.contains("\"app_id\":\"qrstudio\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(json.contains(&needle), "missing verb {}", cmd.verb);
+        }
+        let on_disk = include_str!("../semantic.schema.json").trim();
+        assert!(on_disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(on_disk, json, "semantic.schema.json must match schema_json(&QrDocument::new())");
     }
 }

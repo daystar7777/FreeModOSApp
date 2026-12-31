@@ -22,7 +22,13 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let l = engine::layout();
+        let state = engine::AppState::new();
+        println!("{}", semantic::schema_json(&state, &l));
+    }
+}
 
 #[cfg(all(test, not(target_os = "none")))]
 mod tests;

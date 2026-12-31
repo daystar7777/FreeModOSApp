@@ -21,12 +21,20 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::ScreenCraftDoc::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use alloc::{collections::BTreeSet, string::String};
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use alloc::{collections::BTreeSet, format, string::String};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, SemanticAction,
+        SemanticLogger, SemanticOutcome, SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use studio_io::{decode_image, encode_png, FsBackend, MemoryFs, RgbaImage};
 
     use crate::compositor::{composite_frame, compute_zoom_crop};
@@ -41,13 +49,14 @@ mod tests {
         Wallpaper, CAPTURE_H, CAPTURE_W, MAX_UNDO, OUT_H, OUT_W,
     };
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_CAPTURE_FRAME, NID_CLICK_RIPPLE,
-        NID_DEL_FRAME, NID_DROP_SHADOW, NID_DUP_FRAME, NID_EXPORT_GIF, NID_EXPORT_MP4,
-        NID_EXPORT_PNG, NID_EXPORT_STRIP, NID_FPS_BASE, NID_FRAME_CARD_BASE, NID_HUD_INPUT,
-        NID_HUD_PRESET_BASE, NID_IMPORT_PATH, NID_IMPORT_PNG, NID_LOAD_PROJECT, NID_PADDING_BASE,
-        NID_PLAY_PAUSE, NID_PROJECT_PATH, NID_RADIUS_BASE, NID_REDO, NID_SAVE_PROJECT,
-        NID_SPEED_BASE, NID_STAGE, NID_TITLE_CHROME, NID_TRIM_FULL, NID_TRIM_IN, NID_TRIM_OUT,
-        NID_UNDO, NID_WALLPAPER_BASE, NID_ZOOM_AUTO, NID_ZOOM_BASE,
+        build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_APP_CTL,
+        NID_CAPTURE_FRAME, NID_CLICK_RIPPLE, NID_DEL_FRAME, NID_DROP_SHADOW, NID_DUP_FRAME,
+        NID_EXPORT_GIF, NID_EXPORT_MP4, NID_EXPORT_PNG, NID_EXPORT_STRIP, NID_FPS_BASE,
+        NID_FRAME_CARD_BASE, NID_HUD_INPUT, NID_HUD_PRESET_BASE, NID_IMPORT_PATH, NID_IMPORT_PNG,
+        NID_LOAD_PROJECT, NID_PADDING_BASE, NID_PLAY_PAUSE, NID_PROJECT_PATH, NID_RADIUS_BASE,
+        NID_REDO, NID_SAVE_PROJECT, NID_SPEED_BASE, NID_STAGE, NID_TIMELINE_STRIP,
+        NID_TITLE_CHROME, NID_TRIM_FULL, NID_TRIM_IN, NID_TRIM_OUT, NID_UNDO, NID_WALLPAPER_BASE,
+        NID_ZOOM_AUTO, NID_ZOOM_BASE,
     };
 
     #[test]
@@ -328,7 +337,7 @@ mod tests {
         let mut doc = ScreenCraftDoc::new();
 
         let tree = build_semantic_tree(&doc);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
 
         let total_nodes = tree.len();
         let interactive_nodes = tree
@@ -336,8 +345,8 @@ mod tests {
             .iter()
             .filter(|n| (n.states & ST_INTERACTIVE) != 0)
             .count();
-        assert_eq!(total_nodes, 71, "expected 71 semantic nodes on 10-frame showcase");
-        assert_eq!(interactive_nodes, 70, "expected 70 interactive semantic controls");
+        assert_eq!(total_nodes, 73, "expected 73 semantic nodes on 10-frame showcase");
+        assert_eq!(interactive_nodes, 72, "expected 72 interactive semantic controls");
         assert!(total_nodes <= 96, "total nodes {total_nodes} exceeds 96");
         assert!(
             (35..=80).contains(&interactive_nodes),
@@ -536,7 +545,7 @@ mod tests {
 
         // Semantic tree after all mutations remains strictly valid & fingerprint updates
         let tree_after = build_semantic_tree(&doc);
-        tree_after.assert_valid(WIN_W, WIN_H);
+        tree_after.assert_valid_v3(WIN_W, WIN_H);
         assert_ne!(tree.fingerprint(), tree_after.fingerprint());
         let _ = String::from("ok");
     }
@@ -583,17 +592,22 @@ mod tests {
             .filter(|n| (n.states & ST_INTERACTIVE) != 0)
             .collect();
 
-        // Every interactive node center hits a valid UiTarget, and no two interactive rects overlap
+        // Every interactive node center hits a valid UiTarget, and no two sibling interactive rects overlap
         for (i, a) in interactive.iter().enumerate() {
-            let cx = a.rect.left + a.rect.width() / 2;
-            let cy = a.rect.top + a.rect.height() / 2;
-            assert!(
-                crate::layout::hit_ui(cx, cy, doc.visible_timeline_count()).is_some(),
-                "interactive node {} ('{}') center ({cx},{cy}) did not hit any UiTarget",
-                a.id,
-                a.label
-            );
+            if a.id != NID_APP_CTL && a.id != NID_TIMELINE_STRIP {
+                let cx = a.rect.left + a.rect.width() / 2;
+                let cy = a.rect.top + a.rect.height() / 2;
+                assert!(
+                    crate::layout::hit_ui(cx, cy, doc.visible_timeline_count()).is_some(),
+                    "interactive node {} ('{}') center ({cx},{cy}) did not hit any UiTarget",
+                    a.id,
+                    a.label
+                );
+            }
             for b in interactive.iter().skip(i + 1) {
+                if a.parent_id == b.id || b.parent_id == a.id {
+                    continue;
+                }
                 let overlap_x = a.rect.left < b.rect.right && b.rect.left < a.rect.right;
                 let overlap_y = a.rect.top < b.rect.bottom && b.rect.top < a.rect.bottom;
                 assert!(
@@ -634,7 +648,7 @@ mod tests {
 
         // Semantic tree stays <= 96 nodes even with 12+ frames
         let tree = build_semantic_tree(&doc);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
         assert!(tree.len() <= 96);
     }
 
@@ -653,5 +667,291 @@ mod tests {
 
         doc.import_path = String::from("/home/does_not_exist.png");
         assert!(doc.import_png_frame(&fs).is_err());
+    }
+
+    fn validate_json(s: &str) -> Result<(), String> {
+        struct Parser<'a> {
+            b: &'a [u8],
+            i: usize,
+        }
+        impl<'a> Parser<'a> {
+            fn ws(&mut self) {
+                while self.i < self.b.len()
+                    && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t')
+                {
+                    self.i += 1;
+                }
+            }
+            fn peek(&self) -> Option<u8> {
+                self.b.get(self.i).copied()
+            }
+            fn value(&mut self) -> Result<(), String> {
+                self.ws();
+                match self.peek() {
+                    Some(b'{') => self.object(),
+                    Some(b'[') => self.array(),
+                    Some(b'"') => self.string(),
+                    Some(b'0'..=b'9' | b'-') => self.number(),
+                    Some(b't') if self.b[self.i..].starts_with(b"true") => {
+                        self.i += 4;
+                        Ok(())
+                    }
+                    Some(b'f') if self.b[self.i..].starts_with(b"false") => {
+                        self.i += 5;
+                        Ok(())
+                    }
+                    Some(b'n') if self.b[self.i..].starts_with(b"null") => {
+                        self.i += 4;
+                        Ok(())
+                    }
+                    other => Err(format!("unexpected {:?} at {}", other, self.i)),
+                }
+            }
+            fn object(&mut self) -> Result<(), String> {
+                self.i += 1;
+                self.ws();
+                if self.peek() == Some(b'}') {
+                    self.i += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.ws();
+                    self.string()?;
+                    self.ws();
+                    if self.peek() != Some(b':') {
+                        return Err(format!("expected ':' at {}", self.i));
+                    }
+                    self.i += 1;
+                    self.value()?;
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b'}') => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        other => return Err(format!("expected ',' or '}}' at {}: {:?}", self.i, other)),
+                    }
+                }
+            }
+            fn array(&mut self) -> Result<(), String> {
+                self.i += 1;
+                self.ws();
+                if self.peek() == Some(b']') {
+                    self.i += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.value()?;
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b']') => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        other => return Err(format!("expected ',' or ']' at {}: {:?}", self.i, other)),
+                    }
+                }
+            }
+            fn string(&mut self) -> Result<(), String> {
+                if self.peek() != Some(b'"') {
+                    return Err(format!("expected '\"' at {}", self.i));
+                }
+                self.i += 1;
+                while self.i < self.b.len() {
+                    match self.b[self.i] {
+                        b'"' => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        b'\\' => {
+                            self.i += 1;
+                            match self.peek() {
+                                Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
+                                    self.i += 1;
+                                }
+                                Some(b'u') => {
+                                    self.i += 1;
+                                    if self.i + 4 > self.b.len()
+                                        || !self.b[self.i..self.i + 4]
+                                            .iter()
+                                            .all(|c| c.is_ascii_hexdigit())
+                                    {
+                                        return Err(format!("bad \\u escape at {}", self.i));
+                                    }
+                                    self.i += 4;
+                                }
+                                other => return Err(format!("bad escape {:?} at {}", other, self.i)),
+                            }
+                        }
+                        c if c < 0x20 => {
+                            return Err(format!("unescaped control byte {} at {}", c, self.i));
+                        }
+                        _ => self.i += 1,
+                    }
+                }
+                Err(String::from("unterminated string"))
+            }
+            fn number(&mut self) -> Result<(), String> {
+                if self.peek() == Some(b'-') {
+                    self.i += 1;
+                }
+                let start = self.i;
+                while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                    self.i += 1;
+                }
+                if self.i == start {
+                    return Err(format!("bad number at {}", self.i));
+                }
+                Ok(())
+            }
+        }
+        let mut p = Parser { b: s.as_bytes(), i: 0 };
+        p.value()?;
+        p.ws();
+        if p.i != p.b.len() {
+            return Err(format!("trailing bytes at {}", p.i));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn semantic_v3_commands_set_value_fallback_scroll_and_adjust() {
+        let mut fs = MemoryFs::new();
+        let mut doc = ScreenCraftDoc::new();
+
+        // NID_APP_CTL SetValue fallback + Command
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("wallpaper emerald")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.style.wallpaper, Wallpaper::EmeraldGlass);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("capture label=Shot1")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active_frame().label, "Shot1");
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("cursor x=140 y=88")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!((doc.active_frame().cursor_x, doc.active_frame().cursor_y), (140, 88));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("zoom =200")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active_frame().zoom_kf, Some(200));
+
+        // Stage Adjust & Scroll + Timeline ScrollArea Scroll
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_STAGE, SemanticAction::Adjust("-20")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active_frame().zoom_kf, Some(180));
+        let f_before = doc.current_frame;
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_STAGE, SemanticAction::Scroll("next")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.current_frame, f_before + 1);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_TIMELINE_STRIP, SemanticAction::Scroll("prev")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.current_frame, f_before);
+
+        // Trim, FPS, speed, padding, radius, shadow, chrome, hud, help, schema, status
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("trim in=2 out=6")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!((doc.trim_in, doc.trim_out), (1, 5));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("fps 15")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.fps, 15);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("speed 2x")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.speed, SpeedMode::Double);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("hud \"Ctrl+Shift+P\"")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active_frame().key_hud, "Ctrl+Shift+P");
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("help")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("capture"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("schema")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.status.contains("Schema v3"));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("status")),
+            SemanticOutcome::Ok
+        );
+
+        let tree = build_semantic_tree(&doc);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_logger_dispatch_bounded_and_redacted() {
+        let mut fs = MemoryFs::new();
+        let mut doc = ScreenCraftDoc::new();
+        let mut logger = SemanticLogger::new("screencraft");
+        let tree = build_semantic_tree(&doc);
+
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            31,
+            Some(SemanticAction::SetValue("fps 8")),
+            &mut logger,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(doc.fps, 8);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().target, "ScreenCraft Control");
+
+        assert_logger_bounded_and_redacted(&mut logger);
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_matches_checked_in_artifact() {
+        let doc = ScreenCraftDoc::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        validate_json(&json).expect("schema_json must be strictly valid JSON");
+        assert!(json.contains("\"app_id\":\"screencraft\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                json.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+
+        let disk = include_str!("../semantic.schema.json").trim();
+        validate_json(disk).expect("checked-in semantic.schema.json must be valid JSON");
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&ScreenCraftDoc::new())"
+        );
     }
 }

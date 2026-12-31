@@ -19,6 +19,7 @@ mod ui;
 #[cfg(target_os = "none")]
 mod app {
     use alloc::format;
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
     use gui_core::Font8x16;
     use studio_io::NativeFs;
     use uitk::{key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
@@ -30,11 +31,29 @@ mod app {
     };
 
     use crate::engine::{
-        ActionEffect, FocusField, HitTarget, Layout, QuickBarState, WIN_H, WIN_W, WIN_X, WIN_Y,
+        now_ms, ActionEffect, FocusField, HitTarget, Layout, QuickBarState, WIN_H, WIN_W, WIN_X,
+        WIN_Y,
     };
     use crate::model::Scope;
     use crate::semantic;
     use crate::ui::{self, PointerUi};
+
+    fn log_exit(state: &mut QuickBarState, client: &mut GuiClient, wid: u32, reason: &str) {
+        state.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "quickbar",
+            reason,
+        );
+        let _ = state.sem_log.flush_to_os(client, wid);
+    }
 
     fn decode_printable(vk: u16, mods: u32, input: u32) -> Option<char> {
         if let Some(ch) = key_char(vk, mods, input) {
@@ -70,6 +89,7 @@ mod app {
         fs: &mut NativeFs,
         client: &mut GuiClient,
     ) {
+        let ts = now_ms();
         match effect {
             ActionEffect::None => {}
             ActionEffect::LaunchApp {
@@ -85,6 +105,12 @@ mod app {
                             let _ = client.allow_set_foreground(pid as u32);
                         }
                         state.set_status(format!("Launched {label} (pid {pid})"), false);
+                        state.sem_log.log_state(
+                            ts,
+                            "app.launch",
+                            &label,
+                            &format!("pid={pid} path={path}"),
+                        );
                     }
                     Err(e) => {
                         // Retry with `/home` cwd if app data directory does not exist yet
@@ -96,10 +122,23 @@ mod app {
                                     let _ = client.allow_set_foreground(pid as u32);
                                 }
                                 state.set_status(format!("Launched {label} (pid {pid})"), false);
+                                state.sem_log.log_state(
+                                    ts,
+                                    "app.launch",
+                                    &label,
+                                    &format!("pid={pid} path={path}"),
+                                );
                                 return;
                             }
                         }
                         state.set_status(format!("Could not launch {label} ({path}): {e:?}"), true);
+                        state.sem_log.log_error(
+                            ts,
+                            semantic::ID_BTN_RUN_PRIMARY,
+                            "app.launch",
+                            &label,
+                            &format!("{path}: {e:?}"),
+                        );
                     }
                 }
             }
@@ -110,8 +149,21 @@ mod app {
                     .is_ok();
                 if ok {
                     state.set_status(format!("Copied {label} to clipboard"), false);
+                    state.sem_log.log_state(
+                        ts,
+                        "clipboard.copy",
+                        &label,
+                        &format!("{}B", text.len()),
+                    );
                 } else {
                     state.set_status(format!("Clipboard write unavailable for {label}"), true);
+                    state.sem_log.log_error(
+                        ts,
+                        semantic::ID_BTN_COPY_PRIMARY,
+                        "clipboard.copy",
+                        &label,
+                        "clipboard unavailable",
+                    );
                 }
             }
             ActionEffect::RescanOs => {
@@ -129,6 +181,118 @@ mod app {
             ActionEffect::ExportMarkdown => {
                 state.export_workflows_md(fs);
             }
+        }
+    }
+
+    fn log_human_click(state: &mut QuickBarState, target: HitTarget) {
+        let ts = now_ms();
+        match target {
+            HitTarget::ScopeTab(i) => state.sem_log.log_human(
+                ts,
+                semantic::ID_SCOPE_BASE + i as u32,
+                "scope",
+                state.scope.label(),
+                state.scope.slug(),
+            ),
+            HitTarget::Utility(u) => state.sem_log.log_human(
+                ts,
+                semantic::ID_UTIL_RESCAN,
+                "utility",
+                u.label(),
+                "click",
+            ),
+            HitTarget::QueryInput => {
+                state.sem_log.log_human(ts, semantic::ID_QUERY_INPUT, "focus", "Query", "click")
+            }
+            HitTarget::ClearQuery => state
+                .sem_log
+                .log_human(ts, semantic::ID_BTN_CLEAR_QUERY, "clear", "Query", "click"),
+            HitTarget::RunPrimary => state
+                .sem_log
+                .log_human(ts, semantic::ID_BTN_RUN_PRIMARY, "run", "Primary", "click"),
+            HitTarget::CopyPrimary => state
+                .sem_log
+                .log_human(ts, semantic::ID_BTN_COPY_PRIMARY, "copy", "Primary", "click"),
+            HitTarget::QuickChip(i) => state.sem_log.log_human(
+                ts,
+                semantic::ID_QUICK_CHIP_BASE + i as u32,
+                "chip",
+                "QuickChip",
+                &format!("idx={i}"),
+            ),
+            HitTarget::InstantCopyPrimary => state.sem_log.log_human(
+                ts,
+                semantic::ID_BTN_INSTANT_COPY,
+                "copy",
+                "Instant",
+                "primary",
+            ),
+            HitTarget::InstantCopyAlt => state.sem_log.log_human(
+                ts,
+                semantic::ID_BTN_INSTANT_COPY_ALT,
+                "copy",
+                "Instant",
+                "alt",
+            ),
+            HitTarget::ScrollUp => state
+                .sem_log
+                .log_human(ts, semantic::ID_BTN_SCROLL_UP, "scroll", "Results", "up"),
+            HitTarget::ScrollDown => state
+                .sem_log
+                .log_human(ts, semantic::ID_BTN_SCROLL_DOWN, "scroll", "Results", "down"),
+            HitTarget::ResultRow(vi) => state.sem_log.log_human(
+                ts,
+                semantic::ID_RESULT_ROW_BASE + vi as u32,
+                "select",
+                "Result",
+                &format!("row={}", state.selected),
+            ),
+            HitTarget::Inspector(btn) => state.sem_log.log_human(
+                ts,
+                semantic::ID_INSP_EXEC,
+                "inspector",
+                "Action",
+                &format!("{btn:?}"),
+            ),
+            HitTarget::SnipTitleInput => state
+                .sem_log
+                .log_human(ts, semantic::ID_SNIP_TITLE, "focus", "SnipTitle", "click"),
+            HitTarget::SnipAliasInput => state
+                .sem_log
+                .log_human(ts, semantic::ID_SNIP_ALIAS, "focus", "SnipAlias", "click"),
+            HitTarget::SnipCatInput => state
+                .sem_log
+                .log_human(ts, semantic::ID_SNIP_CAT, "focus", "SnipCat", "click"),
+            HitTarget::SnipBodyInput => state
+                .sem_log
+                .log_human(ts, semantic::ID_SNIP_BODY, "focus", "SnipBody", "click"),
+            HitTarget::SnipWorkflowChk => state.sem_log.log_human(
+                ts,
+                semantic::ID_SNIP_WORKFLOW_CHK,
+                "toggle",
+                "Workflow",
+                if state.form_is_workflow { "on" } else { "off" },
+            ),
+            HitTarget::SnipPinnedChk => state.sem_log.log_human(
+                ts,
+                semantic::ID_SNIP_PINNED_CHK,
+                "toggle",
+                "Pinned",
+                if state.form_pinned { "on" } else { "off" },
+            ),
+            HitTarget::SnipSaveBtn => state
+                .sem_log
+                .log_human(ts, semantic::ID_SNIP_SAVE_BTN, "snippet.save", "Composer", "click"),
+            HitTarget::SnipResetBtn => state
+                .sem_log
+                .log_human(ts, semantic::ID_SNIP_RESET_BTN, "snippet.reset", "Composer", "click"),
+            HitTarget::DockBtn(i) => state.sem_log.log_human(
+                ts,
+                semantic::ID_DOCK_BASE + i as u32,
+                "dock",
+                "PinnedDock",
+                &format!("idx={i}"),
+            ),
         }
     }
 
@@ -296,6 +460,7 @@ mod app {
             &win,
             &mut semantic_hash,
         );
+        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -307,20 +472,35 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
+                        log_exit(&mut state, &mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
                     UiEvent::SemanticAct(act) => {
+                        let ts = now_ms();
+                        let act_id = act.act_id;
+                        let pre_tree = semantic::build_semantic_tree(&state);
+                        let mut log_for_dispatch = core::mem::replace(
+                            &mut state.sem_log,
+                            SemanticLogger::new("quickbar"),
+                        );
                         let mut fx = ActionEffect::None;
-                        let mutated = app_semantic::dispatch_semantic_act(
+                        let mutated = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut log_for_dispatch,
+                            ts,
+                            Some(&pre_tree),
                             |nid, action| {
                                 semantic::handle_semantic_act(&mut state, nid, action, &mut fx)
                             },
                         );
+                        let domain_log =
+                            core::mem::replace(&mut state.sem_log, log_for_dispatch);
+                        semantic::merge_semantic_log(&mut state.sem_log, &domain_log, act_id);
                         run_effect(fx, &mut state, &mut fs, &mut client);
+                        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
                         if mutated {
                             redraw = true;
                         }
@@ -336,10 +516,20 @@ mod app {
                     UiEvent::Key(k) => {
                         if k.flags & KEY_FLAG_DOWN != 0 {
                             if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                                log_exit(&mut state, &mut client, win.wid, "alt_f4");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
                             let (changed, fx) = handle_key(&mut state, k.vk, k.modifiers, k.input);
+                            if changed {
+                                state.sem_log.log_human(
+                                    now_ms(),
+                                    semantic::ID_QUERY_INPUT,
+                                    "key",
+                                    "Keyboard",
+                                    &format!("vk=0x{:02X}", k.vk),
+                                );
+                            }
                             run_effect(fx, &mut state, &mut fs, &mut client);
                             redraw |= changed;
                         }
@@ -347,6 +537,7 @@ mod app {
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                log_exit(&mut state, &mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -380,6 +571,7 @@ mod app {
                                 ptr.hover = hit;
                                 if hit == Some(target) {
                                     let fx = state.handle_click(target);
+                                    log_human_click(&mut state, target);
                                     run_effect(fx, &mut state, &mut fs, &mut client);
                                 }
                                 redraw = true;
@@ -390,9 +582,23 @@ mod app {
                             if Layout::results_area_rect().contains_point(p.x, p.y) {
                                 if p.wheel > 0 {
                                     state.scroll_list(-1);
+                                    state.sem_log.log_human(
+                                        now_ms(),
+                                        semantic::ID_RESULTS_SCROLL,
+                                        "scroll",
+                                        "Results",
+                                        "wheel_up",
+                                    );
                                     redraw = true;
                                 } else if p.wheel < 0 {
                                     state.scroll_list(1);
+                                    state.sem_log.log_human(
+                                        now_ms(),
+                                        semantic::ID_RESULTS_SCROLL,
+                                        "scroll",
+                                        "Results",
+                                        "wheel_down",
+                                    );
                                     redraw = true;
                                 }
                             }
@@ -414,6 +620,7 @@ mod app {
                     &mut semantic_hash,
                 );
             }
+            let _ = state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -425,11 +632,19 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let st = engine::QuickBarState::new_boxed();
+        println!("{}", semantic::schema_json(&st));
+    }
+}
 
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use studio_io::{FsBackend, MemoryFs};
 
     use crate::calc::{self, InstantResult};
@@ -439,11 +654,12 @@ mod tests {
         self, Scope, ThemeMode, CONFIG_PATH, EXPORT_JSON_PATH, EXPORT_MD_PATH,
     };
     use crate::semantic::{
-        self, ID_BTN_COPY_PRIMARY, ID_BTN_INSTANT_COPY, ID_BTN_INSTANT_COPY_ALT,
+        self, COMMANDS, ID_BTN_COPY_PRIMARY, ID_BTN_INSTANT_COPY, ID_BTN_INSTANT_COPY_ALT,
         ID_BTN_RUN_PRIMARY, ID_DOCK_BASE, ID_INSP_DELETE, ID_INSP_PIN, ID_QUERY_INPUT,
-        ID_QUICK_CHIP_BASE, ID_RESULT_ROW_BASE, ID_SCOPE_BASE, ID_SNIP_ALIAS, ID_SNIP_BODY,
-        ID_SNIP_CAT, ID_SNIP_PINNED_CHK, ID_SNIP_SAVE_BTN, ID_SNIP_TITLE, ID_UTIL_EXPORT_JSON,
-        ID_UTIL_EXPORT_MD, ID_UTIL_RESCAN, ID_UTIL_SAVE, ID_UTIL_THEME,
+        ID_QUICK_CHIP_BASE, ID_RESULTS_SCROLL, ID_RESULT_ROW_BASE, ID_SCOPE_BASE, ID_SNIP_ALIAS,
+        ID_SNIP_BODY, ID_SNIP_CAT, ID_SNIP_PINNED_CHK, ID_SNIP_SAVE_BTN, ID_SNIP_TITLE,
+        ID_UTIL_EXPORT_JSON, ID_UTIL_EXPORT_MD, ID_UTIL_RESCAN, ID_UTIL_SAVE, ID_UTIL_THEME,
+        NID_APP_CTL,
     };
 
     #[test]
@@ -751,7 +967,12 @@ mod tests {
     fn semantic_ui_40_plus_controls_and_action_dispatch() {
         let mut st = QuickBarState::new_boxed();
         let tree = semantic::build_semantic_tree(&st);
-        tree.assert_valid(WIN_W as i32, WIN_H as i32);
+        tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+        assert_eq!(tree.find(ID_RESULTS_SCROLL).unwrap().role, Role::ScrollArea);
+        assert_eq!(
+            tree.find(ID_RESULT_ROW_BASE).unwrap().parent_id,
+            ID_RESULTS_SCROLL
+        );
 
         let interactive_count = tree
             .nodes()
@@ -779,7 +1000,7 @@ mod tests {
 
         // Re-validate semantic tree while instant answer hero card is active
         let tree_inst = semantic::build_semantic_tree(&st);
-        tree_inst.assert_valid(WIN_W as i32, WIN_H as i32);
+        tree_inst.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         let inst_interactive = tree_inst
             .nodes()
             .iter()
@@ -931,5 +1152,198 @@ mod tests {
 
         assert!(out_dir.join("config.json").metadata().unwrap().len() > 400);
         assert!(out_dir.join("workflows.md").metadata().unwrap().len() > 400);
+    }
+
+    #[test]
+    fn semantic_v3_commands_set_value_fallback_scroll_adjust_and_logger() {
+        let mut st = QuickBarState::new_boxed();
+        let mut fx = ActionEffect::None;
+
+        // Verify v3 tree invariants and parent_id hierarchy
+        let tree = semantic::build_semantic_tree(&st);
+        tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+        assert_eq!(tree.find(NID_APP_CTL).unwrap().role, Role::Command);
+        assert_eq!(tree.find(ID_RESULTS_SCROLL).unwrap().role, Role::ScrollArea);
+
+        // 1. NID_APP_CTL Command + SetValue fallback
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("query (128 + 256) * 4"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(matches!(st.instant, Some(InstantResult::Calc { ref raw_dec, .. }) if raw_dec == "1536"));
+
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::SetValue("copy primary"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(matches!(fx, ActionEffect::CopyClipboard { ref text, .. } if text == "1536"));
+
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("copy alt"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(matches!(fx, ActionEffect::CopyClipboard { ref text, .. } if text == "0x600"));
+
+        // Clear, scope, chip, dock, history recall
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("clear"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert!(st.query.is_empty());
+
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("scope snippets"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.scope, Scope::Snippets);
+
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("history list"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert!(st.status_text.contains("History"));
+
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("history 0"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert!(!st.query.is_empty());
+
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("chip 1"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.query, "100 km to mi");
+
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("dock 0"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert!(matches!(fx, ActionEffect::LaunchApp { ref path, .. } if path == "/bin/term.elf"));
+
+        // Snippet create/pin/delete via NID_APP_CTL commands
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("scope all"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("clear"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("snippet.new title=\"Deploy Build\" alias=deploy cat=Ops body=\"pkg sync\" pin=on"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(fx, ActionEffect::SaveConfig);
+        assert_eq!(st.config.snippets.len(), 9);
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("snippet.pin"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("snippet.delete"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.config.snippets.len(), 8);
+
+        // 2. Scroll & Adjust on ID_RESULTS_SCROLL
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("select top"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.selected, 0);
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, ID_RESULTS_SCROLL, SemanticAction::Scroll("down"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert!(st.scroll >= 1);
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, ID_RESULTS_SCROLL, SemanticAction::Scroll("top"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.scroll, 0);
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, ID_RESULTS_SCROLL, SemanticAction::Adjust("+2"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.selected, 2);
+
+        // 3. theme, exports, help, schema, status & invalid commands
+        for cmd in ["theme light", "theme dark", "export json", "export md", "rescan", "save", "load", "help", "schema", "status"] {
+            assert_eq!(
+                semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command(cmd), &mut fx),
+                SemanticOutcome::Ok,
+                "expected Ok for command: {cmd}"
+            );
+        }
+        for bad in ["", "bogus", "scope mars", "chip 99", "dock 99", "export xml", "theme neon", "history 99"] {
+            assert_eq!(
+                semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command(bad), &mut fx),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for command: {bad}"
+            );
+        }
+
+        // 4. Logged dispatch + bounded & redacted SemanticLogger contract
+        let mut logger = SemanticLogger::new("quickbar");
+        let tree_snap = semantic::build_semantic_tree(&st);
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            55,
+            Some(SemanticAction::SetValue("status")),
+            &mut logger,
+            1000,
+            Some(&tree_snap),
+            |nid, act| semantic::handle_semantic_act(&mut st, nid, act, &mut fx),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_logger_bounded_and_redacted(&mut logger);
+        assert_logger_bounded_and_redacted(&mut st.sem_log);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_synced_with_file() {
+        let st = QuickBarState::new_boxed();
+        let json = semantic::schema_json(&st);
+        assert!(json.len() <= SCHEMA_JSON_MAX, "schema exceeds 8 KiB: {}", json.len());
+        assert!(json.contains("\"app_id\":\"quickbar\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(json.contains(&needle), "missing verb {}", cmd.verb);
+        }
+        let on_disk = include_str!("../semantic.schema.json").trim();
+        assert!(on_disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(on_disk, json, "semantic.schema.json must match semantic::schema_json(&QuickBarState::new())");
     }
 }

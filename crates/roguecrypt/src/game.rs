@@ -3,6 +3,7 @@
 //! built for both human desktop play and autonomous LLM semantic gameplay.
 
 use alloc::{format, string::String, vec, vec::Vec};
+use app_semantic::SemanticLogger;
 
 use crate::dungeon::{bfs_distances, generate_level};
 use crate::fov::{compute_fov, has_los, FOV_RADIUS};
@@ -47,6 +48,7 @@ pub struct GameDoc {
     pub selected_enemy_id: Option<u32>,
     pub fx: Vec<TileFx>,
     pub logs: Vec<LogEntry>,
+    pub log_scroll: usize,
     pub hall: Vec<HallEntry>,
     pub hall_recorded: bool,
 
@@ -55,6 +57,7 @@ pub struct GameDoc {
     pub side_tab: SideTab,
     pub focus: FocusField,
     pub status: String,
+    pub sem_log: SemanticLogger,
 }
 
 impl GameDoc {
@@ -81,6 +84,7 @@ impl GameDoc {
             selected_enemy_id: None,
             fx: Vec::new(),
             logs: Vec::new(),
+            log_scroll: 0,
             hall: Vec::new(),
             hall_recorded: false,
             torch_glow: true,
@@ -88,6 +92,7 @@ impl GameDoc {
             side_tab: SideTab::Nearby,
             focus: FocusField::None,
             status: String::new(),
+            sem_log: SemanticLogger::new("roguecrypt"),
         };
         doc.start_new_run(SHOWCASE_SEED);
         doc
@@ -105,6 +110,7 @@ impl GameDoc {
         self.rng = Xorshift32::new(seed ^ 0x51F3_A21B);
         self.next_enemy_id = 1;
         self.logs.clear();
+        self.log_scroll = 0;
         self.fx.clear();
         self.hall_recorded = false;
         self.focus = FocusField::None;
@@ -175,6 +181,34 @@ impl GameDoc {
             let overflow = self.logs.len() - MAX_LOG;
             self.logs.drain(0..overflow);
         }
+        self.log_scroll = 0;
+    }
+
+    pub fn max_log_scroll(&self, visible_rows: usize) -> usize {
+        self.logs.len().saturating_sub(visible_rows)
+    }
+
+    /// Scroll combat log history (`delta > 0` = scroll up toward older lines, `delta < 0` = down toward latest).
+    pub fn scroll_log(&mut self, delta: i32, visible_rows: usize) -> bool {
+        let max_s = self.max_log_scroll(visible_rows);
+        let prev = self.log_scroll.min(max_s);
+        let next = if delta >= 0 {
+            prev.saturating_add(delta as usize).min(max_s)
+        } else {
+            prev.saturating_sub((-delta) as usize)
+        };
+        self.log_scroll = next;
+        self.status = format!("Combat log scroll {}/{}", self.log_scroll, max_s);
+        true
+    }
+
+    pub fn visible_log_slice(&self, visible_rows: usize) -> &[LogEntry] {
+        let len = self.logs.len();
+        let max_s = len.saturating_sub(visible_rows);
+        let offset = self.log_scroll.min(max_s);
+        let end = len.saturating_sub(offset);
+        let start = end.saturating_sub(visible_rows);
+        &self.logs[start..end]
     }
 
     pub fn is_visible(&self, x: i32, y: i32) -> bool {
@@ -217,6 +251,10 @@ impl GameDoc {
     }
 
     pub fn cycle_target(&mut self) -> bool {
+        self.cycle_target_dir(false)
+    }
+
+    pub fn cycle_target_dir(&mut self, reverse: bool) -> bool {
         let vis: Vec<u32> = self.visible_enemies().into_iter().map(|e| e.id).collect();
         if vis.is_empty() {
             self.selected_enemy_id = None;
@@ -224,7 +262,13 @@ impl GameDoc {
             return true;
         }
         let next_id = match self.selected_enemy_id.and_then(|id| vis.iter().position(|&v| v == id)) {
-            Some(pos) => vis[(pos + 1) % vis.len()],
+            Some(pos) => {
+                if reverse {
+                    vis[(pos + vis.len() - 1) % vis.len()]
+                } else {
+                    vis[(pos + 1) % vis.len()]
+                }
+            }
             None => vis[0],
         };
         self.selected_enemy_id = Some(next_id);
@@ -232,6 +276,31 @@ impl GameDoc {
             self.status = format!("Targeted {} ({}/{}) at ({},{})", e.kind.name(), e.hp, e.max_hp, e.x, e.y);
         }
         true
+    }
+
+    /// Attack an adjacent enemy (in optional direction, or auto-pick closest adjacent enemy).
+    pub fn attack_adjacent_or_dir(&mut self, dir: Option<(i32, i32)>) -> bool {
+        if self.outcome != RunOutcome::Active {
+            self.status = String::from("Run finished — click New Run to play again!");
+            return false;
+        }
+        if let Some((dx, dy)) = dir {
+            return self.step_dir(dx, dy);
+        }
+        let hx = self.hero.x;
+        let hy = self.hero.y;
+        let adj = self
+            .enemies
+            .iter()
+            .filter(|e| e.alive() && chebyshev(hx, hy, e.x, e.y) == 1)
+            .min_by_key(|e| (if self.selected_enemy_id == Some(e.id) { 0 } else { 1 }, e.hp, e.id))
+            .map(|e| (e.x - hx, e.y - hy));
+        if let Some((dx, dy)) = adj {
+            self.step_dir(dx, dy)
+        } else {
+            self.status = String::from("No adjacent enemy to attack (move closer or cast Fireball)");
+            false
+        }
     }
 
     pub fn select_enemy(&mut self, eid: u32) -> bool {
@@ -1586,54 +1655,6 @@ impl GameDoc {
             }
         }
         format!("5x5[{}] Exp{}% T{}", grid, self.explored_percent(), self.turn)
-    }
-
-    /// Direct command execution for LLM `SetValue` on `NID_DUNGEON_MAP`.
-    pub fn execute_text_command(&mut self, raw: &str) -> bool {
-        let cmd = raw.trim().to_ascii_lowercase();
-        let parts: Vec<&str> = cmd.split_whitespace().collect();
-        if parts.is_empty() {
-            return false;
-        }
-        match parts[0] {
-            "n" | "north" | "up" => self.step_dir(0, -1),
-            "s" | "south" | "down" => self.step_dir(0, 1),
-            "e" | "east" | "right" => self.step_dir(1, 0),
-            "w" | "west" | "left" => self.step_dir(-1, 0),
-            "nw" => self.step_dir(-1, -1),
-            "ne" => self.step_dir(1, -1),
-            "sw" => self.step_dir(-1, 1),
-            "se" => self.step_dir(1, 1),
-            "wait" | "rest" | "." => self.wait_turn(),
-            "fireball" | "fire" | "1" => self.cast_fireball(),
-            "shield" | "2" => self.cast_iron_shield(),
-            "dash" | "blink" | "3" => self.cast_blink_step(),
-            "potion" | "heal" | "h" => self.use_potion(),
-            "scroll" | "mana" | "m" => self.use_mana_scroll(),
-            "interact" | "open" | "f" => self.interact(),
-            "descend" | "stairs" | ">" => self.descend_stairs(),
-            "auto" | "explore" | "x" => self.auto_explore_step(),
-            "new" | "restart" => {
-                self.start_new_run(self.seed);
-                true
-            }
-            "seed" if parts.len() >= 2 => {
-                if let Some(s) = parse_seed_str(parts[1]) {
-                    self.start_new_run(s);
-                    true
-                } else {
-                    false
-                }
-            }
-            "move" | "click" if parts.len() >= 3 => {
-                if let (Ok(tx), Ok(ty)) = (parts[1].parse::<i32>(), parts[2].parse::<i32>()) {
-                    self.click_map_tile(tx, ty)
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        }
     }
 }
 

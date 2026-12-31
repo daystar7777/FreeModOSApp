@@ -107,6 +107,76 @@ pub fn export_wav_bytes(doc: &ScoreDoc) -> Vec<u8> {
     encode_wav_mono_i16(&pcm, SAMPLE_RATE)
 }
 
+fn midi_to_abc_note(midi: u8, flats: bool) -> String {
+    const SHARP_ABC: [&str; 12] = [
+        "C", "^C", "D", "^D", "E", "F", "^F", "G", "^G", "A", "^A", "B",
+    ];
+    const FLAT_ABC: [&str; 12] = [
+        "C", "_D", "D", "_E", "E", "F", "_G", "G", "_A", "A", "_B", "B",
+    ];
+    let pc = (midi % 12) as usize;
+    let base = if flats { FLAT_ABC[pc] } else { SHARP_ABC[pc] };
+    let oct = (midi as i32 / 12) - 1;
+    let mut out = String::new();
+    if oct <= 4 {
+        out.push_str(base);
+        for _ in oct..4 {
+            out.push(',');
+        }
+    } else {
+        for ch in base.chars() {
+            out.push(ch.to_ascii_lowercase());
+        }
+        for _ in 5..oct {
+            out.push('\'');
+        }
+    }
+    out
+}
+
+/// Export the 4-bar score in standard ASCII ABC notation (`X:1`, `T:`, `M:4/4`, `L:1/4`, `Q:`, `K:`).
+pub fn export_abc_text(doc: &ScoreDoc) -> String {
+    let flats = doc.flats();
+    let mode_suffix = match doc.scale {
+        ScaleKind::Major | ScaleKind::Pentatonic => "",
+        ScaleKind::NaturalMinor | ScaleKind::Blues => "m",
+        ScaleKind::Dorian => "dor",
+    };
+    let mut out = format!(
+        "X:1\nT:{}\nM:4/4\nL:1/4\nQ:1/4={}\nK:{}{}\n",
+        doc.title,
+        doc.bpm,
+        key_name(doc.key_pc),
+        mode_suffix
+    );
+    for bar in 0..NUM_BARS {
+        if bar > 0 {
+            out.push_str(" | ");
+        }
+        let ch = doc.chords[bar].symbol(flats);
+        out.push_str(&format!("\"{}\" ", ch));
+        for beat in 0..BEATS_PER_BAR {
+            if beat > 0 {
+                out.push(' ');
+            }
+            let ev = doc.steps[bar * BEATS_PER_BAR + beat];
+            match ev.pitch {
+                Some(p) => {
+                    out.push_str(&midi_to_abc_note(p, flats));
+                    match ev.duration {
+                        NoteDuration::Half => out.push('2'),
+                        NoteDuration::Quarter => {}
+                        NoteDuration::Eighth => out.push_str("/2"),
+                    }
+                }
+                None => out.push('z'),
+            }
+        }
+    }
+    out.push_str(" |]\n");
+    out
+}
+
 /// Export a crisp, printable **A4 Sheet Music PDF 1.4** (`595 x 842 pt`) featuring:
 /// - Title, Key/Scale/Tempo header
 /// - Engraved 5-line Treble Staff systems (Bars 1-2 & Bars 3-4) with Treble Clef curve,

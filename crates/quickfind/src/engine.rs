@@ -164,6 +164,16 @@ impl SizeFilter {
         }
     }
 
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "any" | "all" | "0" => Some(Self::Any),
+            "1k" | "1kb" | ">1k" | ">1kb" => Some(Self::Over1K),
+            "10k" | "10kb" | ">10k" | ">10kb" => Some(Self::Over10K),
+            "100k" | "100kb" | ">100k" | ">100kb" => Some(Self::Over100K),
+            _ => None,
+        }
+    }
+
     pub fn next(self) -> Self {
         match self {
             Self::Any => Self::Over1K,
@@ -228,6 +238,7 @@ pub enum MatchMode {
     Fuzzy,
     Exact,
     Glob,
+    Regex,
 }
 
 impl MatchMode {
@@ -236,6 +247,7 @@ impl MatchMode {
             Self::Fuzzy => "Mode: Fuzzy",
             Self::Exact => "Mode: Exact",
             Self::Glob => "Mode: Glob *",
+            Self::Regex => "Mode: Regex",
         }
     }
 
@@ -244,6 +256,7 @@ impl MatchMode {
             Self::Fuzzy => "fuzzy",
             Self::Exact => "exact",
             Self::Glob => "glob",
+            Self::Regex => "regex",
         }
     }
 
@@ -252,6 +265,7 @@ impl MatchMode {
             "fuzzy" => Some(Self::Fuzzy),
             "exact" => Some(Self::Exact),
             "glob" => Some(Self::Glob),
+            "regex" | "re" => Some(Self::Regex),
             _ => None,
         }
     }
@@ -260,7 +274,8 @@ impl MatchMode {
         match self {
             Self::Fuzzy => Self::Exact,
             Self::Exact => Self::Glob,
-            Self::Glob => Self::Fuzzy,
+            Self::Glob => Self::Regex,
+            Self::Regex => Self::Fuzzy,
         }
     }
 }
@@ -800,6 +815,350 @@ pub fn glob_match(haystack: &str, pattern: &str) -> bool {
     pi == p.len()
 }
 
+#[derive(Clone, Debug)]
+enum ReAtom {
+    Any,
+    Lit(char),
+    Digit,
+    Word,
+    Space,
+    Class { negated: bool, ranges: Vec<(char, char)> },
+    Group(Vec<Vec<ReToken>>),
+}
+
+impl ReAtom {
+    fn matches_char(&self, ch: char) -> bool {
+        let low = ch.to_ascii_lowercase();
+        match self {
+            ReAtom::Any => true,
+            ReAtom::Lit(c) => low == *c,
+            ReAtom::Digit => low.is_ascii_digit(),
+            ReAtom::Word => low.is_ascii_alphanumeric() || low == '_',
+            ReAtom::Space => low.is_whitespace(),
+            ReAtom::Class { negated, ranges } => {
+                let hit = ranges.iter().any(|&(a, b)| low >= a && low <= b);
+                if *negated { !hit } else { hit }
+            }
+            ReAtom::Group(_) => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReQuant {
+    One,
+    ZeroOrOne,
+    ZeroOrMore,
+    OneOrMore,
+}
+
+#[derive(Clone, Debug)]
+struct ReToken {
+    atom: ReAtom,
+    quant: ReQuant,
+}
+
+fn split_top_alternation<'a>(pat: &'a [char]) -> Vec<&'a [char]> {
+    let mut branches = Vec::new();
+    let mut start = 0usize;
+    let mut in_class = false;
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < pat.len() {
+        match pat[i] {
+            '\\' => {
+                i += 2;
+                continue;
+            }
+            '[' if !in_class => in_class = true,
+            ']' if in_class => in_class = false,
+            '(' if !in_class => depth += 1,
+            ')' if !in_class && depth > 0 => depth -= 1,
+            '|' if !in_class && depth == 0 => {
+                branches.push(&pat[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    branches.push(&pat[start..]);
+    branches
+}
+
+fn parse_regex_seq(pat: &[char], depth: usize) -> Option<Vec<ReToken>> {
+    if depth > 8 {
+        return None;
+    }
+    let mut i = 0usize;
+    let end = pat.len();
+    let mut tokens = Vec::new();
+    while i < end {
+        let atom = match pat[i] {
+            '.' => {
+                i += 1;
+                ReAtom::Any
+            }
+            '\\' => {
+                i += 1;
+                if i >= end {
+                    return None;
+                }
+                let esc = pat[i];
+                i += 1;
+                match esc {
+                    'd' => ReAtom::Digit,
+                    'w' => ReAtom::Word,
+                    's' => ReAtom::Space,
+                    c => ReAtom::Lit(c.to_ascii_lowercase()),
+                }
+            }
+            '(' => {
+                i += 1;
+                let g_start = i;
+                let mut g_depth = 1usize;
+                let mut in_class = false;
+                while i < end && g_depth > 0 {
+                    match pat[i] {
+                        '\\' => {
+                            i += 2;
+                            continue;
+                        }
+                        '[' if !in_class => in_class = true,
+                        ']' if in_class => in_class = false,
+                        '(' if !in_class => g_depth += 1,
+                        ')' if !in_class => g_depth -= 1,
+                        _ => {}
+                    }
+                    if g_depth > 0 {
+                        i += 1;
+                    }
+                }
+                if g_depth != 0 {
+                    return None;
+                }
+                let inner = &pat[g_start..i];
+                i += 1; // skip ')'
+                let mut alts = Vec::new();
+                for br in split_top_alternation(inner) {
+                    alts.push(parse_regex_seq(br, depth + 1)?);
+                }
+                ReAtom::Group(alts)
+            }
+            ')' => return None,
+            '[' => {
+                i += 1;
+                let mut negated = false;
+                if i < end && pat[i] == '^' {
+                    negated = true;
+                    i += 1;
+                }
+                let mut ranges = Vec::new();
+                let mut closed = false;
+                while i < end {
+                    if pat[i] == ']' && !ranges.is_empty() {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    let start_c = if pat[i] == '\\' && i + 1 < end {
+                        i += 1;
+                        let c = pat[i].to_ascii_lowercase();
+                        i += 1;
+                        c
+                    } else {
+                        let c = pat[i].to_ascii_lowercase();
+                        i += 1;
+                        c
+                    };
+                    if i + 1 < end && pat[i] == '-' && pat[i + 1] != ']' {
+                        i += 1;
+                        let end_c = pat[i].to_ascii_lowercase();
+                        i += 1;
+                        if start_c <= end_c {
+                            ranges.push((start_c, end_c));
+                        } else {
+                            ranges.push((end_c, start_c));
+                        }
+                    } else {
+                        ranges.push((start_c, start_c));
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+                ReAtom::Class { negated, ranges }
+            }
+            c => {
+                i += 1;
+                ReAtom::Lit(c.to_ascii_lowercase())
+            }
+        };
+        let quant = if i < end {
+            match pat[i] {
+                '*' => {
+                    i += 1;
+                    ReQuant::ZeroOrMore
+                }
+                '+' => {
+                    i += 1;
+                    ReQuant::OneOrMore
+                }
+                '?' => {
+                    i += 1;
+                    ReQuant::ZeroOrOne
+                }
+                _ => ReQuant::One,
+            }
+        } else {
+            ReQuant::One
+        };
+        tokens.push(ReToken { atom, quant });
+    }
+    Some(tokens)
+}
+
+fn parse_regex_branch(pat: &[char]) -> Option<(bool, bool, Vec<ReToken>)> {
+    let mut start = 0usize;
+    let anchor_start = pat.first() == Some(&'^');
+    if anchor_start {
+        start += 1;
+    }
+    let mut end = pat.len();
+    let anchor_end = end > start && pat[end - 1] == '$' && (end < start + 2 || pat[end - 2] != '\\');
+    if anchor_end {
+        end -= 1;
+    }
+    let tokens = parse_regex_seq(&pat[start..end], 0)?;
+    Some((anchor_start, anchor_end, tokens))
+}
+
+fn eval_atom_once(
+    hay: &[char],
+    atom: &ReAtom,
+    hi: usize,
+    budget: &mut usize,
+) -> Vec<usize> {
+    let mut ends = Vec::new();
+    match atom {
+        ReAtom::Group(alts) => {
+            for alt in alts {
+                if let Some(e) = eval_regex_from(hay, alt, false, 0, hi, budget) {
+                    if !ends.contains(&e) {
+                        ends.push(e);
+                    }
+                }
+            }
+        }
+        _ => {
+            if hi < hay.len() && atom.matches_char(hay[hi]) {
+                ends.push(hi + 1);
+            }
+        }
+    }
+    ends
+}
+
+fn eval_regex_from(
+    hay: &[char],
+    tokens: &[ReToken],
+    anchor_end: bool,
+    ti: usize,
+    hi: usize,
+    budget: &mut usize,
+) -> Option<usize> {
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    if ti == tokens.len() {
+        return if !anchor_end || hi == hay.len() {
+            Some(hi)
+        } else {
+            None
+        };
+    }
+    let tok = &tokens[ti];
+    match tok.quant {
+        ReQuant::One => {
+            for next_hi in eval_atom_once(hay, &tok.atom, hi, budget) {
+                if let Some(end) = eval_regex_from(hay, tokens, anchor_end, ti + 1, next_hi, budget)
+                {
+                    return Some(end);
+                }
+            }
+            None
+        }
+        ReQuant::ZeroOrOne => {
+            for next_hi in eval_atom_once(hay, &tok.atom, hi, budget) {
+                if let Some(end) = eval_regex_from(hay, tokens, anchor_end, ti + 1, next_hi, budget)
+                {
+                    return Some(end);
+                }
+            }
+            eval_regex_from(hay, tokens, anchor_end, ti + 1, hi, budget)
+        }
+        ReQuant::ZeroOrMore | ReQuant::OneOrMore => {
+            let min_rep = matches!(tok.quant, ReQuant::OneOrMore) as usize;
+            let mut positions = vec![hi];
+            let mut cur = hi;
+            while positions.len() <= hay.len() + 1 {
+                let nexts = eval_atom_once(hay, &tok.atom, cur, budget);
+                let Some(&adv) = nexts.iter().find(|&&n| n > cur) else {
+                    break;
+                };
+                cur = adv;
+                positions.push(cur);
+            }
+            if positions.len() - 1 < min_rep {
+                return None;
+            }
+            for &try_hi in positions[min_rep..].iter().rev() {
+                if let Some(end) = eval_regex_from(hay, tokens, anchor_end, ti + 1, try_hi, budget)
+                {
+                    return Some(end);
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Bounded zero-float case-insensitive regex matcher supporting `^`, `$`, `.`, `*`, `+`, `?`,
+/// `[a-z]`/`[^a-z]`, `\d`/`\w`/`\s`, `(...)` groups, and `|` alternation.
+/// Returns `(score, matched_char_indices)`.
+pub fn regex_match(haystack: &str, pattern: &str) -> Option<(i32, Vec<usize>)> {
+    if pattern.is_empty() {
+        return Some((0, Vec::new()));
+    }
+    let hay: Vec<char> = haystack.chars().collect();
+    let pat_chars: Vec<char> = pattern.chars().collect();
+    let branches = split_top_alternation(&pat_chars);
+
+    let mut budget = 4096usize;
+    for branch in branches {
+        let Some((anchor_start, anchor_end, tokens)) = parse_regex_branch(branch) else {
+            continue;
+        };
+        let max_start = if anchor_start { 0 } else { hay.len() };
+        for s in 0..=max_start {
+            if let Some(end) = eval_regex_from(&hay, &tokens, anchor_end, 0, s, &mut budget) {
+                let idxs: Vec<usize> = (s..end).collect();
+                let span = (end - s) as i32;
+                let mut score = 140 + span * 10;
+                if s == 0 {
+                    score += 60;
+                }
+                if end == hay.len() {
+                    score += 30;
+                }
+                return Some((score, idxs));
+            }
+        }
+    }
+    None
+}
+
 fn match_scope(entry: &IndexedEntry, scope: Scope, is_pinned: bool) -> bool {
     match scope {
         Scope::All => true,
@@ -932,6 +1291,20 @@ pub fn run_search(
                         if let Some((_, idxs)) = exact_match(&entry.name, &literal) {
                             matched_chars.extend(idxs);
                         }
+                    } else {
+                        all_matched = false;
+                        break;
+                    }
+                }
+                MatchMode::Regex => {
+                    if let Some((s, idxs)) = regex_match(&entry.name, term) {
+                        total_score += s + 40;
+                        matched_chars.extend(idxs);
+                    } else if let Some((s, _)) = regex_match(&entry.path, term) {
+                        total_score += s / 2;
+                    } else if !summary_low.is_empty() && regex_match(&entry.summary, term).is_some()
+                    {
+                        total_score += 30;
                     } else {
                         all_matched = false;
                         break;
@@ -1707,5 +2080,30 @@ caps home-files
             }
             other => panic!("expected text preview, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn regex_matcher_supports_anchors_classes_alternation_and_quantifiers() {
+        assert!(regex_match("fuzzy_scorer.rs", r"^fuzzy.*\.rs$").is_some());
+        assert!(regex_match("fuzzy_scorer.rs", r"^exact").is_none());
+        assert!(regex_match("report_2026.md", r"report_\d+\.(md|txt)$").is_some());
+        assert!(regex_match("main.rs", r"[a-z]+\.rs").is_some());
+        assert!(regex_match("123.rs", r"[^0-9]+\.rs").is_none());
+        assert!(regex_match("anything", "[unclosed").is_none());
+
+        let entries = sample_index();
+        let hits = run_search(
+            &entries,
+            r"\.(rs|toml)$",
+            Scope::All,
+            SizeFilter::Any,
+            SortMode::Relevance,
+            MatchMode::Regex,
+            &[],
+        );
+        assert!(!hits.is_empty());
+        assert!(hits
+            .iter()
+            .all(|h| matches!(entries[h.index].ext.as_str(), "rs" | "toml")));
     }
 }

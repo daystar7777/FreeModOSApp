@@ -6,10 +6,11 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 
-use app_semantic::{is_alt_f4, SemanticAction, SemanticOutcome};
+use app_semantic::{is_alt_f4, LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::{NativeFs, RgbaImage};
 use uitk::{fonts, fonts::Weight, theme, vk_to_ascii, widgets, GuiClient, ShmWindow, UiEvent};
+use userlib::syscall;
 use winproto::{
     CLIENT_FLAG_NONE, CURSOR_ARROW, CURSOR_CROSS, CURSOR_HAND, CURSOR_IBEAM, CURSOR_SIZEALL,
     KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, POINTER_KIND_DOWN, POINTER_KIND_MOVE,
@@ -24,7 +25,32 @@ use crate::engine::{
 use crate::model::{
     Backdrop, Tool, ANNOTATION_COLORS, MAX_STROKE, MIN_STROKE, PADDING_OPTIONS, RADIUS_OPTIONS,
 };
-use crate::semantic::{build_semantic_tree, handle_semantic_act};
+use crate::semantic::{
+    self, build_semantic_tree, handle_semantic_act, merge_semantic_log, NID_ANN_LIST, NID_APP_CTL,
+    NID_CANVAS, NID_EXP_PDF, NID_EXP_PNG, NID_FILE_LIST, NID_SAVE_JSON,
+};
+
+#[inline]
+fn now_ms() -> u64 {
+    syscall::clock_ns() / 1_000_000
+}
+
+fn log_exit(state: &mut AppState, client: &mut GuiClient, wid: u32, reason: &str) {
+    state.sem_log.record(
+        now_ms(),
+        NID_APP_CTL,
+        0,
+        LogKind::Lifecycle,
+        LogLevel::Info,
+        LogActor::Human,
+        false,
+        true,
+        "app.exit",
+        "shotcraft",
+        reason,
+    );
+    let _ = state.sem_log.flush_to_os(client, wid);
+}
 
 struct Palette {
     panel: Color,
@@ -791,52 +817,193 @@ enum DragMode {
 }
 
 fn handle_click(state: &mut AppState, hit: Hit, l: &Layout, fs: &mut NativeFs) -> bool {
+    let ts = now_ms();
     if !matches!(hit, Hit::FilenameBox | Hit::CalloutBox) {
         state.focus = FocusArea::Canvas;
     }
     match hit {
-        Hit::ResetDemo | Hit::LoadDemoSide => state.reset_demo(),
-        Hit::ScanTop | Hit::ScanFiles => state.scan_capture_files(fs),
-        Hit::SaveJson => {
-            if let Err(e) = state.save_shot_json(fs) {
+        Hit::ResetDemo | Hit::LoadDemoSide => {
+            state.reset_demo();
+            state.sem_log.log_human(ts, semantic::NID_RESET_DEMO, "reset", "Demo Capture", "loaded");
+        }
+        Hit::ScanTop | Hit::ScanFiles => {
+            state.scan_capture_files(fs);
+            let detail = format!("{} files", state.files.len());
+            state.sem_log.log_file(ts, LogActor::Human, "files.scan", "/home", &detail);
+        }
+        Hit::SaveJson => match state.save_shot_json(fs) {
+            Ok(path) => {
+                let detail = format!("{} ann", state.doc.annotations.len());
+                state.sem_log.log_file(ts, LogActor::Human, "save.json", &path, &detail);
+            }
+            Err(e) => {
                 state.status = format!("Save JSON failed: {e}");
+                state.sem_log.log_error(ts, NID_SAVE_JSON, "save.json", &state.filename, &e);
             }
-        }
-        Hit::ExportPng => {
-            if let Err(e) = state.export_png(fs) {
+        },
+        Hit::ExportPng => match state.export_png(fs) {
+            Ok(path) => {
+                let detail = format!("{}x{}", state.composite.width, state.composite.height);
+                state.sem_log.log_file(ts, LogActor::Human, "export.png", &path, &detail);
+            }
+            Err(e) => {
                 state.status = format!("Export PNG failed: {e}");
+                state.sem_log.log_error(ts, NID_EXP_PNG, "export.png", &state.filename, &e);
             }
-        }
-        Hit::ExportPdf => {
-            if let Err(e) = state.export_pdf(fs) {
+        },
+        Hit::ExportPdf => match state.export_pdf(fs) {
+            Ok(path) => {
+                let detail = format!("{}x{}", state.composite.width, state.composite.height);
+                state.sem_log.log_file(ts, LogActor::Human, "export.pdf", &path, &detail);
+            }
+            Err(e) => {
                 state.status = format!("Export PDF failed: {e}");
+                state.sem_log.log_error(ts, NID_EXP_PDF, "export.pdf", &state.filename, &e);
             }
+        },
+        Hit::Undo => {
+            state.undo();
+            let msg = state.status.clone();
+            state.sem_log.log_human(ts, semantic::NID_UNDO, "undo", "Canvas", &msg);
         }
-        Hit::Undo => { state.undo(); }
-        Hit::Redo => { state.redo(); }
-        Hit::DeleteTop | Hit::AnnDel => { state.delete_selected(); }
-        Hit::ClearAll => { state.clear_all(); }
-        Hit::ZoomOut => state.zoom_out(l.canvas),
-        Hit::ZoomFit => state.zoom_to_fit(),
-        Hit::ZoomIn => state.zoom_in(l.canvas),
-        Hit::Backdrop(i) => state.set_backdrop(Backdrop::ALL[i]),
-        Hit::Padding(i) => state.set_padding(PADDING_OPTIONS[i]),
-        Hit::Radius(i) => state.set_corner_radius(RADIUS_OPTIONS[i]),
-        Hit::ToggleChrome => state.toggle_window_chrome(),
-        Hit::ToggleShadow => state.toggle_soft_shadow(),
-        Hit::ToggleSelectMode => state.toggle_select_mode(),
-        Hit::Tool(t) => state.set_tool(t),
-        Hit::Swatch(i) => state.set_color_index(i),
-        Hit::StrokeMinus => state.adjust_stroke(-1),
-        Hit::StrokePlus => state.adjust_stroke(1),
-        Hit::CalloutBox => state.focus = FocusArea::CalloutText,
-        Hit::ApplyCallout => state.apply_or_insert_callout(),
+        Hit::Redo => {
+            state.redo();
+            let msg = state.status.clone();
+            state.sem_log.log_human(ts, semantic::NID_REDO, "redo", "Canvas", &msg);
+        }
+        Hit::DeleteTop | Hit::AnnDel => {
+            state.delete_selected();
+            let msg = state.status.clone();
+            state.sem_log.log_human(ts, semantic::NID_DEL_TOP, "delete", "Annotation", &msg);
+        }
+        Hit::ClearAll => {
+            state.clear_all();
+            state.sem_log.log_human(ts, semantic::NID_CLEAR_ALL, "clear", "Canvas", "cleared");
+        }
+        Hit::ZoomOut => {
+            state.zoom_out(l.canvas);
+            let msg = state.status.clone();
+            state.sem_log.log_human(ts, semantic::NID_ZOOM_OUT, "zoom", "Canvas", &msg);
+        }
+        Hit::ZoomFit => {
+            state.zoom_to_fit();
+            state.sem_log.log_human(ts, semantic::NID_ZOOM_FIT, "zoom", "Canvas", "fit");
+        }
+        Hit::ZoomIn => {
+            state.zoom_in(l.canvas);
+            let msg = state.status.clone();
+            state.sem_log.log_human(ts, semantic::NID_ZOOM_IN, "zoom", "Canvas", &msg);
+        }
+        Hit::Backdrop(i) => {
+            state.set_backdrop(Backdrop::ALL[i]);
+            state.sem_log.log_human(
+                ts,
+                semantic::NID_BACKDROP_BASE + i as u32,
+                "backdrop",
+                Backdrop::ALL[i].label(),
+                "select",
+            );
+        }
+        Hit::Padding(i) => {
+            state.set_padding(PADDING_OPTIONS[i]);
+            state.sem_log.log_human(
+                ts,
+                semantic::NID_PADDING_BASE + i as u32,
+                "padding",
+                "Mockup Padding",
+                &format!("{}px", PADDING_OPTIONS[i]),
+            );
+        }
+        Hit::Radius(i) => {
+            state.set_corner_radius(RADIUS_OPTIONS[i]);
+            state.sem_log.log_human(
+                ts,
+                semantic::NID_RADIUS_BASE + i as u32,
+                "radius",
+                "Corner Radius",
+                &format!("{}px", RADIUS_OPTIONS[i]),
+            );
+        }
+        Hit::ToggleChrome => {
+            state.toggle_window_chrome();
+            state.sem_log.log_human(
+                ts,
+                semantic::NID_CHROME_TOGGLE,
+                "toggle",
+                "Window Chrome",
+                if state.doc.mockup.window_chrome { "on" } else { "off" },
+            );
+        }
+        Hit::ToggleShadow => {
+            state.toggle_soft_shadow();
+            state.sem_log.log_human(
+                ts,
+                semantic::NID_SHADOW_TOGGLE,
+                "toggle",
+                "Soft Shadow",
+                if state.doc.mockup.soft_shadow { "on" } else { "off" },
+            );
+        }
+        Hit::ToggleSelectMode => {
+            state.toggle_select_mode();
+            state.sem_log.log_human(
+                ts,
+                semantic::NID_SELECT_MODE,
+                "toggle",
+                "Select Mode",
+                if state.select_mode { "on" } else { "off" },
+            );
+        }
+        Hit::Tool(t) => {
+            state.set_tool(t);
+            state.sem_log.log_human(ts, semantic::NID_TOOL_BASE, "tool", t.label(), "select");
+        }
+        Hit::Swatch(i) => {
+            state.set_color_index(i);
+            state.sem_log.log_human(
+                ts,
+                semantic::NID_COLOR_BASE + i as u32,
+                "color",
+                "Annotation Color",
+                &format!("idx={i}"),
+            );
+        }
+        Hit::StrokeMinus => {
+            state.adjust_stroke(-1);
+            state.sem_log.log_human(
+                ts,
+                semantic::NID_STROKE_MINUS,
+                "stroke",
+                "Stroke Width",
+                &format!("{}px", state.doc.stroke_width),
+            );
+        }
+        Hit::StrokePlus => {
+            state.adjust_stroke(1);
+            state.sem_log.log_human(
+                ts,
+                semantic::NID_STROKE_PLUS,
+                "stroke",
+                "Stroke Width",
+                &format!("{}px", state.doc.stroke_width),
+            );
+        }
+        Hit::CalloutBox => {
+            state.focus = FocusArea::CalloutText;
+            state.sem_log.log_human(ts, semantic::NID_CALLOUT_TEXT, "focus", "Callout Pill Label", "edit");
+        }
+        Hit::ApplyCallout => {
+            state.apply_or_insert_callout();
+            let msg = state.status.clone();
+            state.sem_log.log_human(ts, semantic::NID_APPLY_CALLOUT, "callout", "Text Pill", &msg);
+        }
         Hit::Canvas => state.focus = FocusArea::Canvas,
         Hit::AnnUp => {
             if state.doc.reorder_selected(-1) {
                 state.ensure_selected_visible();
                 state.recomposite();
                 state.status = String::from("Moved annotation up");
+                state.sem_log.log_human(ts, semantic::NID_ANN_UP, "reorder", "Annotation", "up");
             }
         }
         Hit::AnnDown => {
@@ -844,22 +1011,34 @@ fn handle_click(state: &mut AppState, hit: Hit, l: &Layout, fs: &mut NativeFs) -
                 state.ensure_selected_visible();
                 state.recomposite();
                 state.status = String::from("Moved annotation down");
+                state.sem_log.log_human(ts, semantic::NID_ANN_DOWN, "reorder", "Annotation", "down");
             }
         }
         Hit::AnnRow(slot) => {
             if let Some(ann) = state.doc.annotations.get(state.ann_scroll + slot) {
-                state.doc.selected_id = Some(ann.id);
-                state.status = format!("Selected {}", ann.summary());
+                let id = ann.id;
+                let sum = ann.summary();
+                state.doc.selected_id = Some(id);
+                state.status = format!("Selected {sum}");
+                state.sem_log.log_human(
+                    ts,
+                    semantic::NID_ANN_ITEM_BASE + slot as u32,
+                    "select",
+                    "Annotation",
+                    &sum,
+                );
             }
         }
         Hit::AnnPrev => {
             if state.doc.select_cycle(-1) {
                 state.ensure_selected_visible();
+                state.sem_log.log_human(ts, semantic::NID_ANN_PREV, "select", "Annotation", "prev");
             }
         }
         Hit::AnnNext => {
             if state.doc.select_cycle(1) {
                 state.ensure_selected_visible();
+                state.sem_log.log_human(ts, semantic::NID_ANN_NEXT, "select", "Annotation", "next");
             }
         }
         Hit::AnnDup => {
@@ -867,28 +1046,60 @@ fn handle_click(state: &mut AppState, hit: Hit, l: &Layout, fs: &mut NativeFs) -
                 state.ensure_selected_visible();
                 state.recomposite();
                 state.status = String::from("Duplicated annotation");
+                state.sem_log.log_human(ts, semantic::NID_ANN_DUP, "duplicate", "Annotation", "ok");
             }
         }
         Hit::FileRow(slot) => {
             if let Some(ent) = state.files.get(state.file_scroll + slot).cloned() {
-                if let Err(e) = state.open_file_path(&ent.path, fs) {
-                    state.status = format!("Open failed: {e}");
+                match state.open_file_path(&ent.path, fs) {
+                    Ok(()) => {
+                        let detail = format!("{}x{}", state.doc.capture.width, state.doc.capture.height);
+                        state.sem_log.log_file(ts, LogActor::Human, "file.open", &ent.path, &detail);
+                    }
+                    Err(e) => {
+                        state.status = format!("Open failed: {e}");
+                        state.sem_log.log_error(
+                            ts,
+                            semantic::NID_FILE_ITEM_BASE + slot as u32,
+                            "file.open",
+                            &ent.path,
+                            &e,
+                        );
+                    }
                 }
             }
         }
         Hit::FilesUp => {
             state.file_scroll = state.file_scroll.saturating_sub(1);
+            state.sem_log.log_human(
+                ts,
+                semantic::NID_FILES_UP,
+                "scroll",
+                "Capture Files List",
+                &format!("off={}", state.file_scroll),
+            );
         }
         Hit::FilesDown => {
             let max_s = state.files.len().saturating_sub(FILES_VISIBLE);
             state.file_scroll = (state.file_scroll + 1).min(max_s);
+            state.sem_log.log_human(
+                ts,
+                semantic::NID_FILES_DOWN,
+                "scroll",
+                "Capture Files List",
+                &format!("off={}", state.file_scroll),
+            );
         }
-        Hit::FilenameBox => state.focus = FocusArea::Filename,
+        Hit::FilenameBox => {
+            state.focus = FocusArea::Filename;
+            state.sem_log.log_human(ts, semantic::NID_FILENAME, "focus", "Export Filename", "edit");
+        }
     }
     true
 }
 
 fn handle_key(state: &mut AppState, vk: u16, mods: u32, l: &Layout, fs: &mut NativeFs) -> bool {
+    let ts = now_ms();
     if (mods & MOD_ALT) != 0 {
         return false;
     }
@@ -898,23 +1109,54 @@ fn handle_key(state: &mut AppState, vk: u16, mods: u32, l: &Layout, fs: &mut Nat
             return false;
         };
         match ch.to_ascii_lowercase() {
-            b'z' => { state.undo(); return true; }
-            b'y' => { state.redo(); return true; }
+            b'z' => {
+                state.undo();
+                let msg = state.status.clone();
+                state.sem_log.log_human(ts, semantic::NID_UNDO, "key.undo", "Canvas", &msg);
+                return true;
+            }
+            b'y' => {
+                state.redo();
+                let msg = state.status.clone();
+                state.sem_log.log_human(ts, semantic::NID_REDO, "key.redo", "Canvas", &msg);
+                return true;
+            }
             b's' => {
-                if let Err(e) = state.save_shot_json(fs) {
-                    state.status = format!("Save JSON failed: {e}");
+                match state.save_shot_json(fs) {
+                    Ok(path) => {
+                        let detail = format!("{} ann", state.doc.annotations.len());
+                        state.sem_log.log_file(ts, LogActor::Human, "save.json", &path, &detail);
+                    }
+                    Err(e) => {
+                        state.status = format!("Save JSON failed: {e}");
+                        state.sem_log.log_error(ts, NID_SAVE_JSON, "save.json", &state.filename, &e);
+                    }
                 }
                 return true;
             }
             b'e' => {
-                if let Err(e) = state.export_png(fs) {
-                    state.status = format!("Export PNG failed: {e}");
+                match state.export_png(fs) {
+                    Ok(path) => {
+                        let detail = format!("{}x{}", state.composite.width, state.composite.height);
+                        state.sem_log.log_file(ts, LogActor::Human, "export.png", &path, &detail);
+                    }
+                    Err(e) => {
+                        state.status = format!("Export PNG failed: {e}");
+                        state.sem_log.log_error(ts, NID_EXP_PNG, "export.png", &state.filename, &e);
+                    }
                 }
                 return true;
             }
             b'p' => {
-                if let Err(e) = state.export_pdf(fs) {
-                    state.status = format!("Export PDF failed: {e}");
+                match state.export_pdf(fs) {
+                    Ok(path) => {
+                        let detail = format!("{}x{}", state.composite.width, state.composite.height);
+                        state.sem_log.log_file(ts, LogActor::Human, "export.pdf", &path, &detail);
+                    }
+                    Err(e) => {
+                        state.status = format!("Export PDF failed: {e}");
+                        state.sem_log.log_error(ts, NID_EXP_PDF, "export.pdf", &state.filename, &e);
+                    }
                 }
                 return true;
             }
@@ -923,6 +1165,7 @@ fn handle_key(state: &mut AppState, vk: u16, mods: u32, l: &Layout, fs: &mut Nat
                     state.ensure_selected_visible();
                     state.recomposite();
                     state.status = String::from("Duplicated annotation");
+                    state.sem_log.log_human(ts, semantic::NID_ANN_DUP, "key.duplicate", "Annotation", "ok");
                 }
                 return true;
             }
@@ -1062,6 +1305,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     let mut state = Box::new(AppState::new());
     state.scan_capture_files(&fs);
     state.status = String::from("Ready — 360x220 Demo Capture (3 starter annotations)");
+    state.record_startup(now_ms());
 
     let mut hovered: Option<Hit> = None;
     let mut drag: Option<DragMode> = None;
@@ -1070,6 +1314,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
 
     draw_app(&mut client, &mut win, &font, &state, &l, hovered);
     build_semantic_tree(&state, &l).commit_if_changed(&mut client, &win, &mut semantic_hash);
+    let _ = state.sem_log.flush_to_os(&mut client, win.wid);
 
     loop {
         let mut redraw = false;
@@ -1082,6 +1327,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    log_exit(&mut state, &mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1097,59 +1343,31 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                 }
                 UiEvent::SemanticAct(act) => {
-                    if act.wid != win.wid {
-                        let _ = client.reply_semantic_act(
-                            act.act_id,
-                            act.wid,
-                            winproto::SEM_ACT_STATUS_NOT_FOUND,
-                            winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
-                        );
-                    } else {
-                        let arg_len = (act.arg_len as usize).min(act.arg.len());
-                        let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
-                        let parsed = match act.action {
-                            winproto::SEM_ACT_INVOKE => Some(SemanticAction::Invoke),
-                            winproto::SEM_ACT_SET_VALUE => Some(SemanticAction::SetValue(arg_str)),
-                            winproto::SEM_ACT_TOGGLE => Some(SemanticAction::Toggle),
-                            winproto::SEM_ACT_SELECT => Some(SemanticAction::Select),
-                            winproto::SEM_ACT_FOCUS => Some(SemanticAction::Focus),
-                            _ => None,
-                        };
-                        let outcome = match parsed {
-                            Some(a) => handle_semantic_act(&mut state, &l, &mut fs, act.node_id, a),
-                            None => SemanticOutcome::Unsupported,
-                        };
-                        let (status, flags, mutated) = match outcome {
-                            SemanticOutcome::Ok => (
-                                winproto::SEM_ACT_STATUS_OK,
-                                winproto::SEM_ACT_RES_WIN32_NATIVE,
-                                true,
-                            ),
-                            SemanticOutcome::Unsupported => (
-                                winproto::SEM_ACT_STATUS_UNSUPPORTED,
-                                winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
-                                false,
-                            ),
-                            SemanticOutcome::NotFound => (
-                                winproto::SEM_ACT_STATUS_NOT_FOUND,
-                                winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
-                                false,
-                            ),
-                        };
-                        if mutated {
-                            draw_app(&mut client, &mut win, &font, &state, &l, hovered);
-                            last_win_pos = (win.x, win.y);
-                            build_semantic_tree(&state, &l).commit_if_changed(
-                                &mut client,
-                                &win,
-                                &mut semantic_hash,
-                            );
-                        }
-                        let _ = client.reply_semantic_act(act.act_id, act.wid, status, flags);
+                    let ts = now_ms();
+                    let pre_tree = build_semantic_tree(&state, &l);
+                    let mut log = core::mem::replace(
+                        &mut state.sem_log,
+                        SemanticLogger::new("shotcraft"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
+                        act,
+                        &win,
+                        &mut client,
+                        &mut log,
+                        ts,
+                        Some(&pre_tree),
+                        |nid, action| handle_semantic_act(&mut state, &l, &mut fs, nid, action),
+                    );
+                    let domain_log = core::mem::replace(&mut state.sem_log, log);
+                    merge_semantic_log(&mut state.sem_log, &domain_log, ts);
+                    let _ = state.sem_log.flush_to_os(&mut client, win.wid);
+                    if mutated {
+                        redraw = true;
                     }
                 }
                 UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                     if is_alt_f4(k.vk, k.modifiers) {
+                        log_exit(&mut state, &mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1158,12 +1376,19 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         state.drag_preview = None;
                         redraw = true;
                     } else {
-                        redraw |= handle_key(&mut state, k.vk, k.modifiers, &l, &mut fs);
+                        let prev_status = state.status.clone();
+                        let changed = handle_key(&mut state, k.vk, k.modifiers, &l, &mut fs);
+                        if changed && state.status != prev_status && (k.modifiers & MOD_CTRL) == 0 {
+                            let msg = state.status.clone();
+                            state.sem_log.log_human(now_ms(), NID_CANVAS, "key.act", "Canvas", &msg);
+                        }
+                        redraw |= changed;
                     }
                 }
                 UiEvent::Pointer(p) => match p.kind {
                     POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                         if win.close_btn_rect().contains_point(p.x, p.y) {
+                            log_exit(&mut state, &mut client, win.wid, "close_button");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -1188,6 +1413,14 @@ pub fn run_main(_args: &[u8]) -> i32 {
                                         match tool {
                                             Tool::Step | Tool::Text => {
                                                 state.commit_drag_annotation(tool, cx, cy, cx, cy);
+                                                let msg = state.status.clone();
+                                                state.sem_log.log_human(
+                                                    now_ms(),
+                                                    NID_CANVAS,
+                                                    "draw.commit",
+                                                    tool.json_key(),
+                                                    &msg,
+                                                );
                                                 redraw = true;
                                             }
                                             _ => {
@@ -1252,21 +1485,45 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         }
                     }
                     POINTER_KIND_UP => {
-                        if let Some(DragMode::Create(t, x0, y0, x1, y1)) = drag.take() {
-                            state.drag_preview = None;
-                            state.commit_drag_annotation(t, x0, y0, x1, y1);
-                            redraw = true;
-                        } else {
-                            drag = None;
+                        match drag.take() {
+                            Some(DragMode::Create(t, x0, y0, x1, y1)) => {
+                                state.drag_preview = None;
+                                state.commit_drag_annotation(t, x0, y0, x1, y1);
+                                let msg = state.status.clone();
+                                state.sem_log.log_human(
+                                    now_ms(),
+                                    NID_CANVAS,
+                                    "draw.commit",
+                                    t.json_key(),
+                                    &msg,
+                                );
+                                redraw = true;
+                            }
+                            Some(DragMode::MoveAnn(_, _)) => {
+                                if let Some(idx) = state.doc.selected_index() {
+                                    let sum = state.doc.annotations[idx].summary();
+                                    state.sem_log.log_human(
+                                        now_ms(),
+                                        NID_CANVAS,
+                                        "move.commit",
+                                        "Annotation",
+                                        &sum,
+                                    );
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     POINTER_KIND_WHEEL => {
+                        let ts = now_ms();
                         if l.canvas.contains_point(p.x, p.y) {
                             if p.wheel > 0 {
                                 state.zoom_in(l.canvas);
                             } else if p.wheel < 0 {
                                 state.zoom_out(l.canvas);
                             }
+                            let msg = state.status.clone();
+                            state.sem_log.log_human(ts, NID_CANVAS, "wheel.zoom", "Canvas", &msg);
                             redraw = true;
                         } else if l.ann_list_rect.contains_point(p.x, p.y) {
                             let max_s = state.doc.annotations.len().saturating_sub(ANNS_VISIBLE);
@@ -1275,6 +1532,13 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             } else if p.wheel < 0 {
                                 state.ann_scroll = (state.ann_scroll + 1).min(max_s);
                             }
+                            state.sem_log.log_human(
+                                ts,
+                                NID_ANN_LIST,
+                                "wheel.scroll",
+                                "Annotations List",
+                                &format!("off={}", state.ann_scroll),
+                            );
                             redraw = true;
                         } else if l.file_list_rect.contains_point(p.x, p.y) {
                             let max_s = state.files.len().saturating_sub(FILES_VISIBLE);
@@ -1283,6 +1547,13 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             } else if p.wheel < 0 {
                                 state.file_scroll = (state.file_scroll + 1).min(max_s);
                             }
+                            state.sem_log.log_human(
+                                ts,
+                                NID_FILE_LIST,
+                                "wheel.scroll",
+                                "Capture Files List",
+                                &format!("off={}", state.file_scroll),
+                            );
                             redraw = true;
                         }
                     }
@@ -1303,6 +1574,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 &mut semantic_hash,
             );
         }
+        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {
             return 0;

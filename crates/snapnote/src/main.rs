@@ -2,6 +2,7 @@
 
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
+#![cfg_attr(not(target_os = "none"), allow(dead_code))]
 
 extern crate alloc;
 
@@ -14,6 +15,7 @@ mod storage;
 #[cfg(target_os = "none")]
 mod app {
     use alloc::{format, string::String};
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
     use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
     use uitk::{fonts, vk_to_ascii, widgets, GuiClient, ShmWindow, UiEvent};
     use winproto::{
@@ -31,9 +33,14 @@ mod app {
             self, BrowseDir, HitTarget, SidebarTab, StrokeWidth, TemplateKind, ToolKind,
             SIDEBAR_VISIBLE_ROWS, WIN_H, WIN_W, WIN_X, WIN_Y,
         },
-        semantic::{self, SemanticEffect},
+        semantic::{self, SemanticEffect, NID_APP_CTL},
         storage,
     };
+
+    #[inline]
+    fn now_ms() -> u64 {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
 
     // High-contrast dark-glass studio palette harmonized with SnapNote's crimson identity.
     const BG_BASE: Color = Color::rgb(13, 18, 30);
@@ -81,14 +88,39 @@ mod app {
 
     impl SnapNoteApp {
         fn new() -> Self {
+            let ts = now_ms();
             storage::ensure_appdata_dir();
             let mut eng = SnapNoteEngine::new_demo();
             if let Some(saved) = storage::load_session_text() {
                 if eng.deserialize_session(&saved) {
                     eng.status_msg = String::from("Restored previous SnapNote session");
+                    let detail = format!("{} layers", eng.annotations.len());
+                    eng.sem_log.log_file(
+                        ts,
+                        LogActor::App,
+                        "session.load",
+                        storage::STATE_PATH,
+                        &detail,
+                    );
+                } else {
+                    eng.sem_log.log_error(
+                        ts,
+                        0,
+                        "session.load",
+                        storage::STATE_PATH,
+                        "corrupt session",
+                    );
                 }
             }
             eng.file_entries = storage::list_image_files(eng.browse_dir.path());
+            let start_detail = format!(
+                "{}x{} layers={} files={}",
+                eng.base.width,
+                eng.base.height,
+                eng.annotations.len(),
+                eng.file_entries.len()
+            );
+            eng.record_startup(ts, &start_detail);
             Self {
                 eng,
                 hover: None,
@@ -97,49 +129,112 @@ mod app {
             }
         }
 
-        fn refresh_files(&mut self) {
+        fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+            self.eng.sem_log.record(
+                now_ms(),
+                NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::Human,
+                false,
+                true,
+                "app.exit",
+                "snapnote",
+                reason,
+            );
+            let _ = self.eng.sem_log.flush_to_os(client, wid);
+        }
+
+        fn refresh_files(&mut self, actor: LogActor) {
+            let ts = now_ms();
             self.eng.file_entries = storage::list_image_files(self.eng.browse_dir.path());
             self.eng.selected_file = None;
+            self.eng.file_scroll = 0;
             let count = self.eng.file_entries.len();
             self.eng.status_msg = format!("{} — {count} image file(s)", self.eng.browse_dir.path());
             self.eng.status_ok = true;
+            self.eng.sem_log.log_file(
+                ts,
+                actor,
+                "files.refresh",
+                self.eng.browse_dir.path(),
+                &format!("{count} files"),
+            );
         }
 
-        fn persist_session(&self) {
+        fn persist_session(&mut self) {
             let text = self.eng.serialize_session();
-            let _ = storage::save_session_text(&text);
+            if !storage::save_session_text(&text) {
+                self.eng.sem_log.log_error(
+                    now_ms(),
+                    0,
+                    "session.save",
+                    storage::STATE_PATH,
+                    "write failed",
+                );
+            }
         }
 
-        fn save_output(&mut self, as_ppm: bool) {
+        fn save_output(&mut self, as_ppm: bool, actor: LogActor) {
+            let ts = now_ms();
             let path = format_save_path(&self.eng.save_name, as_ppm);
             let export = self.eng.render_export_image();
+            let verb = if as_ppm { "export.ppm" } else { "export.bmp" };
+            let nid = if as_ppm {
+                semantic::ID_BTN_SAVE_PPM
+            } else {
+                semantic::ID_BTN_SAVE_BMP
+            };
             match storage::save_canvas_image(&path, &export, as_ppm) {
                 Ok(bytes) => {
                     self.eng.dirty = false;
                     self.eng.status_msg = format!("Saved {path} ({})", format_file_size(bytes as u64));
                     self.eng.status_ok = true;
+                    self.eng.sem_log.log_file(
+                        ts,
+                        actor,
+                        verb,
+                        &path,
+                        &format!("{}B", bytes),
+                    );
                     self.persist_session();
                     self.eng.file_entries = storage::list_image_files(self.eng.browse_dir.path());
                 }
                 Err(msg) => {
                     self.eng.status_msg = format!("Save failed: {msg}");
                     self.eng.status_ok = false;
+                    self.eng.sem_log.log_error(ts, nid, verb, &path, msg);
                 }
             }
         }
 
-        fn open_file_row(&mut self, row: usize) {
-            let Some(entry) = self.eng.file_entries.get(row).cloned() else { return };
+        fn open_file_row(&mut self, row: usize, actor: LogActor) {
+            let ts = now_ms();
+            let Some(entry) = self.eng.file_entries.get(row).cloned() else {
+                return;
+            };
             self.eng.selected_file = Some(row);
             match storage::load_canvas_image(&entry.path) {
                 Ok(img) => {
+                    let detail = format!("{}x{}", img.width, img.height);
                     self.eng.load_image(img, &entry.name);
                     self.eng.save_name = entry.name;
+                    self.eng
+                        .sem_log
+                        .log_file(ts, actor, "file.open", &entry.path, &detail);
                     self.persist_session();
                 }
                 Err(msg) => {
                     self.eng.status_msg = format!("Open {}: {msg}", entry.name);
                     self.eng.status_ok = false;
+                    self.eng.sem_log.log_error(
+                        ts,
+                        semantic::ID_LIST_SIDEBAR,
+                        "file.open",
+                        &entry.path,
+                        msg,
+                    );
                 }
             }
         }
@@ -148,109 +243,215 @@ mod app {
             match effect {
                 SemanticEffect::None => {}
                 SemanticEffect::PersistSession => self.persist_session(),
-                SemanticEffect::SaveBmp => self.save_output(false),
-                SemanticEffect::SavePpm => self.save_output(true),
-                SemanticEffect::RefreshFiles => self.refresh_files(),
-                SemanticEffect::OpenFile(row) => self.open_file_row(row),
+                SemanticEffect::SaveBmp => self.save_output(false, LogActor::Agent),
+                SemanticEffect::SavePpm => self.save_output(true, LogActor::Agent),
+                SemanticEffect::RefreshFiles => self.refresh_files(LogActor::Agent),
+                SemanticEffect::OpenFile(row) => self.open_file_row(row, LogActor::Agent),
             }
         }
 
         fn handle_hit(&mut self, target: HitTarget, px: i32, py: i32, buttons: u32) -> bool {
+            let ts = now_ms();
             if target != HitTarget::FilenameInput {
                 self.eng.filename_focused = false;
             }
             match target {
                 HitTarget::Tool(tool) => {
                     self.eng.set_tool(tool);
+                    self.eng.sem_log.log_human(
+                        ts,
+                        semantic::ID_TOOL_BASE,
+                        "tool",
+                        tool.label(),
+                        "select",
+                    );
                     true
                 }
                 HitTarget::Undo => {
                     self.eng.undo();
+                    let msg = self.eng.status_msg.clone();
+                    self.eng
+                        .sem_log
+                        .log_human(ts, semantic::ID_BTN_UNDO, "undo", "Canvas", &msg);
                     true
                 }
                 HitTarget::Redo => {
                     self.eng.redo();
+                    let msg = self.eng.status_msg.clone();
+                    self.eng
+                        .sem_log
+                        .log_human(ts, semantic::ID_BTN_REDO, "redo", "Canvas", &msg);
                     true
                 }
                 HitTarget::Clear => {
                     self.eng.clear_annotations();
+                    self.eng.layer_scroll = 0;
+                    self.eng
+                        .sem_log
+                        .log_human(ts, semantic::ID_BTN_CLEAR, "clear", "Canvas", "cleared");
                     true
                 }
                 HitTarget::SaveBmp | HitTarget::SidebarSaveBmp => {
-                    self.save_output(false);
+                    self.save_output(false, LogActor::Human);
                     true
                 }
                 HitTarget::SavePpm | HitTarget::SidebarSavePpm => {
-                    self.save_output(true);
+                    self.save_output(true, LogActor::Human);
                     true
                 }
                 HitTarget::Color(idx) => {
                     self.eng.set_color(idx);
+                    self.eng.sem_log.log_human(
+                        ts,
+                        semantic::ID_COLOR_BASE + idx as u32,
+                        "color",
+                        self.eng.active_color_name(),
+                        &format!("idx={idx}"),
+                    );
                     true
                 }
                 HitTarget::Stroke(sw) => {
                     self.eng.set_stroke(sw);
+                    self.eng.sem_log.log_human(
+                        ts,
+                        semantic::ID_STROKE_BASE,
+                        "stroke",
+                        sw.label(),
+                        &format!("{}px", sw.px()),
+                    );
                     true
                 }
                 HitTarget::ToggleMode => {
                     self.eng.toggle_mode();
+                    let lbl = self.eng.mode_toggle_label();
+                    self.eng
+                        .sem_log
+                        .log_human(ts, semantic::ID_CHK_MODE_TOGGLE, "toggle", lbl, "mode");
                     true
                 }
                 HitTarget::Template(tpl) => {
                     self.eng.load_template(tpl);
+                    self.eng.layer_scroll = 0;
+                    self.eng.sem_log.log_human(
+                        ts,
+                        semantic::ID_TPL_BASE,
+                        "template",
+                        tpl.label(),
+                        "load",
+                    );
                     self.persist_session();
                     true
                 }
                 HitTarget::ZoomOut => {
                     self.eng.zoom_out();
+                    self.eng.sem_log.log_human(
+                        ts,
+                        semantic::ID_BTN_ZOOM_OUT,
+                        "zoom",
+                        "Canvas",
+                        &format!("{}%", self.eng.zoom_pct()),
+                    );
                     true
                 }
                 HitTarget::ZoomReset => {
                     self.eng.zoom_reset();
+                    self.eng.sem_log.log_human(
+                        ts,
+                        semantic::ID_BTN_ZOOM_RESET,
+                        "zoom",
+                        "Canvas",
+                        "reset 100%",
+                    );
                     true
                 }
                 HitTarget::ZoomIn => {
                     self.eng.zoom_in();
+                    self.eng.sem_log.log_human(
+                        ts,
+                        semantic::ID_BTN_ZOOM_IN,
+                        "zoom",
+                        "Canvas",
+                        &format!("{}%", self.eng.zoom_pct()),
+                    );
                     true
                 }
                 HitTarget::SidebarTab(tab) => {
                     self.eng.sidebar_tab = tab;
                     if tab == SidebarTab::Files {
-                        self.refresh_files();
+                        self.refresh_files(LogActor::Human);
+                        self.eng.sem_log.log_human(
+                            ts,
+                            semantic::ID_TAB_FILES,
+                            "tab",
+                            "Files",
+                            "select",
+                        );
                     } else {
                         self.eng.status_msg =
                             format!("Layers panel ({} annotation(s))", self.eng.annotations.len());
                         self.eng.status_ok = true;
+                        self.eng.sem_log.log_human(
+                            ts,
+                            semantic::ID_TAB_LAYERS,
+                            "tab",
+                            "Layers",
+                            "select",
+                        );
                     }
                     true
                 }
                 HitTarget::LayerRow(row) => {
                     self.eng.select_visible_layer(row);
+                    let msg = self.eng.status_msg.clone();
+                    self.eng.sem_log.log_human(
+                        ts,
+                        semantic::ID_LAYER_ROW_BASE + row as u32,
+                        "select",
+                        "Layer",
+                        &msg,
+                    );
                     true
                 }
                 HitTarget::LayerDelete(row) => {
                     if let Some(idx) = self.eng.visible_layer_to_index(row) {
                         self.eng.delete_layer_by_index(idx);
+                        let msg = self.eng.status_msg.clone();
+                        self.eng.sem_log.log_human(
+                            ts,
+                            semantic::ID_LAYER_DEL_BASE + row as u32,
+                            "delete",
+                            "Layer",
+                            &msg,
+                        );
                     }
                     true
                 }
                 HitTarget::BrowseDir(dir) => {
                     self.eng.browse_dir = dir;
-                    self.refresh_files();
+                    self.refresh_files(LogActor::Human);
                     true
                 }
                 HitTarget::RefreshFiles => {
-                    self.refresh_files();
+                    self.refresh_files(LogActor::Human);
                     true
                 }
                 HitTarget::FileRow(row) => {
-                    self.open_file_row(row);
+                    if let Some(idx) = self.eng.visible_file_to_index(row) {
+                        self.open_file_row(idx, LogActor::Human);
+                    }
                     true
                 }
                 HitTarget::FilenameInput => {
                     self.eng.filename_focused = true;
                     self.eng.status_msg = String::from("Editing filename — Enter to save, Esc done");
                     self.eng.status_ok = true;
+                    self.eng.sem_log.log_human(
+                        ts,
+                        semantic::ID_INPUT_FILENAME,
+                        "focus",
+                        "Save Filename",
+                        "edit",
+                    );
                     true
                 }
                 HitTarget::Canvas => {
@@ -295,7 +496,7 @@ mod app {
                     VK_RETURN => {
                         self.eng.filename_focused = false;
                         let is_ppm = self.eng.save_name.to_ascii_lowercase().ends_with(".ppm");
-                        self.save_output(is_ppm);
+                        self.save_output(is_ppm, LogActor::Human);
                         return true;
                     }
                     VK_DELETE => {
@@ -316,21 +517,44 @@ mod app {
                 }
             }
 
+            let ts = now_ms();
             if ctrl {
                 match vk {
-                    0x5A if shift => { self.eng.redo(); return true; } // Ctrl+Shift+Z
-                    0x5A => { self.eng.undo(); return true; }          // Ctrl+Z
-                    0x59 => { self.eng.redo(); return true; }          // Ctrl+Y
-                    0x53 => { self.save_output(false); return true; }  // Ctrl+S
-                    0x45 => { self.save_output(true); return true; }   // Ctrl+E
+                    0x5A if shift => {
+                        self.eng.redo();
+                        let msg = self.eng.status_msg.clone();
+                        self.eng.sem_log.log_human(ts, semantic::ID_BTN_REDO, "key.redo", "Canvas", &msg);
+                        return true;
+                    } // Ctrl+Shift+Z
+                    0x5A => {
+                        self.eng.undo();
+                        let msg = self.eng.status_msg.clone();
+                        self.eng.sem_log.log_human(ts, semantic::ID_BTN_UNDO, "key.undo", "Canvas", &msg);
+                        return true;
+                    } // Ctrl+Z
+                    0x59 => {
+                        self.eng.redo();
+                        let msg = self.eng.status_msg.clone();
+                        self.eng.sem_log.log_human(ts, semantic::ID_BTN_REDO, "key.redo", "Canvas", &msg);
+                        return true;
+                    } // Ctrl+Y
+                    0x53 => { self.save_output(false, LogActor::Human); return true; }  // Ctrl+S
+                    0x45 => { self.save_output(true, LogActor::Human); return true; }   // Ctrl+E
                     0x46 => {
                         // Ctrl+F: switch to Files tab and focus filename box
                         self.eng.sidebar_tab = SidebarTab::Files;
-                        self.refresh_files();
+                        self.refresh_files(LogActor::Human);
                         self.eng.filename_focused = true;
                         self.eng.status_msg =
                             String::from("Filename focused — type name, Enter to save");
                         self.eng.status_ok = true;
+                        self.eng.sem_log.log_human(
+                            ts,
+                            semantic::ID_INPUT_FILENAME,
+                            "key.focus_file",
+                            "Save Filename",
+                            "focus",
+                        );
                         return true;
                     }
                     _ => return false,
@@ -345,6 +569,8 @@ mod app {
                 }
                 VK_DELETE | VK_BACK => {
                     if self.eng.delete_selected_layer() {
+                        let msg = self.eng.status_msg.clone();
+                        self.eng.sem_log.log_human(ts, semantic::ID_LIST_SIDEBAR, "key.delete", "Layer", &msg);
                         return true;
                     }
                     return false;
@@ -352,7 +578,7 @@ mod app {
                 VK_TAB => {
                     if self.eng.sidebar_tab == SidebarTab::Layers {
                         self.eng.sidebar_tab = SidebarTab::Files;
-                        self.refresh_files();
+                        self.refresh_files(LogActor::Human);
                     } else {
                         self.eng.filename_focused = true;
                         self.eng.status_msg =
@@ -365,7 +591,7 @@ mod app {
                     match self.eng.sidebar_tab {
                         SidebarTab::Files => {
                             if let Some(row) = self.eng.selected_file {
-                                self.open_file_row(row);
+                                self.open_file_row(row, LogActor::Human);
                             } else {
                                 self.eng.filename_focused = true;
                                 self.eng.status_msg =
@@ -794,9 +1020,10 @@ mod app {
             } else {
                 let count = self.eng.file_entries.len().min(SIDEBAR_VISIBLE_ROWS);
                 for row in 0..count {
-                    let entry = &self.eng.file_entries[row];
+                    let Some(idx) = self.eng.visible_file_to_index(row) else { continue };
+                    let entry = &self.eng.file_entries[idx];
                     let r = layout::file_row_rect(row);
-                    let selected = self.eng.selected_file == Some(row);
+                    let selected = self.eng.selected_file == Some(idx);
                     let hovered = self.hover == Some(HitTarget::FileRow(row));
                     let bg = if selected { CYAN_BG } else if hovered { HOVER_BG } else { BG_CARD };
                     let border = if selected { CYAN_ACCENT } else { BORDER_SUBTLE };
@@ -1196,6 +1423,7 @@ mod app {
             &win,
             &mut semantic_hash,
         );
+        let _ = app.eng.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -1208,6 +1436,7 @@ mod app {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
                         app.persist_session();
+                        app.log_exit(&mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1219,11 +1448,20 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::SemanticAct(act) => {
+                        let ts = now_ms();
+                        let pre_tree = semantic::build_semantic_tree(&app.eng);
                         let mut effect = SemanticEffect::None;
-                        let handled = app_semantic::dispatch_semantic_act(
+                        let mut log = core::mem::replace(
+                            &mut app.eng.sem_log,
+                            SemanticLogger::new("snapnote"),
+                        );
+                        let handled = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut log,
+                            ts,
+                            Some(&pre_tree),
                             |nid, action| {
                                 let (outcome, eff) = semantic::handle_semantic_act_with_effect(
                                     &mut app.eng,
@@ -1234,6 +1472,8 @@ mod app {
                                 outcome
                             },
                         );
+                        let domain_log = core::mem::replace(&mut app.eng.sem_log, log);
+                        semantic::merge_semantic_log(&mut app.eng.sem_log, &domain_log);
                         if handled {
                             app.apply_semantic_effect(effect);
                             if app.eng.dirty
@@ -1248,14 +1488,28 @@ mod app {
                             }
                             redraw = true;
                         }
+                        let _ = app.eng.sem_log.flush_to_os(&mut client, win.wid);
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
                             app.persist_session();
+                            app.log_exit(&mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
-                        redraw |= app.handle_key(k.vk, k.modifiers);
+                        let prev_status = app.eng.status_msg.clone();
+                        let changed = app.handle_key(k.vk, k.modifiers);
+                        if changed && app.eng.status_msg != prev_status && (k.modifiers & MOD_CTRL) == 0 {
+                            let msg = app.eng.status_msg.clone();
+                            app.eng.sem_log.log_human(
+                                now_ms(),
+                                semantic::ID_CANVAS_DOCUMENT,
+                                "key.act",
+                                "Annotation Canvas",
+                                &msg,
+                            );
+                        }
+                        redraw |= changed;
                     }
                     UiEvent::Pointer(p) => {
                         app.last_pointer = (p.x, p.y);
@@ -1265,6 +1519,7 @@ mod app {
                                     && win.close_btn_rect().contains_point(p.x, p.y)
                                 {
                                     app.persist_session();
+                                    app.log_exit(&mut client, win.wid, "close_button");
                                     let _ = client.destroy_window(win.wid);
                                     return 0;
                                 }
@@ -1338,21 +1593,84 @@ mod app {
                             POINTER_KIND_UP => {
                                 if let Some(mode) = app.drag.take() {
                                     let _ = client.capture_pointer(win.wid, false);
-                                    if matches!(mode, DragMode::CanvasDraw) {
-                                        let (cx, cy) = app.eng.window_to_canvas(layout::viewport_rect(), p.x, p.y);
-                                        app.eng.update_stroke(cx, cy);
-                                        app.eng.finish_stroke();
-                                        redraw = true;
+                                    match mode {
+                                        DragMode::CanvasDraw => {
+                                            let (cx, cy) = app.eng.window_to_canvas(layout::viewport_rect(), p.x, p.y);
+                                            app.eng.update_stroke(cx, cy);
+                                            if app.eng.finish_stroke() {
+                                                let msg = app.eng.status_msg.clone();
+                                                app.eng.sem_log.log_human(
+                                                    now_ms(),
+                                                    semantic::ID_CANVAS_DOCUMENT,
+                                                    "draw.commit",
+                                                    app.eng.tool.label(),
+                                                    &msg,
+                                                );
+                                            }
+                                            redraw = true;
+                                        }
+                                        DragMode::CanvasPan { .. } => {
+                                            app.eng.sem_log.log_human(
+                                                now_ms(),
+                                                semantic::ID_CANVAS_DOCUMENT,
+                                                "pan.commit",
+                                                "Annotation Canvas",
+                                                &format!("({},{})", app.eng.pan_x, app.eng.pan_y),
+                                            );
+                                        }
+                                        DragMode::Window { .. } => {}
                                     }
                                 }
                                 let _ = client.set_cursor(app.cursor_for_hover());
                             }
                             POINTER_KIND_WHEEL => {
+                                let ts = now_ms();
                                 if layout::viewport_rect().contains_point(p.x, p.y) {
                                     if p.wheel > 0 {
                                         app.eng.zoom_in();
                                     } else if p.wheel < 0 {
                                         app.eng.zoom_out();
+                                    }
+                                    app.eng.sem_log.log_human(
+                                        ts,
+                                        semantic::ID_CANVAS_DOCUMENT,
+                                        "wheel.zoom",
+                                        "Annotation Canvas",
+                                        &format!("{}%", app.eng.zoom_pct()),
+                                    );
+                                    redraw = true;
+                                } else if layout::sidebar_rect().contains_point(p.x, p.y) {
+                                    match app.eng.sidebar_tab {
+                                        SidebarTab::Layers => {
+                                            let max_s = app.eng.annotations.len().saturating_sub(SIDEBAR_VISIBLE_ROWS);
+                                            if p.wheel > 0 {
+                                                app.eng.layer_scroll = app.eng.layer_scroll.saturating_sub(1);
+                                            } else if p.wheel < 0 {
+                                                app.eng.layer_scroll = (app.eng.layer_scroll + 1).min(max_s);
+                                            }
+                                            app.eng.sem_log.log_human(
+                                                ts,
+                                                semantic::ID_LIST_SIDEBAR,
+                                                "wheel.scroll",
+                                                "Annotations",
+                                                &format!("off={}", app.eng.layer_scroll),
+                                            );
+                                        }
+                                        SidebarTab::Files => {
+                                            let max_s = app.eng.file_entries.len().saturating_sub(SIDEBAR_VISIBLE_ROWS);
+                                            if p.wheel > 0 {
+                                                app.eng.file_scroll = app.eng.file_scroll.saturating_sub(1);
+                                            } else if p.wheel < 0 {
+                                                app.eng.file_scroll = (app.eng.file_scroll + 1).min(max_s);
+                                            }
+                                            app.eng.sem_log.log_human(
+                                                ts,
+                                                semantic::ID_LIST_SIDEBAR,
+                                                "wheel.scroll",
+                                                "Image Files",
+                                                &format!("off={}", app.eng.file_scroll),
+                                            );
+                                        }
                                     }
                                     redraw = true;
                                 }
@@ -1380,6 +1698,7 @@ mod app {
                 );
                 last_win_pos = (win.x, win.y);
             }
+            let _ = app.eng.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -1391,4 +1710,9 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let eng = engine::SnapNoteEngine::new_demo();
+        println!("{}", semantic::schema_json(&eng));
+    }
+}

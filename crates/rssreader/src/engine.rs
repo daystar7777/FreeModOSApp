@@ -4,6 +4,7 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use app_semantic::SemanticLogger;
 
 use crate::samples::SAMPLE_FEEDS;
 use crate::xml::{
@@ -143,6 +144,7 @@ pub struct ReaderState {
 
     pub status_msg: String,
     pub sync_badge: SyncBadge,
+    pub sem_log: SemanticLogger,
 }
 
 impl ReaderState {
@@ -165,6 +167,7 @@ impl ReaderState {
             reader_scroll: 0,
             status_msg: String::new(),
             sync_badge: SyncBadge::Cached,
+            sem_log: SemanticLogger::new("rssreader"),
         };
         state.load_built_in_samples();
         state.update_default_status();
@@ -873,9 +876,48 @@ impl ReaderState {
             reader_scroll: 0,
             status_msg: String::new(),
             sync_badge: SyncBadge::Cached,
+            sem_log: SemanticLogger::new("rssreader"),
         };
         st.update_default_status();
         Some(st)
+    }
+
+    pub fn max_sidebar_scroll(&self, lo: &crate::layout::Layout) -> i32 {
+        ((self.feeds.len() as i32) * crate::layout::FEED_ROW_STEP
+            - lo.feeds_viewport.height()
+            + 8)
+        .max(0)
+    }
+
+    pub fn max_list_scroll(&self, lo: &crate::layout::Layout, visible_articles: usize) -> i32 {
+        ((visible_articles as i32) * crate::layout::CARD_STEP
+            - lo.cards_viewport.height()
+            + 12)
+        .max(0)
+    }
+
+    /// Resolve a feed by 0-based index, feed ID, or case-insensitive title/URL substring.
+    pub fn resolve_feed_id(&self, arg: &str) -> Option<u64> {
+        let s = arg.trim();
+        if s.is_empty() {
+            return None;
+        }
+        if let Ok(n) = s.parse::<usize>() {
+            if let Some(f) = self.feeds.get(n) {
+                return Some(f.id);
+            }
+            if let Some(f) = self.feeds.iter().find(|f| f.id == n as u64) {
+                return Some(f.id);
+            }
+        }
+        let low = s.to_ascii_lowercase();
+        self.feeds
+            .iter()
+            .find(|f| {
+                f.title.to_ascii_lowercase().contains(&low)
+                    || f.url.to_ascii_lowercase().contains(&low)
+            })
+            .map(|f| f.id)
     }
 }
 

@@ -2,6 +2,7 @@
 //! Compiles identically for host `cargo test` and bare-metal `x86_64-unknown-none`.
 
 use alloc::{format, string::String, vec, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::Rect;
 
 use crate::layout::{
@@ -1102,6 +1103,8 @@ pub struct SnapNoteEngine {
     pub browse_dir: BrowseDir,
     pub file_entries: Vec<FileEntry>,
     pub selected_file: Option<usize>,
+    pub layer_scroll: usize,
+    pub file_scroll: usize,
     pub save_name: String,
     pub filename_focused: bool,
 
@@ -1114,6 +1117,7 @@ pub struct SnapNoteEngine {
     pub next_id: u32,
     pub next_step: u32,
     pub cursor_canvas: Option<(i32, i32)>,
+    pub sem_log: SemanticLogger,
 }
 
 impl SnapNoteEngine {
@@ -1142,6 +1146,8 @@ impl SnapNoteEngine {
             browse_dir: BrowseDir::Home,
             file_entries: Vec::new(),
             selected_file: None,
+            layer_scroll: 0,
+            file_scroll: 0,
             save_name: String::from("snapnote_01.bmp"),
             filename_focused: false,
             active_template: Some(TemplateKind::DemoShot),
@@ -1152,9 +1158,26 @@ impl SnapNoteEngine {
             next_id: 7,
             next_step: 3,
             cursor_canvas: None,
+            sem_log: SemanticLogger::new("snapnote"),
         };
         eng.ensure_composite();
         eng
+    }
+
+    pub fn record_startup(&mut self, ts_ms: u64, detail: &str) {
+        self.sem_log.record(
+            ts_ms,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "snapnote",
+            detail,
+        );
     }
 
     pub fn active_color(&self) -> u32 {
@@ -1306,6 +1329,25 @@ impl SnapNoteEngine {
         self.pan_x = 0;
         self.pan_y = 0;
         self.status_msg = String::from("Zoom reset to 100%");
+        self.status_ok = true;
+    }
+
+    pub fn set_zoom_pct(&mut self, target_pct: i32) {
+        let mut best_idx = 0usize;
+        let mut best_dist = i32::MAX;
+        for (i, &lvl) in ZOOM_LEVELS.iter().enumerate() {
+            let d = (lvl - target_pct).abs();
+            if d < best_dist {
+                best_dist = d;
+                best_idx = i;
+            }
+        }
+        self.zoom_idx = best_idx;
+        if self.zoom_pct() <= 100 {
+            self.pan_x = 0;
+            self.pan_y = 0;
+        }
+        self.status_msg = format!("Zoom: {}%", self.zoom_pct());
         self.status_ok = true;
     }
 
@@ -1673,10 +1715,22 @@ impl SnapNoteEngine {
     /// Layers list displays newest-first so latest markup is always visible at top.
     pub fn visible_layer_to_index(&self, row: usize) -> Option<usize> {
         let len = self.annotations.len();
-        if row >= len || row >= SIDEBAR_VISIBLE_ROWS {
+        let max_s = len.saturating_sub(SIDEBAR_VISIBLE_ROWS);
+        let rev_idx = self.layer_scroll.min(max_s) + row;
+        if rev_idx >= len || row >= SIDEBAR_VISIBLE_ROWS {
             return None;
         }
-        Some(len - 1 - row)
+        Some(len - 1 - rev_idx)
+    }
+
+    pub fn visible_file_to_index(&self, row: usize) -> Option<usize> {
+        let len = self.file_entries.len();
+        let max_s = len.saturating_sub(SIDEBAR_VISIBLE_ROWS);
+        let idx = self.file_scroll.min(max_s) + row;
+        if idx >= len || row >= SIDEBAR_VISIBLE_ROWS {
+            return None;
+        }
+        Some(idx)
     }
 
     pub fn delete_layer_by_index(&mut self, idx: usize) -> bool {

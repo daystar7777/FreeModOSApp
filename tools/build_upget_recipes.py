@@ -34,7 +34,7 @@ BUILD_FMP = ROOT / "tools" / "build_fmp.py"
 SLOT_PREFIX = b"UPGET_DEFAULT_ID:"
 SLOT_LEN = 64
 DEFAULT_SLOT = b"UPGET_DEFAULT_ID:upget" + b"\x00" * (SLOT_LEN - len(b"UPGET_DEFAULT_ID:upget"))
-UPGET_VERSION = "0.4.0"
+UPGET_VERSION = "0.7.0"
 PKG_VERSION = "0.2.0"
 RECIPE_VERSION_OVERRIDES = {
     "up-aside": "0.4.0",

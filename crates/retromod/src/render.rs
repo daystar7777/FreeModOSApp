@@ -132,7 +132,7 @@ fn render_library_3pane(surf: &mut SurfaceMut<'_>, font: &Font8x16, eng: &RetroM
     draw_box(surf, xywh(198, 74, 456, body_h), BG_PANEL, BORDER);
     if eng.filter == SidebarFilter::Stats {
         draw_text(surf, font, 210, 84, "PLAY STATISTICS (PER CRC32)", CYAN);
-        for (i, st) in eng.history.stats.iter().take(14).enumerate() {
+        for (i, st) in eng.history.stats.iter().skip(eng.history_scroll).take(14).enumerate() {
             let y = 110 + (i as i32) * 28;
             let row_bg = if i % 2 == 0 { BG_ROW_ALT } else { BG_PANEL };
             surf.fill_rect(xywh(204, y, 444, 24), row_bg);
@@ -157,11 +157,12 @@ fn render_library_3pane(surf: &mut SurfaceMut<'_>, font: &Font8x16, eng: &RetroM
         if rows.is_empty() {
             draw_text(surf, font, 210, 120, "No records yet. Launch a ROM to record sessions.", TEXT_SUB);
         }
-        for (i, &ri) in rows.iter().take(14).enumerate() {
+        for (i, &ri) in rows.iter().skip(eng.history_scroll).take(14).enumerate() {
             let rec = &eng.history.records[ri];
+            let abs_row = eng.history_scroll + i;
             let y = 108 + (i as i32) * 28;
             let r = xywh(204, y, 444, 25);
-            let bg = if i == eng.selected_history_row { BG_SEL } else if i % 2 == 0 { BG_ROW_ALT } else { BG_PANEL };
+            let bg = if abs_row == eng.selected_history_row { BG_SEL } else if i % 2 == 0 { BG_ROW_ALT } else { BG_PANEL };
             surf.fill_rect(r, bg);
             let badge_col = if rec.status.is_failure() { ROSE } else { EMERALD };
             draw_text(surf, font, 210, y + 4, rec.status.label_short(), badge_col);
@@ -177,12 +178,13 @@ fn render_library_3pane(surf: &mut SurfaceMut<'_>, font: &Font8x16, eng: &RetroM
     } else if eng.view_mode == ViewMode::Grid {
         draw_text(surf, font, 210, 84, "GAME LIBRARY (GRID VIEW)", CYAN);
         let vis = eng.visible_rom_indices();
-        for (i, &rom_idx) in vis.iter().take(8).enumerate() {
+        for (i, &rom_idx) in vis.iter().skip(eng.list_scroll).take(8).enumerate() {
             let rom = &eng.roms[rom_idx];
+            let abs_row = eng.list_scroll + i;
             let col = (i % 2) as i32;
             let row = (i / 2) as i32;
             let card = xywh(208 + col * 222, 110 + row * 98, 212, 88);
-            let sel = i == eng.selected_visible;
+            let sel = abs_row == eng.selected_visible;
             draw_box(surf, card, if sel { BG_SEL } else { BG_ROW_ALT }, if sel { CYAN } else { BORDER });
             draw_text(surf, font, card.left + 10, card.top + 10, rom.system.short_label(), CYAN);
             draw_text(surf, font, card.left + 10, card.top + 32, &rom.title[..rom.title.len().min(22)], TEXT_HI);
@@ -191,11 +193,12 @@ fn render_library_3pane(surf: &mut SurfaceMut<'_>, font: &Font8x16, eng: &RetroM
     } else {
         draw_text(surf, font, 210, 84, "ST   TITLE                     SYS      CRC32", TEXT_SUB);
         let vis = eng.visible_rom_indices();
-        for (i, &rom_idx) in vis.iter().take(14).enumerate() {
+        for (i, &rom_idx) in vis.iter().skip(eng.list_scroll).take(14).enumerate() {
             let rom = &eng.roms[rom_idx];
+            let abs_row = eng.list_scroll + i;
             let y = 108 + (i as i32) * 28;
             let r = xywh(204, y, 444, 25);
-            let bg = if i == eng.selected_visible { BG_SEL } else if i % 2 == 0 { BG_ROW_ALT } else { BG_PANEL };
+            let bg = if abs_row == eng.selected_visible { BG_SEL } else if i % 2 == 0 { BG_ROW_ALT } else { BG_PANEL };
             surf.fill_rect(r, bg);
             let st_col = match rom.audit {
                 AuditStatus::Available => EMERALD,

@@ -10,6 +10,9 @@ pub const WIN_Y: i32 = 46;
 pub const WIN_W: i32 = 880;
 pub const WIN_H: i32 = 580;
 
+/// Reserved titlebar rect for `NID_APP_CTL` (`id=1`), strictly disjoint from all client controls.
+pub const APP_CTL_RECT: Rect = Rect::from_xywh(0, 0, WIN_W, 32);
+
 pub const TOOLBAR_RECT: Rect = Rect::new(0, 32, WIN_W, 70);
 pub const LEFT_PANEL_RECT: Rect = Rect::new(8, 78, 296, 546);
 pub const CENTER_STAGE_RECT: Rect = Rect::new(304, 78, 648, 546);
@@ -140,6 +143,8 @@ pub const fn style_rect(idx: usize) -> Rect {
         _ => Rect::from_xywh(766, 252, 96, 24),
     }
 }
+
+pub const fn quiet_slider_rect() -> Rect { Rect::from_xywh(666, 282, 196, 16) }
 
 pub const fn quiet_rect(idx: usize) -> Rect {
     match idx {

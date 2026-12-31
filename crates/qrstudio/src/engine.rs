@@ -2,6 +2,7 @@
 //! live ISO self-verification, and filesystem save/load/export via `studio_io::FsBackend`.
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use studio_io::FsBackend;
 
 use crate::barcode::{
@@ -24,6 +25,22 @@ pub const DEFAULT_SVG_PATH: &str = "/home/qrcode.svg";
 pub const DEFAULT_PNG_PATH: &str = "/home/qrcode.png";
 pub const DEFAULT_PDF_PATH: &str = "/home/qr_labels.pdf";
 
+/// Cross-target timestamp in milliseconds (pure integer, zero float).
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RenderedCode {
     Qr(QrMatrix),
@@ -40,6 +57,7 @@ pub struct QrDocument {
     pub status: String,
     pub verify_badge: String,
     pub dirty: bool,
+    pub sem_log: SemanticLogger,
     undo_stack: Vec<ProjectSnapshot>,
     redo_stack: Vec<ProjectSnapshot>,
 }
@@ -47,6 +65,20 @@ pub struct QrDocument {
 impl QrDocument {
     pub fn new() -> Self {
         let state = ProjectSnapshot::default_showcase();
+        let mut sem_log = SemanticLogger::new("qrstudio");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "qrstudio",
+            "mode=qr tpl=url ecc=M",
+        );
         let mut doc = Self {
             state,
             payload: String::new(),
@@ -56,11 +88,20 @@ impl QrDocument {
             status: String::from("Ready — ISO/IEC 18004 QR Code live"),
             verify_badge: String::from("ISO/IEC 18004 Verified"),
             dirty: false,
+            sem_log,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
         doc.rebuild();
         doc
+    }
+
+    pub fn is_slot_secret(&self, slot: usize) -> bool {
+        self.state.template == PayloadTemplate::Wifi && slot == 1
+    }
+
+    pub fn redacted_payload(&self) -> String {
+        self.state.build_redacted_payload()
     }
 
     pub fn can_undo(&self) -> bool {
@@ -689,44 +730,147 @@ impl QrDocument {
     // ========================================================================
 
     pub fn save_project_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
+        let ts = now_ms();
         let json = serialize_project_json(&self.state);
         let bytes = json.as_bytes();
-        fs.write_file(&self.project_path, bytes)?;
+        if let Err(e) = fs.write_file(&self.project_path, bytes) {
+            self.sem_log
+                .log_error(ts, 16, "project.save", &self.project_path, &e);
+            return Err(e);
+        }
         self.dirty = false;
         self.status = format!("Saved {} ({} B)", self.project_path, bytes.len());
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "project.save",
+            &self.project_path,
+            &format!("{}B {}", bytes.len(), self.state.mode.id_str()),
+        );
         Ok(bytes.len())
     }
 
     pub fn load_project_from_fs(&mut self, fs: &dyn FsBackend) -> Result<(), String> {
-        let raw = fs.read_file(&self.project_path, 64 * 1024)?;
-        let text = core::str::from_utf8(&raw).map_err(|_| String::from("Invalid UTF-8 in .qr.json"))?;
-        let snap = deserialize_project_json(text).map_err(String::from)?;
+        let ts = now_ms();
+        let raw = match fs.read_file(&self.project_path, 64 * 1024) {
+            Ok(r) => r,
+            Err(e) => {
+                self.sem_log
+                    .log_error(ts, 17, "project.load", &self.project_path, &e);
+                return Err(e);
+            }
+        };
+        let text = match core::str::from_utf8(&raw) {
+            Ok(t) => t,
+            Err(_) => {
+                self.sem_log.log_error(
+                    ts,
+                    17,
+                    "project.load",
+                    &self.project_path,
+                    "invalid utf-8",
+                );
+                return Err(String::from("Invalid UTF-8 in .qr.json"));
+            }
+        };
+        let snap = match deserialize_project_json(text) {
+            Ok(s) => s,
+            Err(e) => {
+                self.sem_log
+                    .log_error(ts, 17, "project.load", &self.project_path, e);
+                return Err(String::from(e));
+            }
+        };
         self.push_undo();
         self.state = snap;
         self.dirty = false;
         self.rebuild();
         self.status = format!("Loaded {} ({})", self.project_path, self.spec_badge());
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "project.load",
+            &self.project_path,
+            &format!("{}B {}", raw.len(), self.state.mode.id_str()),
+        );
         Ok(())
     }
 
     pub fn export_svg_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
-        let svg = export_svg(&self.rendered, &self.state).map_err(String::from)?;
-        fs.write_file(DEFAULT_SVG_PATH, svg.as_bytes())?;
+        let ts = now_ms();
+        let svg = match export_svg(&self.rendered, &self.state) {
+            Ok(s) => s,
+            Err(e) => {
+                self.sem_log
+                    .log_error(ts, 19, "export.svg", DEFAULT_SVG_PATH, e);
+                return Err(String::from(e));
+            }
+        };
+        if let Err(e) = fs.write_file(DEFAULT_SVG_PATH, svg.as_bytes()) {
+            self.sem_log
+                .log_error(ts, 19, "export.svg", DEFAULT_SVG_PATH, &e);
+            return Err(e);
+        }
         self.status = format!("Exported {} ({} B)", DEFAULT_SVG_PATH, svg.len());
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.svg",
+            DEFAULT_SVG_PATH,
+            &format!("{}B {}", svg.len(), self.state.mode.id_str()),
+        );
         Ok(svg.len())
     }
 
     pub fn export_png_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
-        let png = export_png_bytes(&self.rendered, &self.state).map_err(String::from)?;
-        fs.write_file(DEFAULT_PNG_PATH, &png)?;
+        let ts = now_ms();
+        let png = match export_png_bytes(&self.rendered, &self.state) {
+            Ok(p) => p,
+            Err(e) => {
+                self.sem_log
+                    .log_error(ts, 20, "export.png", DEFAULT_PNG_PATH, e);
+                return Err(String::from(e));
+            }
+        };
+        if let Err(e) = fs.write_file(DEFAULT_PNG_PATH, &png) {
+            self.sem_log
+                .log_error(ts, 20, "export.png", DEFAULT_PNG_PATH, &e);
+            return Err(e);
+        }
         self.status = format!("Exported {} ({} B)", DEFAULT_PNG_PATH, png.len());
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.png",
+            DEFAULT_PNG_PATH,
+            &format!("{}B {}", png.len(), self.state.mode.id_str()),
+        );
         Ok(png.len())
     }
 
     pub fn export_pdf_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
-        let pdf = export_a4_label_pdf(&self.rendered, &self.state, &self.payload).map_err(String::from)?;
-        fs.write_file(DEFAULT_PDF_PATH, &pdf)?;
+        let ts = now_ms();
+        let pdf = match export_a4_label_pdf(&self.rendered, &self.state, &self.payload) {
+            Ok(p) => p,
+            Err(e) => {
+                self.sem_log
+                    .log_error(ts, 21, "export.pdf", DEFAULT_PDF_PATH, e);
+                return Err(String::from(e));
+            }
+        };
+        if let Err(e) = fs.write_file(DEFAULT_PDF_PATH, &pdf) {
+            self.sem_log
+                .log_error(ts, 21, "export.pdf", DEFAULT_PDF_PATH, &e);
+            return Err(e);
+        }
         self.status = format!("Exported A4 2x4 {} ({} B)", DEFAULT_PDF_PATH, pdf.len());
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.pdf",
+            DEFAULT_PDF_PATH,
+            &format!("{}B {}", pdf.len(), self.state.mode.id_str()),
+        );
         Ok(pdf.len())
     }
 }

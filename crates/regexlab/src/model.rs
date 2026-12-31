@@ -3,6 +3,7 @@
 //! round-trip persistence via `studio_io::FsBackend`.
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use studio_io::FsBackend;
 
 use crate::presets::{
@@ -18,6 +19,22 @@ pub const MAX_UNDO: usize = 24;
 pub const CSV_EXPORT_PATH: &str = "/home/regex_matches.csv";
 pub const MD_EXPORT_PATH: &str = "/home/regex_report.md";
 pub const DEFAULT_PROJECT_PATH: &str = "/home/regexlab.regex.json";
+
+/// Cross-target monotonic/wall timestamp in milliseconds (pure integer, zero float).
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusField {
@@ -113,6 +130,7 @@ pub struct RegexDocument {
     pub text_scroll: usize,
     pub explain_scroll: usize,
     pub status: String,
+    pub sem_log: SemanticLogger,
 
     // 24-level Undo / Redo history
     undo_stack: Vec<Snapshot>,
@@ -153,6 +171,7 @@ impl RegexDocument {
             text_scroll: 0,
             explain_scroll: 0,
             status: String::new(),
+            sem_log: SemanticLogger::new("regexlab"),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
@@ -164,6 +183,25 @@ impl RegexDocument {
             doc.steps,
             doc.tests_passed(),
             doc.tests.len()
+        );
+        doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "regexlab",
+            &format!(
+                "matches={} groups={} tests={}/{}",
+                doc.matches.len(),
+                doc.group_count,
+                doc.tests_passed(),
+                doc.tests.len()
+            ),
         );
         doc
     }
@@ -274,6 +312,15 @@ impl RegexDocument {
                 self.matches = out.matches;
                 self.steps = out.steps;
                 self.run_status = out.status;
+                if self.run_status == RunStatus::StepLimitExceeded {
+                    self.sem_log.log_error(
+                        now_ms(),
+                        0,
+                        "regex.step_limit",
+                        "engine",
+                        &format!("halted at {} steps (ReDoS guard)", self.steps),
+                    );
+                }
                 self.replace_result =
                     apply_replacement(&self.test_text, &self.matches, &self.replacement);
 
@@ -333,6 +380,13 @@ impl RegexDocument {
                 self.selected_group = 0;
                 self.selected_explain = 0;
                 self.status = format!("Syntax error @{}: {}", err.offset, err.message);
+                self.sem_log.log_error(
+                    now_ms(),
+                    0,
+                    "regex.syntax",
+                    "pattern",
+                    &format!("@{}: {}", err.offset, err.message),
+                );
             }
         }
     }
@@ -509,6 +563,84 @@ impl RegexDocument {
         self.update_status_summary();
     }
 
+    /// Set or modify flags via spec string: e.g. `"gims"`, `"none"`, `"+i"`, `"-g"`, `"toggle:m"`.
+    pub fn set_flags_spec(&mut self, raw: &str) -> bool {
+        let s = raw.trim();
+        if s.is_empty() {
+            return false;
+        }
+        let mut next = self.flags;
+        if let Some(rest) = s.strip_prefix('+') {
+            if rest.is_empty() {
+                return false;
+            }
+            for ch in rest.chars() {
+                match ch.to_ascii_lowercase() {
+                    'g' => next.global = true,
+                    'i' => next.ignore_case = true,
+                    'm' => next.multiline = true,
+                    's' => next.dot_all = true,
+                    _ => return false,
+                }
+            }
+        } else if let Some(rest) = s.strip_prefix('-') {
+            if rest.is_empty() {
+                return false;
+            }
+            for ch in rest.chars() {
+                match ch.to_ascii_lowercase() {
+                    'g' => next.global = false,
+                    'i' => next.ignore_case = false,
+                    'm' => next.multiline = false,
+                    's' => next.dot_all = false,
+                    _ => return false,
+                }
+            }
+        } else if let Some(rest) = s.strip_prefix("toggle:").or_else(|| s.strip_prefix("toggle ")) {
+            let r = rest.trim();
+            if r.is_empty() {
+                return false;
+            }
+            for ch in r.chars() {
+                match ch.to_ascii_lowercase() {
+                    'g' => next.global = !next.global,
+                    'i' => next.ignore_case = !next.ignore_case,
+                    'm' => next.multiline = !next.multiline,
+                    's' => next.dot_all = !next.dot_all,
+                    _ => return false,
+                }
+            }
+        } else if s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("clear") {
+            next = RegexFlags {
+                global: false,
+                ignore_case: false,
+                multiline: false,
+                dot_all: false,
+            };
+        } else {
+            next = RegexFlags {
+                global: false,
+                ignore_case: false,
+                multiline: false,
+                dot_all: false,
+            };
+            for ch in s.chars() {
+                match ch.to_ascii_lowercase() {
+                    'g' => next.global = true,
+                    'i' => next.ignore_case = true,
+                    'm' => next.multiline = true,
+                    's' => next.dot_all = true,
+                    _ => return false,
+                }
+            }
+        }
+        self.push_undo();
+        self.flags = next;
+        self.recompute();
+        self.update_status_summary();
+        true
+    }
+
     pub fn select_match(&mut self, idx: usize) {
         if self.matches.is_empty() {
             self.selected_match = 0;
@@ -582,6 +714,36 @@ impl RegexDocument {
         }
     }
 
+    pub fn scroll_text_cmd(&mut self, dir: &str) -> bool {
+        let total = self.test_text.split('\n').count();
+        let max_scroll = total.saturating_sub(1);
+        let s = dir.trim();
+        if s.is_empty() {
+            return false;
+        }
+        let next = if s.eq_ignore_ascii_case("up") || s.eq_ignore_ascii_case("prev") {
+            self.text_scroll.saturating_sub(2)
+        } else if s.eq_ignore_ascii_case("down") || s.eq_ignore_ascii_case("next") {
+            self.text_scroll.saturating_add(2).min(max_scroll)
+        } else if s.eq_ignore_ascii_case("page_up") || s.eq_ignore_ascii_case("pageup") {
+            self.text_scroll.saturating_sub(6)
+        } else if s.eq_ignore_ascii_case("page_down") || s.eq_ignore_ascii_case("pagedown") {
+            self.text_scroll.saturating_add(6).min(max_scroll)
+        } else if s.eq_ignore_ascii_case("top") || s.eq_ignore_ascii_case("home") {
+            0
+        } else if s.eq_ignore_ascii_case("bottom") || s.eq_ignore_ascii_case("end") {
+            max_scroll
+        } else if let Some(v) =
+            app_semantic::parse_adjust_delta(s, self.text_scroll as i32, 2, 0, max_scroll as i32)
+        {
+            v.max(0) as usize
+        } else {
+            return false;
+        };
+        self.text_scroll = next;
+        true
+    }
+
     pub fn scroll_explain(&mut self, delta: i32) -> bool {
         let max_scroll = self.explain_steps.len().saturating_sub(1);
         let next = if delta < 0 {
@@ -597,6 +759,35 @@ impl RegexDocument {
         } else {
             false
         }
+    }
+
+    pub fn scroll_explain_cmd(&mut self, dir: &str) -> bool {
+        let max_scroll = self.explain_steps.len().saturating_sub(1);
+        let s = dir.trim();
+        if s.is_empty() {
+            return false;
+        }
+        let next = if s.eq_ignore_ascii_case("up") || s.eq_ignore_ascii_case("prev") {
+            self.explain_scroll.saturating_sub(3)
+        } else if s.eq_ignore_ascii_case("down") || s.eq_ignore_ascii_case("next") {
+            self.explain_scroll.saturating_add(3).min(max_scroll)
+        } else if s.eq_ignore_ascii_case("page_up") || s.eq_ignore_ascii_case("pageup") {
+            self.explain_scroll.saturating_sub(8)
+        } else if s.eq_ignore_ascii_case("page_down") || s.eq_ignore_ascii_case("pagedown") {
+            self.explain_scroll.saturating_add(8).min(max_scroll)
+        } else if s.eq_ignore_ascii_case("top") || s.eq_ignore_ascii_case("home") {
+            0
+        } else if s.eq_ignore_ascii_case("bottom") || s.eq_ignore_ascii_case("end") {
+            max_scroll
+        } else if let Some(v) =
+            app_semantic::parse_adjust_delta(s, self.explain_scroll as i32, 3, 0, max_scroll as i32)
+        {
+            v.max(0) as usize
+        } else {
+            return false;
+        };
+        self.explain_scroll = next;
+        true
     }
 
     pub fn toggle_test_expect(&mut self, idx: usize) {
@@ -869,55 +1060,118 @@ impl RegexDocument {
     }
 
     pub fn export_csv_to_fs<F: FsBackend>(&mut self, fs: &mut F) -> Result<(), String> {
+        let ts = now_ms();
         let csv = self.build_csv();
-        fs.write_file(CSV_EXPORT_PATH, csv.as_bytes())?;
+        if let Err(e) = fs.write_file(CSV_EXPORT_PATH, csv.as_bytes()) {
+            self.sem_log.log_error(ts, 0, "export.csv", CSV_EXPORT_PATH, &e);
+            return Err(e);
+        }
         self.status = format!(
             "Exported {} matches CSV -> {}",
             self.matches.len(),
             CSV_EXPORT_PATH
         );
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.csv",
+            CSV_EXPORT_PATH,
+            &format!("{} B ({} matches)", csv.len(), self.matches.len()),
+        );
         Ok(())
     }
 
     pub fn export_markdown_to_fs<F: FsBackend>(&mut self, fs: &mut F) -> Result<(), String> {
+        let ts = now_ms();
         let md = self.build_markdown_report();
-        fs.write_file(MD_EXPORT_PATH, md.as_bytes())?;
+        if let Err(e) = fs.write_file(MD_EXPORT_PATH, md.as_bytes()) {
+            self.sem_log.log_error(ts, 0, "export.md", MD_EXPORT_PATH, &e);
+            return Err(e);
+        }
         self.status = format!(
             "Exported Markdown report ({} B) -> {}",
             md.len(),
             MD_EXPORT_PATH
         );
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.md",
+            MD_EXPORT_PATH,
+            &format!("{} B", md.len()),
+        );
         Ok(())
     }
 
     pub fn save_project_to_fs<F: FsBackend>(&mut self, fs: &mut F) -> Result<(), String> {
+        let ts = now_ms();
         let path = if self.file_path.trim().is_empty() {
             String::from(DEFAULT_PROJECT_PATH)
         } else {
             self.file_path.clone()
         };
         let json = self.serialize_project_json();
-        fs.write_file(&path, json.as_bytes())?;
+        if let Err(e) = fs.write_file(&path, json.as_bytes()) {
+            self.sem_log.log_error(ts, 0, "project.save", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Saved project ({} B) -> {}", json.len(), path);
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "project.save",
+            &path,
+            &format!("{} B", json.len()),
+        );
         Ok(())
     }
 
     pub fn load_project_from_fs<F: FsBackend>(&mut self, fs: &F) -> Result<(), String> {
+        let ts = now_ms();
         let path = if self.file_path.trim().is_empty() {
             String::from(DEFAULT_PROJECT_PATH)
         } else {
             self.file_path.clone()
         };
-        let bytes = fs.read_file(&path, 512 * 1024)?;
-        let text = core::str::from_utf8(&bytes)
-            .map_err(|_| String::from("File is not valid UTF-8"))?;
+        let bytes = match fs.read_file(&path, 512 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(ts, 0, "project.load", &path, &e);
+                return Err(e);
+            }
+        };
+        let text = match core::str::from_utf8(&bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                let err = String::from("File is not valid UTF-8");
+                self.sem_log.log_error(ts, 0, "project.load", &path, &err);
+                return Err(err);
+            }
+        };
         if path.ends_with(".json") || text.trim_start().starts_with('{') {
-            self.load_project_json_str(text)?;
+            if let Err(e) = self.load_project_json_str(text) {
+                self.sem_log.log_error(ts, 0, "project.load", &path, &e);
+                return Err(e);
+            }
             self.status = format!("Loaded {} ({} matches)", path, self.matches.len());
+            self.sem_log.log_file(
+                ts,
+                LogActor::App,
+                "project.load",
+                &path,
+                &format!("{} B ({} matches)", bytes.len(), self.matches.len()),
+            );
         } else {
             // Allow loading any plain text file directly as test text!
             self.set_test_text(text);
             self.status = format!("Loaded test text {} ({} B)", path, bytes.len());
+            self.sem_log.log_file(
+                ts,
+                LogActor::App,
+                "text.load",
+                &path,
+                &format!("{} B", bytes.len()),
+            );
         }
         Ok(())
     }

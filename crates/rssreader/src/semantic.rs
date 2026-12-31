@@ -1,21 +1,25 @@
-//! Pure, host-testable OS-Native Semantic UI tree builder and direct `OP_SEMANTIC_ACT`
-//! action dispatcher for FreeModOS RSS Reader (`no_std + alloc`, zero-float).
+//! Pure, host-testable OS-Native Semantic Control v3 tree builder, `NID_APP_CTL` command
+//! catalog & schema generator, and direct `OP_SEMANTIC_ACT` action dispatcher for FreeModOS
+//! RSS Reader (`no_std + alloc`, zero-float).
 
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use app_semantic::{
-    Role, SemanticAction, SemanticOutcome, SemanticTree, ST_CHECKED, ST_ENABLED, ST_FOCUSED,
-    ST_INTERACTIVE, ST_SELECTED, ST_VISIBLE,
+    format_schema_json, parse_adjust_delta, parse_command_line, parse_kv_arg, verb_eq,
+    CommandSpec, LogActor, Role, SemanticAction, SemanticLogger, SemanticOutcome, SemanticTree,
+    CAP_ADJUST, CAP_INVOKE, CAP_SCROLL, CAP_SELECT, CAP_TOGGLE, ST_CHECKED,
+    ST_ENABLED, ST_FOCUSED, ST_INTERACTIVE, ST_SELECTED, ST_VISIBLE,
 };
+pub use app_semantic::NID_APP_CTL;
 use gui_core::Rect;
 
 use crate::engine::{FilterMode, FocusPane, InputFocus, ReaderState, SidebarView};
-use crate::layout::Layout;
+use crate::layout::{self, Layout, CARD_STEP, FEED_ROW_STEP};
 use crate::samples::QUICK_PRESET_FEEDS;
 
-// --- Stable, readable node IDs ---------------------------------------------------------------
+// --- Stable, readable node IDs (NID_APP_CTL = 1 reserved by app_semantic) --------------------
 // 10..29: Sidebar smart view tabs & list filter tabs
 pub const NODE_VIEW_ALL: u32 = 10;
 pub const NODE_VIEW_UNREAD: u32 = 11;
@@ -55,16 +59,137 @@ pub const MAX_SEM_FEEDS: usize = 16;
 pub const NODE_ARTICLE_BASE: u32 = 96;
 pub const MAX_SEM_ARTICLES: usize = 12;
 
-// 120..139: Readable outputs, article content, metadata, URL, tags, and status readouts
+// 120..139: Readable outputs, ScrollArea containers, article content, metadata, URL, tags, status
 pub const NODE_LIST_SUMMARY: u32 = 120;
 pub const NODE_READER_TITLE: u32 = 121;
 pub const NODE_READER_META: u32 = 122;
 pub const NODE_READER_BODY: u32 = 123;
 pub const NODE_READER_LINK: u32 = 124;
 pub const NODE_READER_TAGS: u32 = 125;
+pub const NODE_FEEDS_SCROLL: u32 = 126;
+pub const NODE_ARTICLES_SCROLL: u32 = 127;
 pub const NODE_STATUS_TEXT: u32 = 130;
 pub const NODE_SYNC_STATUS: u32 = 131;
 pub const NODE_SUBSCRIPTIONS_INFO: u32 = 132;
+
+/// Declarative Semantic Control v3 command catalog exposed on `NID_APP_CTL` (`id=1`).
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        verb: "view",
+        args: "<all|unread|starred|feed <idx|id|name>>",
+        summary: "Switch sidebar smart view or select feed",
+    },
+    CommandSpec {
+        verb: "feed.select",
+        args: "<idx|id|name>",
+        summary: "Select subscribed feed by index, id, or title",
+    },
+    CommandSpec {
+        verb: "feed.add",
+        args: "<url> [title=<T>]",
+        summary: "Subscribe to RSS/Atom feed URL and sync",
+    },
+    CommandSpec {
+        verb: "feed.remove",
+        args: "[idx|id|name]",
+        summary: "Unsubscribe from selected or specified feed",
+    },
+    CommandSpec {
+        verb: "feed.refresh",
+        args: "[idx|id|name]",
+        summary: "Refresh active or specified feed over network",
+    },
+    CommandSpec {
+        verb: "feed.preset",
+        args: "<0..2>",
+        summary: "Open Add Feed bar with quick preset feed URL",
+    },
+    CommandSpec {
+        verb: "feed.restore",
+        args: "",
+        summary: "Restore built-in RSS 2.0 / Atom 1.0 sample feeds",
+    },
+    CommandSpec {
+        verb: "addbar",
+        args: "<open|close|toggle>",
+        summary: "Open, close, or toggle Add Feed URL drawer",
+    },
+    CommandSpec {
+        verb: "filter",
+        args: "<all|unread|starred>",
+        summary: "Switch article list filter tab",
+    },
+    CommandSpec {
+        verb: "search",
+        args: "<query|clear>",
+        summary: "Filter articles by keyword or clear search",
+    },
+    CommandSpec {
+        verb: "article.select",
+        args: "<idx|id>",
+        summary: "Select and open article by visible index or ID",
+    },
+    CommandSpec {
+        verb: "article.next",
+        args: "",
+        summary: "Advance to next article in current list",
+    },
+    CommandSpec {
+        verb: "article.prev",
+        args: "",
+        summary: "Move to previous article in current list",
+    },
+    CommandSpec {
+        verb: "article.star",
+        args: "[on|off|toggle]",
+        summary: "Star or unstar selected article",
+    },
+    CommandSpec {
+        verb: "article.read",
+        args: "[on|off|toggle]",
+        summary: "Mark selected article read or unread",
+    },
+    CommandSpec {
+        verb: "article.copy_link",
+        args: "",
+        summary: "Copy selected article URL to clipboard",
+    },
+    CommandSpec {
+        verb: "mark_all_read",
+        args: "",
+        summary: "Mark all visible articles in view as read",
+    },
+    CommandSpec {
+        verb: "opml.export",
+        args: "",
+        summary: "Export subscriptions to OPML 2.0 XML file",
+    },
+    CommandSpec {
+        verb: "opml.import",
+        args: "",
+        summary: "Import subscriptions from OPML 2.0 XML file",
+    },
+    CommandSpec {
+        verb: "scroll",
+        args: "<sidebar|list|reader> <up|down|top|bottom|+N|-N>",
+        summary: "Scroll sidebar feeds, article list, or reader pane",
+    },
+    CommandSpec {
+        verb: "help",
+        args: "",
+        summary: "List available RSS Reader commands in status",
+    },
+    CommandSpec {
+        verb: "schema",
+        args: "",
+        summary: "Report Semantic Control v3 schema metrics",
+    },
+    CommandSpec {
+        verb: "status",
+        args: "",
+        summary: "Refresh feed, unread, starred, and sync summary",
+    },
+];
 
 /// Side-effect requested by a handled semantic action (executed immediately after replying
 /// `OP_SEMANTIC_ACT_RESULT` on bare metal so slow network/file ops never stall `compsrv`).
@@ -77,6 +202,33 @@ pub enum SemanticEffect {
     ExportOpml,
     ImportOpml,
     CopySelectedLink,
+}
+
+/// Format compact valid Semantic Control v3 JSON schema (`<= 8 KiB`) for RSS Reader.
+pub fn schema_json(state: &ReaderState) -> String {
+    let tree = build_semantic_tree(state);
+    format_schema_json("rssreader", env!("CARGO_PKG_VERSION"), COMMANDS, &tree)
+}
+
+/// Merge entries emitted into a temporary `SemanticLogger` back into `dst`.
+pub fn merge_semantic_log(dst: &mut SemanticLogger, src: &SemanticLogger) {
+    for e in src.entries() {
+        for _ in 0..e.repeat_count.max(1) {
+            dst.record(
+                e.ts_ms,
+                e.node_id,
+                e.act_id,
+                e.kind,
+                e.level,
+                e.actor,
+                e.sensitive,
+                e.no_coalesce,
+                &e.verb,
+                &e.target,
+                &e.detail,
+            );
+        }
+    }
 }
 
 fn visible_feed_slots(state: &ReaderState, lo: &Layout) -> Vec<(usize, Rect)> {
@@ -94,7 +246,11 @@ fn visible_feed_slots(state: &ReaderState, lo: &Layout) -> Vec<(usize, Rect)> {
     out
 }
 
-fn visible_article_slots(state: &ReaderState, lo: &Layout, vis_ids: &[u64]) -> Vec<(usize, u64, Rect)> {
+fn visible_article_slots(
+    state: &ReaderState,
+    lo: &Layout,
+    vis_ids: &[u64],
+) -> Vec<(usize, u64, Rect)> {
     let mut out = Vec::new();
     for (idx, &aid) in vis_ids.iter().enumerate() {
         if out.len() >= MAX_SEM_ARTICLES {
@@ -109,20 +265,40 @@ fn visible_article_slots(state: &ReaderState, lo: &Layout, vis_ids: &[u64]) -> V
     out
 }
 
-/// Builds a complete, deterministic, bounded `SemanticTree` from the exact painted layout.
+/// Builds a complete, deterministic, bounded Semantic Control v3 `SemanticTree` from the exact painted layout.
 pub fn build_semantic_tree(state: &ReaderState) -> SemanticTree {
     let lo = Layout::compute(state.show_add_bar);
     let vis_ids = state.visible_article_ids();
     let mut tree = SemanticTree::new();
 
+    // 0. Reserved Root Command/Action Controller (`NID_APP_CTL = 1`, titlebar rect)
+    let ctl_summary = format!(
+        "{} | {} feeds | {} unread | {} starred | {}",
+        state.active_view_title(),
+        state.feeds.len(),
+        state.unread_total(),
+        state.starred_total(),
+        state.sync_badge.label()
+    );
+    tree.app_control(
+        layout::app_control_rect(),
+        "RSS Reader Control",
+        &ctl_summary,
+    );
+
     // 1. Toolbar controls
     tree.button(NODE_BTN_REFRESH, lo.btn_refresh, "Refresh Feed", true, false);
-    tree.button(
+    let mut add_st = ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_INVOKE | CAP_TOGGLE;
+    if state.show_add_bar {
+        add_st |= ST_SELECTED;
+    }
+    tree.push(
         NODE_BTN_ADD_FEED,
+        Role::Button,
+        add_st,
         lo.btn_add_feed,
         "Add Feed",
-        true,
-        state.show_add_bar,
+        "",
     );
     tree.button(
         NODE_BTN_MARK_ALL_READ,
@@ -178,7 +354,7 @@ pub fn build_semantic_tree(state: &ReaderState) -> SemanticTree {
         }
     }
 
-    // 3. Sidebar smart view tabs (with counts exposed in value)
+    // 3. Sidebar smart view tabs (with counts exposed in value & CAP_SELECT | CAP_INVOKE)
     let sidebar_focused =
         state.input_focus == InputFocus::None && state.focus_pane == FocusPane::Sidebar;
     let smart_specs = [
@@ -205,7 +381,7 @@ pub fn build_semantic_tree(state: &ReaderState) -> SemanticTree {
         ),
     ];
     for (id, rect, label, val, selected) in smart_specs {
-        let mut st = ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE;
+        let mut st = ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_SELECT | CAP_INVOKE;
         if selected {
             st |= ST_SELECTED;
             if sidebar_focused {
@@ -222,14 +398,35 @@ pub fn build_semantic_tree(state: &ReaderState) -> SemanticTree {
         &format!("{} feeds ({} unread)", state.feeds.len(), state.unread_total()),
     );
 
-    // Visible subscribed feeds
+    // Feeds ScrollArea container + child subscribed feed rows (`parent_id = NODE_FEEDS_SCROLL`)
+    let feeds_scroll_val = format!(
+        "{} feeds (scroll {}px)",
+        state.feeds.len(),
+        state.sidebar_scroll
+    );
+    tree.push(
+        NODE_FEEDS_SCROLL,
+        Role::ScrollArea,
+        ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_SCROLL | CAP_ADJUST,
+        lo.feeds_viewport,
+        "Subscribed Feeds",
+        &feeds_scroll_val,
+    );
+
     for (slot, (feed_idx, rect)) in visible_feed_slots(state, &lo).into_iter().enumerate() {
         if let Some(feed) = state.feeds.get(feed_idx) {
             let unread = state.unread_for_feed(feed.id);
             let label = format!("Feed: {}", feed.title);
             let val = format!("{} unread | {}", unread, feed.format.label());
             let selected = state.view == SidebarView::Feed(feed.id);
-            tree.list_item(NODE_FEED_BASE + slot as u32, rect, &label, &val, selected);
+            tree.list_item_in(
+                NODE_FEED_BASE + slot as u32,
+                NODE_FEEDS_SCROLL,
+                rect,
+                &label,
+                &val,
+                selected,
+            );
         }
     }
 
@@ -246,7 +443,7 @@ pub fn build_semantic_tree(state: &ReaderState) -> SemanticTree {
         false,
     );
 
-    // 4. Article list header, filter tabs, and visible article cards
+    // 4. Article list header, filter tabs, ScrollArea container, and visible article cards
     let view_title = state.active_view_title();
     let list_val = if state.search_query.trim().is_empty() {
         format!("{} | {} items", view_title, vis_ids.len())
@@ -282,6 +479,20 @@ pub fn build_semantic_tree(state: &ReaderState) -> SemanticTree {
         tree.tab(id, rect, label, selected, selected && list_focused);
     }
 
+    let articles_scroll_val = format!(
+        "{} articles (scroll {}px)",
+        vis_ids.len(),
+        state.list_scroll
+    );
+    tree.push(
+        NODE_ARTICLES_SCROLL,
+        Role::ScrollArea,
+        ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_SCROLL | CAP_ADJUST,
+        lo.cards_viewport,
+        "Articles Scroll Area",
+        &articles_scroll_val,
+    );
+
     for (slot, (_vis_idx, aid, rect)) in visible_article_slots(state, &lo, &vis_ids)
         .into_iter()
         .enumerate()
@@ -299,8 +510,9 @@ pub fn build_semantic_tree(state: &ReaderState) -> SemanticTree {
                 if art.starred { " | Starred" } else { "" }
             );
             let selected = state.selected_article_id == Some(aid);
-            tree.list_item(
+            tree.list_item_in(
                 NODE_ARTICLE_BASE + slot as u32,
+                NODE_ARTICLES_SCROLL,
                 rect,
                 &art.title,
                 &val,
@@ -332,8 +544,8 @@ pub fn build_semantic_tree(state: &ReaderState) -> SemanticTree {
         );
         tree.label_val(NODE_READER_META, lo.reader_meta_area, "Article Metadata", &meta);
 
-        // Star & Read toggle checkboxes (also support Invoke!)
-        let mut star_st = ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE;
+        // Star & Read toggle checkboxes (`CAP_TOGGLE | CAP_INVOKE`)
+        let mut star_st = ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_TOGGLE | CAP_INVOKE;
         if art.starred {
             star_st |= ST_CHECKED;
         }
@@ -346,7 +558,7 @@ pub fn build_semantic_tree(state: &ReaderState) -> SemanticTree {
             if art.starred { "Starred" } else { "Not starred" },
         );
 
-        let mut read_st = ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE;
+        let mut read_st = ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_TOGGLE | CAP_INVOKE;
         if art.read {
             read_st |= ST_CHECKED;
         }
@@ -400,12 +612,18 @@ pub fn build_semantic_tree(state: &ReaderState) -> SemanticTree {
             lo.reader_body.right - 12,
             (lo.reader_body.bottom - 48).max(lo.reader_body.top + 24),
         );
-        tree.document(
+        let mut body_st =
+            ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_SCROLL | CAP_ADJUST | CAP_INVOKE;
+        if reader_focused {
+            body_st |= ST_FOCUSED;
+        }
+        tree.push(
             NODE_READER_BODY,
+            Role::Document,
+            body_st,
             body_doc_rect,
             "Article Content",
             excerpt,
-            reader_focused,
         );
 
         if !art.tags.is_empty() {
@@ -427,7 +645,7 @@ pub fn build_semantic_tree(state: &ReaderState) -> SemanticTree {
         tree.push(
             NODE_READER_LINK,
             Role::Link,
-            ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE,
+            ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_INVOKE,
             link_rect,
             "Article URL",
             &art.link,
@@ -470,8 +688,462 @@ pub fn build_semantic_tree(state: &ReaderState) -> SemanticTree {
     tree
 }
 
-/// Applies a direct semantic action (`OP_SEMANTIC_ACT`) to `ReaderState` and returns the
-/// protocol outcome plus any bare-metal OS side-effect to run after replying.
+fn scroll_offset_with_arg(cur: i32, max_v: i32, step: i32, page: i32, raw: &str) -> Option<i32> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let hi = max_v.max(0);
+    if verb_eq(s, "up") {
+        Some((cur - step).clamp(0, hi))
+    } else if verb_eq(s, "down") {
+        Some((cur + step).clamp(0, hi))
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        Some((cur - page).clamp(0, hi))
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        Some((cur + page).clamp(0, hi))
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        Some(0)
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        Some(hi)
+    } else {
+        parse_adjust_delta(s, cur, step, 0, hi)
+    }
+}
+
+fn parse_bool_toggle(cur: bool, arg: &str) -> Option<bool> {
+    let s = arg.trim();
+    if s.is_empty() || verb_eq(s, "toggle") {
+        Some(!cur)
+    } else if verb_eq(s, "on") || verb_eq(s, "true") || s == "1" {
+        Some(true)
+    } else if verb_eq(s, "off") || verb_eq(s, "false") || s == "0" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Execute a Semantic Control v3 command string against `ReaderState`.
+pub fn execute_command(state: &mut ReaderState, raw: &str) -> (SemanticOutcome, SemanticEffect) {
+    let (verb, args) = parse_command_line(raw);
+    if verb.is_empty() {
+        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "view") {
+        let (sub, rest) = parse_command_line(args);
+        if verb_eq(sub, "all") {
+            state.input_focus = InputFocus::None;
+            state.focus_pane = FocusPane::Sidebar;
+            state.select_view(SidebarView::All);
+            state.sem_log.log_cmd(0, LogActor::Agent, 0, "view", "all", &state.status_msg);
+            return (SemanticOutcome::Ok, SemanticEffect::None);
+        }
+        if verb_eq(sub, "unread") {
+            state.input_focus = InputFocus::None;
+            state.focus_pane = FocusPane::Sidebar;
+            state.select_view(SidebarView::Unread);
+            state.sem_log.log_cmd(0, LogActor::Agent, 0, "view", "unread", &state.status_msg);
+            return (SemanticOutcome::Ok, SemanticEffect::None);
+        }
+        if verb_eq(sub, "starred") {
+            state.input_focus = InputFocus::None;
+            state.focus_pane = FocusPane::Sidebar;
+            state.select_view(SidebarView::Starred);
+            state.sem_log.log_cmd(0, LogActor::Agent, 0, "view", "starred", &state.status_msg);
+            return (SemanticOutcome::Ok, SemanticEffect::None);
+        }
+        if verb_eq(sub, "feed") {
+            let Some(fid) = state.resolve_feed_id(rest) else {
+                return (SemanticOutcome::NotFound, SemanticEffect::None);
+            };
+            state.input_focus = InputFocus::None;
+            state.focus_pane = FocusPane::Sidebar;
+            state.select_view(SidebarView::Feed(fid));
+            state.sem_log.log_cmd(0, LogActor::Agent, 0, "view", rest, &state.status_msg);
+            return (SemanticOutcome::Ok, SemanticEffect::None);
+        }
+        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "feed.select") {
+        let target = parse_kv_arg(args, "id")
+            .or_else(|| parse_kv_arg(args, "feed"))
+            .unwrap_or(args);
+        let Some(fid) = state.resolve_feed_id(target) else {
+            return (SemanticOutcome::NotFound, SemanticEffect::None);
+        };
+        state.input_focus = InputFocus::None;
+        state.focus_pane = FocusPane::Sidebar;
+        state.select_view(SidebarView::Feed(fid));
+        state.sem_log.log_cmd(0, LogActor::Agent, 0, "feed.select", target, &state.status_msg);
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "feed.add") {
+        let url_arg = parse_kv_arg(args, "url")
+            .or_else(|| args.split_whitespace().next())
+            .unwrap_or("");
+        let title_opt = parse_kv_arg(args, "title");
+        let cat_opt = parse_kv_arg(args, "category");
+        if url_arg.is_empty() {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        match state.add_or_get_subscription(url_arg, title_opt, cat_opt) {
+            Ok((fid, is_new)) => {
+                state.add_url_input.clear();
+                state.show_add_bar = false;
+                state.input_focus = InputFocus::None;
+                state.select_view(SidebarView::Feed(fid));
+                let title = state
+                    .feed_by_id(fid)
+                    .map(|f| f.title.clone())
+                    .unwrap_or_else(|| String::from("feed"));
+                state.status_msg = if is_new {
+                    format!("Subscribed to {}", title)
+                } else {
+                    format!("Already subscribed to {}", title)
+                };
+                state.sem_log.log_cmd(0, LogActor::Agent, 0, "feed.add", &title, &state.status_msg);
+                return (SemanticOutcome::Ok, SemanticEffect::FetchFeed(fid, is_new));
+            }
+            Err(err) => {
+                state.status_msg = err.to_string();
+                state.sem_log.log_error(0, NODE_INPUT_ADD_URL, "feed.add", url_arg, err);
+                return (SemanticOutcome::Unsupported, SemanticEffect::None);
+            }
+        }
+    }
+
+    if verb_eq(verb, "feed.remove") {
+        if !args.is_empty() {
+            let Some(fid) = state.resolve_feed_id(args) else {
+                return (SemanticOutcome::NotFound, SemanticEffect::None);
+            };
+            state.select_view(SidebarView::Feed(fid));
+        }
+        if let Some(removed) = state.remove_selected_feed() {
+            state.sem_log.log_cmd(0, LogActor::Agent, 0, "feed.remove", &removed, "unsubscribed");
+            return (SemanticOutcome::Ok, SemanticEffect::Persist);
+        }
+        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "feed.refresh") || verb_eq(verb, "refresh") {
+        if !args.is_empty() {
+            let Some(fid) = state.resolve_feed_id(args) else {
+                return (SemanticOutcome::NotFound, SemanticEffect::None);
+            };
+            state.select_view(SidebarView::Feed(fid));
+            state.status_msg = format!("Refreshing feed #{}...", fid);
+            state.sem_log.log_cmd(0, LogActor::Agent, 0, "feed.refresh", args, "sync");
+            return (SemanticOutcome::Ok, SemanticEffect::FetchFeed(fid, false));
+        }
+        state.input_focus = InputFocus::None;
+        state.status_msg = String::from("Refreshing active feed...");
+        state.sem_log.log_cmd(0, LogActor::Agent, 0, "feed.refresh", "active", "sync");
+        return (SemanticOutcome::Ok, SemanticEffect::RefreshActiveFeed);
+    }
+
+    if verb_eq(verb, "feed.preset") {
+        let Ok(idx) = args.trim().parse::<usize>() else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        let Some(&(name, url)) = QUICK_PRESET_FEEDS.get(idx) else {
+            return (SemanticOutcome::NotFound, SemanticEffect::None);
+        };
+        state.show_add_bar = true;
+        state.add_url_input = url.to_string();
+        state.input_focus = InputFocus::AddUrl;
+        state.status_msg = format!(
+            "Preset selected: {} (click Subscribe or press Enter)",
+            name
+        );
+        state.sem_log.log_cmd(0, LogActor::Agent, 0, "feed.preset", name, url);
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "feed.restore") {
+        let before = state.feeds.len();
+        state.load_built_in_samples();
+        let added = state.feeds.len().saturating_sub(before);
+        state.ensure_valid_selection();
+        state.status_msg = if added > 0 {
+            format!("Restored {} built-in sample feed(s)", added)
+        } else {
+            String::from("All 5 built-in sample feeds are already present")
+        };
+        state.sem_log.log_cmd(0, LogActor::Agent, 0, "feed.restore", "samples", &state.status_msg);
+        return (SemanticOutcome::Ok, SemanticEffect::Persist);
+    }
+
+    if verb_eq(verb, "addbar") {
+        let next = if args.is_empty() || verb_eq(args, "toggle") {
+            !state.show_add_bar
+        } else if verb_eq(args, "open") || verb_eq(args, "on") {
+            true
+        } else if verb_eq(args, "close") || verb_eq(args, "off") {
+            false
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        state.show_add_bar = next;
+        state.input_focus = if next {
+            InputFocus::AddUrl
+        } else {
+            InputFocus::None
+        };
+        state.status_msg = if next {
+            String::from("Enter RSS 2.0 or Atom feed URL, or pick a quick preset")
+        } else {
+            String::from("Closed add feed bar")
+        };
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "filter") {
+        let mode = if verb_eq(args, "all") {
+            FilterMode::All
+        } else if verb_eq(args, "unread") {
+            FilterMode::Unread
+        } else if verb_eq(args, "starred") {
+            FilterMode::Starred
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        state.input_focus = InputFocus::None;
+        state.focus_pane = FocusPane::ArticleList;
+        state.select_filter(mode);
+        state.sem_log.log_cmd(0, LogActor::Agent, 0, "filter", args, &state.status_msg);
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "search") {
+        if args.is_empty() || verb_eq(args, "clear") {
+            state.set_search_query("");
+            state.input_focus = InputFocus::None;
+            state.sem_log.log_cmd(0, LogActor::Agent, 0, "search", "clear", "cleared");
+        } else {
+            let q = parse_kv_arg(args, "q").unwrap_or(args);
+            state.input_focus = InputFocus::Search;
+            state.set_search_query(q);
+            state.sem_log.log_cmd(0, LogActor::Agent, 0, "search", q, &state.status_msg);
+        }
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "article.select") {
+        let target = parse_kv_arg(args, "id")
+            .or_else(|| parse_kv_arg(args, "idx"))
+            .unwrap_or(args);
+        let Ok(n) = target.trim().parse::<usize>() else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        let vis = state.visible_article_ids();
+        if n < vis.len() {
+            state.input_focus = InputFocus::None;
+            state.focus_pane = FocusPane::ArticleList;
+            state.select_article_by_visible_index(n, true);
+            state.sem_log.log_cmd(0, LogActor::Agent, 0, "article.select", target, &state.status_msg);
+            return (SemanticOutcome::Ok, SemanticEffect::Persist);
+        }
+        if state.select_article(n as u64, true) {
+            state.input_focus = InputFocus::None;
+            state.focus_pane = FocusPane::ArticleList;
+            state.sem_log.log_cmd(0, LogActor::Agent, 0, "article.select", target, &state.status_msg);
+            return (SemanticOutcome::Ok, SemanticEffect::Persist);
+        }
+        return (SemanticOutcome::NotFound, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "article.next") {
+        state.input_focus = InputFocus::None;
+        state.focus_pane = FocusPane::ArticleList;
+        let changed = state.step_article(1);
+        state.sem_log.log_cmd(0, LogActor::Agent, 0, "article.next", "list", &state.status_msg);
+        return (
+            SemanticOutcome::Ok,
+            if changed {
+                SemanticEffect::Persist
+            } else {
+                SemanticEffect::None
+            },
+        );
+    }
+
+    if verb_eq(verb, "article.prev") {
+        state.input_focus = InputFocus::None;
+        state.focus_pane = FocusPane::ArticleList;
+        let changed = state.step_article(-1);
+        state.sem_log.log_cmd(0, LogActor::Agent, 0, "article.prev", "list", &state.status_msg);
+        return (
+            SemanticOutcome::Ok,
+            if changed {
+                SemanticEffect::Persist
+            } else {
+                SemanticEffect::None
+            },
+        );
+    }
+
+    if verb_eq(verb, "article.star") {
+        let Some(cur) = state.selected_article().map(|a| a.starred) else {
+            return (SemanticOutcome::NotFound, SemanticEffect::None);
+        };
+        let Some(next) = parse_bool_toggle(cur, args) else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        if next != cur {
+            state.toggle_star_selected();
+        }
+        state.sem_log.log_cmd(
+            0,
+            LogActor::Agent,
+            0,
+            "article.star",
+            if next { "on" } else { "off" },
+            &state.status_msg,
+        );
+        return (SemanticOutcome::Ok, SemanticEffect::Persist);
+    }
+
+    if verb_eq(verb, "article.read") {
+        let Some(cur) = state.selected_article().map(|a| a.read) else {
+            return (SemanticOutcome::NotFound, SemanticEffect::None);
+        };
+        let Some(next) = parse_bool_toggle(cur, args) else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        if next != cur {
+            state.toggle_read_selected();
+        }
+        state.sem_log.log_cmd(
+            0,
+            LogActor::Agent,
+            0,
+            "article.read",
+            if next { "read" } else { "unread" },
+            &state.status_msg,
+        );
+        return (SemanticOutcome::Ok, SemanticEffect::Persist);
+    }
+
+    if verb_eq(verb, "article.copy_link") {
+        let Some(link) = state.selected_article().map(|a| a.link.clone()) else {
+            return (SemanticOutcome::NotFound, SemanticEffect::None);
+        };
+        state.status_msg = format!("Copied link: {}", link);
+        state.sem_log.log_cmd(0, LogActor::Agent, 0, "article.copy_link", "clipboard", &link);
+        return (SemanticOutcome::Ok, SemanticEffect::CopySelectedLink);
+    }
+
+    if verb_eq(verb, "mark_all_read") {
+        state.input_focus = InputFocus::None;
+        state.mark_current_view_read();
+        state.sem_log.log_cmd(0, LogActor::Agent, 0, "mark_all_read", "view", &state.status_msg);
+        return (SemanticOutcome::Ok, SemanticEffect::Persist);
+    }
+
+    if verb_eq(verb, "opml.export") {
+        state.input_focus = InputFocus::None;
+        state.status_msg = format!("Exporting {} feeds to OPML...", state.feeds.len());
+        state.sem_log.log_cmd(0, LogActor::Agent, 0, "opml.export", "opml", &state.status_msg);
+        return (SemanticOutcome::Ok, SemanticEffect::ExportOpml);
+    }
+
+    if verb_eq(verb, "opml.import") {
+        state.input_focus = InputFocus::None;
+        state.status_msg = String::from("Importing feeds from OPML...");
+        state.sem_log.log_cmd(0, LogActor::Agent, 0, "opml.import", "opml", &state.status_msg);
+        return (SemanticOutcome::Ok, SemanticEffect::ImportOpml);
+    }
+
+    if verb_eq(verb, "scroll") {
+        let (target, dir) = parse_command_line(args);
+        let lo = Layout::compute(state.show_add_bar);
+        if verb_eq(target, "sidebar") || verb_eq(target, "feeds") {
+            let max_sb = state.max_sidebar_scroll(&lo);
+            let Some(next) = scroll_offset_with_arg(
+                state.sidebar_scroll,
+                max_sb,
+                FEED_ROW_STEP,
+                FEED_ROW_STEP * 4,
+                dir,
+            ) else {
+                return (SemanticOutcome::Unsupported, SemanticEffect::None);
+            };
+            state.sidebar_scroll = next;
+            state.status_msg = format!("Sidebar scroll {}px", state.sidebar_scroll);
+            return (SemanticOutcome::Ok, SemanticEffect::None);
+        }
+        if verb_eq(target, "list") || verb_eq(target, "articles") {
+            let vis_len = state.visible_article_ids().len();
+            let max_list = state.max_list_scroll(&lo, vis_len);
+            let Some(next) = scroll_offset_with_arg(
+                state.list_scroll,
+                max_list,
+                CARD_STEP,
+                CARD_STEP * 3,
+                dir,
+            ) else {
+                return (SemanticOutcome::Unsupported, SemanticEffect::None);
+            };
+            state.list_scroll = next;
+            state.status_msg = format!("Article list scroll {}px", state.list_scroll);
+            return (SemanticOutcome::Ok, SemanticEffect::None);
+        }
+        if verb_eq(target, "reader") || verb_eq(target, "article") {
+            let Some(next) =
+                scroll_offset_with_arg(state.reader_scroll, 8000, 80, 200, dir)
+            else {
+                return (SemanticOutcome::Unsupported, SemanticEffect::None);
+            };
+            state.reader_scroll = next;
+            state.status_msg = format!("Reader scroll {}px", state.reader_scroll);
+            return (SemanticOutcome::Ok, SemanticEffect::None);
+        }
+        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "help") {
+        state.status_msg = format!(
+            "Commands ({}): view, feed.select/add/remove/refresh/restore, filter, search, article.select/next/prev/star/read, opml.export/import, scroll, status",
+            COMMANDS.len()
+        );
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "schema") {
+        let json = schema_json(state);
+        let tree = build_semantic_tree(state);
+        state.status_msg = format!(
+            "Schema v3: {} cmds, {} nodes, {}B",
+            COMMANDS.len(),
+            tree.len(),
+            json.len()
+        );
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "status") {
+        state.status_msg = format!(
+            "{} | {} feeds | {} articles ({} unread, {} starred) | {}",
+            state.active_view_title(),
+            state.feeds.len(),
+            state.articles.len(),
+            state.unread_total(),
+            state.starred_total(),
+            state.sync_badge.label()
+        );
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    (SemanticOutcome::Unsupported, SemanticEffect::None)
+}
+
+/// Applies a direct semantic action (`OP_SEMANTIC_ACT`) to `ReaderState`, covering ALL 8
+/// `SemanticAction` variants, and returns the protocol outcome plus any OS side-effect.
 pub fn apply_semantic_act(
     state: &mut ReaderState,
     node_id: u32,
@@ -480,6 +1152,19 @@ pub fn apply_semantic_act(
     let lo = Layout::compute(state.show_add_bar);
 
     match node_id {
+        // Root Command/Action Controller (`NID_APP_CTL = 1`) — supports Command + SetValue fallback!
+        NID_APP_CTL => match action {
+            SemanticAction::Command(cmd) | SemanticAction::SetValue(cmd) => {
+                execute_command(state, cmd)
+            }
+            SemanticAction::Invoke => execute_command(state, "status"),
+            SemanticAction::Focus => {
+                state.input_focus = InputFocus::None;
+                (SemanticOutcome::Ok, SemanticEffect::None)
+            }
+            _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
+        },
+
         // Smart sidebar views
         NODE_VIEW_ALL | NODE_VIEW_UNREAD | NODE_VIEW_STARRED => match action {
             SemanticAction::Invoke | SemanticAction::Select => {
@@ -519,6 +1204,55 @@ pub fn apply_semantic_act(
                 state.input_focus = InputFocus::None;
                 state.focus_pane = FocusPane::ArticleList;
                 state.status_msg = String::from("Focus: Article List");
+                (SemanticOutcome::Ok, SemanticEffect::None)
+            }
+            _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
+        },
+
+        // ScrollArea containers (`Scroll`, `Adjust`, `Focus`)
+        NODE_FEEDS_SCROLL => match action {
+            SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                let max_sb = state.max_sidebar_scroll(&lo);
+                let Some(next) = scroll_offset_with_arg(
+                    state.sidebar_scroll,
+                    max_sb,
+                    FEED_ROW_STEP,
+                    FEED_ROW_STEP * 4,
+                    arg,
+                ) else {
+                    return (SemanticOutcome::Unsupported, SemanticEffect::None);
+                };
+                state.sidebar_scroll = next;
+                state.status_msg = format!("Sidebar scroll {}px", state.sidebar_scroll);
+                (SemanticOutcome::Ok, SemanticEffect::None)
+            }
+            SemanticAction::Focus => {
+                state.input_focus = InputFocus::None;
+                state.focus_pane = FocusPane::Sidebar;
+                (SemanticOutcome::Ok, SemanticEffect::None)
+            }
+            _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
+        },
+        NODE_ARTICLES_SCROLL => match action {
+            SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                let vis_len = state.visible_article_ids().len();
+                let max_list = state.max_list_scroll(&lo, vis_len);
+                let Some(next) = scroll_offset_with_arg(
+                    state.list_scroll,
+                    max_list,
+                    CARD_STEP,
+                    CARD_STEP * 3,
+                    arg,
+                ) else {
+                    return (SemanticOutcome::Unsupported, SemanticEffect::None);
+                };
+                state.list_scroll = next;
+                state.status_msg = format!("Article list scroll {}px", state.list_scroll);
+                (SemanticOutcome::Ok, SemanticEffect::None)
+            }
+            SemanticAction::Focus => {
+                state.input_focus = InputFocus::None;
+                state.focus_pane = FocusPane::ArticleList;
                 (SemanticOutcome::Ok, SemanticEffect::None)
             }
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
@@ -803,6 +1537,17 @@ pub fn apply_semantic_act(
                         String::from("Focus: Reader (Up/Down or Space scrolls article)");
                     (SemanticOutcome::Ok, SemanticEffect::None)
                 }
+                SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                    let Some(next) =
+                        scroll_offset_with_arg(state.reader_scroll, 8000, 80, 200, arg)
+                    else {
+                        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+                    };
+                    state.reader_scroll = next;
+                    state.focus_pane = FocusPane::Reader;
+                    state.status_msg = format!("Reader scroll {}px", state.reader_scroll);
+                    (SemanticOutcome::Ok, SemanticEffect::None)
+                }
                 _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
             }
         }
@@ -902,7 +1647,10 @@ pub fn handle_semantic_act(
 mod tests {
     use super::*;
     use crate::layout::{HEIGHT, WIDTH};
-    use app_semantic::ST_INTERACTIVE;
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, SCHEMA_JSON_MAX,
+        ST_INTERACTIVE,
+    };
 
     #[test]
     fn semantic_tree_is_valid_across_default_and_alternate_states() {
@@ -910,12 +1658,22 @@ mod tests {
 
         // 1. Default state
         let t_default = build_semantic_tree(&st);
-        t_default.assert_valid(WIDTH as i32, HEIGHT as i32);
+        t_default.assert_valid_v3(WIDTH as i32, HEIGHT as i32);
         assert!(t_default.len() >= 25);
+        assert!(t_default.find(NID_APP_CTL).is_some());
+        assert!(t_default.find(NODE_FEEDS_SCROLL).is_some());
+        assert!(t_default.find(NODE_ARTICLES_SCROLL).is_some());
         assert!(t_default.find(NODE_READER_TITLE).is_some());
         assert!(t_default.find(NODE_READER_BODY).is_some());
         assert!(t_default.find(NODE_STATUS_TEXT).is_some());
         assert!(t_default.find(NODE_INPUT_ADD_URL).is_none());
+
+        // Verify hierarchical parent_id links
+        assert_eq!(t_default.find(NODE_FEED_BASE).unwrap().parent_id, NODE_FEEDS_SCROLL);
+        assert_eq!(
+            t_default.find(NODE_ARTICLE_BASE).unwrap().parent_id,
+            NODE_ARTICLES_SCROLL
+        );
 
         // Ensure all interactive labels are unique and non-empty
         let mut labels: Vec<&str> = Vec::new();
@@ -934,7 +1692,7 @@ mod tests {
         st.show_add_bar = true;
         st.input_focus = InputFocus::AddUrl;
         let t_add = build_semantic_tree(&st);
-        t_add.assert_valid(WIDTH as i32, HEIGHT as i32);
+        t_add.assert_valid_v3(WIDTH as i32, HEIGHT as i32);
         assert!(t_add.find(NODE_INPUT_ADD_URL).is_some());
         assert!(t_add.find(NODE_BTN_ADD_SUBMIT).is_some());
         assert_ne!(t_default.fingerprint(), t_add.fingerprint());
@@ -944,7 +1702,7 @@ mod tests {
         let fid = st.feeds[1].id;
         st.select_view(SidebarView::Feed(fid));
         let t_feed = build_semantic_tree(&st);
-        t_feed.assert_valid(WIDTH as i32, HEIGHT as i32);
+        t_feed.assert_valid_v3(WIDTH as i32, HEIGHT as i32);
         assert_eq!(
             t_feed.find(NODE_BTN_SIDEBAR_ACTION).unwrap().label,
             "Unsubscribe Feed"
@@ -953,7 +1711,7 @@ mod tests {
         // 4. Empty search results state
         st.set_search_query("zzzz-no-such-article-999");
         let t_empty = build_semantic_tree(&st);
-        t_empty.assert_valid(WIDTH as i32, HEIGHT as i32);
+        t_empty.assert_valid_v3(WIDTH as i32, HEIGHT as i32);
         assert_eq!(
             t_empty.find(NODE_READER_TITLE).unwrap().label,
             "No Article Selected"
@@ -1020,7 +1778,7 @@ mod tests {
         );
         assert_eq!(st.search_query, "ml-dsa");
         let t_filtered = build_semantic_tree(&st);
-        t_filtered.assert_valid(WIDTH as i32, HEIGHT as i32);
+        t_filtered.assert_valid_v3(WIDTH as i32, HEIGHT as i32);
         assert!(t_filtered
             .find(NODE_STATUS_TEXT)
             .unwrap()
@@ -1082,8 +1840,177 @@ mod tests {
             handle_semantic_act(&mut st, 999999, SemanticAction::Invoke),
             SemanticOutcome::NotFound
         );
-        // Ensure initial_starred check didn't warn unused
         let _ = initial_starred;
+    }
+
+    #[test]
+    fn semantic_v3_commands_set_value_fallback_scroll_and_adjust() {
+        let mut st = ReaderState::with_samples();
+
+        // NID_APP_CTL Command + SetValue fallback
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("view unread")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.view, SidebarView::Unread);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::SetValue("view all")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.view, SidebarView::All);
+
+        // Feed add/select/refresh/preset/remove/restore, filter, search, article nav/star/read, OPML
+        let (out_add, eff_add) = apply_semantic_act(
+            &mut st,
+            NID_APP_CTL,
+            SemanticAction::Command("feed.add https://example.org/rss.xml title=Example"),
+        );
+        assert_eq!(out_add, SemanticOutcome::Ok);
+        assert!(matches!(eff_add, SemanticEffect::FetchFeed(_, true)));
+        assert_eq!(st.feeds.len(), 6);
+
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("feed.remove Example")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.feeds.len(), 5);
+
+        let (out_ref, eff_ref) = apply_semantic_act(
+            &mut st,
+            NID_APP_CTL,
+            SemanticAction::Command("feed.refresh"),
+        );
+        assert_eq!((out_ref, eff_ref), (SemanticOutcome::Ok, SemanticEffect::RefreshActiveFeed));
+
+        let (out_exp, eff_exp) = apply_semantic_act(
+            &mut st,
+            NID_APP_CTL,
+            SemanticAction::Command("opml.export"),
+        );
+        assert_eq!((out_exp, eff_exp), (SemanticOutcome::Ok, SemanticEffect::ExportOpml));
+
+        let (out_imp, eff_imp) = apply_semantic_act(
+            &mut st,
+            NID_APP_CTL,
+            SemanticAction::Command("opml.import"),
+        );
+        assert_eq!((out_imp, eff_imp), (SemanticOutcome::Ok, SemanticEffect::ImportOpml));
+
+        for cmd in [
+            "feed.preset 0",
+            "addbar close",
+            "feed.select 1",
+            "view all",
+            "filter unread",
+            "filter all",
+            "search rust",
+            "search clear",
+            "article.select 1",
+            "article.next",
+            "article.prev",
+            "article.star on",
+            "article.star off",
+            "article.read off",
+            "article.read on",
+            "article.copy_link",
+            "mark_all_read",
+            "feed.restore",
+            "scroll list down",
+            "scroll list top",
+            "scroll reader down",
+            "scroll reader top",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "command '{cmd}' should succeed"
+            );
+        }
+
+        // Scroll & Adjust directly on ScrollArea & Reader Document nodes
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_ARTICLES_SCROLL, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert!(st.list_scroll > 0);
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_ARTICLES_SCROLL, SemanticAction::Adjust("min")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.list_scroll, 0);
+
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_READER_BODY, SemanticAction::Scroll("page_down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.reader_scroll, 200);
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_READER_BODY, SemanticAction::Adjust("+40")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.reader_scroll, 240);
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_FEEDS_SCROLL, SemanticAction::Adjust("min")),
+            SemanticOutcome::Ok
+        );
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "bogus_cmd", "view nowhere", "filter bogus", "scroll invalid up"] {
+            assert_eq!(
+                handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for '{bad}'"
+            );
+        }
+
+        build_semantic_tree(&st).assert_valid_v3(WIDTH as i32, HEIGHT as i32);
+    }
+
+    #[test]
+    fn semantic_logger_dispatch_bounded_and_redacted() {
+        let mut st = ReaderState::with_samples();
+        let tree = build_semantic_tree(&st);
+        let mut log = core::mem::replace(&mut st.sem_log, SemanticLogger::new("rssreader"));
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            9,
+            Some(SemanticAction::SetValue("search uitk")),
+            &mut log,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut st, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        let domain_log = core::mem::replace(&mut st.sem_log, log);
+        merge_semantic_log(&mut st.sem_log, &domain_log);
+        assert_eq!(st.search_query, "uitk");
+        assert_eq!(st.sem_log.entries()[0].kind, LogKind::Cmd);
+        assert_logger_bounded_and_redacted(&mut st.sem_log);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_synced_with_disk() {
+        let st = ReaderState::with_samples();
+        let generated = schema_json(&st);
+        assert!(
+            generated.len() <= SCHEMA_JSON_MAX,
+            "rssreader schema exceeded 8 KiB: {}B",
+            generated.len()
+        );
+        assert!(generated.contains("\"app_id\":\"rssreader\""));
+        for c in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", c.verb);
+            assert!(generated.contains(&needle), "missing verb {}", c.verb);
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, generated,
+            "checked-in rssreader/semantic.schema.json must match schema_json(&ReaderState::with_samples())"
+        );
     }
 
     #[test]
@@ -1118,7 +2045,7 @@ mod tests {
         // Scroll mid-way down the article list and verify all clipped rects remain valid
         st.list_scroll = 210;
         let t_scrolled = build_semantic_tree(&st);
-        t_scrolled.assert_valid(WIDTH as i32, HEIGHT as i32);
+        t_scrolled.assert_valid_v3(WIDTH as i32, HEIGHT as i32);
         assert!(t_scrolled.find(NODE_ARTICLE_BASE).is_some());
 
         // Select an article card via semantic act and verify selection updates
@@ -1142,7 +2069,7 @@ mod tests {
         }
         assert!(st.feeds.is_empty());
         let t_no_feeds = build_semantic_tree(&st);
-        t_no_feeds.assert_valid(WIDTH as i32, HEIGHT as i32);
+        t_no_feeds.assert_valid_v3(WIDTH as i32, HEIGHT as i32);
         assert_eq!(
             t_no_feeds.find(NODE_BTN_SIDEBAR_ACTION).unwrap().label,
             "Restore Sample Feeds"
@@ -1155,6 +2082,6 @@ mod tests {
         );
         assert_eq!(st.feeds.len(), 5);
         let t_restored = build_semantic_tree(&st);
-        t_restored.assert_valid(WIDTH as i32, HEIGHT as i32);
+        t_restored.assert_valid_v3(WIDTH as i32, HEIGHT as i32);
     }
 }

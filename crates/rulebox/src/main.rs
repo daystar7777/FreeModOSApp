@@ -20,8 +20,10 @@ mod ui;
 mod app {
     use alloc::boxed::Box;
     use alloc::format;
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
     use gui_core::Font8x16;
     use uitk::{key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
+    use userlib::syscall;
     use winproto::{
         CLIENT_FLAG_NONE, CURSOR_ARROW, CURSOR_HAND, CURSOR_IBEAM, KEY_FLAG_DOWN, MK_LBUTTON,
         MOD_ALT, MOD_CTRL, POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP,
@@ -33,9 +35,88 @@ mod app {
         WIN_H, WIN_W, WIN_X, WIN_Y,
     };
     use crate::fs_native::NativeFs;
-    use crate::model::{RightTab, SourceMode};
-    use crate::semantic::{self, SemanticEffects};
+    use crate::model::{
+        RightTab, SourceMode, EXPORT_CSV_PATH, EXPORT_JSON_PATH, EXPORT_MD_PATH, RULES_SAVE_PATH,
+    };
+    use crate::semantic::{
+        self, SemanticEffects, ID_BTN_ACT_MOVE, ID_BTN_APPLY, ID_BTN_CONF_SKIP, ID_BTN_DRY_RUN,
+        ID_BTN_EXPORT_CSV, ID_BTN_EXPORT_JSON, ID_BTN_EXPORT_MD, ID_BTN_FILTER, ID_BTN_LOAD_RULES,
+        ID_BTN_MATCH_EXT, ID_BTN_RESET_PRESETS, ID_BTN_RULE_ADD, ID_BTN_RULE_DEL, ID_BTN_RULE_DOWN,
+        ID_BTN_RULE_DUP, ID_BTN_RULE_ENABLE_ALL, ID_BTN_RULE_SCROLL_DOWN, ID_BTN_RULE_SCROLL_UP,
+        ID_BTN_RULE_UP, ID_BTN_SAVE_RULES, ID_BTN_SOURCE_MODE, ID_BTN_TABLE_DOWN, ID_BTN_TABLE_UP,
+        ID_BTN_THEME, ID_BTN_UNDO_RUN, ID_BTN_WATCH_PRESET_BASE, ID_CHK_EDITOR_ENABLED,
+        ID_INPUT_RULE_NAME, ID_RULES_SCROLL, ID_RULE_CHECK_BASE, ID_RULE_ROW_BASE, ID_TABLE_ROW_BASE,
+        ID_TABLE_SCROLL, ID_TAB_DRY_RUN, ID_TAB_EXEC_LOG, ID_TAB_ROLLBACK,
+    };
     use crate::ui::{self, PointerUi};
+
+    #[inline]
+    fn now_ms() -> u64 {
+        syscall::clock_ns() / 1_000_000
+    }
+
+    fn log_exit(state: &mut RuleBoxState, client: &mut GuiClient, wid: u32, reason: &str) {
+        state.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "rulebox",
+            reason,
+        );
+        let _ = state.sem_log.flush_to_os(client, wid);
+    }
+
+    fn save_rules_logged(state: &mut RuleBoxState, fs: &mut NativeFs, actor: LogActor) -> bool {
+        let ts = now_ms();
+        let ok = state.save_rules(fs);
+        if ok {
+            state.sem_log.log_file(
+                ts,
+                actor,
+                "rules.save",
+                RULES_SAVE_PATH,
+                &format!("{} rules", state.rules.len()),
+            );
+        } else {
+            state.sem_log.log_error(
+                ts,
+                ID_BTN_SAVE_RULES,
+                "rules.save",
+                RULES_SAVE_PATH,
+                &state.status_msg.clone(),
+            );
+        }
+        ok
+    }
+
+    fn load_rules_logged(state: &mut RuleBoxState, fs: &NativeFs, actor: LogActor) -> bool {
+        let ts = now_ms();
+        let ok = state.load_rules(fs);
+        if ok {
+            state.sem_log.log_file(
+                ts,
+                actor,
+                "rules.load",
+                RULES_SAVE_PATH,
+                &format!("{} rules", state.rules.len()),
+            );
+        } else {
+            state.sem_log.log_error(
+                ts,
+                ID_BTN_LOAD_RULES,
+                "rules.load",
+                RULES_SAVE_PATH,
+                &state.status_msg.clone(),
+            );
+        }
+        ok
+    }
 
     fn decode_printable(vk: u16, mods: u32, input: u32) -> Option<char> {
         if let Some(ch) = key_char(vk, mods, input) {
@@ -60,13 +141,40 @@ mod app {
     }
 
     fn handle_toolbar(state: &mut RuleBoxState, fs: &mut NativeFs, btn: ToolbarBtn) {
+        let ts = now_ms();
         match btn {
-            ToolbarBtn::DryRun => state.run_dry_run(fs),
+            ToolbarBtn::DryRun => {
+                state.run_dry_run(fs);
+                let msg = state.status_msg.clone();
+                state.sem_log.log_human(ts, ID_BTN_DRY_RUN, "scan", "Dry-Run", &msg);
+            }
             ToolbarBtn::Apply => {
-                state.apply_rules(fs);
+                let sum = state.apply_rules(fs);
+                state.sem_log.log_file(
+                    ts,
+                    LogActor::Human,
+                    "rules.apply",
+                    if state.active_scan_is_sandbox { "sandbox" } else { "/home" },
+                    &format!("applied={} skip={} blocked={} err={}", sum.applied, sum.skipped, sum.blocked, sum.failed),
+                );
+                if sum.failed > 0 || sum.blocked > 0 {
+                    let msg = state.status_msg.clone();
+                    state.sem_log.log_error(ts, ID_BTN_APPLY, "rules.apply", "RuleBox", &msg);
+                }
             }
             ToolbarBtn::UndoRun => {
-                state.undo_last_run(fs);
+                let (restored, failed) = state.undo_last_run(fs);
+                state.sem_log.log_file(
+                    ts,
+                    LogActor::Human,
+                    "rules.undo",
+                    if state.active_scan_is_sandbox { "sandbox" } else { "/home" },
+                    &format!("restored={} failed={}", restored, failed),
+                );
+                if failed > 0 {
+                    let msg = state.status_msg.clone();
+                    state.sem_log.log_error(ts, ID_BTN_UNDO_RUN, "rules.undo", "RuleBox", &msg);
+                }
             }
             ToolbarBtn::ToggleSource => {
                 state.source_mode = match state.source_mode {
@@ -74,86 +182,179 @@ mod app {
                     SourceMode::SandboxDemo => SourceMode::LiveHome,
                 };
                 state.run_dry_run(fs);
+                state.sem_log.log_human(
+                    ts,
+                    ID_BTN_SOURCE_MODE,
+                    "source.toggle",
+                    state.source_mode.label(),
+                    &format!("plan={}", state.dry_run_plan.len()),
+                );
             }
             ToolbarBtn::SaveRules => {
-                state.save_rules(fs);
+                save_rules_logged(state, fs, LogActor::Human);
             }
             ToolbarBtn::LoadRules => {
-                if state.load_rules(fs) {
+                if load_rules_logged(state, fs, LogActor::Human) {
                     state.run_dry_run(fs);
                 }
             }
             ToolbarBtn::ExportJson => {
-                state.export_rules_json_file(fs);
+                if state.export_rules_json_file(fs) {
+                    state.sem_log.log_file(
+                        ts,
+                        LogActor::Human,
+                        "export.json",
+                        EXPORT_JSON_PATH,
+                        &format!("{} rules", state.rules.len()),
+                    );
+                } else {
+                    let msg = state.status_msg.clone();
+                    state.sem_log.log_error(ts, ID_BTN_EXPORT_JSON, "export.json", EXPORT_JSON_PATH, &msg);
+                }
             }
             ToolbarBtn::ExportMd => {
-                state.export_audit_md_file(fs);
+                if state.export_audit_md_file(fs) {
+                    state.sem_log.log_file(
+                        ts,
+                        LogActor::Human,
+                        "export.md",
+                        EXPORT_MD_PATH,
+                        &format!("{} rows", state.active_audit_entries().len()),
+                    );
+                } else {
+                    let msg = state.status_msg.clone();
+                    state.sem_log.log_error(ts, ID_BTN_EXPORT_MD, "export.md", EXPORT_MD_PATH, &msg);
+                }
             }
             ToolbarBtn::ExportCsv => {
-                state.export_audit_csv_file(fs);
+                if state.export_audit_csv_file(fs) {
+                    state.sem_log.log_file(
+                        ts,
+                        LogActor::Human,
+                        "export.csv",
+                        EXPORT_CSV_PATH,
+                        &format!("{} rows", state.active_audit_entries().len()),
+                    );
+                } else {
+                    let msg = state.status_msg.clone();
+                    state.sem_log.log_error(ts, ID_BTN_EXPORT_CSV, "export.csv", EXPORT_CSV_PATH, &msg);
+                }
             }
             ToolbarBtn::CycleFilter => {
                 state.filter_mode = state.filter_mode.next();
                 state.table_scroll = 0;
                 state.set_status(format!("Filter -> {}", state.filter_mode.label()), false);
+                state.sem_log.log_human(ts, ID_BTN_FILTER, "filter", state.filter_mode.label(), "cycle");
             }
             ToolbarBtn::ResetPresets => {
                 state.reset_curated_presets();
-                state.save_rules(fs);
+                state.sem_log.log_human(ts, ID_BTN_RESET_PRESETS, "presets.reset", "Rules", "5 presets");
+                save_rules_logged(state, fs, LogActor::Human);
             }
             ToolbarBtn::ToggleTheme => {
                 state.theme = state.theme.toggle();
                 state.set_status(format!("Theme -> {}", state.theme.label()), false);
+                state.sem_log.log_human(ts, ID_BTN_THEME, "theme", state.theme.label(), "toggle");
             }
         }
     }
 
     fn handle_click(state: &mut RuleBoxState, fs: &mut NativeFs, target: HitTarget) {
+        let ts = now_ms();
         match target {
             HitTarget::Toolbar(btn) => handle_toolbar(state, fs, btn),
             HitTarget::RuleCrud(btn) => {
-                match btn {
-                    RuleCrudBtn::Add => state.add_new_rule(),
-                    RuleCrudBtn::Duplicate => state.duplicate_selected_rule(),
+                let (nid, verb) = match btn {
+                    RuleCrudBtn::Add => {
+                        state.add_new_rule();
+                        (ID_BTN_RULE_ADD, "rule.add")
+                    }
+                    RuleCrudBtn::Duplicate => {
+                        state.duplicate_selected_rule();
+                        (ID_BTN_RULE_DUP, "rule.dup")
+                    }
                     RuleCrudBtn::MoveUp => {
                         state.move_selected_rule_up();
+                        (ID_BTN_RULE_UP, "rule.up")
                     }
                     RuleCrudBtn::MoveDown => {
                         state.move_selected_rule_down();
+                        (ID_BTN_RULE_DOWN, "rule.down")
                     }
                     RuleCrudBtn::Delete => {
                         state.delete_selected_rule();
+                        (ID_BTN_RULE_DEL, "rule.delete")
                     }
-                    RuleCrudBtn::EnableAll => state.enable_all_rules(),
-                    RuleCrudBtn::ScrollUp => state.scroll_rules(-1),
-                    RuleCrudBtn::ScrollDown => state.scroll_rules(1),
-                }
+                    RuleCrudBtn::EnableAll => {
+                        state.enable_all_rules();
+                        (ID_BTN_RULE_ENABLE_ALL, "rule.enable_all")
+                    }
+                    RuleCrudBtn::ScrollUp => {
+                        state.scroll_rules(-1);
+                        (ID_BTN_RULE_SCROLL_UP, "rules.scroll_up")
+                    }
+                    RuleCrudBtn::ScrollDown => {
+                        state.scroll_rules(1);
+                        (ID_BTN_RULE_SCROLL_DOWN, "rules.scroll_down")
+                    }
+                };
+                let msg = state.status_msg.clone();
+                state.sem_log.log_human(ts, nid, verb, "Smart Rules", &msg);
                 if state.dirty_rules {
-                    let _ = state.save_rules(fs);
+                    save_rules_logged(state, fs, LogActor::Human);
                 }
             }
             HitTarget::RuleToggle(idx) => {
                 if state.toggle_rule_enabled(idx) {
-                    let _ = state.save_rules(fs);
+                    let msg = state.status_msg.clone();
+                    state.sem_log.log_human(
+                        ts,
+                        ID_RULE_CHECK_BASE + (idx.saturating_sub(state.rule_scroll) as u32).min(6),
+                        "rule.toggle",
+                        &format!("#{}", idx + 1),
+                        &msg,
+                    );
+                    save_rules_logged(state, fs, LogActor::Human);
                 }
             }
             HitTarget::RuleSelect(idx) => {
                 state.select_rule(idx);
                 state.focus = FocusField::None;
+                let nm = state
+                    .selected_rule_ref()
+                    .map(|r| r.name.clone())
+                    .unwrap_or_default();
+                state.sem_log.log_human(
+                    ts,
+                    ID_RULE_ROW_BASE + (idx.saturating_sub(state.rule_scroll) as u32).min(6),
+                    "rule.select",
+                    &nm,
+                    &format!("#{}", idx + 1),
+                );
             }
             HitTarget::EditorEnabledToggle => {
                 if state.toggle_rule_enabled(state.selected_rule) {
-                    let _ = state.save_rules(fs);
+                    let msg = state.status_msg.clone();
+                    state.sem_log.log_human(ts, ID_CHK_EDITOR_ENABLED, "rule.toggle", "Rule Enabled", &msg);
+                    save_rules_logged(state, fs, LogActor::Human);
                 }
             }
             HitTarget::EditorField(f) => {
                 state.focus = f;
+                state.sem_log.log_human(ts, ID_INPUT_RULE_NAME, "focus", "Rule Editor", "field");
             }
             HitTarget::WatchPreset(i) => {
                 if let Some(&preset) = WATCH_PRESETS.get(i) {
                     state.set_field_value(FocusField::WatchFolder, preset);
                     state.set_status(format!("Watch folder -> {preset}"), false);
-                    let _ = state.save_rules(fs);
+                    state.sem_log.log_human(
+                        ts,
+                        ID_BTN_WATCH_PRESET_BASE + i as u32,
+                        "watch.preset",
+                        preset,
+                        "selected",
+                    );
+                    save_rules_logged(state, fs, LogActor::Human);
                 }
             }
             HitTarget::MatchModeBtn(mode) => {
@@ -161,7 +362,8 @@ mod app {
                     r.match_mode = mode;
                     state.dirty_rules = true;
                     state.set_status(format!("Match mode -> {}", mode.label()), false);
-                    let _ = state.save_rules(fs);
+                    state.sem_log.log_human(ts, ID_BTN_MATCH_EXT, "match.mode", mode.label(), "set");
+                    save_rules_logged(state, fs, LogActor::Human);
                 }
             }
             HitTarget::ActionModeBtn(act) => {
@@ -169,7 +371,8 @@ mod app {
                     r.action = act;
                     state.dirty_rules = true;
                     state.set_status(format!("Rule action -> {}", act.label()), false);
-                    let _ = state.save_rules(fs);
+                    state.sem_log.log_human(ts, ID_BTN_ACT_MOVE, "rule.action", act.label(), "set");
+                    save_rules_logged(state, fs, LogActor::Human);
                 }
             }
             HitTarget::ConflictPolicyBtn(pol) => {
@@ -177,16 +380,41 @@ mod app {
                     r.conflict_policy = pol;
                     state.dirty_rules = true;
                     state.set_status(format!("Conflict policy -> {}", pol.label()), false);
-                    let _ = state.save_rules(fs);
+                    state.sem_log.log_human(ts, ID_BTN_CONF_SKIP, "rule.conflict", pol.label(), "set");
+                    save_rules_logged(state, fs, LogActor::Human);
                 }
             }
             HitTarget::TabBtn(tab) => {
                 state.right_tab = tab;
                 state.table_scroll = 0;
                 state.selected_row = None;
+                let (nid, lbl) = match tab {
+                    RightTab::DryRunDiff => (ID_TAB_DRY_RUN, "Dry-Run Diff"),
+                    RightTab::ExecutionLog => (ID_TAB_EXEC_LOG, "Execution Log"),
+                    RightTab::RollbackJournal => (ID_TAB_ROLLBACK, "Rollback"),
+                };
+                state.sem_log.log_human(ts, nid, "tab", lbl, "select");
             }
-            HitTarget::TableScrollUp => state.scroll_table(-1),
-            HitTarget::TableScrollDown => state.scroll_table(1),
+            HitTarget::TableScrollUp => {
+                state.scroll_table(-1);
+                state.sem_log.log_human(
+                    ts,
+                    ID_BTN_TABLE_UP,
+                    "table.scroll",
+                    "Preview Table",
+                    &format!("offset={}", state.table_scroll),
+                );
+            }
+            HitTarget::TableScrollDown => {
+                state.scroll_table(1);
+                state.sem_log.log_human(
+                    ts,
+                    ID_BTN_TABLE_DOWN,
+                    "table.scroll",
+                    "Preview Table",
+                    &format!("offset={}", state.table_scroll),
+                );
+            }
             HitTarget::TableRow(row_idx) => {
                 state.selected_row = Some(row_idx);
                 match state.right_tab {
@@ -218,6 +446,14 @@ mod app {
                         }
                     }
                 }
+                let msg = state.status_msg.clone();
+                state.sem_log.log_human(
+                    ts,
+                    ID_TABLE_ROW_BASE + (row_idx.saturating_sub(state.table_scroll) as u32).min(6),
+                    "table.select",
+                    "Row",
+                    &msg,
+                );
             }
         }
     }
@@ -229,6 +465,7 @@ mod app {
         mods: u32,
         input: u32,
     ) -> bool {
+        let ts = now_ms();
         let ctrl = (mods & MOD_CTRL) != 0;
         let alt = (mods & MOD_ALT) != 0;
         if alt {
@@ -238,12 +475,12 @@ mod app {
             match vk {
                 0x53 => {
                     // Ctrl+S: Save rules
-                    state.save_rules(fs);
+                    save_rules_logged(state, fs, LogActor::Human);
                     return true;
                 }
                 0x4F => {
                     // Ctrl+O: Load rules
-                    if state.load_rules(fs) {
+                    if load_rules_logged(state, fs, LogActor::Human) {
                         state.run_dry_run(fs);
                     }
                     return true;
@@ -251,21 +488,33 @@ mod app {
                 0x52 => {
                     // Ctrl+R: Dry-Run Scan
                     state.run_dry_run(fs);
+                    let msg = state.status_msg.clone();
+                    state.sem_log.log_human(ts, ID_BTN_DRY_RUN, "key.scan", "Dry-Run", &msg);
                     return true;
                 }
                 0x5A => {
                     // Ctrl+Z: Undo Last Run
-                    state.undo_last_run(fs);
+                    let (restored, failed) = state.undo_last_run(fs);
+                    state.sem_log.log_file(
+                        ts,
+                        LogActor::Human,
+                        "key.undo",
+                        "Rollback",
+                        &format!("restored={} failed={}", restored, failed),
+                    );
                     return true;
                 }
                 0x4E => {
                     // Ctrl+N: Add new rule
                     state.add_new_rule();
+                    let msg = state.status_msg.clone();
+                    state.sem_log.log_human(ts, ID_BTN_RULE_ADD, "key.add_rule", "Smart Rules", &msg);
                     return true;
                 }
                 0x44 => {
                     // Ctrl+D: Toggle Theme
                     state.theme = state.theme.toggle();
+                    state.sem_log.log_human(ts, ID_BTN_THEME, "key.theme", state.theme.label(), "toggle");
                     return true;
                 }
                 _ => return false,
@@ -290,8 +539,10 @@ mod app {
             }
             VK_RETURN => {
                 if state.focus != FocusField::None {
-                    let _ = state.save_rules(fs);
+                    save_rules_logged(state, fs, LogActor::Human);
                     state.run_dry_run(fs);
+                    let msg = state.status_msg.clone();
+                    state.sem_log.log_human(ts, ID_INPUT_RULE_NAME, "key.commit", "Rule Editor", &msg);
                     return true;
                 }
                 return false;
@@ -344,12 +595,38 @@ mod app {
         // Heap-box entire state to guarantee safety inside FreeModOS's 64 KiB bare-metal stack.
         let mut state = Box::new(RuleBoxState::new());
         // Restore persisted user rules from /home/.appdata/rulebox/rules.json if present.
+        let ts_start = now_ms();
         if state.load_rules(&fs) {
+            state.sem_log.log_file(
+                ts_start,
+                LogActor::App,
+                "rules.load",
+                RULES_SAVE_PATH,
+                &format!("{} rules", state.rules.len()),
+            );
             state.run_dry_run(&fs);
         } else {
             // Run live scan (auto-falls back to 10-file Sandbox if /home is empty).
             state.run_dry_run(&fs);
         }
+        state.sem_log.record(
+            ts_start,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "rulebox",
+            &format!(
+                "rules={} plan={} sandbox={}",
+                state.rules.len(),
+                state.dry_run_plan.len(),
+                state.active_scan_is_sandbox
+            ),
+        );
 
         let font = Font8x16::embedded();
         let mut ptr = PointerUi::default();
@@ -363,6 +640,7 @@ mod app {
             &win,
             &mut semantic_hash,
         );
+        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -374,24 +652,37 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
+                        log_exit(&mut state, &mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
                     UiEvent::SemanticAct(act) => {
+                        let ts = now_ms();
+                        let pre_tree = semantic::build_semantic_tree(&state);
                         let mut effects = SemanticEffects::default();
-                        let mutated = app_semantic::dispatch_semantic_act(
+                        let mut log = core::mem::replace(
+                            &mut state.sem_log,
+                            SemanticLogger::new("rulebox"),
+                        );
+                        let mutated = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut log,
+                            ts,
+                            Some(&pre_tree),
                             |nid, action| {
                                 semantic::handle_semantic_act(&mut state, nid, action, &mut effects)
                             },
                         );
+                        let domain_log = core::mem::replace(&mut state.sem_log, log);
+                        semantic::merge_semantic_log(&mut state.sem_log, &domain_log);
+
                         if effects.save_rules {
-                            state.save_rules(&mut fs);
+                            save_rules_logged(&mut state, &mut fs, LogActor::Agent);
                         }
                         if effects.load_rules {
-                            if state.load_rules(&fs) {
+                            if load_rules_logged(&mut state, &fs, LogActor::Agent) {
                                 state.run_dry_run(&fs);
                             }
                         }
@@ -399,20 +690,50 @@ mod app {
                             state.run_dry_run(&fs);
                         }
                         if effects.apply_rules {
-                            state.apply_rules(&mut fs);
+                            let sum = state.apply_rules(&mut fs);
+                            state.sem_log.log_file(
+                                now_ms(),
+                                LogActor::Agent,
+                                "rules.apply",
+                                if state.active_scan_is_sandbox { "sandbox" } else { "/home" },
+                                &format!("applied={} skip={} blocked={} err={}", sum.applied, sum.skipped, sum.blocked, sum.failed),
+                            );
                         }
                         if effects.undo_run {
-                            state.undo_last_run(&mut fs);
+                            let (restored, failed) = state.undo_last_run(&mut fs);
+                            state.sem_log.log_file(
+                                now_ms(),
+                                LogActor::Agent,
+                                "rules.undo",
+                                if state.active_scan_is_sandbox { "sandbox" } else { "/home" },
+                                &format!("restored={} failed={}", restored, failed),
+                            );
                         }
                         if effects.export_json {
-                            state.export_rules_json_file(&mut fs);
+                            if state.export_rules_json_file(&mut fs) {
+                                state.sem_log.log_file(now_ms(), LogActor::Agent, "export.json", EXPORT_JSON_PATH, "ok");
+                            } else {
+                                let msg = state.status_msg.clone();
+                                state.sem_log.log_error(now_ms(), ID_BTN_EXPORT_JSON, "export.json", EXPORT_JSON_PATH, &msg);
+                            }
                         }
                         if effects.export_md {
-                            state.export_audit_md_file(&mut fs);
+                            if state.export_audit_md_file(&mut fs) {
+                                state.sem_log.log_file(now_ms(), LogActor::Agent, "export.md", EXPORT_MD_PATH, "ok");
+                            } else {
+                                let msg = state.status_msg.clone();
+                                state.sem_log.log_error(now_ms(), ID_BTN_EXPORT_MD, "export.md", EXPORT_MD_PATH, &msg);
+                            }
                         }
                         if effects.export_csv {
-                            state.export_audit_csv_file(&mut fs);
+                            if state.export_audit_csv_file(&mut fs) {
+                                state.sem_log.log_file(now_ms(), LogActor::Agent, "export.csv", EXPORT_CSV_PATH, "ok");
+                            } else {
+                                let msg = state.status_msg.clone();
+                                state.sem_log.log_error(now_ms(), ID_BTN_EXPORT_CSV, "export.csv", EXPORT_CSV_PATH, &msg);
+                            }
                         }
+                        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
                         if mutated {
                             redraw = true;
                         }
@@ -428,6 +749,7 @@ mod app {
                     UiEvent::Key(k) => {
                         if k.flags & KEY_FLAG_DOWN != 0 {
                             if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                                log_exit(&mut state, &mut client, win.wid, "alt_f4");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -437,6 +759,7 @@ mod app {
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                log_exit(&mut state, &mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -484,10 +807,25 @@ mod app {
                                 0
                             };
                             if step != 0 {
+                                let ts = now_ms();
                                 if Layout::sidebar_panel().contains_point(p.x, p.y) {
                                     state.scroll_rules(step);
+                                    state.sem_log.log_human(
+                                        ts,
+                                        ID_RULES_SCROLL,
+                                        "wheel.scroll",
+                                        "Smart Rules List",
+                                        &format!("offset={}", state.rule_scroll),
+                                    );
                                 } else if Layout::table_panel().contains_point(p.x, p.y) {
                                     state.scroll_table(step);
+                                    state.sem_log.log_human(
+                                        ts,
+                                        ID_TABLE_SCROLL,
+                                        "wheel.scroll",
+                                        "Preview Table",
+                                        &format!("offset={}", state.table_scroll),
+                                    );
                                 }
                                 redraw = true;
                             }
@@ -509,6 +847,7 @@ mod app {
                     &mut semantic_hash,
                 );
             }
+            let _ = state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -520,7 +859,12 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let state = engine::RuleBoxState::new();
+        println!("{}", semantic::schema_json(&state));
+    }
+}
 
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
@@ -541,13 +885,14 @@ mod tests {
         RULES_SAVE_PATH,
     };
     use crate::semantic::{
-        self, SemanticEffects, ID_BTN_ACT_COPY, ID_BTN_APPLY, ID_BTN_CONF_OVERWRITE,
+        self, SemanticEffects, COMMANDS, ID_BTN_ACT_COPY, ID_BTN_APPLY, ID_BTN_CONF_OVERWRITE,
         ID_BTN_DRY_RUN, ID_BTN_EXPORT_CSV, ID_BTN_EXPORT_JSON, ID_BTN_EXPORT_MD, ID_BTN_LOAD_RULES,
         ID_BTN_MATCH_GLOB, ID_BTN_RULE_ADD, ID_BTN_RULE_DOWN, ID_BTN_RULE_DUP, ID_BTN_RULE_UP,
         ID_BTN_SAVE_RULES, ID_BTN_UNDO_RUN, ID_BTN_WATCH_PRESET_BASE, ID_CHK_EDITOR_ENABLED,
-        ID_INPUT_DEST_DIR, ID_INPUT_MATCH_PATTERN, ID_INPUT_MIN_SIZE_KIB, ID_INPUT_RENAME_PATTERN,
-        ID_INPUT_RULE_NAME, ID_INPUT_WATCH_FOLDER, ID_RULE_CHECK_BASE, ID_RULE_ROW_BASE,
-        ID_TAB_EXEC_LOG, ID_TAB_ROLLBACK,
+        ID_INPUT_DEST_DIR, ID_INPUT_MATCH_PATTERN, ID_INPUT_MAX_SIZE_KIB, ID_INPUT_MIN_SIZE_KIB,
+        ID_INPUT_RENAME_PATTERN, ID_INPUT_RULE_NAME, ID_INPUT_WATCH_FOLDER, ID_RULES_SCROLL,
+        ID_RULE_CHECK_BASE, ID_RULE_ROW_BASE, ID_TABLE_SCROLL, ID_TAB_EXEC_LOG, ID_TAB_ROLLBACK,
+        NID_APP_CTL,
     };
 
     #[test]
@@ -894,7 +1239,7 @@ mod tests {
     fn semantic_ui_invariants_45_plus_controls_and_dispatch() {
         let mut st = RuleBoxState::new();
         let tree = semantic::build_semantic_tree(&st);
-        tree.assert_valid(WIN_W as i32, WIN_H as i32);
+        tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
 
         let interactive = tree
             .nodes()
@@ -1050,7 +1395,201 @@ mod tests {
         );
 
         let tree2 = semantic::build_semantic_tree(&st);
-        tree2.assert_valid(WIN_W as i32, WIN_H as i32);
+        tree2.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+    }
+
+    #[test]
+    fn semantic_v3_commands_set_value_fallback_scroll_and_adjust() {
+        let mut st = RuleBoxState::new();
+        let mut fx = SemanticEffects::default();
+
+        // NID_APP_CTL Command + SetValue fallback
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("rule.select 3"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.selected_rule, 2);
+        assert_eq!(st.rules[2].name, "Archive Logs");
+
+        assert_eq!(
+            semantic::handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::SetValue("rule.test kernel.log size=4096"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(st.status_msg.contains("Test MATCH"));
+        assert!(st.status_msg.contains("log_kernel.log"));
+
+        // Edit fields, priority, enable, add/dup/delete, watch preset, filter, tab, theme, source, scan/apply/undo/save/load/export
+        for cmd in [
+            "rule.enable off",
+            "rule.enable on",
+            "rule.enable all",
+            "rule.enable all",
+            "rule.add Quarantine",
+            "rule.set watch=/home/Downloads match=glob pattern=*.tmp min=2 max=1024 action=copy dest=/home/Quarantine rename=q_{stem}.{ext} conflict=skip tag=quar",
+            "rule.priority top",
+            "rule.priority down",
+            "rule.priority up",
+            "rule.priority bottom",
+            "rule.dup",
+            "rule.delete",
+            "rule.delete",
+            "watch.preset 1",
+            "source sandbox",
+            "source live",
+            "scan",
+            "apply",
+            "undo",
+            "tab log",
+            "tab rollback",
+            "tab diff",
+            "filter matched",
+            "filter alerts",
+            "filter all",
+            "scroll table down",
+            "scroll table top",
+            "scroll rules top",
+            "save",
+            "load",
+            "export json",
+            "export md",
+            "export csv",
+            "theme light",
+            "theme dark",
+            "presets.reset",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                semantic::handle_semantic_act(
+                    &mut st,
+                    NID_APP_CTL,
+                    SemanticAction::Command(cmd),
+                    &mut fx
+                ),
+                SemanticOutcome::Ok,
+                "command '{cmd}' should return Ok"
+            );
+        }
+        assert!(
+            fx.dry_run
+                && fx.apply_rules
+                && fx.undo_run
+                && fx.save_rules
+                && fx.load_rules
+                && fx.export_json
+                && fx.export_md
+                && fx.export_csv
+        );
+
+        // Scroll & Adjust on ScrollArea, numeric size inputs, and rule priority rows
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, ID_TABLE_SCROLL, SemanticAction::Scroll("down"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert!(st.table_scroll > 0);
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, ID_TABLE_SCROLL, SemanticAction::Adjust("min"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.table_scroll, 0);
+
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, ID_INPUT_MIN_SIZE_KIB, SemanticAction::Adjust("+8"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.rules[st.selected_rule].min_size_kib, 8);
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, ID_INPUT_MAX_SIZE_KIB, SemanticAction::Adjust("=512"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.rules[st.selected_rule].max_size_kib, 512);
+
+        // Adjust priority on rule row #1 -> moves down to index 1
+        let first_name = st.rules[0].name.clone();
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, ID_RULE_ROW_BASE, SemanticAction::Adjust("down"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.rules[1].name, first_name);
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, ID_RULES_SCROLL, SemanticAction::Scroll("top"), &mut fx),
+            SemanticOutcome::Ok
+        );
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "unknown_cmd", "source mars", "tab bogus", "export pdf", "scroll bogus up"] {
+            assert_eq!(
+                semantic::handle_semantic_act(
+                    &mut st,
+                    NID_APP_CTL,
+                    SemanticAction::Command(bad),
+                    &mut fx
+                ),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for '{bad}'"
+            );
+        }
+
+        semantic::build_semantic_tree(&st).assert_valid_v3(WIN_W as i32, WIN_H as i32);
+    }
+
+    #[test]
+    fn semantic_logger_dispatch_bounded_and_redacted() {
+        let mut st = RuleBoxState::new();
+        let tree = semantic::build_semantic_tree(&st);
+        let mut fx = SemanticEffects::default();
+        let mut log = core::mem::replace(
+            &mut st.sem_log,
+            app_semantic::SemanticLogger::new("rulebox"),
+        );
+        let out = app_semantic::dispatch_action_logged(
+            NID_APP_CTL,
+            15,
+            Some(SemanticAction::SetValue("theme light")),
+            &mut log,
+            1000,
+            Some(&tree),
+            |nid, act| semantic::handle_semantic_act(&mut st, nid, act, &mut fx),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        let domain_log = core::mem::replace(&mut st.sem_log, log);
+        semantic::merge_semantic_log(&mut st.sem_log, &domain_log);
+        assert_eq!(st.theme, crate::model::ThemeMode::LightPaper);
+        assert_eq!(st.sem_log.entries()[0].kind, app_semantic::LogKind::Cmd);
+        app_semantic::assert_logger_bounded_and_redacted(&mut st.sem_log);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_synced_with_disk() {
+        let st = RuleBoxState::new();
+        let generated = semantic::schema_json(&st);
+        assert!(
+            generated.len() <= app_semantic::SCHEMA_JSON_MAX,
+            "rulebox schema exceeded 8 KiB: {}B",
+            generated.len()
+        );
+        assert!(generated.contains("\"app_id\":\"rulebox\""));
+        for c in COMMANDS {
+            let needle = alloc::format!("\"verb\":\"{}\"", c.verb);
+            assert!(generated.contains(&needle), "missing verb {}", c.verb);
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= app_semantic::SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, generated,
+            "checked-in rulebox/semantic.schema.json must match semantic::schema_json(&RuleBoxState::new())"
+        );
     }
 
     #[test]

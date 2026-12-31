@@ -25,6 +25,10 @@ pub const CARD_STEP: i32 = 68;
 pub const LIST_HEADER_H: i32 = 56;
 pub const READER_HEADER_H: i32 = 124;
 
+pub fn app_control_rect() -> Rect {
+    Rect::from_xywh(0, 0, WIDTH as i32, TITLEBAR_H)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
     Sidebar,

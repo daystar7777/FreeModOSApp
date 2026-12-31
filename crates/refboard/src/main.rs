@@ -20,12 +20,21 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::RefBoardDoc::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use alloc::{collections::BTreeSet, format, string::String};
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE,
+        NID_APP_CTL, SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use studio_io::{decode_image, encode_bmp, encode_png, encode_ppm, FsBackend, MemoryFs, RgbaImage};
 
     use crate::engine::{scale_step_down, scale_step_up, RefBoardDoc, MAX_UNDO};
@@ -36,13 +45,14 @@ mod tests {
         DEFAULT_HEX_EXPORT_PATH, DEFAULT_PNG_EXPORT_PATH, PALETTE_SLOTS, ZOOM_STEPS,
     };
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_ADD_IMG, NID_ADD_NOTE, NID_ADD_STUDY,
-        NID_ARRANGE_GRID, NID_ARRANGE_ROW, NID_CANVAS, NID_CARD_DELETE, NID_CARD_FLIP_H,
-        NID_CARD_FLIP_V, NID_CARD_FRONT, NID_CARD_GRAY, NID_CARD_ITEM_BASE, NID_CARD_LOCK,
-        NID_CARD_SCALE_DOWN, NID_CARD_SCALE_UP, NID_CENTER_CANVAS, NID_EXPORT_GPL, NID_EXPORT_HEX,
-        NID_EXPORT_PNG, NID_EXTRACT_PALETTE, NID_FOCUS_SEL, NID_GRAY_GLOBAL, NID_LOAD,
-        NID_NOTE_INPUT, NID_PALETTE_SLOT_BASE, NID_PATH_INPUT, NID_PIN_COLOR, NID_REDO, NID_SAVE,
-        NID_SORT_PALETTE, NID_TOOL_EYEDROPPER, NID_UNDO, NID_ZOOM_IN, NID_ZOOM_PRESET_BASE,
+        build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_ADD_IMG, NID_ADD_NOTE,
+        NID_ADD_STUDY, NID_ARRANGE_GRID, NID_ARRANGE_ROW, NID_CANVAS, NID_CARD_DELETE,
+        NID_CARD_FLIP_H, NID_CARD_FLIP_V, NID_CARD_FRONT, NID_CARD_GRAY, NID_CARD_ITEM_BASE,
+        NID_CARD_LIST, NID_CARD_LOCK, NID_CARD_SCALE_DOWN, NID_CARD_SCALE_RESET,
+        NID_CARD_SCALE_UP, NID_CENTER_CANVAS, NID_EXPORT_GPL, NID_EXPORT_HEX, NID_EXPORT_PNG,
+        NID_EXTRACT_PALETTE, NID_FOCUS_SEL, NID_GRAY_GLOBAL, NID_LOAD, NID_NOTE_INPUT,
+        NID_PALETTE_SLOT_BASE, NID_PATH_INPUT, NID_PIN_COLOR, NID_REDO, NID_SAVE, NID_SORT_PALETTE,
+        NID_TOOL_EYEDROPPER, NID_UNDO, NID_ZOOM_CYCLE, NID_ZOOM_IN, NID_ZOOM_PRESET_BASE,
     };
 
     #[test]
@@ -374,7 +384,14 @@ mod tests {
         fs.insert_file("/home/auto_ref.png", &encode_png(&img));
 
         let tree = build_semantic_tree(&doc);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+        assert_eq!(tree.find(NID_APP_CTL).unwrap().role, Role::Command);
+        assert_ne!(tree.find(NID_APP_CTL).unwrap().states & (CAP_COMMAND | CAP_SET_VALUE), 0);
+        assert_eq!(tree.find(NID_CANVAS).unwrap().role, Role::Canvas);
+        assert_eq!(tree.find(NID_ZOOM_CYCLE).unwrap().role, Role::Slider);
+        assert_eq!(tree.find(NID_CARD_SCALE_RESET).unwrap().role, Role::Slider);
+        assert_eq!(tree.find(NID_CARD_LIST).unwrap().role, Role::ScrollArea);
+        assert_eq!(tree.find(NID_CARD_ITEM_BASE).unwrap().parent_id, NID_CARD_LIST);
 
         let interactive_count = tree
             .nodes()
@@ -564,7 +581,7 @@ mod tests {
 
         // Validate semantic tree after all mutations
         let tree_after = build_semantic_tree(&doc);
-        tree_after.assert_valid(WIN_W, WIN_H);
+        tree_after.assert_valid_v3(WIN_W, WIN_H);
         assert!(format!("{:?}", card_screen_rect(&doc.cards[0], doc.cam_x, doc.cam_y, doc.zoom_pct)).len() > 0);
     }
 
@@ -698,5 +715,189 @@ mod tests {
         doc.file_path = String::from(DEFAULT_HEX_EXPORT_PATH);
         assert_eq!(doc.load_board_json(&fs).unwrap(), PALETTE_SLOTS);
         assert_eq!(doc.palette[0].to_rgb_u32(), orig[0]);
+    }
+
+    #[test]
+    fn semantic_v3_commands_set_value_fallback_scroll_and_adjust() {
+        let mut doc = RefBoardDoc::new();
+        let mut fs = MemoryFs::new();
+        let img = RgbaImage::new(32, 32, RgbaImage::pack(80, 140, 220, 255)).unwrap();
+        fs.insert_file("/home/cmd_ref.png", &encode_png(&img));
+
+        let tree = build_semantic_tree(&doc);
+        assert_ne!(tree.find(NID_ZOOM_CYCLE).unwrap().states & CAP_ADJUST, 0);
+        assert_ne!(tree.find(NID_CARD_SCALE_RESET).unwrap().states & CAP_ADJUST, 0);
+        assert_ne!(tree.find(NID_CARD_LIST).unwrap().states & CAP_SCROLL, 0);
+        assert_ne!(tree.find(NID_CANVAS).unwrap().states & CAP_SCROLL, 0);
+
+        // 1. Sliders (Adjust + SetValue) & ScrollAreas (Scroll)
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_ZOOM_CYCLE, SemanticAction::Adjust("+25")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.zoom_pct, 125);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_ZOOM_CYCLE, SemanticAction::Adjust("min")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.zoom_pct, 50);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_ZOOM_CYCLE, SemanticAction::SetValue("100%")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.zoom_pct, 100);
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CARD_SCALE_RESET, SemanticAction::Adjust("+30")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_card().unwrap().scale_pct, 130);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CARD_SCALE_RESET, SemanticAction::Adjust("reset")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_card().unwrap().scale_pct, 100);
+
+        let before_cam = (doc.cam_x, doc.cam_y);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CANVAS, SemanticAction::Scroll("right")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.cam_x > before_cam.0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CANVAS, SemanticAction::Scroll("dx=-10 dy=20")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CANVAS, SemanticAction::Adjust("=125")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.zoom_pct, 125);
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CARD_LIST, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CARD_LIST, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+
+        // 2. NID_APP_CTL Command + SetValue fallback across full feature surface
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("zoom =150")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.zoom_pct, 150);
+
+        for cmd in [
+            "add.image /home/cmd_ref.png",
+            "add.note \"Check specular highlights\"",
+            "add.study neon",
+            "card.select next",
+            "card.move dx=20 dy=-10",
+            "card.move x=120 y=80",
+            "card.scale +20",
+            "card.flip_h",
+            "card.flip_v",
+            "card.gray",
+            "card.front",
+            "card.lock",
+            "card.lock",
+            "note \"Updated via v3 command\"",
+            "tool eyedropper",
+            "pick x=120 y=140",
+            "tool select",
+            "gray on",
+            "gray off",
+            "arrange grid",
+            "arrange row",
+            "focus",
+            "center",
+            "pan dx=30 dy=-15",
+            "zoom reset",
+            "palette.slot 4",
+            "palette.pin",
+            "palette.extract",
+            "palette.sort",
+            "card.delete",
+            "path /home/v3_board.refboard.json",
+            "save",
+            "load",
+            "export.png",
+            "export.gpl",
+            "export.hex",
+            "undo",
+            "redo",
+            "reset",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "command '{cmd}' must succeed"
+            );
+        }
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "unknown_cmd", "tool laser", "arrange circle", "palette.slot 9", "zoom bogus", "add.study mars"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "command '{bad}' should return Unsupported"
+            );
+        }
+
+        build_semantic_tree(&doc).assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_logger_bounded_and_redacted_contract() {
+        let mut doc = RefBoardDoc::new();
+        let mut fs = MemoryFs::new();
+        assert!(!doc.sem_log.is_empty(), "startup must emit app.start log");
+        assert_eq!(doc.sem_log.entries()[0].verb, "app.start");
+
+        let tree = build_semantic_tree(&doc);
+        let mut logger = SemanticLogger::new("refboard");
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            9,
+            Some(SemanticAction::SetValue("arrange grid")),
+            &mut logger,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().target, "RefBoard Control");
+
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+        assert_logger_bounded_and_redacted(&mut logger);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_matches_checked_in_artifact() {
+        let doc = RefBoardDoc::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"refboard\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(json.contains(&needle), "schema missing verb {}", cmd.verb);
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&RefBoardDoc::new())"
+        );
     }
 }

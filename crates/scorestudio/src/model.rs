@@ -2,6 +2,7 @@
 //! progression generators, note editing, transposition, and 24-level Undo/Redo.
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::SemanticLogger;
 use studio_io::FsBackend;
 
 use crate::export;
@@ -18,6 +19,7 @@ pub const MAX_BPM: u16 = 180;
 pub const MAX_UNDO: usize = 24;
 
 pub const DEFAULT_MIDI_PATH: &str = "/home/score.mid";
+pub const DEFAULT_ABC_PATH: &str = "/home/score.abc";
 pub const DEFAULT_WAV_PATH: &str = "/home/score.wav";
 pub const DEFAULT_PDF_PATH: &str = "/home/score.pdf";
 pub const DEFAULT_JSON_PATH: &str = "/home/score.score.json";
@@ -209,6 +211,7 @@ pub struct ScoreDoc {
     pub active_progression: Option<ProgressionPreset>,
     pub status: String,
     pub last_audition_midi: Option<u8>,
+    pub sem_log: SemanticLogger,
     undo_stack: Vec<ScoreSnapshot>,
     redo_stack: Vec<ScoreSnapshot>,
 }
@@ -235,6 +238,7 @@ impl ScoreDoc {
             active_progression: Some(ProgressionPreset::Pop),
             status: String::from("Dawn Prelude ready (Paused) — Space to play, click staff or piano to edit"),
             last_audition_midi: Some(72),
+            sem_log: SemanticLogger::new("scorestudio"),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
@@ -561,6 +565,29 @@ impl ScoreDoc {
         self.status = format!("Bar {} chord -> {} ({})", b + 1, sym, self.chords[b].quality.full_name());
     }
 
+    pub fn set_bar_chord(&mut self, bar: usize, chord: ChordSpec) {
+        let b = bar.min(NUM_BARS - 1);
+        self.push_undo();
+        self.chords[b] = chord;
+        let sym = self.chords[b].symbol(self.flats());
+        self.status = format!(
+            "Bar {} chord -> {} ({})",
+            b + 1,
+            sym,
+            self.chords[b].quality.full_name()
+        );
+    }
+
+    pub fn set_title(&mut self, title: &str) {
+        let clean = app_semantic::sanitize_utf8(title.trim(), 48);
+        if clean.is_empty() {
+            return;
+        }
+        self.push_undo();
+        self.title = clean;
+        self.status = format!("Renamed score to '{}'", self.title);
+    }
+
     /// Generate both harmony chords and a melodic 16-step phrase for one of 4 progressions.
     pub fn apply_progression(&mut self, preset: ProgressionPreset) {
         self.push_undo();
@@ -778,6 +805,14 @@ impl ScoreDoc {
         let bytes = export::export_midi_bytes(self);
         fs.write_file(DEFAULT_MIDI_PATH, &bytes)?;
         self.status = format!("Exported MIDI ({} B) -> {}", bytes.len(), DEFAULT_MIDI_PATH);
+        Ok(bytes.len())
+    }
+
+    pub fn export_abc_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<usize, String> {
+        let abc = export::export_abc_text(self);
+        let bytes = abc.as_bytes();
+        fs.write_file(DEFAULT_ABC_PATH, bytes)?;
+        self.status = format!("Exported ABC ({} B) -> {}", bytes.len(), DEFAULT_ABC_PATH);
         Ok(bytes.len())
     }
 

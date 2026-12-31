@@ -13,6 +13,10 @@ pub const WIN_H: i32 = 580;
 pub const WIN_X: i32 = 68;
 pub const WIN_Y: i32 = 46;
 
+pub const fn app_control_rect() -> Rect {
+    Rect::from_xywh(0, 0, WIN_W, 32)
+}
+
 // Major section frames
 pub const TOOLBAR_RECT: Rect = Rect::new(8, 34, 872, 64);
 pub const THEORY_BAR_RECT: Rect = Rect::new(8, 68, 872, 96);

@@ -6,6 +6,7 @@
 //! - Guaranteed ZERO text overflow/clipping via `uitk::fonts::text_width` measurement & truncation
 
 use alloc::{boxed::Box, format, string::String};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -21,7 +22,7 @@ use winproto::{
 };
 
 use crate::audio::OptionalAudioOut;
-use crate::bank::RetroSfxDoc;
+use crate::bank::{now_ms, RetroSfxDoc};
 use crate::layout::{
     self, UiTarget, BANK_VISIBLE_ROWS, LEFT_RAIL_RECT, SCOPE_CANVAS_RECT, SCOPE_CARD_RECT,
     SPECTRUM_CANVAS_RECT, SPECTRUM_CARD_RECT, STATUS_RECT, TOOLBAR_RECT, WAVE_BAR_RECT, WIN_H,
@@ -357,6 +358,23 @@ impl App {
         Some(((elapsed.min(dur) * 1000) / dur) as i32)
     }
 
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "retrosfx",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
     fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
         let tree = semantic::build_semantic_tree(&self.doc);
         tree.commit_if_changed(client, win, &mut self.semantic_hash);
@@ -364,6 +382,8 @@ impl App {
 
     fn handle_click(&mut self, target: UiTarget, px: i32) {
         self.doc.focus = FocusField::None;
+        let ts = now_ms();
+        let (nid, lbl) = semantic::target_node_info(target);
         match target {
             UiTarget::Audition | UiTarget::ScopeCanvas => self.trigger_audition(),
             UiTarget::ExportWav => {
@@ -443,16 +463,25 @@ impl App {
                 self.dragging_slider = Some(param);
             }
         }
+        let detail = self.doc.status.clone();
+        self.doc.sem_log.log_human(ts, nid, "click", lbl, &detail);
     }
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
         let ctrl = (mods & MOD_CTRL) != 0;
+        let ts = now_ms();
 
         // Textbox focus input handling
         if self.doc.focus != FocusField::None && !ctrl {
+            let (nid, lbl) = if self.doc.focus == FocusField::BankPath {
+                (semantic::NID_BANK_PATH, "Bank Path")
+            } else {
+                (semantic::NID_PATCH_NAME, "Patch Name")
+            };
             match vk {
                 VK_ESCAPE => {
                     self.doc.focus = FocusField::None;
+                    self.doc.sem_log.log_human(ts, nid, "key.blur", lbl, "esc");
                     return true;
                 }
                 VK_RETURN => {
@@ -460,8 +489,14 @@ impl App {
                         if let Err(e) = self.doc.save_bank_json(&mut self.fs) {
                             self.doc.status = format!("Save failed: {e}");
                         }
-                    } else if self.doc.active_patch().name.trim().is_empty() {
-                        self.doc.active_patch_mut().name = String::from("Untitled SFX");
+                        let p = self.doc.bank_path.clone();
+                        self.doc.sem_log.log_human(ts, nid, "text.commit", lbl, &p);
+                    } else {
+                        if self.doc.active_patch().name.trim().is_empty() {
+                            self.doc.active_patch_mut().name = String::from("Untitled SFX");
+                        }
+                        let n = self.doc.active_patch().name.clone();
+                        self.doc.sem_log.log_human(ts, nid, "text.commit", lbl, &n);
                     }
                     self.doc.focus = FocusField::None;
                     return true;
@@ -471,9 +506,13 @@ impl App {
                         FocusField::PatchName => {
                             self.doc.active_patch_mut().name.pop();
                             self.doc.dirty = true;
+                            let n = self.doc.active_patch().name.clone();
+                            self.doc.sem_log.log_human(ts, nid, "text.edit", lbl, &n);
                         }
                         FocusField::BankPath => {
                             self.doc.bank_path.pop();
+                            let p = self.doc.bank_path.clone();
+                            self.doc.sem_log.log_human(ts, nid, "text.edit", lbl, &p);
                         }
                         FocusField::None => {}
                     }
@@ -495,11 +534,15 @@ impl App {
                                 if self.doc.active_patch().name.len() < 28 {
                                     self.doc.active_patch_mut().name.push(ch);
                                     self.doc.dirty = true;
+                                    let n = self.doc.active_patch().name.clone();
+                                    self.doc.sem_log.log_human(ts, nid, "text.edit", lbl, &n);
                                 }
                             }
                             FocusField::BankPath => {
                                 if self.doc.bank_path.len() < 80 {
                                     self.doc.bank_path.push(ch);
+                                    let p = self.doc.bank_path.clone();
+                                    self.doc.sem_log.log_human(ts, nid, "text.edit", lbl, &p);
                                 }
                             }
                             FocusField::None => {}
@@ -514,18 +557,32 @@ impl App {
         if ctrl {
             if let Some(b) = vk_to_ascii(vk, 0) {
                 match b.to_ascii_lowercase() {
-                    b'z' => return self.doc.undo(),
-                    b'y' => return self.doc.redo(),
+                    b'z' => {
+                        let ok = self.doc.undo();
+                        if ok {
+                            self.doc.sem_log.log_human(ts, semantic::NID_UNDO, "shortcut", "Ctrl+Z", "undo");
+                        }
+                        return ok;
+                    }
+                    b'y' => {
+                        let ok = self.doc.redo();
+                        if ok {
+                            self.doc.sem_log.log_human(ts, semantic::NID_REDO, "shortcut", "Ctrl+Y", "redo");
+                        }
+                        return ok;
+                    }
                     b's' => {
                         if let Err(e) = self.doc.save_bank_json(&mut self.fs) {
                             self.doc.status = format!("Save failed: {e}");
                         }
+                        self.doc.sem_log.log_human(ts, semantic::NID_SAVE_BANK, "shortcut", "Ctrl+S", "save");
                         return true;
                     }
                     b'e' => {
                         if let Err(e) = self.doc.export_active_wav(&mut self.fs) {
                             self.doc.status = format!("WAV export failed: {e}");
                         }
+                        self.doc.sem_log.log_human(ts, semantic::NID_EXPORT_WAV, "shortcut", "Ctrl+E", "export_wav");
                         return true;
                     }
                     _ => {}
@@ -537,17 +594,23 @@ impl App {
         match vk {
             VK_SPACE => {
                 self.trigger_audition();
+                let name = self.doc.active_patch().name.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_AUDITION, "shortcut", "Space", &name);
                 return true;
             }
             VK_UP => {
                 if self.doc.selected > 0 {
-                    self.doc.select_patch(self.doc.selected - 1);
+                    let next = self.doc.selected - 1;
+                    self.doc.select_patch(next);
+                    self.doc.sem_log.log_human(ts, semantic::NID_BANK_LIST, "key.nav", "SFX Bank", &format!("idx={next}"));
                     return true;
                 }
             }
             VK_DOWN => {
                 if self.doc.selected + 1 < self.doc.patches.len() {
-                    self.doc.select_patch(self.doc.selected + 1);
+                    let next = self.doc.selected + 1;
+                    self.doc.select_patch(next);
+                    self.doc.sem_log.log_human(ts, semantic::NID_BANK_LIST, "key.nav", "SFX Bank", &format!("idx={next}"));
                     return true;
                 }
             }
@@ -557,15 +620,24 @@ impl App {
         if let Some(b) = vk_to_ascii(vk, 0) {
             match b.to_ascii_lowercase() {
                 b'1'..=b'5' => {
-                    let wf = Waveform::from_index((b - b'1') as usize);
+                    let idx = (b - b'1') as usize;
+                    let wf = Waveform::from_index(idx);
                     if self.doc.set_waveform(wf) {
                         self.trigger_audition();
+                        self.doc.sem_log.log_human(
+                            ts,
+                            semantic::NID_WAVE_BASE + idx as u32,
+                            "shortcut",
+                            wf.label(),
+                            "wave",
+                        );
                     }
                     return true;
                 }
                 b'm' | b'r' => {
                     self.doc.apply_generator(GeneratorKind::Mutate);
                     self.trigger_audition();
+                    self.doc.sem_log.log_human(ts, semantic::NID_GEN_BASE + 7, "shortcut", "Mutate", "mutate");
                     return true;
                 }
                 _ => {}
@@ -1446,6 +1518,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed App guarantees minimal 64 KiB bare-metal user stack usage
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1464,6 +1537,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::CloseRequest(_) => {
                     app.stop_audition();
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1478,6 +1552,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
                         app.stop_audition();
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1488,15 +1563,28 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::SemanticAct(act) => {
                     let prev_aud = app.doc.audition_count;
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let ts = now_ms();
+                    let mut log_for_dispatch = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("retrosfx"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log_for_dispatch,
+                        ts,
+                        Some(&pre_tree),
                         |nid, action| {
                             let a = &mut *app;
                             semantic::handle_semantic_act(&mut a.doc, &mut a.fs, nid, action)
                         },
                     );
+                    let inner_logs =
+                        core::mem::replace(&mut app.doc.sem_log, log_for_dispatch);
+                    semantic::merge_semantic_log(&mut app.doc.sem_log, &inner_logs);
+                    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
                     if mutated {
                         if app.doc.audition_count != prev_aud {
                             // Non-blocking audio trigger without double-incrementing audition_count
@@ -1527,6 +1615,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
                                 app.stop_audition();
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1577,7 +1666,15 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                     POINTER_KIND_UP => {
                         app.win_drag = None;
-                        if app.dragging_slider.take().is_some() {
+                        if let Some(param) = app.dragging_slider.take() {
+                            let val_s = param.format_value(&app.doc.active_patch().params);
+                            app.doc.sem_log.log_human(
+                                now_ms(),
+                                semantic::NID_PARAM_VAL_BASE + param.index() as u32,
+                                "slider.drag",
+                                param.label(),
+                                &val_s,
+                            );
                             redraw = true;
                             publish_sem = true;
                         }
@@ -1585,12 +1682,21 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                     POINTER_KIND_WHEEL => {
                         let hit = layout::hit_ui(p.x, p.y, semantic::visible_bank_count(&app.doc));
+                        let ts = now_ms();
                         match hit {
                             Some(UiTarget::ParamSlider(param))
                             | Some(UiTarget::ParamDec(param))
                             | Some(UiTarget::ParamInc(param)) => {
                                 let dir = if p.wheel > 0 { 1 } else { -1 };
                                 if app.doc.step_param(param, dir) {
+                                    let val_s = param.format_value(&app.doc.active_patch().params);
+                                    app.doc.sem_log.log_human(
+                                        ts,
+                                        semantic::NID_PARAM_VAL_BASE + param.index() as u32,
+                                        "wheel.adjust",
+                                        param.label(),
+                                        &val_s,
+                                    );
                                     redraw = true;
                                     publish_sem = true;
                                 }
@@ -1599,10 +1705,26 @@ pub fn run_main(_args: &[u8]) -> i32 {
                                 let max_scroll = app.doc.patches.len().saturating_sub(BANK_VISIBLE_ROWS);
                                 if p.wheel < 0 && app.doc.bank_scroll < max_scroll {
                                     app.doc.bank_scroll += 1;
+                                    let off = app.doc.bank_scroll;
+                                    app.doc.sem_log.log_human(
+                                        ts,
+                                        semantic::NID_BANK_LIST,
+                                        "wheel.scroll",
+                                        "SFX Patch Bank",
+                                        &format!("offset={off}"),
+                                    );
                                     redraw = true;
                                     publish_sem = true;
                                 } else if p.wheel > 0 && app.doc.bank_scroll > 0 {
                                     app.doc.bank_scroll -= 1;
+                                    let off = app.doc.bank_scroll;
+                                    app.doc.sem_log.log_human(
+                                        ts,
+                                        semantic::NID_BANK_LIST,
+                                        "wheel.scroll",
+                                        "SFX Patch Bank",
+                                        &format!("offset={off}"),
+                                    );
                                     redraw = true;
                                     publish_sem = true;
                                 }
@@ -1627,6 +1749,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             app.publish_semantic(&mut client, &win);
             last_win_pos = (win.x, win.y);
         }
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
 
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() {

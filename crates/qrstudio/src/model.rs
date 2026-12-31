@@ -327,6 +327,15 @@ impl ProjectSnapshot {
 
     /// Assemble the standards-compliant raw payload string for the active template.
     pub fn build_payload(&self) -> String {
+        self.build_payload_inner(false)
+    }
+
+    /// Assemble the payload string with Wi-Fi passphrases redacted for semantic trees and logs.
+    pub fn build_redacted_payload(&self) -> String {
+        self.build_payload_inner(true)
+    }
+
+    fn build_payload_inner(&self, redact_secrets: bool) -> String {
         match self.template {
             PayloadTemplate::Url => {
                 let base = self.url_value.trim();
@@ -341,12 +350,14 @@ impl ProjectSnapshot {
             }
             PayloadTemplate::Wifi => {
                 let ssid = escape_wifi_field(&self.wifi_ssid);
-                let pass = escape_wifi_field(&self.wifi_password);
                 let sec = self.wifi_security.qr_token();
                 let hidden = if self.wifi_hidden { "true" } else { "false" };
                 if self.wifi_security == WifiSecurity::Open {
                     format!("WIFI:T:nopass;S:{ssid};H:{hidden};;")
+                } else if redact_secrets && !self.wifi_password.is_empty() {
+                    format!("WIFI:T:{sec};S:{ssid};P:[REDACTED];H:{hidden};;")
                 } else {
+                    let pass = escape_wifi_field(&self.wifi_password);
                     format!("WIFI:T:{sec};S:{ssid};P:{pass};H:{hidden};;")
                 }
             }

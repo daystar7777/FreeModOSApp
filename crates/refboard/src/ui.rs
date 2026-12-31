@@ -4,6 +4,7 @@
 //! zero text overflow via `uitk::fonts::text_width` truncation & word-wrapping.
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::{NativeFs, RgbaImage};
 use uitk::{
@@ -18,7 +19,7 @@ use winproto::{
     VK_RETURN, VK_RIGHT, VK_TAB, VK_UP, WS_VISIBLE,
 };
 
-use crate::engine::{scale_step_down, scale_step_up, RefBoardDoc, PAN_KEY_STEP};
+use crate::engine::{now_ms, scale_step_down, scale_step_up, DragState, RefBoardDoc, PAN_KEY_STEP};
 use crate::layout::{
     self, card_body_screen_rect, card_resize_handle_rect, card_screen_header_h, card_screen_rect,
     UiTarget, CANVAS_RECT, INSPECTOR_RECT, PALETTE_BAR_RECT, STATUS_RECT, TOOLBAR_RECT, WIN_H,
@@ -28,7 +29,16 @@ use crate::model::{
     rgb_to_luma, sample_card_image_pixel, xrgb_to_grayscale, CardKind, FocusField, RefCard, Tool,
     MAX_CARD_SCALE, MIN_CARD_SCALE, PALETTE_SLOTS, ZOOM_STEPS,
 };
-use crate::semantic;
+use crate::semantic::{
+    self, NID_ADD_IMG, NID_ADD_NOTE, NID_ADD_STUDY, NID_APP_CTL, NID_ARRANGE_GRID,
+    NID_ARRANGE_ROW, NID_CANVAS, NID_CARD_DELETE, NID_CARD_FLIP_H, NID_CARD_FLIP_V,
+    NID_CARD_FRONT, NID_CARD_GRAY, NID_CARD_ITEM_BASE, NID_CARD_LOCK, NID_CARD_SCALE_DOWN,
+    NID_CARD_SCALE_RESET, NID_CARD_SCALE_UP, NID_CENTER_CANVAS, NID_EXPORT_GPL, NID_EXPORT_HEX,
+    NID_EXPORT_PNG, NID_EXTRACT_PALETTE, NID_FOCUS_SEL, NID_GRAY_GLOBAL, NID_LOAD, NID_NOTE_INPUT,
+    NID_PALETTE_SLOT_BASE, NID_PATH_INPUT, NID_PIN_COLOR, NID_REDO, NID_RESET_SHOWCASE, NID_SAVE,
+    NID_SORT_PALETTE, NID_TOOL_EYEDROPPER, NID_TOOL_SELECT, NID_UNDO, NID_ZOOM_CYCLE, NID_ZOOM_IN,
+    NID_ZOOM_OUT, NID_ZOOM_PRESET_BASE,
+};
 
 #[inline]
 fn c(rgb: u32) -> Color {
@@ -135,120 +145,220 @@ impl App {
         }
     }
 
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "refboard",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
     fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
         let tree = semantic::build_semantic_tree(&self.doc);
         tree.commit_if_changed(client, win, &mut self.semantic_hash);
     }
 
     fn handle_ui_click(&mut self, target: UiTarget) {
+        let ts = now_ms();
         match target {
             UiTarget::AddImage => {
                 if let Err(e) = self.doc.add_image_from_fs(&self.fs, None) {
                     self.doc.status = format!("Import image: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_ADD_IMG, "add.image", "board", &format!("{} cards", self.doc.cards.len()));
                 }
             }
             UiTarget::AddNote => {
-                self.doc.add_sticky_note(None);
+                let id = self.doc.add_sticky_note(None);
+                self.doc.sem_log.log_human(ts, NID_ADD_NOTE, "add.note", "board", &format!("id={id}"));
             }
             UiTarget::AddStudy => {
-                self.doc.add_study_card(None);
+                let id = self.doc.add_study_card(None);
+                self.doc.sem_log.log_human(ts, NID_ADD_STUDY, "add.study", "board", &format!("id={id}"));
             }
             UiTarget::SaveBoard => {
                 if let Err(e) = self.doc.save_board_json(&mut self.fs) {
                     self.doc.status = format!("Save failed: {e}");
+                } else {
+                    let p = self.doc.file_path.clone();
+                    self.doc.sem_log.log_human(ts, NID_SAVE, "save", "board", &p);
                 }
             }
             UiTarget::LoadBoard => {
                 if let Err(e) = self.doc.load_board_json(&self.fs) {
                     self.doc.status = format!("Load failed: {e}");
+                } else {
+                    let p = self.doc.file_path.clone();
+                    self.doc.sem_log.log_human(ts, NID_LOAD, "load", "board", &p);
                 }
             }
             UiTarget::ExportPng => {
                 if let Err(e) = self.doc.export_moodboard_png(&mut self.fs) {
                     self.doc.status = format!("PNG export failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_EXPORT_PNG, "export.png", "moodboard.png", "ok");
                 }
             }
             UiTarget::ExportGpl => {
                 if let Err(e) = self.doc.export_palette_gpl_to_fs(&mut self.fs) {
                     self.doc.status = format!("GPL export failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_EXPORT_GPL, "export.gpl", "moodboard.gpl", "ok");
                 }
             }
             UiTarget::ExportHex => {
                 if let Err(e) = self.doc.export_palette_hex_to_fs(&mut self.fs) {
                     self.doc.status = format!("HEX export failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_EXPORT_HEX, "export.hex", "moodboard.hex", "ok");
                 }
             }
             UiTarget::Undo => {
                 self.doc.undo();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, NID_UNDO, "undo", "history", &st);
             }
             UiTarget::Redo => {
                 self.doc.redo();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, NID_REDO, "redo", "history", &st);
             }
-            UiTarget::ToolSelect => self.doc.set_tool(Tool::Select),
-            UiTarget::ToolEyedropper => self.doc.set_tool(Tool::Eyedropper),
-            UiTarget::GlobalGrayscale => self.doc.toggle_global_grayscale(),
-            UiTarget::ArrangeGrid => self.doc.arrange_pack_grid(),
-            UiTarget::ArrangeRow => self.doc.arrange_row_strip(),
+            UiTarget::ToolSelect => {
+                self.doc.set_tool(Tool::Select);
+                self.doc.sem_log.log_human(ts, NID_TOOL_SELECT, "tool", "canvas", "select");
+            }
+            UiTarget::ToolEyedropper => {
+                self.doc.set_tool(Tool::Eyedropper);
+                self.doc.sem_log.log_human(ts, NID_TOOL_EYEDROPPER, "tool", "canvas", "eyedropper");
+            }
+            UiTarget::GlobalGrayscale => {
+                self.doc.toggle_global_grayscale();
+                self.doc.sem_log.log_human(ts, NID_GRAY_GLOBAL, "toggle", "Global Grayscale", if self.doc.global_grayscale { "on" } else { "off" });
+            }
+            UiTarget::ArrangeGrid => {
+                self.doc.arrange_pack_grid();
+                self.doc.sem_log.log_human(ts, NID_ARRANGE_GRID, "arrange", "board", "grid");
+            }
+            UiTarget::ArrangeRow => {
+                self.doc.arrange_row_strip();
+                self.doc.sem_log.log_human(ts, NID_ARRANGE_ROW, "arrange", "board", "row");
+            }
             UiTarget::FocusSelected => {
                 self.doc.focus_selected();
+                self.doc.sem_log.log_human(ts, NID_FOCUS_SEL, "focus", "camera", &format!("({},{})", self.doc.cam_x, self.doc.cam_y));
             }
-            UiTarget::CenterCanvas => self.doc.center_canvas(),
-            UiTarget::ZoomOut => self.doc.zoom_step(-1),
-            UiTarget::ZoomCycle => self.doc.cycle_zoom(),
-            UiTarget::ZoomIn => self.doc.zoom_step(1),
+            UiTarget::CenterCanvas => {
+                self.doc.center_canvas();
+                self.doc.sem_log.log_human(ts, NID_CENTER_CANVAS, "center", "camera", "100%");
+            }
+            UiTarget::ZoomOut => {
+                self.doc.zoom_step(-1);
+                self.doc.sem_log.log_human(ts, NID_ZOOM_OUT, "zoom", "Canvas Zoom", &format!("{}%", self.doc.zoom_pct));
+            }
+            UiTarget::ZoomCycle => {
+                self.doc.cycle_zoom();
+                self.doc.sem_log.log_human(ts, NID_ZOOM_CYCLE, "zoom", "Canvas Zoom", &format!("{}%", self.doc.zoom_pct));
+            }
+            UiTarget::ZoomIn => {
+                self.doc.zoom_step(1);
+                self.doc.sem_log.log_human(ts, NID_ZOOM_IN, "zoom", "Canvas Zoom", &format!("{}%", self.doc.zoom_pct));
+            }
             UiTarget::CardScaleDown => {
                 self.doc.scale_selected_by(scale_step_down());
+                let sc = self.doc.selected_card().map(|c| c.scale_pct).unwrap_or(100);
+                self.doc.sem_log.log_human(ts, NID_CARD_SCALE_DOWN, "card.scale", "card", &format!("{sc}%"));
             }
             UiTarget::CardScaleReset => {
                 self.doc.reset_selected_scale();
+                self.doc.sem_log.log_human(ts, NID_CARD_SCALE_RESET, "card.scale", "card", "100%");
             }
             UiTarget::CardScaleUp => {
                 self.doc.scale_selected_by(scale_step_up());
+                let sc = self.doc.selected_card().map(|c| c.scale_pct).unwrap_or(100);
+                self.doc.sem_log.log_human(ts, NID_CARD_SCALE_UP, "card.scale", "card", &format!("{sc}%"));
             }
             UiTarget::CardFlipH => {
                 self.doc.toggle_flip_h();
+                self.doc.sem_log.log_human(ts, NID_CARD_FLIP_H, "card.flip_h", "card", "toggle");
             }
             UiTarget::CardFlipV => {
                 self.doc.toggle_flip_v();
+                self.doc.sem_log.log_human(ts, NID_CARD_FLIP_V, "card.flip_v", "card", "toggle");
             }
             UiTarget::CardGrayscale => {
                 self.doc.toggle_card_grayscale();
+                self.doc.sem_log.log_human(ts, NID_CARD_GRAY, "card.gray", "card", "toggle");
             }
             UiTarget::CardBringFront => {
                 self.doc.bring_selected_to_front();
+                self.doc.sem_log.log_human(ts, NID_CARD_FRONT, "card.front", "card", "front");
             }
             UiTarget::CardLock => {
                 self.doc.toggle_card_lock();
+                self.doc.sem_log.log_human(ts, NID_CARD_LOCK, "card.lock", "card", "toggle");
             }
             UiTarget::CardDelete => {
                 self.doc.delete_selected_card();
+                self.doc.sem_log.log_human(ts, NID_CARD_DELETE, "card.delete", "board", &format!("{} left", self.doc.cards.len()));
             }
             UiTarget::ZoomPreset(i) => {
                 if let Some(&pct) = ZOOM_STEPS.get(i) {
                     self.doc.set_zoom_pct(pct);
+                    self.doc.sem_log.log_human(ts, NID_ZOOM_PRESET_BASE + i as u32, "zoom", "Canvas Zoom", &format!("{pct}%"));
                 }
             }
             UiTarget::NoteInput => {
                 self.doc.focus = FocusField::NoteText;
                 self.doc.status = String::from("Editing sticky note — type text, Enter/Esc when done");
+                self.doc.sem_log.log_human(ts, NID_NOTE_INPUT, "focus", "Sticky Note Text", "editing");
             }
-            UiTarget::PinColor => self.doc.pin_sampled_to_active_slot(),
-            UiTarget::ResetShowcase => self.doc.reload_showcase(),
+            UiTarget::PinColor => {
+                self.doc.pin_sampled_to_active_slot();
+                self.doc.sem_log.log_human(ts, NID_PIN_COLOR, "palette.pin", "palette", &format!("slot={}", self.doc.active_swatch + 1));
+            }
+            UiTarget::ResetShowcase => {
+                self.doc.reload_showcase();
+                self.doc.sem_log.log_human(ts, NID_RESET_SHOWCASE, "reset", "board", "showcase");
+            }
             UiTarget::CardListItem(row) => {
-                self.doc.select_visible_list_row(row);
+                if self.doc.select_visible_list_row(row) {
+                    let title = self.doc.selected_card().map(|c| c.title.clone()).unwrap_or_default();
+                    self.doc.sem_log.log_human(ts, NID_CARD_ITEM_BASE + row as u32, "card.select", &title, &format!("row={row}"));
+                }
             }
             UiTarget::PathInput => {
                 self.doc.focus = FocusField::FilePath;
                 self.doc.status = String::from("Editing path — Enter to save/import, Esc to finish");
+                self.doc.sem_log.log_human(ts, NID_PATH_INPUT, "focus", "Board / Image File Path", "editing");
             }
-            UiTarget::ExtractPalette => self.doc.auto_extract_palette(),
-            UiTarget::SortPalette => self.doc.sort_palette_by_luma(),
-            UiTarget::PaletteSlot(i) => self.doc.select_swatch(i),
+            UiTarget::ExtractPalette => {
+                self.doc.auto_extract_palette();
+                self.doc.sem_log.log_human(ts, NID_EXTRACT_PALETTE, "palette.extract", "palette", "8 colors");
+            }
+            UiTarget::SortPalette => {
+                self.doc.sort_palette_by_luma();
+                self.doc.sem_log.log_human(ts, NID_SORT_PALETTE, "palette.sort", "palette", "luma");
+            }
+            UiTarget::PaletteSlot(i) => {
+                self.doc.select_swatch(i);
+                let hex = self.doc.palette[i].hex_upper();
+                self.doc.sem_log.log_human(ts, NID_PALETTE_SLOT_BASE + i as u32, "palette.slot", &hex, &format!("slot={}", i + 1));
+            }
             UiTarget::Canvas => {}
         }
     }
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
+        let ts = now_ms();
         let ctrl = (mods & MOD_CTRL) != 0;
         let shift = (mods & MOD_SHIFT) != 0;
 
@@ -257,6 +367,7 @@ impl App {
             match vk {
                 VK_ESCAPE => {
                     self.doc.focus = FocusField::None;
+                    self.doc.sem_log.log_human(ts, NID_APP_CTL, "text.cancel", "editor", "esc");
                     return true;
                 }
                 VK_RETURN => {
@@ -276,6 +387,8 @@ impl App {
                         }
                     } else {
                         self.doc.status = String::from("Saved sticky note edit");
+                        let txt = String::from(self.doc.active_note_text());
+                        self.doc.sem_log.log_human(ts, NID_NOTE_INPUT, "note.commit", "Sticky Note Text", &txt);
                     }
                     self.doc.focus = FocusField::None;
                     return true;
@@ -320,26 +433,47 @@ impl App {
         if ctrl {
             if let Some(b) = vk_to_ascii(vk, 0) {
                 match b.to_ascii_lowercase() {
-                    b'z' => return self.doc.undo(),
-                    b'y' => return self.doc.redo(),
+                    b'z' => {
+                        let ok = self.doc.undo();
+                        if ok {
+                            let st = self.doc.status.clone();
+                            self.doc.sem_log.log_human(ts, NID_UNDO, "key.undo", "history", &st);
+                        }
+                        return ok;
+                    }
+                    b'y' => {
+                        let ok = self.doc.redo();
+                        if ok {
+                            let st = self.doc.status.clone();
+                            self.doc.sem_log.log_human(ts, NID_REDO, "key.redo", "history", &st);
+                        }
+                        return ok;
+                    }
                     b's' => {
                         if let Err(e) = self.doc.save_board_json(&mut self.fs) {
                             self.doc.status = format!("Save failed: {e}");
+                        } else {
+                            let p = self.doc.file_path.clone();
+                            self.doc.sem_log.log_human(ts, NID_SAVE, "key.save", "board", &p);
                         }
                         return true;
                     }
                     b'e' => {
                         if let Err(e) = self.doc.export_moodboard_png(&mut self.fs) {
                             self.doc.status = format!("PNG export failed: {e}");
+                        } else {
+                            self.doc.sem_log.log_human(ts, NID_EXPORT_PNG, "key.export_png", "moodboard.png", "ok");
                         }
                         return true;
                     }
                     b'+' | b'=' => {
                         self.doc.zoom_step(1);
+                        self.doc.sem_log.log_human(ts, NID_ZOOM_CYCLE, "key.zoom", "Canvas Zoom", &format!("{}%", self.doc.zoom_pct));
                         return true;
                     }
                     b'-' => {
                         self.doc.zoom_step(-1);
+                        self.doc.sem_log.log_human(ts, NID_ZOOM_CYCLE, "key.zoom", "Canvas Zoom", &format!("{}%", self.doc.zoom_pct));
                         return true;
                     }
                     _ => {}
@@ -352,51 +486,64 @@ impl App {
             VK_LEFT => {
                 if shift {
                     self.doc.move_selected_by(-12, 0);
+                    self.doc.sem_log.log_human(ts, NID_CANVAS, "key.move", "card", "dx=-12");
                 } else {
                     self.doc.pan_by(-PAN_KEY_STEP, 0);
+                    self.doc.sem_log.log_human(ts, NID_CANVAS, "key.pan", "camera", &format!("({},{})", self.doc.cam_x, self.doc.cam_y));
                 }
                 return true;
             }
             VK_RIGHT => {
                 if shift {
                     self.doc.move_selected_by(12, 0);
+                    self.doc.sem_log.log_human(ts, NID_CANVAS, "key.move", "card", "dx=12");
                 } else {
                     self.doc.pan_by(PAN_KEY_STEP, 0);
+                    self.doc.sem_log.log_human(ts, NID_CANVAS, "key.pan", "camera", &format!("({},{})", self.doc.cam_x, self.doc.cam_y));
                 }
                 return true;
             }
             VK_UP => {
                 if shift {
                     self.doc.move_selected_by(0, -12);
+                    self.doc.sem_log.log_human(ts, NID_CANVAS, "key.move", "card", "dy=-12");
                 } else {
                     self.doc.pan_by(0, -PAN_KEY_STEP);
+                    self.doc.sem_log.log_human(ts, NID_CANVAS, "key.pan", "camera", &format!("({},{})", self.doc.cam_x, self.doc.cam_y));
                 }
                 return true;
             }
             VK_DOWN => {
                 if shift {
                     self.doc.move_selected_by(0, 12);
+                    self.doc.sem_log.log_human(ts, NID_CANVAS, "key.move", "card", "dy=12");
                 } else {
                     self.doc.pan_by(0, PAN_KEY_STEP);
+                    self.doc.sem_log.log_human(ts, NID_CANVAS, "key.pan", "camera", &format!("({},{})", self.doc.cam_x, self.doc.cam_y));
                 }
                 return true;
             }
             VK_HOME => {
                 self.doc.center_canvas();
+                self.doc.sem_log.log_human(ts, NID_CENTER_CANVAS, "key.center", "camera", "100%");
                 return true;
             }
             VK_TAB => {
                 self.doc.cycle_selected_card();
+                let title = self.doc.selected_card().map(|c| c.title.clone()).unwrap_or_default();
+                self.doc.sem_log.log_human(ts, NID_CANVAS, "key.select", &title, "next");
                 return true;
             }
             VK_DELETE | VK_BACK => {
                 self.doc.delete_selected_card();
+                self.doc.sem_log.log_human(ts, NID_CARD_DELETE, "key.delete", "board", &format!("{} left", self.doc.cards.len()));
                 return true;
             }
             VK_ESCAPE => {
                 self.doc.drag = None;
                 self.doc.focus = FocusField::None;
                 self.doc.set_tool(Tool::Select);
+                self.doc.sem_log.log_human(ts, NID_TOOL_SELECT, "key.escape", "canvas", "select");
                 return true;
             }
             _ => {}
@@ -411,58 +558,73 @@ impl App {
                         Tool::Eyedropper
                     };
                     self.doc.set_tool(next);
+                    self.doc.sem_log.log_human(ts, NID_TOOL_EYEDROPPER, "key.tool", "canvas", next.name());
                     return true;
                 }
                 b'h' => {
                     self.doc.toggle_flip_h();
+                    self.doc.sem_log.log_human(ts, NID_CARD_FLIP_H, "key.flip_h", "card", "toggle");
                     return true;
                 }
                 b'v' => {
                     self.doc.toggle_flip_v();
+                    self.doc.sem_log.log_human(ts, NID_CARD_FLIP_V, "key.flip_v", "card", "toggle");
                     return true;
                 }
                 b'g' => {
                     if shift {
                         self.doc.toggle_global_grayscale();
+                        self.doc.sem_log.log_human(ts, NID_GRAY_GLOBAL, "key.gray_all", "board", if self.doc.global_grayscale { "on" } else { "off" });
                     } else {
                         self.doc.toggle_card_grayscale();
+                        self.doc.sem_log.log_human(ts, NID_CARD_GRAY, "key.gray_card", "card", "toggle");
                     }
                     return true;
                 }
                 b'l' => {
                     self.doc.toggle_card_lock();
+                    self.doc.sem_log.log_human(ts, NID_CARD_LOCK, "key.lock", "card", "toggle");
                     return true;
                 }
                 b'f' => {
                     self.doc.focus_selected();
+                    self.doc.sem_log.log_human(ts, NID_FOCUS_SEL, "key.focus", "camera", "selected");
                     return true;
                 }
                 b'b' => {
                     self.doc.bring_selected_to_front();
+                    self.doc.sem_log.log_human(ts, NID_CARD_FRONT, "key.front", "card", "front");
                     return true;
                 }
                 b'+' | b'=' => {
                     self.doc.scale_selected_by(scale_step_up());
+                    self.doc.sem_log.log_human(ts, NID_CARD_SCALE_UP, "key.scale", "card", "+15%");
                     return true;
                 }
                 b'-' => {
                     self.doc.scale_selected_by(scale_step_down());
+                    self.doc.sem_log.log_human(ts, NID_CARD_SCALE_DOWN, "key.scale", "card", "-15%");
                     return true;
                 }
                 b'[' => {
                     self.doc.zoom_step(-1);
+                    self.doc.sem_log.log_human(ts, NID_ZOOM_OUT, "key.zoom", "Canvas Zoom", &format!("{}%", self.doc.zoom_pct));
                     return true;
                 }
                 b']' => {
                     self.doc.zoom_step(1);
+                    self.doc.sem_log.log_human(ts, NID_ZOOM_IN, "key.zoom", "Canvas Zoom", &format!("{}%", self.doc.zoom_pct));
                     return true;
                 }
                 b'0' => {
                     self.doc.center_canvas();
+                    self.doc.sem_log.log_human(ts, NID_CENTER_CANVAS, "key.center", "camera", "100%");
                     return true;
                 }
                 b'1'..=b'8' => {
-                    self.doc.select_swatch((b - b'1') as usize);
+                    let idx = (b - b'1') as usize;
+                    self.doc.select_swatch(idx);
+                    self.doc.sem_log.log_human(ts, NID_PALETTE_SLOT_BASE + idx as u32, "key.slot", "palette", &format!("slot={}", idx + 1));
                     return true;
                 }
                 _ => {}
@@ -1383,6 +1545,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed state guarantees minimal bare-metal 64 KiB user stack usage
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1397,6 +1560,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1410,6 +1574,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1419,10 +1584,19 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                 }
                 UiEvent::SemanticAct(act) => {
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let ts = now_ms();
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let mut log = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("refboard"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log,
+                        ts,
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -1433,6 +1607,9 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let inner_log = core::mem::replace(&mut app.doc.sem_log, log);
+                    semantic::merge_semantic_log(&mut app.doc.sem_log, &inner_log);
+                    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
                     if mutated {
                         redraw = true;
                         user_interaction = true;
@@ -1444,6 +1621,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         let rbtn = (p.buttons & MK_RBUTTON) != 0;
                         if lbtn || rbtn {
                             if lbtn && win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1454,7 +1632,18 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             let vis_n = app.doc.visible_card_list_indices().len();
                             match layout::hit_ui(p.x, p.y, vis_n) {
                                 Some(UiTarget::Canvas) => {
+                                    let was_pick = app.doc.tool == Tool::Eyedropper && !(rbtn && !lbtn);
                                     if app.doc.begin_canvas_press(p.x, p.y, rbtn && !lbtn) {
+                                        if was_pick {
+                                            let (r, g, b) = app.doc.sampled_rgb;
+                                            app.doc.sem_log.log_human(
+                                                now_ms(),
+                                                NID_CANVAS,
+                                                "pick",
+                                                "eyedropper",
+                                                &format!("#{:02X}{:02X}{:02X}", r, g, b),
+                                            );
+                                        }
                                         redraw = true;
                                         user_interaction = true;
                                     }
@@ -1494,7 +1683,35 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                     POINTER_KIND_UP => {
                         app.win_drag = None;
+                        let prev_drag = app.doc.drag;
                         if app.doc.finish_canvas_drag() {
+                            let ts = now_ms();
+                            match prev_drag {
+                                Some(DragState::Pan { .. }) => {
+                                    app.doc.sem_log.log_human(
+                                        ts,
+                                        NID_CANVAS,
+                                        "pan.commit",
+                                        "camera",
+                                        &format!("({},{})", app.doc.cam_x, app.doc.cam_y),
+                                    );
+                                }
+                                Some(DragState::MoveCard { card_id, pushed_undo: true, .. }) => {
+                                    if let Some(c) = app.doc.cards.iter().find(|c| c.id == card_id) {
+                                        let detail = format!("id={} ({},{})", c.id, c.x, c.y);
+                                        let title = c.title.clone();
+                                        app.doc.sem_log.log_human(ts, NID_CANVAS, "move.commit", &title, &detail);
+                                    }
+                                }
+                                Some(DragState::ResizeCard { card_id, pushed_undo: true, .. }) => {
+                                    if let Some(c) = app.doc.cards.iter().find(|c| c.id == card_id) {
+                                        let detail = format!("id={} {}%", c.id, c.scale_pct);
+                                        let title = c.title.clone();
+                                        app.doc.sem_log.log_human(ts, NID_CANVAS, "scale.commit", &title, &detail);
+                                    }
+                                }
+                                _ => {}
+                            }
                             redraw = true;
                             user_interaction = true;
                         }
@@ -1502,12 +1719,15 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                     POINTER_KIND_WHEEL => {
                         if CANVAS_RECT.contains_point(p.x, p.y) {
+                            let ts = now_ms();
                             if p.wheel > 0 {
                                 app.doc.zoom_step(1);
+                                app.doc.sem_log.log_human(ts, NID_CANVAS, "wheel.zoom", "Canvas Zoom", &format!("{}%", app.doc.zoom_pct));
                                 redraw = true;
                                 user_interaction = true;
                             } else if p.wheel < 0 {
                                 app.doc.zoom_step(-1);
+                                app.doc.sem_log.log_human(ts, NID_CANVAS, "wheel.zoom", "Canvas Zoom", &format!("{}%", app.doc.zoom_pct));
                                 redraw = true;
                                 user_interaction = true;
                             }
@@ -1526,6 +1746,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             app.publish_semantic(&mut client, &win);
             last_win_pos = (win.x, win.y);
         }
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
 
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {

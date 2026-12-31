@@ -3,7 +3,10 @@
 use std::fs;
 use std::path::Path;
 
-use app_semantic::{SemanticAction, SemanticOutcome, ST_CHECKED, ST_INTERACTIVE, ST_SELECTED};
+use app_semantic::{
+    assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, SemanticAction,
+    SemanticLogger, SemanticOutcome, SCHEMA_JSON_MAX, ST_CHECKED, ST_INTERACTIVE, ST_SELECTED,
+};
 use studio_io::{decode_image, encode_bmp, encode_png, encode_ppm, FsBackend, MemoryFs, RgbaImage};
 
 use crate::codec::{export_annotated_pdf, export_shot_json, import_shot_json};
@@ -14,10 +17,12 @@ use crate::model::{
     WINDOW_CHROME_H,
 };
 use crate::semantic::{
-    build_semantic_tree, handle_semantic_act, NID_APPLY_CALLOUT, NID_BACKDROP_BASE,
-    NID_CALLOUT_TEXT, NID_CANVAS, NID_CHROME_TOGGLE, NID_CLEAR_ALL, NID_COLOR_BASE, NID_EXP_PDF,
-    NID_EXP_PNG, NID_FILENAME, NID_PADDING_BASE, NID_RADIUS_BASE, NID_REDO, NID_RESET_DEMO,
-    NID_SAVE_JSON, NID_SCAN_FILES, NID_SHADOW_TOGGLE, NID_STROKE_PLUS, NID_TOOL_BASE, NID_UNDO,
+    build_semantic_tree, handle_semantic_act, merge_semantic_log, schema_json, COMMANDS,
+    NID_ANN_LIST, NID_APPLY_CALLOUT, NID_APP_CTL, NID_BACKDROP_BASE, NID_CALLOUT_TEXT, NID_CANVAS,
+    NID_CHROME_TOGGLE, NID_CLEAR_ALL, NID_COLOR_BASE, NID_EXP_PDF, NID_EXP_PNG, NID_FILENAME,
+    NID_FILE_LIST, NID_PADDING_BASE, NID_RADIUS_BASE, NID_REDO, NID_RESET_DEMO, NID_SAVE_JSON,
+    NID_SCAN_FILES, NID_SHADOW_TOGGLE, NID_STROKE_PILL, NID_STROKE_PLUS, NID_TOOL_BASE, NID_UNDO,
+    NID_ZOOM_FIT,
 };
 
 #[test]
@@ -348,7 +353,8 @@ fn semantic_tree_invariants_45plus_controls_and_direct_commands() {
     let mut state = AppState::new();
 
     let tree = build_semantic_tree(&state, &l);
-    tree.assert_valid(WIN_W, WIN_H);
+    tree.assert_valid_v3(WIN_W, WIN_H);
+    assert_eq!(tree.find(NID_APP_CTL).unwrap().label, "ShotCraft Control");
 
     let interactive_count = tree
         .nodes()
@@ -422,7 +428,7 @@ fn semantic_tree_invariants_45plus_controls_and_direct_commands() {
 
     // Revalidate tree after state mutations & populated file list
     let tree2 = build_semantic_tree(&state, &l);
-    tree2.assert_valid(WIN_W, WIN_H);
+    tree2.assert_valid_v3(WIN_W, WIN_H);
     assert_ne!(tree2.find(NID_BACKDROP_BASE + 1).unwrap().states & ST_SELECTED, 0);
     assert_eq!(tree2.find(NID_CHROME_TOGGLE).unwrap().states & ST_CHECKED, 0);
 
@@ -431,6 +437,204 @@ fn semantic_tree_invariants_45plus_controls_and_direct_commands() {
     assert!(state.doc.annotations.is_empty());
     assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_RESET_DEMO, SemanticAction::Invoke), SemanticOutcome::Ok);
     assert_eq!(state.doc.annotations.len(), 3);
+}
+
+#[test]
+fn semantic_v3_commands_scroll_adjust_crop_logger_and_schema_sync() {
+    let l = layout();
+    let mut fs = MemoryFs::new();
+    let mut state = AppState::new();
+    state.record_startup(10);
+
+    // 1. SetValue fallback on NID_APP_CTL + full command coverage
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::SetValue("arrow 10 20 100 60")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.doc.annotations.len(), 4);
+
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("blur 40 40 120 90")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.doc.annotations.len(), 5);
+    assert_eq!(state.doc.annotations.last().unwrap().kind, Tool::Mosaic);
+
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("tool redact")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.doc.active_tool, Tool::Redact);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("color emerald")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.doc.color_index, 3);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("stroke +2")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.doc.stroke_width, 5);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("callout \"Redacted\"")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("backdrop cyber")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.doc.mockup.backdrop, Backdrop::CyberViolet);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("padding 16")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.doc.mockup.padding, 16);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("radius 8")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.doc.mockup.corner_radius, 8);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("chrome off")),
+        SemanticOutcome::Ok
+    );
+    assert!(!state.doc.mockup.window_chrome);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("shadow off")),
+        SemanticOutcome::Ok
+    );
+    assert!(!state.doc.mockup.soft_shadow);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("move dx=10 dy=-5")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("duplicate")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("reorder up")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("select next")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("zoom =150")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.zoom_pct, 150);
+
+    // 2. Scroll and Adjust on sliders, canvas, and scroll areas
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_ZOOM_FIT, SemanticAction::Adjust("+25")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.zoom_pct, 175);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_STROKE_PILL, SemanticAction::Adjust("dec")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.doc.stroke_width, 4);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_CANVAS, SemanticAction::Scroll("out")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.zoom_pct, 150);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_ANN_LIST, SemanticAction::Scroll("down")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.ann_scroll, 1);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_ANN_LIST, SemanticAction::Scroll("top")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.ann_scroll, 0);
+
+    // 3. Crop capture + export PNG/PDF/JSON + scan + open + help/schema/status
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("crop x=20 y=10 w=200 h=140")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!((state.doc.capture.width, state.doc.capture.height), (200, 140));
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("filename cropped_shot")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("export.png")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("export.pdf")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("save.json")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("scan")),
+        SemanticOutcome::Ok
+    );
+    assert!(state.files.len() >= 2);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_FILE_LIST, SemanticAction::Scroll("top")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("open 0")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("help")),
+        SemanticOutcome::Ok
+    );
+    assert!(state.status.contains("crop"));
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("schema")),
+        SemanticOutcome::Ok
+    );
+    assert!(state.status.contains("Schema v3"));
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("status")),
+        SemanticOutcome::Ok
+    );
+    assert!(state.status.contains("cropped_shot"));
+
+    // 4. dispatch_action_logged + bounded & redacted logger contract
+    let pre_tree = build_semantic_tree(&state, &l);
+    let mut log = core::mem::replace(&mut state.sem_log, SemanticLogger::new("shotcraft"));
+    let out = dispatch_action_logged(
+        NID_APP_CTL,
+        55,
+        Some(SemanticAction::SetValue("reset")),
+        &mut log,
+        2000,
+        Some(&pre_tree),
+        |nid, act| handle_semantic_act(&mut state, &l, &mut fs, nid, act),
+    );
+    let domain = core::mem::replace(&mut state.sem_log, log);
+    merge_semantic_log(&mut state.sem_log, &domain, 2000);
+    assert_eq!(out, SemanticOutcome::Ok);
+    assert_eq!(state.sem_log.last().unwrap().kind, LogKind::Cmd);
+    assert_eq!(state.sem_log.last().unwrap().target, "ShotCraft Control");
+    assert_logger_bounded_and_redacted(&mut state.sem_log);
+
+    // 5. semantic.schema.json bounded <= 8 KiB & synced with schema_json
+    let fresh = AppState::new();
+    let js = schema_json(&fresh, &l);
+    assert!(js.len() <= SCHEMA_JSON_MAX, "shotcraft schema_json exceeded 8 KiB: {}", js.len());
+    assert!(js.contains("\"app_id\":\"shotcraft\""));
+    for cmd in COMMANDS {
+        let needle = format!("\"verb\":\"{}\"", cmd.verb);
+        assert!(js.contains(&needle), "missing command verb {}", cmd.verb);
+    }
+    let disk = include_str!("../semantic.schema.json").trim();
+    assert!(disk.len() <= SCHEMA_JSON_MAX);
+    assert_eq!(disk, js, "checked-in shotcraft/semantic.schema.json must match schema_json()");
 }
 
 #[test]

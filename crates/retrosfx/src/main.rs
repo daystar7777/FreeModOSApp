@@ -22,12 +22,20 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = bank::RetroSfxDoc::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use alloc::collections::BTreeSet;
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use alloc::{collections::BTreeSet, format};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use studio_io::{decode_wav, FsBackend, MemoryFs};
 
     use crate::bank::{generate_procedural_params, RetroSfxDoc};
@@ -37,10 +45,12 @@ mod tests {
         GeneratorKind, ParamId, SynthParams, Waveform, MAX_SAMPLES, SAMPLE_RATE,
     };
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_AUDITION, NID_BANK_PATH, NID_EXPORT_ALL_WAV,
+        build_semantic_tree, handle_semantic_act, merge_semantic_log, schema_json, COMMANDS,
+        NID_APP_CTL, NID_AUDITION, NID_BANK_LIST, NID_BANK_PATH, NID_EXPORT_ALL_WAV,
         NID_EXPORT_WAV, NID_GEN_BASE, NID_LOAD_BANK, NID_PARAM_DEC_BASE, NID_PARAM_INC_BASE,
         NID_PARAM_VAL_BASE, NID_PATCH_DEL, NID_PATCH_DUP, NID_PATCH_NAME, NID_PATCH_NEW,
-        NID_PATCH_ROW_BASE, NID_REDO, NID_RESET_BANK, NID_SAVE_BANK, NID_UNDO, NID_WAVE_BASE,
+        NID_PATCH_ROW_BASE, NID_REDO, NID_RESET_BANK, NID_SAVE_BANK, NID_SCOPE_PANEL, NID_UNDO,
+        NID_WAVE_BASE,
     };
     use crate::synth::{
         amp_to_db_tenths, compute_scope_columns, compute_spectrum_8band, eval_adsr_graph_permille,
@@ -379,14 +389,19 @@ mod tests {
         let mut fs = MemoryFs::new();
 
         let tree = build_semantic_tree(&doc);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+        assert_eq!(tree.find(NID_APP_CTL).unwrap().role, Role::Command);
+        assert_eq!(tree.find(NID_BANK_LIST).unwrap().role, Role::ScrollArea);
+        assert_eq!(tree.find(NID_PATCH_ROW_BASE).unwrap().parent_id, NID_BANK_LIST);
+        assert_eq!(tree.find(NID_PARAM_VAL_BASE).unwrap().role, Role::Slider);
+        assert_eq!(tree.find(NID_SCOPE_PANEL).unwrap().role, Role::Canvas);
         let interactive_n = tree
             .nodes()
             .iter()
             .filter(|n| (n.states & ST_INTERACTIVE) != 0)
             .count();
-        assert_eq!(tree.len(), 71, "initial 6-patch bank exposes 71 semantic nodes");
-        assert_eq!(interactive_n, 68, "initial 6-patch bank exposes 68 interactive controls");
+        assert_eq!(tree.len(), 73, "initial 6-patch bank exposes 73 semantic nodes");
+        assert_eq!(interactive_n, 71, "initial 6-patch bank exposes 71 interactive controls");
         assert!(
             (35..=80).contains(&interactive_n),
             "interactive semantic controls ({interactive_n}) must be within 35..=80"
@@ -398,8 +413,8 @@ mod tests {
             assert!(doc.new_patch());
         }
         let full_tree = build_semantic_tree(&doc);
-        full_tree.assert_valid(WIN_W, WIN_H);
-        assert_eq!(full_tree.len(), 73, "full visible bank caps at 73 semantic nodes");
+        full_tree.assert_valid_v3(WIN_W, WIN_H);
+        assert_eq!(full_tree.len(), 75, "full visible bank caps at 75 semantic nodes");
         assert!(full_tree.len() <= 96);
 
         // Reset via semantic action
@@ -571,7 +586,7 @@ mod tests {
         let peak20 = WaveformAnalysis::analyze(&synthesize_pcm(&sq)).peak_abs;
         assert!(peak20 < peak80 / 2, "lowering gain must reduce peak amplitude");
 
-        // Every pair of interactive semantic nodes must have non-overlapping rects
+        // Every pair of non-parent-child interactive semantic nodes must have non-overlapping rects
         let doc = RetroSfxDoc::new();
         let tree = build_semantic_tree(&doc);
         let interactive: alloc::vec::Vec<_> = tree
@@ -581,6 +596,11 @@ mod tests {
             .collect();
         for i in 0..interactive.len() {
             for j in (i + 1)..interactive.len() {
+                if interactive[i].id == interactive[j].parent_id
+                    || interactive[j].id == interactive[i].parent_id
+                {
+                    continue;
+                }
                 let inter = interactive[i].rect.intersect(interactive[j].rect);
                 assert!(
                     inter.is_empty(),
@@ -593,6 +613,191 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn semantic_v3_commands_sliders_scroll_canvas_and_logger_contract() {
+        let mut doc = RetroSfxDoc::new();
+        let mut fs = MemoryFs::new();
+        assert!(
+            doc.sem_log.entries().iter().any(|e| e.verb == "app.start"),
+            "RetroSfxDoc::new must log app.start"
+        );
+
+        // 1. Slider Adjust on continuous & discrete (BitcrushBits) params
+        let freq_nid = NID_PARAM_VAL_BASE + ParamId::BaseFreqHz.index() as u32;
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, freq_nid, SemanticAction::Adjust("=800")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active_patch().params.base_freq_hz, 800);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, freq_nid, SemanticAction::Adjust("inc")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active_patch().params.base_freq_hz, 820);
+        let bits_nid = NID_PARAM_VAL_BASE + ParamId::BitcrushBits.index() as u32;
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, bits_nid, SemanticAction::Adjust("dec")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active_patch().params.bitcrush_bits, 8);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, bits_nid, SemanticAction::Adjust("min")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active_patch().params.bitcrush_bits, 4);
+
+        // 2. ScrollArea scrolling on bank with >8 patches
+        for _ in 0..4 {
+            assert!(doc.new_patch());
+        }
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_BANK_LIST, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.bank_scroll, 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_BANK_LIST, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.bank_scroll, 1);
+
+        // 3. Oscilloscope Canvas Command & Scroll
+        let f0 = doc.active_patch().params.base_freq_hz;
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_SCOPE_PANEL, SemanticAction::Scroll("up")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active_patch().params.base_freq_hz, (f0 + 20).min(2400));
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_SCOPE_PANEL,
+                SemanticAction::Command("audition")
+            ),
+            SemanticOutcome::Ok
+        );
+
+        // 4. NID_APP_CTL SetValue fallback + full command surface
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::SetValue("bank.reset")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.patches.len(), 6);
+
+        for cmd in [
+            "audition",
+            "generate explosion",
+            "wave triangle",
+            "param freq =660",
+            "param bits dec",
+            "envelope attack=20 sustain=120 punch=50 decay=300",
+            "pitch freq=520 slide=-30 vibrato=25 arp=7",
+            "tone duty=40 lp=80 bits=8 gain=90",
+            "patch.select 0",
+            "patch.new \"Laser II\"",
+            "patch.rename \"Mega Laser\"",
+            "patch.dup",
+            "patch.del",
+            "bank.scroll top",
+            "bank.path /home/cmd_bank.sfx.json",
+            "bank.save",
+            "bank.load",
+            "export.wav",
+            "export.all",
+            "undo",
+            "redo",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "command {:?} should succeed",
+                cmd
+            );
+        }
+
+        // Bad commands return Unsupported cleanly
+        for bad in [
+            "",
+            "unknown_cmd",
+            "generate dubstep",
+            "wave plasma",
+            "param bogus 10",
+            "envelope bad=1",
+            "pitch bad=1",
+            "tone bad=1",
+            "patch.select 99",
+            "bank.scroll sideways",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+
+        // 5. Logged dispatch + bounded & redacted logger verifier
+        let pre_tree = build_semantic_tree(&doc);
+        let mut log_for_dispatch =
+            core::mem::replace(&mut doc.sem_log, SemanticLogger::new("retrosfx"));
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            15,
+            Some(SemanticAction::SetValue("wave sine")),
+            &mut log_for_dispatch,
+            1000,
+            Some(&pre_tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        let inner = core::mem::replace(&mut doc.sem_log, log_for_dispatch);
+        merge_semantic_log(&mut doc.sem_log, &inner);
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(doc.active_patch().params.waveform, Waveform::Sine);
+        assert!(doc
+            .sem_log
+            .entries()
+            .iter()
+            .any(|e| e.kind == LogKind::Cmd && e.verb == "command"));
+
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_matches_checked_in_artifact() {
+        let doc = RetroSfxDoc::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"retrosfx\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                json.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&default_doc)"
+        );
     }
 
     #[test]

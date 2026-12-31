@@ -1,6 +1,7 @@
-//! Pure `no_std + alloc` UI state, OS-Native Semantic Tree builder, and direct
-//! `OP_SEMANTIC_ACT` handler for QuickFind. Compiles identically on host (`cargo test`)
-//! and bare-metal FreeModOS (`x86_64-unknown-none`).
+//! Pure `no_std + alloc` UI state, OS-Native Semantic Control v3 tree builder,
+//! declarative command schema, bounded semantic logger, and direct `OP_SEMANTIC_ACT`
+//! handler for QuickFind. Compiles identically on host (`cargo test`) and bare-metal
+//! FreeModOS (`x86_64-unknown-none`).
 
 use crate::{
     engine::{
@@ -9,13 +10,39 @@ use crate::{
         IndexedEntry, MatchMode, PersistedState, PreviewContent, Scope, SearchHit, SizeFilter,
         SortMode,
     },
-    layout::{InspectorTab, Layout, VISIBLE_PRESETS, VISIBLE_ROWS},
+    layout::{
+        InspectorTab, Layout, APP_CTL_RECT, HEADING_TITLE_RECT, VISIBLE_PRESETS, VISIBLE_ROWS,
+    },
 };
 use alloc::{format, string::String, vec::Vec};
-use app_semantic::{sanitize_utf8, SemanticAction, SemanticOutcome, SemanticTree};
-use gui_core::Rect;
+use app_semantic::{
+    format_schema_json, parse_adjust_delta, parse_command_line, sanitize_utf8, verb_eq,
+    CommandSpec, LogActor, LogKind, LogLevel, Role, SemanticAction, SemanticLogger,
+    SemanticOutcome, SemanticTree, CAP_ADJUST, CAP_SCROLL, ST_ENABLED, ST_FOCUSED, ST_INTERACTIVE,
+    ST_VISIBLE,
+};
+pub use app_semantic::NID_APP_CTL;
 
-// Stable, readable semantic node IDs.
+pub const APP_ID: &str = "quickfind";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Cross-target timestamp in milliseconds (pure integer, zero float).
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
+
+// Stable, readable semantic node IDs (`NID_APP_CTL = 1` reserved by `app_semantic`).
 // 10..29: Tabs & navigation
 pub const NODE_TAB_SCOPE_ALL: u32 = 10;
 pub const NODE_TAB_SCOPE_APPS: u32 = 11;
@@ -39,10 +66,11 @@ pub const NODE_CHK_ACTION_PIN: u32 = 42;
 // 60..79: Textboxes & inputs
 pub const NODE_SEARCH_INPUT: u32 = 60;
 
-// 80..119: Visible list & preset rows
+// 80..119: ScrollArea/List containers & visible rows (with parent_id links)
 pub const NODE_RESULTS_LIST: u32 = 80;
-pub const NODE_RESULT_ROW_BASE: u32 = 81; // 81..=90 (10 visible rows)
-pub const NODE_PRESET_ROW_BASE: u32 = 100; // 100..=106 (7 visible presets)
+pub const NODE_RESULT_ROW_BASE: u32 = 81; // 81..=90 (10 visible rows, parent_id = NODE_RESULTS_LIST)
+pub const NODE_PRESETS_LIST: u32 = 99;
+pub const NODE_PRESET_ROW_BASE: u32 = 100; // 100..=106 (7 visible presets, parent_id = NODE_PRESETS_LIST)
 
 // 120..139: Readouts, metadata, preview, and status outputs
 pub const NODE_HEADING_TITLE: u32 = 120;
@@ -52,6 +80,95 @@ pub const NODE_SELECTED_META: u32 = 123;
 pub const NODE_PREVIEW_INFO: u32 = 124;
 pub const NODE_PREVIEW_CONTENT: u32 = 125;
 pub const NODE_STATUS: u32 = 126;
+
+/// Declarative Semantic Control v3 command catalog exposed on `NID_APP_CTL` (`id=1`).
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        verb: "query",
+        args: "<TEXT>",
+        summary: "Set search query (ext:, in:, >size, !neg, app:)",
+    },
+    CommandSpec {
+        verb: "clear",
+        args: "",
+        summary: "Clear query and reset scope/size filters",
+    },
+    CommandSpec {
+        verb: "scope",
+        args: "<all|apps|docs|code|media|pinned>",
+        summary: "Switch active filter scope tab",
+    },
+    CommandSpec {
+        verb: "size",
+        args: "<any|1k|10k|100k|next>",
+        summary: "Set or cycle minimum file size filter",
+    },
+    CommandSpec {
+        verb: "sort",
+        args: "<relevance|name|size|ext|next>",
+        summary: "Set or cycle result sort ordering",
+    },
+    CommandSpec {
+        verb: "mode",
+        args: "<fuzzy|exact|glob|regex|next>",
+        summary: "Set or cycle query matching algorithm",
+    },
+    CommandSpec {
+        verb: "select",
+        args: "<idx|up|down|top|bottom>",
+        summary: "Select search result by index or step",
+    },
+    CommandSpec {
+        verb: "scroll",
+        args: "<up|down|page_up|page_down|top|bottom|+N|-N>",
+        summary: "Scroll search results viewport",
+    },
+    CommandSpec {
+        verb: "open",
+        args: "",
+        summary: "Open selected file, browse folder, or launch app",
+    },
+    CommandSpec {
+        verb: "copy",
+        args: "",
+        summary: "Copy selected item full path to clipboard",
+    },
+    CommandSpec {
+        verb: "pin",
+        args: "[toggle|on|off]",
+        summary: "Pin or unpin selected item",
+    },
+    CommandSpec {
+        verb: "inspector",
+        args: "<preview|queries>",
+        summary: "Switch inspector Preview or Queries tab",
+    },
+    CommandSpec {
+        verb: "preset",
+        args: "<idx>",
+        summary: "Apply preset or recent query by index",
+    },
+    CommandSpec {
+        verb: "reindex",
+        args: "",
+        summary: "Rescan /home and /home/apps file index",
+    },
+    CommandSpec {
+        verb: "help",
+        args: "",
+        summary: "List available commands in status",
+    },
+    CommandSpec {
+        verb: "schema",
+        args: "",
+        summary: "Report Semantic v3 schema summary",
+    },
+    CommandSpec {
+        verb: "status",
+        args: "",
+        summary: "Refresh index, scope, and match summary",
+    },
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FocusTarget {
@@ -105,10 +222,28 @@ pub struct QuickFindState {
     pub preview: PreviewContent,
     pub status_msg: String,
     pub status_tone: StatusTone,
+    pub sem_log: SemanticLogger,
 }
 
 impl QuickFindState {
     pub fn new(entries: Vec<IndexedEntry>, stats: IndexStats, persisted: PersistedState) -> Self {
+        let mut sem_log = SemanticLogger::new("quickfind");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "quickfind",
+            &format!(
+                "indexed={} apps={} files={}",
+                stats.total_entries, stats.app_count, stats.file_count
+            ),
+        );
         let mut st = Self {
             entries,
             stats,
@@ -129,6 +264,7 @@ impl QuickFindState {
             preview: PreviewContent::Empty,
             status_msg: String::new(),
             status_tone: StatusTone::Ok,
+            sem_log,
         };
         st.refresh_search(true);
         st.set_status(
@@ -342,8 +478,8 @@ impl QuickFindState {
         self.set_scope(next);
     }
 
-    pub fn cycle_size_filter(&mut self) {
-        self.size_filter = self.size_filter.next();
+    pub fn set_size_filter(&mut self, size: SizeFilter) {
+        self.size_filter = size;
         self.refresh_search(true);
         self.set_status(
             StatusTone::Info,
@@ -355,8 +491,12 @@ impl QuickFindState {
         );
     }
 
-    pub fn cycle_sort(&mut self) {
-        self.sort = self.sort.next();
+    pub fn cycle_size_filter(&mut self) {
+        self.set_size_filter(self.size_filter.next());
+    }
+
+    pub fn set_sort(&mut self, sort: SortMode) {
+        self.sort = sort;
         self.refresh_search(false);
         self.set_status(
             StatusTone::Info,
@@ -364,13 +504,21 @@ impl QuickFindState {
         );
     }
 
-    pub fn cycle_mode(&mut self) {
-        self.mode = self.mode.next();
+    pub fn cycle_sort(&mut self) {
+        self.set_sort(self.sort.next());
+    }
+
+    pub fn set_mode(&mut self, mode: MatchMode) {
+        self.mode = mode;
         self.refresh_search(true);
         self.set_status(
             StatusTone::Info,
             format!("Matcher switched to {}", self.mode.label()),
         );
+    }
+
+    pub fn cycle_mode(&mut self) {
+        self.set_mode(self.mode.next());
     }
 
     pub fn clear_all(&mut self) {
@@ -607,14 +755,24 @@ fn preview_semantic_summary(preview: &PreviewContent) -> (String, String) {
     }
 }
 
-/// Build the complete bounded OS-native `SemanticTree` from the exact painted `Layout`.
+/// Build the complete bounded OS-native Semantic Control v3 `SemanticTree` from `Layout`.
 pub fn build_semantic_tree(state: &QuickFindState, layout: &Layout) -> SemanticTree {
     let mut tree = SemanticTree::new();
+
+    // 0. Reserved Semantic Control v3 Command/Action Controller (`NID_APP_CTL = 1`)
+    let ctl_summary = format!(
+        "{} hits | {} | {} | {}",
+        state.hits.len(),
+        state.scope.label(),
+        state.mode.label(),
+        state.sort.label()
+    );
+    tree.app_control(APP_CTL_RECT, "QuickFind Control", &ctl_summary);
 
     // Window heading
     tree.heading(
         NODE_HEADING_TITLE,
-        Rect::from_xywh(12, 4, 420, 24),
+        HEADING_TITLE_RECT,
         "QuickFind — Instant Search & Launcher",
     );
 
@@ -686,7 +844,7 @@ pub fn build_semantic_tree(state: &QuickFindState, layout: &Layout) -> SemanticT
     );
     tree.label_val(NODE_HITS_SUMMARY, layout.results_header, "Matches", &summary_val);
 
-    // Results list container + visible result items
+    // Results ScrollArea container + visible result items (`parent_id = NODE_RESULTS_LIST`)
     let vis_count = state.visible_results();
     let list_val = if state.hits.is_empty() {
         String::from("0 matches")
@@ -698,7 +856,18 @@ pub fn build_semantic_tree(state: &QuickFindState, layout: &Layout) -> SemanticT
             state.hits.len()
         )
     };
-    tree.list(NODE_RESULTS_LIST, layout.results_panel, "Search Results", &list_val);
+    let mut scroll_st = ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_SCROLL | CAP_ADJUST;
+    if state.focus == FocusTarget::ResultsList {
+        scroll_st |= ST_FOCUSED;
+    }
+    tree.push(
+        NODE_RESULTS_LIST,
+        Role::ScrollArea,
+        scroll_st,
+        layout.results_panel,
+        "Search Results",
+        &list_val,
+    );
 
     for vis_i in 0..vis_count {
         let abs_i = state.scroll + vis_i;
@@ -716,8 +885,9 @@ pub fn build_semantic_tree(state: &QuickFindState, layout: &Layout) -> SemanticT
         };
         let pin_tag = if hit.pinned { " | pinned" } else { "" };
         let val = format!("{} | {} | {} pts{}", entry.path, size_disp, hit.score, pin_tag);
-        tree.list_item(
+        tree.list_item_in(
             NODE_RESULT_ROW_BASE + (vis_i as u32),
+            NODE_RESULTS_LIST,
             layout.result_rows[vis_i],
             &label,
             &val,
@@ -799,7 +969,7 @@ pub fn build_semantic_tree(state: &QuickFindState, layout: &Layout) -> SemanticT
         false,
     );
 
-    // Inspector body: either Preview readouts or interactive Preset Query items
+    // Inspector body: either Preview readouts or interactive Preset Query items (`parent_id = NODE_PRESETS_LIST`)
     match state.inspector_tab {
         InspectorTab::Preview => {
             let (info, snippet) = preview_semantic_summary(&state.preview);
@@ -818,10 +988,18 @@ pub fn build_semantic_tree(state: &QuickFindState, layout: &Layout) -> SemanticT
         }
         InspectorTab::Queries => {
             let presets = state.build_preset_items();
+            let shown = presets.len().min(VISIBLE_PRESETS);
+            tree.list(
+                NODE_PRESETS_LIST,
+                layout.preview_body,
+                "Query Presets",
+                &format!("{shown} presets"),
+            );
             for (i, item) in presets.iter().enumerate().take(VISIBLE_PRESETS) {
                 let label = format!("Preset {}: {}", i + 1, item.query);
-                tree.list_item(
+                tree.list_item_in(
                     NODE_PRESET_ROW_BASE + (i as u32),
+                    NODE_PRESETS_LIST,
                     layout.preset_rows[i],
                     &label,
                     &item.desc,
@@ -837,6 +1015,354 @@ pub fn build_semantic_tree(state: &QuickFindState, layout: &Layout) -> SemanticT
     tree
 }
 
+/// Produce compact valid JSON (`<= 8 KiB`) describing QuickFind's Semantic Control v3 schema.
+pub fn schema_json(state: &QuickFindState, layout: &Layout) -> String {
+    let tree = build_semantic_tree(state, layout);
+    format_schema_json(APP_ID, APP_VERSION, COMMANDS, &tree)
+}
+
+/// Merge entries logged during semantic dispatch back into `dst`.
+pub fn merge_semantic_log(dst: &mut SemanticLogger, src: &SemanticLogger, fallback_act_id: u32) {
+    for e in src.entries() {
+        dst.record(
+            e.ts_ms,
+            e.node_id,
+            if e.act_id != 0 { e.act_id } else { fallback_act_id },
+            e.kind,
+            e.level,
+            e.actor,
+            e.sensitive,
+            e.no_coalesce,
+            &e.verb,
+            &e.target,
+            &e.detail,
+        );
+    }
+}
+
+fn handle_results_scroll(state: &mut QuickFindState, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let max_scroll = state.hits.len().saturating_sub(VISIBLE_ROWS);
+    if verb_eq(s, "up") {
+        state.scroll = state.scroll.saturating_sub(2);
+    } else if verb_eq(s, "down") {
+        state.scroll = (state.scroll + 2).min(max_scroll);
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        state.scroll = state.scroll.saturating_sub(VISIBLE_ROWS);
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        state.scroll = (state.scroll + VISIBLE_ROWS).min(max_scroll);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        state.scroll = 0;
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        state.scroll = max_scroll;
+    } else if let Some(v) = parse_adjust_delta(s, state.scroll as i32, 2, 0, max_scroll as i32) {
+        state.scroll = v.max(0) as usize;
+    } else {
+        return SemanticOutcome::Unsupported;
+    }
+    state.set_status(
+        StatusTone::Info,
+        format!("Results scroll {}/{}", state.scroll, max_scroll),
+    );
+    SemanticOutcome::Ok
+}
+
+fn handle_results_adjust(
+    state: &mut QuickFindState,
+    raw: &str,
+    fx: &mut SemanticSideEffects,
+) -> SemanticOutcome {
+    if state.hits.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let max_idx = (state.hits.len() - 1) as i32;
+    let Some(next) = parse_adjust_delta(raw, state.selected as i32, 1, 0, max_idx) else {
+        return SemanticOutcome::Unsupported;
+    };
+    state.select_abs(next.max(0) as usize);
+    fx.sync_preview = true;
+    SemanticOutcome::Ok
+}
+
+/// Execute a Semantic Control v3 command string against `QuickFindState`.
+pub fn execute_command(
+    state: &mut QuickFindState,
+    raw: &str,
+    fx: &mut SemanticSideEffects,
+) -> SemanticOutcome {
+    let (verb, args) = parse_command_line(raw);
+    if verb.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let outcome = execute_command_inner(state, verb, args, fx);
+    if outcome == SemanticOutcome::Ok {
+        let detail = if args.is_empty() { "ok" } else { args };
+        state
+            .sem_log
+            .log_cmd(now_ms(), LogActor::Agent, 0, verb, "QuickFind Control", detail);
+    }
+    outcome
+}
+
+fn execute_command_inner(
+    state: &mut QuickFindState,
+    verb: &str,
+    args: &str,
+    fx: &mut SemanticSideEffects,
+) -> SemanticOutcome {
+    if verb_eq(verb, "query") {
+        state.set_query(args);
+        if state.query.is_empty() {
+            state.set_status(
+                StatusTone::Info,
+                format!("Cleared search query ({} matches)", state.hits.len()),
+            );
+        } else {
+            state.set_status(
+                StatusTone::Info,
+                format!("Query '{}' ({} matches)", state.query, state.hits.len()),
+            );
+        }
+        fx.sync_preview = true;
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "clear") {
+        state.clear_all();
+        fx.persist = true;
+        fx.sync_preview = true;
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "scope") {
+        let (tok, _) = parse_command_line(args);
+        let low = tok.to_ascii_lowercase();
+        let Some(scope) = Scope::from_id(&low) else {
+            return SemanticOutcome::Unsupported;
+        };
+        state.set_scope(scope);
+        fx.persist = true;
+        fx.sync_preview = true;
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "size") {
+        let (tok, _) = parse_command_line(args);
+        if tok.is_empty() || verb_eq(tok, "next") {
+            state.cycle_size_filter();
+        } else if let Some(sz) = SizeFilter::from_id(tok) {
+            state.set_size_filter(sz);
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        fx.sync_preview = true;
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "sort") {
+        let (tok, _) = parse_command_line(args);
+        if tok.is_empty() || verb_eq(tok, "next") {
+            state.cycle_sort();
+        } else if let Some(s) = SortMode::from_id(&tok.to_ascii_lowercase()) {
+            state.set_sort(s);
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        fx.persist = true;
+        fx.sync_preview = true;
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "mode") {
+        let (tok, _) = parse_command_line(args);
+        if tok.is_empty() || verb_eq(tok, "next") {
+            state.cycle_mode();
+        } else if let Some(m) = MatchMode::from_id(&tok.to_ascii_lowercase()) {
+            state.set_mode(m);
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        fx.persist = true;
+        fx.sync_preview = true;
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "select") {
+        let (tok, _) = parse_command_line(args);
+        if state.hits.is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        if verb_eq(tok, "up") {
+            let target = state.selected.saturating_sub(1);
+            state.select_abs(target);
+            fx.sync_preview = true;
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(tok, "down") {
+            let target = (state.selected + 1).min(state.hits.len() - 1);
+            state.select_abs(target);
+            fx.sync_preview = true;
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(tok, "top") || verb_eq(tok, "first") {
+            state.select_abs(0);
+            fx.sync_preview = true;
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(tok, "bottom") || verb_eq(tok, "last") {
+            state.select_abs(state.hits.len() - 1);
+            fx.sync_preview = true;
+            return SemanticOutcome::Ok;
+        }
+        let Ok(idx) = tok.parse::<usize>() else {
+            return SemanticOutcome::Unsupported;
+        };
+        if !state.select_abs(idx) {
+            return SemanticOutcome::Unsupported;
+        }
+        fx.sync_preview = true;
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "scroll") {
+        return handle_results_scroll(state, args);
+    }
+
+    if verb_eq(verb, "open") {
+        let Some(entry) = state.selected_entry().cloned() else {
+            return SemanticOutcome::Unsupported;
+        };
+        if !state.query.trim().is_empty() {
+            push_recent_query(&mut state.recent_queries, &state.query);
+            fx.persist = true;
+        }
+        if entry.is_dir {
+            let filter = format!("in:{} ", entry.name);
+            state.scope = Scope::All;
+            state.set_query(&filter);
+            state.set_status(StatusTone::Info, format!("Scoped into folder {}", entry.path));
+            fx.sync_preview = true;
+        } else {
+            fx.open_selected = true;
+        }
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "copy") {
+        let Some(entry) = state.selected_entry().cloned() else {
+            return SemanticOutcome::Unsupported;
+        };
+        fx.copy_selected_path = true;
+        state.set_status(StatusTone::Ok, format!("Copied path: {}", entry.path));
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "pin") {
+        let Some(hit) = state.selected_hit().cloned() else {
+            return SemanticOutcome::Unsupported;
+        };
+        let (tok, _) = parse_command_line(args);
+        let want_toggle = if tok.is_empty() || verb_eq(tok, "toggle") {
+            true
+        } else if verb_eq(tok, "on") || verb_eq(tok, "true") {
+            !hit.pinned
+        } else if verb_eq(tok, "off") || verb_eq(tok, "false") {
+            hit.pinned
+        } else {
+            return SemanticOutcome::Unsupported;
+        };
+        if want_toggle && state.toggle_pin_selected() {
+            fx.persist = true;
+            fx.sync_preview = true;
+        }
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "inspector") {
+        let (tok, _) = parse_command_line(args);
+        if verb_eq(tok, "preview") {
+            state.set_inspector_tab(InspectorTab::Preview);
+            fx.sync_preview = true;
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(tok, "queries") || verb_eq(tok, "presets") {
+            state.set_inspector_tab(InspectorTab::Queries);
+            return SemanticOutcome::Ok;
+        }
+        return SemanticOutcome::Unsupported;
+    }
+
+    if verb_eq(verb, "preset") {
+        let (tok, _) = parse_command_line(args);
+        let Ok(idx) = tok.parse::<usize>() else {
+            return SemanticOutcome::Unsupported;
+        };
+        if !state.apply_preset(idx) {
+            return SemanticOutcome::Unsupported;
+        }
+        fx.sync_preview = true;
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "reindex") {
+        fx.reindex = true;
+        state.set_status(StatusTone::Info, "Reindexing /home and /home/apps...");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "help") {
+        let mut verbs = String::new();
+        for (i, c) in COMMANDS.iter().enumerate() {
+            if i > 0 {
+                verbs.push(',');
+            }
+            verbs.push_str(c.verb);
+        }
+        state.set_status(
+            StatusTone::Info,
+            format!("Commands ({}): {}", COMMANDS.len(), verbs),
+        );
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "schema") {
+        let layout = Layout::compute();
+        let json = schema_json(state, &layout);
+        state.set_status(
+            StatusTone::Info,
+            format!(
+                "Schema v3: {} v{} ({} cmds, {} B)",
+                APP_ID,
+                APP_VERSION,
+                COMMANDS.len(),
+                json.len()
+            ),
+        );
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "status") {
+        state.set_status(
+            StatusTone::Ok,
+            format!(
+                "{} hits | {} | {} | {} | {} indexed ({} pinned)",
+                state.hits.len(),
+                state.scope.label(),
+                state.mode.label(),
+                state.sort.label(),
+                state.stats.total_entries,
+                state.pinned_paths.len()
+            ),
+        );
+        return SemanticOutcome::Ok;
+    }
+
+    SemanticOutcome::Unsupported
+}
+
 /// Dispatch a direct semantic action (`OP_SEMANTIC_ACT`) against `QuickFindState`.
 pub fn handle_semantic_act(
     state: &mut QuickFindState,
@@ -844,6 +1370,20 @@ pub fn handle_semantic_act(
     action: SemanticAction<'_>,
     fx: &mut SemanticSideEffects,
 ) -> SemanticOutcome {
+    // 0. Reserved App Command Controller (`NID_APP_CTL = 1`)
+    if node_id == NID_APP_CTL {
+        return match action {
+            SemanticAction::Command(cmd) | SemanticAction::SetValue(cmd) => {
+                execute_command(state, cmd, fx)
+            }
+            SemanticAction::Invoke | SemanticAction::Focus => execute_command(state, "status", fx),
+            SemanticAction::Toggle
+            | SemanticAction::Select
+            | SemanticAction::Scroll(_)
+            | SemanticAction::Adjust(_) => SemanticOutcome::Unsupported,
+        };
+    }
+
     // 1. Search textbox
     if node_id == NODE_SEARCH_INPUT {
         return match action {
@@ -857,11 +1397,7 @@ pub fn handle_semantic_act(
                 } else {
                     state.set_status(
                         StatusTone::Info,
-                        format!(
-                            "Query '{}' ({} matches)",
-                            state.query,
-                            state.hits.len()
-                        ),
+                        format!("Query '{}' ({} matches)", state.query, state.hits.len()),
                     );
                 }
                 fx.sync_preview = true;
@@ -873,7 +1409,11 @@ pub fn handle_semantic_act(
                 state.set_status(StatusTone::Info, "Search box focused.");
                 SemanticOutcome::Ok
             }
-            _ => SemanticOutcome::Unsupported,
+            SemanticAction::Command(cmd) => execute_command(state, cmd, fx),
+            SemanticAction::Toggle
+            | SemanticAction::Select
+            | SemanticAction::Scroll(_)
+            | SemanticAction::Adjust(_) => SemanticOutcome::Unsupported,
         };
     }
 
@@ -886,7 +1426,12 @@ pub fn handle_semantic_act(
                 fx.sync_preview = true;
                 SemanticOutcome::Ok
             }
-            _ => SemanticOutcome::Unsupported,
+            SemanticAction::SetValue(_)
+            | SemanticAction::Toggle
+            | SemanticAction::Focus
+            | SemanticAction::Scroll(_)
+            | SemanticAction::Adjust(_)
+            | SemanticAction::Command(_) => SemanticOutcome::Unsupported,
         };
     }
 
@@ -911,7 +1456,7 @@ pub fn handle_semantic_act(
         };
     }
 
-    // 4. Toolbar buttons
+    // 4. Toolbar buttons & Results ScrollArea
     match node_id {
         NODE_BTN_CLEAR => {
             return match action {
@@ -941,6 +1486,22 @@ pub fn handle_semantic_act(
                     fx.sync_preview = true;
                     SemanticOutcome::Ok
                 }
+                SemanticAction::Adjust(arg) => {
+                    const ALL: [SizeFilter; 4] = [
+                        SizeFilter::Any,
+                        SizeFilter::Over1K,
+                        SizeFilter::Over10K,
+                        SizeFilter::Over100K,
+                    ];
+                    let cur = ALL.iter().position(|&s| s == state.size_filter).unwrap_or(0) as i32;
+                    if let Some(next) = parse_adjust_delta(arg, cur, 1, 0, 3) {
+                        state.set_size_filter(ALL[next as usize]);
+                        fx.sync_preview = true;
+                        SemanticOutcome::Ok
+                    } else {
+                        SemanticOutcome::Unsupported
+                    }
+                }
                 _ => SemanticOutcome::Unsupported,
             };
         }
@@ -951,6 +1512,23 @@ pub fn handle_semantic_act(
                     fx.persist = true;
                     fx.sync_preview = true;
                     SemanticOutcome::Ok
+                }
+                SemanticAction::Adjust(arg) => {
+                    const ALL: [SortMode; 4] = [
+                        SortMode::Relevance,
+                        SortMode::NameAsc,
+                        SortMode::SizeDesc,
+                        SortMode::ExtAsc,
+                    ];
+                    let cur = ALL.iter().position(|&s| s == state.sort).unwrap_or(0) as i32;
+                    if let Some(next) = parse_adjust_delta(arg, cur, 1, 0, 3) {
+                        state.set_sort(ALL[next as usize]);
+                        fx.persist = true;
+                        fx.sync_preview = true;
+                        SemanticOutcome::Ok
+                    } else {
+                        SemanticOutcome::Unsupported
+                    }
                 }
                 _ => SemanticOutcome::Unsupported,
             };
@@ -963,6 +1541,23 @@ pub fn handle_semantic_act(
                     fx.sync_preview = true;
                     SemanticOutcome::Ok
                 }
+                SemanticAction::Adjust(arg) => {
+                    const ALL: [MatchMode; 4] = [
+                        MatchMode::Fuzzy,
+                        MatchMode::Exact,
+                        MatchMode::Glob,
+                        MatchMode::Regex,
+                    ];
+                    let cur = ALL.iter().position(|&m| m == state.mode).unwrap_or(0) as i32;
+                    if let Some(next) = parse_adjust_delta(arg, cur, 1, 0, 3) {
+                        state.set_mode(ALL[next as usize]);
+                        fx.persist = true;
+                        fx.sync_preview = true;
+                        SemanticOutcome::Ok
+                    } else {
+                        SemanticOutcome::Unsupported
+                    }
+                }
                 _ => SemanticOutcome::Unsupported,
             };
         }
@@ -973,7 +1568,13 @@ pub fn handle_semantic_act(
                     state.set_status(StatusTone::Info, "Results list focused.");
                     SemanticOutcome::Ok
                 }
-                _ => SemanticOutcome::Unsupported,
+                SemanticAction::Scroll(arg) => handle_results_scroll(state, arg),
+                SemanticAction::Adjust(arg) => handle_results_adjust(state, arg, fx),
+                SemanticAction::Invoke
+                | SemanticAction::SetValue(_)
+                | SemanticAction::Toggle
+                | SemanticAction::Select
+                | SemanticAction::Command(_) => SemanticOutcome::Unsupported,
             };
         }
         _ => {}
@@ -1070,7 +1671,11 @@ pub fn handle_semantic_act(
                 }
                 SemanticOutcome::Ok
             }
-            _ => SemanticOutcome::Unsupported,
+            SemanticAction::Scroll(arg) => handle_results_scroll(state, arg),
+            SemanticAction::Adjust(arg) => handle_results_adjust(state, arg, fx),
+            SemanticAction::SetValue(_)
+            | SemanticAction::Toggle
+            | SemanticAction::Command(_) => SemanticOutcome::Unsupported,
         };
     }
 
@@ -1103,7 +1708,10 @@ mod tests {
     use super::*;
     use crate::engine::{compute_stats, fallback_sample_entries};
     use crate::layout::{WIN_H, WIN_W};
-    use app_semantic::{Role, ST_CHECKED, ST_FOCUSED, ST_SELECTED};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SCHEMA_JSON_MAX,
+        ST_CHECKED, ST_FOCUSED, ST_SELECTED,
+    };
 
     fn make_state() -> QuickFindState {
         let entries = fallback_sample_entries();
@@ -1120,8 +1728,14 @@ mod tests {
 
         // 1. Default state (Preview tab, All scope, populated hits)
         let tree = build_semantic_tree(&st, &layout);
-        tree.assert_valid(WIN_W as i32, WIN_H as i32);
+        tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert!(tree.len() <= app_semantic::MAX_NODES);
+        assert_eq!(tree.find(NID_APP_CTL).unwrap().role, Role::Command);
+        assert_eq!(tree.find(NODE_RESULTS_LIST).unwrap().role, Role::ScrollArea);
+        assert_eq!(
+            tree.find(NODE_RESULT_ROW_BASE).unwrap().parent_id,
+            NODE_RESULTS_LIST
+        );
         assert_eq!(tree.find(NODE_SEARCH_INPUT).unwrap().role, Role::Textbox);
         assert_ne!(tree.find(NODE_SEARCH_INPUT).unwrap().states & ST_FOCUSED, 0);
         assert_ne!(tree.find(NODE_TAB_SCOPE_ALL).unwrap().states & ST_SELECTED, 0);
@@ -1129,11 +1743,15 @@ mod tests {
         assert!(tree.find(NODE_STATUS).unwrap().value.contains("Indexed"));
         assert!(tree.find(NODE_HITS_SUMMARY).unwrap().value.contains("hits"));
 
-        // 2. Queries tab active (presets exposed, preview readouts omitted)
+        // 2. Queries tab active (presets exposed under NODE_PRESETS_LIST, preview readouts omitted)
         st.set_inspector_tab(InspectorTab::Queries);
         let q_tree = build_semantic_tree(&st, &layout);
-        q_tree.assert_valid(WIN_W as i32, WIN_H as i32);
-        assert!(q_tree.find(NODE_PRESET_ROW_BASE).is_some());
+        q_tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+        assert!(q_tree.find(NODE_PRESETS_LIST).is_some());
+        assert_eq!(
+            q_tree.find(NODE_PRESET_ROW_BASE).unwrap().parent_id,
+            NODE_PRESETS_LIST
+        );
         assert!(q_tree.find(NODE_PREVIEW_CONTENT).is_none());
         assert_ne!(
             q_tree.find(NODE_TAB_INSPECTOR_QUERIES).unwrap().states & ST_SELECTED,
@@ -1144,7 +1762,7 @@ mod tests {
         st.set_query("definitely_no_such_file_xyz_999");
         st.sync_preview_pure();
         let empty_tree = build_semantic_tree(&st, &layout);
-        empty_tree.assert_valid(WIN_W as i32, WIN_H as i32);
+        empty_tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert!(empty_tree.find(NODE_BTN_ACTION_OPEN).is_none());
         assert!(empty_tree.find(NODE_RESULT_ROW_BASE).is_none());
         assert_eq!(empty_tree.find(NODE_RESULTS_LIST).unwrap().value, "0 matches");
@@ -1167,7 +1785,7 @@ mod tests {
         assert!(st.hits.iter().all(|h| st.entries[h.index].ext == "md"));
         st.sync_preview_pure();
         let md_tree = build_semantic_tree(&st, &layout);
-        md_tree.assert_valid(WIN_W as i32, WIN_H as i32);
+        md_tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert_eq!(md_tree.find(NODE_SEARCH_INPUT).unwrap().value, "ext:md");
 
         // Toggle on Pin Selected Item checks the checkbox and marks persist
@@ -1291,5 +1909,159 @@ mod tests {
             handle_semantic_act(&mut st, NODE_BTN_ACTION_OPEN, SemanticAction::Invoke, &mut fx),
             SemanticOutcome::NotFound
         );
+    }
+
+    #[test]
+    fn semantic_v3_commands_set_value_fallback_scroll_adjust_regex_and_logger() {
+        let layout = Layout::compute();
+        let mut st = make_state();
+        let mut fx = SemanticSideEffects::default();
+
+        // 1. NID_APP_CTL Command + SetValue fallback
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("mode regex"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.mode, MatchMode::Regex);
+
+        assert_eq!(
+            handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::SetValue(r"query \.(rs|md)$"),
+                &mut fx
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(!st.hits.is_empty());
+        assert!(st
+            .hits
+            .iter()
+            .all(|h| matches!(st.entries[h.index].ext.as_str(), "rs" | "md")));
+
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("mode glob"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.mode, MatchMode::Glob);
+
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("clear"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("mode fuzzy"), &mut fx),
+            SemanticOutcome::Ok
+        );
+
+        // Scope, size, sort, select, pin, copy, open, inspector, preset, reindex
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("scope docs"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.scope, Scope::Docs);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("size 1k"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.size_filter, SizeFilter::Over1K);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("sort size"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.sort, SortMode::SizeDesc);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("clear"), &mut fx),
+            SemanticOutcome::Ok
+        );
+
+        // 2. Scroll & Adjust on NODE_RESULTS_LIST and toolbar controls
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_RESULTS_LIST, SemanticAction::Scroll("down"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert!(st.scroll >= 1);
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_RESULTS_LIST, SemanticAction::Scroll("top"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.scroll, 0);
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_RESULTS_LIST, SemanticAction::Adjust("+3"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.selected, 3);
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_BTN_MATCH_MODE, SemanticAction::Adjust("max"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.mode, MatchMode::Regex);
+        assert_eq!(
+            handle_semantic_act(&mut st, NODE_BTN_MATCH_MODE, SemanticAction::Adjust("min"), &mut fx),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.mode, MatchMode::Fuzzy);
+
+        // Pin, copy, open, inspector, preset, reindex, help, schema, status
+        for cmd in [
+            "pin on",
+            "pin off",
+            "copy",
+            "open",
+            "inspector queries",
+            "preset 0",
+            "reindex",
+            "help",
+            "schema",
+            "status",
+        ] {
+            fx = SemanticSideEffects::default();
+            assert_eq!(
+                handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command(cmd), &mut fx),
+                SemanticOutcome::Ok,
+                "expected Ok for command: {cmd}"
+            );
+        }
+
+        for bad in ["", "unknown", "scope pluto", "size huge", "sort color", "mode magic", "inspector foo", "preset 99", "select 9999"] {
+            assert_eq!(
+                handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command(bad), &mut fx),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for command: {bad}"
+            );
+        }
+
+        // 3. Logged dispatch + bounded & redacted SemanticLogger contract
+        let mut logger = SemanticLogger::new("quickfind");
+        let tree_snap = build_semantic_tree(&st, &layout);
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            77,
+            Some(SemanticAction::SetValue("status")),
+            &mut logger,
+            1000,
+            Some(&tree_snap),
+            |nid, act| handle_semantic_act(&mut st, nid, act, &mut fx),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_logger_bounded_and_redacted(&mut logger);
+        assert_logger_bounded_and_redacted(&mut st.sem_log);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_synced_with_file() {
+        let layout = Layout::compute();
+        let st = make_state();
+        let json = schema_json(&st, &layout);
+        assert!(json.len() <= SCHEMA_JSON_MAX, "schema exceeds 8 KiB: {}", json.len());
+        assert!(json.contains("\"app_id\":\"quickfind\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(json.contains(&needle), "missing verb {}", cmd.verb);
+        }
+        let on_disk = include_str!("../semantic.schema.json").trim();
+        assert!(on_disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(on_disk, json, "semantic.schema.json must match schema_json(&default_state, &layout)");
     }
 }

@@ -2,6 +2,7 @@
 //! 24-level Undo/Redo history, and studio-io WAV / `.sfx.json` document controller.
 
 use alloc::{format, string::String, vec, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use studio_io::FsBackend;
 
 use crate::export::{
@@ -12,6 +13,21 @@ use crate::model::{
     MAX_PATCHES, MAX_UNDO, SAMPLE_RATE,
 };
 use crate::synth::{format_db_tenths, synthesize_pcm, WaveformAnalysis};
+
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 
 /// Pure-integer deterministic XorShift32 PRNG.
 #[derive(Debug, Clone, Copy)]
@@ -350,6 +366,7 @@ pub struct RetroSfxDoc {
     pub dirty: bool,
     pub audition_count: u32,
     pub bank_scroll: usize,
+    pub sem_log: SemanticLogger,
     undo_stack: Vec<BankSnapshot>,
     redo_stack: Vec<BankSnapshot>,
 }
@@ -366,6 +383,25 @@ impl RetroSfxDoc {
             "Ready: {} ({} ms, Peak {}, {} Hz 16-bit)",
             patches[selected].name, analysis.duration_ms, db, SAMPLE_RATE
         );
+        let mut sem_log = SemanticLogger::new("retrosfx");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "retrosfx",
+            &format!(
+                "patches={} active={} {}ms",
+                patches.len(),
+                patches[selected].name,
+                analysis.duration_ms
+            ),
+        );
         Self {
             patches,
             selected,
@@ -378,6 +414,7 @@ impl RetroSfxDoc {
             dirty: false,
             audition_count: 0,
             bank_scroll: 0,
+            sem_log,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -483,6 +520,49 @@ impl RetroSfxDoc {
         }
     }
 
+    pub fn scroll_bank(&mut self, arg: &str) -> bool {
+        const VIS: usize = 8;
+        let s = arg.trim();
+        if s.is_empty() {
+            return false;
+        }
+        let max_s = self.patches.len().saturating_sub(VIS);
+        let next = if s.eq_ignore_ascii_case("up") {
+            self.bank_scroll.saturating_sub(1)
+        } else if s.eq_ignore_ascii_case("down") {
+            (self.bank_scroll + 1).min(max_s)
+        } else if s.eq_ignore_ascii_case("page_up") || s.eq_ignore_ascii_case("pgup") {
+            self.bank_scroll.saturating_sub(VIS)
+        } else if s.eq_ignore_ascii_case("page_down") || s.eq_ignore_ascii_case("pgdn") {
+            (self.bank_scroll + VIS).min(max_s)
+        } else if s.eq_ignore_ascii_case("top") || s.eq_ignore_ascii_case("home") {
+            0
+        } else if s.eq_ignore_ascii_case("bottom") || s.eq_ignore_ascii_case("end") {
+            max_s
+        } else if let Some(rest) = s.strip_prefix('+') {
+            let Ok(d) = rest.parse::<usize>() else {
+                return false;
+            };
+            self.bank_scroll.saturating_add(d).min(max_s)
+        } else if let Some(rest) = s.strip_prefix('-') {
+            let Ok(d) = rest.parse::<usize>() else {
+                return false;
+            };
+            self.bank_scroll.saturating_sub(d)
+        } else if let Some(rest) = s.strip_prefix('=') {
+            let Ok(v) = rest.trim().parse::<usize>() else {
+                return false;
+            };
+            v.min(max_s)
+        } else if let Ok(v) = s.parse::<usize>() {
+            v.min(max_s)
+        } else {
+            return false;
+        };
+        self.bank_scroll = next;
+        true
+    }
+
     pub fn select_patch(&mut self, idx: usize) -> bool {
         if idx >= self.patches.len() {
             return false;
@@ -504,6 +584,13 @@ impl RetroSfxDoc {
     pub fn new_patch(&mut self) -> bool {
         if self.patches.len() >= MAX_PATCHES {
             self.status = format!("Bank full (max {MAX_PATCHES} patches)");
+            self.sem_log.log_error(
+                now_ms(),
+                NID_APP_CTL,
+                "patch.new",
+                "SFX Bank",
+                "bank full",
+            );
             return false;
         }
         self.push_undo();
@@ -527,6 +614,13 @@ impl RetroSfxDoc {
     pub fn duplicate_patch(&mut self) -> bool {
         if self.patches.len() >= MAX_PATCHES {
             self.status = format!("Bank full (max {MAX_PATCHES} patches)");
+            self.sem_log.log_error(
+                now_ms(),
+                NID_APP_CTL,
+                "patch.dup",
+                "SFX Bank",
+                "bank full",
+            );
             return false;
         }
         self.push_undo();
@@ -547,6 +641,13 @@ impl RetroSfxDoc {
     pub fn delete_patch(&mut self) -> bool {
         if self.patches.len() <= 1 {
             self.status = String::from("Cannot delete the last remaining patch");
+            self.sem_log.log_error(
+                now_ms(),
+                NID_APP_CTL,
+                "patch.del",
+                "SFX Bank",
+                "cannot delete last patch",
+            );
             return false;
         }
         self.push_undo();
@@ -654,15 +755,32 @@ impl RetroSfxDoc {
         self.resynth();
         let path = wav_path_for_patch(&self.patches[self.selected].name);
         let bytes = encode_patch_wav(&self.pcm);
-        fs.write_file(&path, &bytes)?;
-        self.status = format!("Exported WAV: {} ({} B)", path, bytes.len());
-        Ok(path)
+        let ts = now_ms();
+        match fs.write_file(&path, &bytes) {
+            Ok(()) => {
+                self.status = format!("Exported WAV: {} ({} B)", path, bytes.len());
+                self.sem_log.log_file(
+                    ts,
+                    LogActor::App,
+                    "wav.export",
+                    &path,
+                    &format!("{}B {}ms", bytes.len(), self.analysis.duration_ms),
+                );
+                Ok(path)
+            }
+            Err(e) => {
+                self.sem_log
+                    .log_error(ts, NID_APP_CTL, "wav.export", &path, &e);
+                Err(e)
+            }
+        }
     }
 
     /// Batch export every patch in the SFX bank to `/home/sfx_<name>.wav`.
     pub fn export_all_wavs<F: FsBackend>(&mut self, fs: &mut F) -> Result<Vec<String>, String> {
         let mut paths = Vec::with_capacity(self.patches.len());
         let mut total_bytes = 0usize;
+        let ts = now_ms();
         for (idx, patch) in self.patches.iter().enumerate() {
             let pcm = synthesize_pcm(&patch.params);
             let wav = encode_patch_wav(&pcm);
@@ -671,7 +789,11 @@ impl RetroSfxDoc {
                 let stem = crate::export::sanitize_filename_stem(&patch.name);
                 path = format!("/home/sfx_{}_{}.wav", stem, idx + 1);
             }
-            fs.write_file(&path, &wav)?;
+            if let Err(e) = fs.write_file(&path, &wav) {
+                self.sem_log
+                    .log_error(ts, NID_APP_CTL, "wav.export_all", &path, &e);
+                return Err(e);
+            }
             total_bytes += wav.len();
             paths.push(path);
         }
@@ -679,6 +801,13 @@ impl RetroSfxDoc {
             "Batch exported {} WAVs to /home/ ({} KB)",
             paths.len(),
             total_bytes / 1024
+        );
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "wav.export_all",
+            "/home/",
+            &format!("{} files, {}B", paths.len(), total_bytes),
         );
         Ok(paths)
     }
@@ -691,10 +820,26 @@ impl RetroSfxDoc {
             self.bank_path.clone()
         };
         let json = serialize_bank_json(&self.patches, self.selected);
-        fs.write_file(&path, json.as_bytes())?;
-        self.dirty = false;
-        self.status = format!("Saved {} patches -> {}", self.patches.len(), path);
-        Ok(path)
+        let ts = now_ms();
+        match fs.write_file(&path, json.as_bytes()) {
+            Ok(()) => {
+                self.dirty = false;
+                self.status = format!("Saved {} patches -> {}", self.patches.len(), path);
+                self.sem_log.log_file(
+                    ts,
+                    LogActor::App,
+                    "bank.save",
+                    &path,
+                    &format!("{} patches, {}B", self.patches.len(), json.len()),
+                );
+                Ok(path)
+            }
+            Err(e) => {
+                self.sem_log
+                    .log_error(ts, NID_APP_CTL, "bank.save", &path, &e);
+                Err(e)
+            }
+        }
     }
 
     /// Load a `.sfx.json` patch bank from filesystem.
@@ -704,9 +849,32 @@ impl RetroSfxDoc {
         } else {
             self.bank_path.clone()
         };
-        let data = fs.read_file(&path, 512 * 1024)?;
-        let text = core::str::from_utf8(&data).map_err(|_| String::from("Invalid UTF-8 file"))?;
-        let (patches, sel) = parse_bank_json(text)?;
+        let ts = now_ms();
+        let data = match fs.read_file(&path, 512 * 1024) {
+            Ok(d) => d,
+            Err(e) => {
+                self.sem_log
+                    .log_error(ts, NID_APP_CTL, "bank.load", &path, &e);
+                return Err(e);
+            }
+        };
+        let text = match core::str::from_utf8(&data) {
+            Ok(t) => t,
+            Err(_) => {
+                let err = String::from("Invalid UTF-8 file");
+                self.sem_log
+                    .log_error(ts, NID_APP_CTL, "bank.load", &path, &err);
+                return Err(err);
+            }
+        };
+        let (patches, sel) = match parse_bank_json(text) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                self.sem_log
+                    .log_error(ts, NID_APP_CTL, "bank.load", &path, &e);
+                return Err(e);
+            }
+        };
         self.push_undo();
         let count = patches.len();
         self.patches = patches;
@@ -716,6 +884,13 @@ impl RetroSfxDoc {
         self.resynth();
         self.dirty = false;
         self.status = format!("Loaded {} patches from {}", count, path);
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "bank.load",
+            &path,
+            &format!("{count} patches"),
+        );
         Ok(count)
     }
 }

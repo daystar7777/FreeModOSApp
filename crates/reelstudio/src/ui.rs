@@ -5,6 +5,7 @@
 //! mini-map, 3-track beat-sync timeline, and zero-overflow `uitk::fonts::text_width` text.
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::{NativeFs, RgbaImage};
 use uitk::{
@@ -19,7 +20,7 @@ use winproto::{
     VK_DELETE, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, WS_VISIBLE,
 };
 
-use crate::engine::ReelDocument;
+use crate::engine::{now_ms, ReelDocument};
 use crate::layout::{
     self, UiTarget, AUDIO_TRACK_RECT, CAPTION_TRACK_RECT, LANE_LEFT, LANE_WIDTH, LEFT_PANEL_RECT,
     PHONE_BEZEL_RECT, PHONE_SCREEN_RECT, RIGHT_PANEL_RECT, RULER_RECT, STAGE_PANEL_RECT,
@@ -31,7 +32,16 @@ use crate::model::{
     PAN_Y_MIN, ZOOM_MAX, ZOOM_MIN,
 };
 use crate::render::{render_crop_minimap, render_vertical_frame};
-use crate::semantic;
+use crate::semantic::{
+    self, NID_APP_CTL, NID_BEAT_SNAP, NID_BPM_BASE, NID_CAPTION_INPUT, NID_CLIP_BASE,
+    NID_EXPORT_FFMPEG, NID_EXPORT_GIF, NID_EXPORT_PNG, NID_EXPORT_SRT, NID_HOOK_INPUT, NID_LOAD,
+    NID_LOOK_BASE, NID_LOOP, NID_NEW, NID_PAN_X_DEC, NID_PAN_X_INC, NID_PAN_X_SLIDER,
+    NID_PAN_Y_DEC, NID_PAN_Y_INC, NID_PAN_Y_SLIDER, NID_PATH_INPUT, NID_PLAY_PAUSE,
+    NID_POSITION_BASE, NID_REDO, NID_REFRAME_BASE, NID_RELOAD_DEMO, NID_SAFE_BASE, NID_SAVE,
+    NID_SNAP_CUT, NID_STAGE, NID_TEMPLATE_BASE, NID_TIMELINE_RULER, NID_TL_ADD, NID_TL_DEL,
+    NID_TL_DUP, NID_TL_NEXT, NID_TL_PREV, NID_TL_START, NID_TL_TRIM_LONGER, NID_TL_TRIM_SHORTER,
+    NID_UNDO, NID_ZOOM_DEC, NID_ZOOM_INC, NID_ZOOM_SLIDER,
+};
 
 const PLAYBACK_STEP_MS: u32 = 50; // 20 fps smooth software playback
 
@@ -195,6 +205,23 @@ impl App {
         self.next_tick_ns = now.saturating_add((PLAYBACK_STEP_MS as u64) * 1_000_000);
     }
 
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "reelstudio",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
     fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
         let tree = semantic::build_semantic_tree(&self.doc);
         tree.commit_if_changed(client, win, &mut self.semantic_hash);
@@ -234,6 +261,7 @@ impl App {
     }
 
     fn handle_ui_click(&mut self, target: UiTarget, px: i32, py: i32) {
+        let ts = now_ms();
         // Clicking any non-input clears keyboard focus
         if !matches!(
             target,
@@ -243,63 +271,87 @@ impl App {
         }
 
         match target {
-            UiTarget::NewProj => self.doc.new_blank_project(),
+            UiTarget::NewProj => {
+                self.doc.new_blank_project();
+                self.doc.sem_log.log_human(ts, NID_NEW, "new", "project", "blank 9:16");
+            }
             UiTarget::SaveProj => {
                 if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
                     self.doc.status = format!("Save failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_SAVE, "save", "project", &self.doc.project_path);
                 }
             }
             UiTarget::LoadProj => {
                 if let Err(e) = self.doc.load_project_from_fs(&self.fs) {
                     self.doc.status = format!("Load failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_LOAD, "load", "project", &self.doc.project_path);
                 }
             }
             UiTarget::ExportGif => {
                 if let Err(e) = self.doc.export_gif_to_fs(&mut self.fs) {
                     self.doc.status = format!("GIF export failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_EXPORT_GIF, "export.gif", "reel_preview.gif", "ok");
                 }
             }
             UiTarget::ExportPng => {
                 if let Err(e) = self.doc.export_cover_png_to_fs(&mut self.fs) {
                     self.doc.status = format!("PNG export failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_EXPORT_PNG, "export.png", "reel_cover.png", "ok");
                 }
             }
             UiTarget::ExportSrt => {
                 if let Err(e) = self.doc.export_srt_to_fs(&mut self.fs) {
                     self.doc.status = format!("SRT export failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_EXPORT_SRT, "export.srt", "reel_captions.srt", "ok");
                 }
             }
             UiTarget::ExportFfmpeg => {
                 if let Err(e) = self.doc.export_ffmpeg_to_fs(&mut self.fs) {
                     self.doc.status = format!("FFmpeg export failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, NID_EXPORT_FFMPEG, "export.ffmpeg", "reel_render.sh", "ok");
                 }
             }
             UiTarget::Undo => {
                 self.doc.undo();
+                self.doc.sem_log.log_human(ts, NID_UNDO, "undo", "history", &self.doc.status);
             }
             UiTarget::Redo => {
                 self.doc.redo();
+                self.doc.sem_log.log_human(ts, NID_REDO, "redo", "history", &self.doc.status);
             }
             UiTarget::SafeZoneBtn(i) => {
                 if let Some(&sz) = SafeZone::ALL.get(i) {
                     self.doc.set_safe_zone(sz);
+                    self.doc.sem_log.log_human(ts, NID_SAFE_BASE + i as u32, "safe_zone", sz.name(), sz.key());
                 }
             }
-            UiTarget::LoopToggle => self.doc.toggle_loop(),
+            UiTarget::LoopToggle => {
+                self.doc.toggle_loop();
+                self.doc.sem_log.log_human(ts, NID_LOOP, "toggle", "Loop Playback", if self.doc.project.loop_playback { "on" } else { "off" });
+            }
             UiTarget::ReloadDemo => {
                 self.doc.reload_showcase();
                 self.reset_playback_timer();
+                self.doc.sem_log.log_human(ts, NID_RELOAD_DEMO, "demo", "project", "showcase");
             }
             UiTarget::PlayPause => {
                 self.doc.toggle_play();
                 if self.doc.playing {
                     self.reset_playback_timer();
                 }
+                self.doc.sem_log.log_human(ts, NID_PLAY_PAUSE, "play", "transport", if self.doc.playing { "playing" } else { "paused" });
             }
 
             UiTarget::ReframePresetBtn(i) => {
                 if let Some(&pr) = ReframePreset::ALL.get(i) {
                     self.doc.set_reframe_preset(pr);
+                    self.doc.sem_log.log_human(ts, NID_REFRAME_BASE + i as u32, "reframe", pr.name(), pr.key());
                 }
             }
             UiTarget::PanXTrack => {
@@ -308,26 +360,51 @@ impl App {
                 self.doc.set_pan_live_no_undo(v, self.doc.active().pan_y);
                 self.drag = DragMode::PanXSlider;
             }
-            UiTarget::PanXDec => self.doc.adjust_pan_x(-10),
-            UiTarget::PanXInc => self.doc.adjust_pan_x(10),
+            UiTarget::PanXDec => {
+                self.doc.adjust_pan_x(-10);
+                let v = self.doc.active().pan_x;
+                self.doc.sem_log.log_human(ts, NID_PAN_X_DEC, "pan_x", "Horizontal Pan", &format!("{:+}%", v));
+            }
+            UiTarget::PanXInc => {
+                self.doc.adjust_pan_x(10);
+                let v = self.doc.active().pan_x;
+                self.doc.sem_log.log_human(ts, NID_PAN_X_INC, "pan_x", "Horizontal Pan", &format!("{:+}%", v));
+            }
             UiTarget::PanYTrack => {
                 self.doc.push_undo();
                 let v = layout::pan_y_from_track(px);
                 self.doc.set_pan_live_no_undo(self.doc.active().pan_x, v);
                 self.drag = DragMode::PanYSlider;
             }
-            UiTarget::PanYDec => self.doc.adjust_pan_y(-5),
-            UiTarget::PanYInc => self.doc.adjust_pan_y(5),
+            UiTarget::PanYDec => {
+                self.doc.adjust_pan_y(-5);
+                let v = self.doc.active().pan_y;
+                self.doc.sem_log.log_human(ts, NID_PAN_Y_DEC, "pan_y", "Vertical Pan", &format!("{:+}%", v));
+            }
+            UiTarget::PanYInc => {
+                self.doc.adjust_pan_y(5);
+                let v = self.doc.active().pan_y;
+                self.doc.sem_log.log_human(ts, NID_PAN_Y_INC, "pan_y", "Vertical Pan", &format!("{:+}%", v));
+            }
             UiTarget::ZoomTrack => {
                 let v = layout::zoom_from_track(px);
                 self.doc.set_zoom_pct(v);
                 self.drag = DragMode::ZoomSlider;
             }
-            UiTarget::ZoomDec => self.doc.adjust_zoom(-10),
-            UiTarget::ZoomInc => self.doc.adjust_zoom(10),
+            UiTarget::ZoomDec => {
+                self.doc.adjust_zoom(-10);
+                let z = self.doc.active().zoom_pct;
+                self.doc.sem_log.log_human(ts, NID_ZOOM_DEC, "zoom", "Reframe Zoom", &format!("{}%", z));
+            }
+            UiTarget::ZoomInc => {
+                self.doc.adjust_zoom(10);
+                let z = self.doc.active().zoom_pct;
+                self.doc.sem_log.log_human(ts, NID_ZOOM_INC, "zoom", "Reframe Zoom", &format!("{}%", z));
+            }
             UiTarget::ColorLookBtn(i) => {
                 if let Some(&look) = ColorLook::ALL.get(i) {
                     self.doc.set_color_look(look);
+                    self.doc.sem_log.log_human(ts, NID_LOOK_BASE + i as u32, "look", look.name(), look.key());
                 }
             }
 
@@ -347,42 +424,83 @@ impl App {
                 self.doc.push_undo();
                 self.doc.focus = FocusField::HookText;
                 self.doc.status = String::from("Editing Hook Headline — Enter to confirm");
+                self.doc.sem_log.log_human(ts, NID_HOOK_INPUT, "focus", "Hook Headline", "editing");
             }
             UiTarget::CaptionInput => {
                 self.doc.push_undo();
                 self.doc.focus = FocusField::CaptionText;
                 self.doc.status = String::from("Editing Caption Subtitle — Enter to confirm");
+                self.doc.sem_log.log_human(ts, NID_CAPTION_INPUT, "focus", "Caption Subtitle", "editing");
             }
             UiTarget::TemplateBtn(i) => {
                 if let Some(&tpl) = TitleTemplate::ALL.get(i) {
                     self.doc.set_title_template(tpl);
+                    self.doc.sem_log.log_human(ts, NID_TEMPLATE_BASE + i as u32, "template", tpl.name(), tpl.key());
                 }
             }
             UiTarget::PositionBtn(i) => {
                 if let Some(&pos) = TitlePosition::ALL.get(i) {
                     self.doc.set_title_position(pos);
+                    self.doc.sem_log.log_human(ts, NID_POSITION_BASE + i as u32, "position", pos.name(), pos.key());
                 }
             }
             UiTarget::ProjectPathInput => {
                 self.doc.focus = FocusField::ProjectPath;
                 self.doc.status = String::from("Editing .reel.json path — Enter to save");
+                self.doc.sem_log.log_human(ts, NID_PATH_INPUT, "focus", "Project File Path", "editing");
             }
 
-            UiTarget::TlStart => self.doc.jump_to_start(),
-            UiTarget::TlPrevClip => self.doc.prev_clip(),
-            UiTarget::TlNextClip => self.doc.next_clip(),
-            UiTarget::TlAddClip => self.doc.add_clip(),
-            UiTarget::TlDupClip => self.doc.duplicate_active_clip(),
-            UiTarget::TlDelClip => self.doc.delete_active_clip(),
-            UiTarget::TlTrimShorter => self.doc.trim_active_clip(-1),
-            UiTarget::TlTrimLonger => self.doc.trim_active_clip(1),
+            UiTarget::TlStart => {
+                self.doc.jump_to_start();
+                self.doc.sem_log.log_human(ts, NID_TL_START, "seek", "playhead", "0ms");
+            }
+            UiTarget::TlPrevClip => {
+                self.doc.prev_clip();
+                let nm = self.doc.active().name.clone();
+                self.doc.sem_log.log_human(ts, NID_TL_PREV, "clip.select", &nm, "prev");
+            }
+            UiTarget::TlNextClip => {
+                self.doc.next_clip();
+                let nm = self.doc.active().name.clone();
+                self.doc.sem_log.log_human(ts, NID_TL_NEXT, "clip.select", &nm, "next");
+            }
+            UiTarget::TlAddClip => {
+                self.doc.add_clip();
+                self.doc.sem_log.log_human(ts, NID_TL_ADD, "clip.add", "timeline", &format!("{} clips", self.doc.project.clips.len()));
+            }
+            UiTarget::TlDupClip => {
+                self.doc.duplicate_active_clip();
+                self.doc.sem_log.log_human(ts, NID_TL_DUP, "clip.dup", "timeline", &format!("{} clips", self.doc.project.clips.len()));
+            }
+            UiTarget::TlDelClip => {
+                self.doc.delete_active_clip();
+                self.doc.sem_log.log_human(ts, NID_TL_DEL, "clip.delete", "timeline", &format!("{} clips", self.doc.project.clips.len()));
+            }
+            UiTarget::TlTrimShorter => {
+                self.doc.trim_active_clip(-1);
+                let dur = self.doc.active().duration_ms;
+                self.doc.sem_log.log_human(ts, NID_TL_TRIM_SHORTER, "clip.trim", "timeline", &format!("-1 -> {}ms", dur));
+            }
+            UiTarget::TlTrimLonger => {
+                self.doc.trim_active_clip(1);
+                let dur = self.doc.active().duration_ms;
+                self.doc.sem_log.log_human(ts, NID_TL_TRIM_LONGER, "clip.trim", "timeline", &format!("+1 -> {}ms", dur));
+            }
             UiTarget::BpmBtn(i) => {
                 if let Some(&bpm) = BPM_PRESETS.get(i) {
                     self.doc.set_bpm(bpm);
+                    self.doc.sem_log.log_human(ts, NID_BPM_BASE + i as u32, "bpm", "tempo", &format!("{}bpm", bpm));
                 }
             }
-            UiTarget::BeatSnapToggle => self.doc.toggle_beat_snap(),
-            UiTarget::SnapCutBtn => self.doc.snap_active_clip_to_beat(),
+            UiTarget::BeatSnapToggle => {
+                self.doc.toggle_beat_snap();
+                self.doc.sem_log.log_human(ts, NID_BEAT_SNAP, "toggle", "Beat-Snap Grid", if self.doc.project.beat_snap { "on" } else { "off" });
+            }
+            UiTarget::SnapCutBtn => {
+                self.doc.snap_active_clip_to_beat();
+                let dur = self.doc.active().duration_ms;
+                self.doc.sem_log.log_human(ts, NID_SNAP_CUT, "clip.snap", "timeline", &format!("{}ms", dur));
+            }
             UiTarget::TimelineRuler => {
                 let total = self.doc.project.total_duration_ms();
                 let ms = layout::lane_x_to_ms(px, total);
@@ -391,11 +509,14 @@ impl App {
             }
             UiTarget::ClipBar(i) => {
                 self.doc.select_clip(i);
+                let nm = self.doc.active().name.clone();
+                self.doc.sem_log.log_human(ts, NID_CLIP_BASE + i as u32, "clip.select", &nm, &format!("C{}", i + 1));
             }
         }
     }
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
+        let ts = now_ms();
         let ctrl = (mods & MOD_CTRL) != 0;
 
         // Focused text input mode
@@ -404,15 +525,24 @@ impl App {
                 VK_ESCAPE => {
                     self.doc.focus = FocusField::None;
                     self.doc.status = String::from("Finished text editing");
+                    self.doc.sem_log.log_human(ts, NID_APP_CTL, "text.cancel", "editor", "esc");
                     return true;
                 }
                 VK_RETURN => {
-                    if self.doc.focus == FocusField::ProjectPath {
+                    let prev_focus = self.doc.focus;
+                    if prev_focus == FocusField::ProjectPath {
                         if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
                             self.doc.status = format!("Save failed: {e}");
                         }
                     } else {
                         self.doc.status = String::from("Applied title/caption text");
+                        if prev_focus == FocusField::HookText {
+                            let val = self.doc.active().hook_text.clone();
+                            self.doc.sem_log.log_human(ts, NID_HOOK_INPUT, "text.commit", "Hook Headline", &val);
+                        } else if prev_focus == FocusField::CaptionText {
+                            let val = self.doc.active().caption_text.clone();
+                            self.doc.sem_log.log_human(ts, NID_CAPTION_INPUT, "text.commit", "Caption Subtitle", &val);
+                        }
                     }
                     self.doc.focus = FocusField::None;
                     return true;
@@ -442,22 +572,39 @@ impl App {
         if ctrl {
             if let Some(b) = vk_to_ascii(vk, 0) {
                 match b.to_ascii_lowercase() {
-                    b'z' => return self.doc.undo(),
-                    b'y' => return self.doc.redo(),
+                    b'z' => {
+                        let ok = self.doc.undo();
+                        if ok {
+                            self.doc.sem_log.log_human(ts, NID_UNDO, "key.undo", "history", &self.doc.status);
+                        }
+                        return ok;
+                    }
+                    b'y' => {
+                        let ok = self.doc.redo();
+                        if ok {
+                            self.doc.sem_log.log_human(ts, NID_REDO, "key.redo", "history", &self.doc.status);
+                        }
+                        return ok;
+                    }
                     b's' => {
                         if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
                             self.doc.status = format!("Save failed: {e}");
+                        } else {
+                            self.doc.sem_log.log_human(ts, NID_SAVE, "key.save", "project", &self.doc.project_path);
                         }
                         return true;
                     }
                     b'e' => {
                         if let Err(e) = self.doc.export_gif_to_fs(&mut self.fs) {
                             self.doc.status = format!("GIF export failed: {e}");
+                        } else {
+                            self.doc.sem_log.log_human(ts, NID_EXPORT_GIF, "key.export_gif", "reel_preview.gif", "ok");
                         }
                         return true;
                     }
                     b'd' => {
                         self.doc.duplicate_active_clip();
+                        self.doc.sem_log.log_human(ts, NID_TL_DUP, "key.dup", "timeline", &format!("{} clips", self.doc.project.clips.len()));
                         return true;
                     }
                     _ => {}
@@ -472,18 +619,24 @@ impl App {
                 if self.doc.playing {
                     self.reset_playback_timer();
                 }
+                self.doc.sem_log.log_human(ts, NID_PLAY_PAUSE, "key.play", "transport", if self.doc.playing { "playing" } else { "paused" });
                 return true;
             }
             VK_LEFT => {
                 self.doc.prev_clip();
+                let nm = self.doc.active().name.clone();
+                self.doc.sem_log.log_human(ts, NID_TL_PREV, "key.prev_clip", &nm, "prev");
                 return true;
             }
             VK_RIGHT => {
                 self.doc.next_clip();
+                let nm = self.doc.active().name.clone();
+                self.doc.sem_log.log_human(ts, NID_TL_NEXT, "key.next_clip", &nm, "next");
                 return true;
             }
             VK_DELETE => {
                 self.doc.delete_active_clip();
+                self.doc.sem_log.log_human(ts, NID_TL_DEL, "key.del_clip", "timeline", &format!("{} clips", self.doc.project.clips.len()));
                 return true;
             }
             VK_ESCAPE => {
@@ -498,14 +651,19 @@ impl App {
             match b.to_ascii_lowercase() {
                 b'[' => {
                     self.doc.trim_active_clip(-1);
+                    let dur = self.doc.active().duration_ms;
+                    self.doc.sem_log.log_human(ts, NID_TL_TRIM_SHORTER, "key.trim", "timeline", &format!("{}ms", dur));
                     return true;
                 }
                 b']' => {
                     self.doc.trim_active_clip(1);
+                    let dur = self.doc.active().duration_ms;
+                    self.doc.sem_log.log_human(ts, NID_TL_TRIM_LONGER, "key.trim", "timeline", &format!("{}ms", dur));
                     return true;
                 }
                 b'b' => {
                     self.doc.toggle_beat_snap();
+                    self.doc.sem_log.log_human(ts, NID_BEAT_SNAP, "key.beat_snap", "timeline", if self.doc.project.beat_snap { "on" } else { "off" });
                     return true;
                 }
                 b'g' => {
@@ -516,20 +674,26 @@ impl App {
                         SafeZone::Off => SafeZone::YouTubeShorts,
                     };
                     self.doc.set_safe_zone(next);
+                    self.doc.sem_log.log_human(ts, NID_SAFE_BASE, "key.safe_zone", next.name(), next.key());
                     return true;
                 }
                 b'+' | b'=' => {
                     self.doc.adjust_zoom(10);
+                    let z = self.doc.active().zoom_pct;
+                    self.doc.sem_log.log_human(ts, NID_ZOOM_SLIDER, "key.zoom", "Reframe Zoom", &format!("{}%", z));
                     return true;
                 }
                 b'-' => {
                     self.doc.adjust_zoom(-10);
+                    let z = self.doc.active().zoom_pct;
+                    self.doc.sem_log.log_human(ts, NID_ZOOM_SLIDER, "key.zoom", "Reframe Zoom", &format!("{}%", z));
                     return true;
                 }
                 b'1'..=b'5' => {
                     let idx = (b - b'1') as usize;
                     if let Some(&look) = ColorLook::ALL.get(idx) {
                         self.doc.set_color_look(look);
+                        self.doc.sem_log.log_human(ts, NID_LOOK_BASE + idx as u32, "key.look", look.name(), look.key());
                         return true;
                     }
                 }
@@ -1818,6 +1982,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed state guarantees minimal bare-metal 64 KiB user stack usage
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1832,6 +1997,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1844,6 +2010,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1854,10 +2021,19 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::SemanticAct(act) => {
                     let was_playing = app.doc.playing;
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let ts = now_ms();
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let mut log = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("reelstudio"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log,
+                        ts,
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -1868,6 +2044,9 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let inner_log = core::mem::replace(&mut app.doc.sem_log, log);
+                    semantic::merge_semantic_log(&mut app.doc.sem_log, &inner_log);
+                    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
                     if mutated {
                         if app.doc.playing && !was_playing {
                             app.reset_playback_timer();
@@ -1880,6 +2059,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1954,7 +2134,32 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                     POINTER_KIND_UP => {
                         if app.drag != DragMode::None {
+                            let ts = now_ms();
+                            let prev_drag = app.drag;
                             app.drag = DragMode::None;
+                            match prev_drag {
+                                DragMode::PanXSlider => {
+                                    let v = app.doc.active().pan_x;
+                                    app.doc.sem_log.log_human(ts, NID_PAN_X_SLIDER, "slider.pan_x", "Horizontal Pan", &format!("{:+}%", v));
+                                }
+                                DragMode::PanYSlider => {
+                                    let v = app.doc.active().pan_y;
+                                    app.doc.sem_log.log_human(ts, NID_PAN_Y_SLIDER, "slider.pan_y", "Vertical Pan", &format!("{:+}%", v));
+                                }
+                                DragMode::ZoomSlider => {
+                                    let z = app.doc.active().zoom_pct;
+                                    app.doc.sem_log.log_human(ts, NID_ZOOM_SLIDER, "slider.zoom", "Reframe Zoom", &format!("{}%", z));
+                                }
+                                DragMode::StagePan { .. } => {
+                                    let (px_v, py_v) = (app.doc.active().pan_x, app.doc.active().pan_y);
+                                    app.doc.sem_log.log_human(ts, NID_STAGE, "stage.pan", "9:16 Stage", &format!("({:+},{:+})", px_v, py_v));
+                                }
+                                DragMode::TimelineScrub => {
+                                    let ms = app.doc.playhead_ms;
+                                    app.doc.sem_log.log_human(ts, NID_TIMELINE_RULER, "timeline.scrub", "Timeline Playhead", &format!("{}ms", ms));
+                                }
+                                DragMode::Window(_, _) | DragMode::None => {}
+                            }
                             user_interaction = true;
                             redraw = true;
                         }
@@ -1962,12 +2167,17 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                     POINTER_KIND_WHEEL => {
                         if STAGE_PANEL_RECT.contains_point(p.x, p.y) {
+                            let ts = now_ms();
                             if p.wheel > 0 {
                                 app.doc.adjust_zoom(10);
+                                let z = app.doc.active().zoom_pct;
+                                app.doc.sem_log.log_human(ts, NID_STAGE, "wheel.zoom", "9:16 Stage", &format!("{}%", z));
                                 redraw = true;
                                 user_interaction = true;
                             } else if p.wheel < 0 {
                                 app.doc.adjust_zoom(-10);
+                                let z = app.doc.active().zoom_pct;
+                                app.doc.sem_log.log_human(ts, NID_STAGE, "wheel.zoom", "9:16 Stage", &format!("{}%", z));
                                 redraw = true;
                                 user_interaction = true;
                             }
@@ -1996,6 +2206,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             app.publish_semantic(&mut client, &win);
             last_win_pos = (win.x, win.y);
         }
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
 
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() {

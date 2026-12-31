@@ -4,6 +4,7 @@
 //! live scannable QR / Code 128B / EAN-13 stage, WCAG contrast badge, and full Semantic UI.
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -18,7 +19,7 @@ use winproto::{
 };
 
 use crate::barcode::{LinearBarcode, LinearKind};
-use crate::engine::{QrDocument, RenderedCode};
+use crate::engine::{now_ms, QrDocument, RenderedCode};
 use crate::export::format_ean13_human;
 use crate::layout::{
     self, UiTarget, CENTER_STAGE_RECT, CONTRAST_BADGE_RECT, LEFT_PANEL_RECT, PAYLOAD_PREVIEW_RECT,
@@ -29,7 +30,7 @@ use crate::model::{
     CodeMode, ColorTheme, FocusField, ModuleStyle, PayloadTemplate, WifiSecurity,
 };
 use crate::qr::{QrEcc, QrMatrix};
-use crate::semantic;
+use crate::semantic::{self, SemanticEffect};
 
 #[inline]
 fn c(rgb: u32) -> Color {
@@ -154,102 +155,259 @@ impl App {
         tree.commit_if_changed(client, win, &mut self.semantic_hash);
     }
 
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "qrstudio",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
     fn copy_payload_to_clipboard(&mut self) {
         let _ = clipboard::fs_set_text(&self.doc.payload);
         self.doc.status = format!("Copied payload to clipboard ({} B)", self.doc.payload.len());
+        self.doc.sem_log.log_human(
+            now_ms(),
+            semantic::NID_TB_COPY,
+            "copy",
+            "Payload",
+            &format!("{}B", self.doc.payload.len()),
+        );
     }
 
     fn handle_click(&mut self, target: UiTarget) {
+        let ts = now_ms();
         match target {
-            UiTarget::Mode(i) => self.doc.set_mode(CodeMode::ALL[i.min(2)]),
+            UiTarget::Mode(i) => {
+                let mode = CodeMode::ALL[i.min(2)];
+                self.doc.set_mode(mode);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_MODE_BASE + i.min(2) as u32,
+                    "mode",
+                    mode.label(),
+                    mode.id_str(),
+                );
+            }
             UiTarget::Undo => {
-                self.doc.undo();
+                let ok = self.doc.undo();
+                self.doc.sem_log.log_human(ts, semantic::NID_UNDO, "undo", "Document", if ok { "ok" } else { "empty" });
             }
             UiTarget::Redo => {
-                self.doc.redo();
+                let ok = self.doc.redo();
+                self.doc.sem_log.log_human(ts, semantic::NID_REDO, "redo", "Document", if ok { "ok" } else { "empty" });
             }
             UiTarget::Save => {
+                self.doc.sem_log.log_human(ts, semantic::NID_SAVE, "save", "Project", &self.doc.project_path.clone());
                 if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
                     self.doc.status = format!("Save failed: {e}");
                 }
             }
             UiTarget::Load => {
+                self.doc.sem_log.log_human(ts, semantic::NID_LOAD, "load", "Project", &self.doc.project_path.clone());
                 if let Err(e) = self.doc.load_project_from_fs(&self.fs) {
                     self.doc.status = format!("Load failed: {e}");
                 }
             }
-            UiTarget::Reset => self.doc.reset_showcase(),
+            UiTarget::Reset => {
+                self.doc.reset_showcase();
+                self.doc.sem_log.log_human(ts, semantic::NID_RESET, "reset", "Showcase", "ok");
+            }
             UiTarget::ExportSvg | UiTarget::PanelSvg => {
+                self.doc.sem_log.log_human(ts, semantic::NID_TB_SVG, "export", "SVG", "/home/qrcode.svg");
                 if let Err(e) = self.doc.export_svg_to_fs(&mut self.fs) {
                     self.doc.status = format!("SVG export failed: {e}");
                 }
             }
             UiTarget::ExportPng | UiTarget::PanelPng => {
+                self.doc.sem_log.log_human(ts, semantic::NID_TB_PNG, "export", "PNG", "/home/qrcode.png");
                 if let Err(e) = self.doc.export_png_to_fs(&mut self.fs) {
                     self.doc.status = format!("PNG export failed: {e}");
                 }
             }
             UiTarget::ExportPdf | UiTarget::PanelPdf => {
+                self.doc.sem_log.log_human(ts, semantic::NID_TB_PDF, "export", "PDF", "/home/qr_labels.pdf");
                 if let Err(e) = self.doc.export_pdf_to_fs(&mut self.fs) {
                     self.doc.status = format!("PDF export failed: {e}");
                 }
             }
             UiTarget::CopyPayload => self.copy_payload_to_clipboard(),
-            UiTarget::Template(i) => self.doc.set_template(PayloadTemplate::ALL[i.min(4)]),
+            UiTarget::Template(i) => {
+                let tpl = PayloadTemplate::ALL[i.min(4)];
+                self.doc.set_template(tpl);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_TEMPLATE_BASE + i.min(4) as u32,
+                    "template",
+                    tpl.label(),
+                    tpl.id_str(),
+                );
+            }
             UiTarget::SlotInput(s) => {
                 self.doc.focus = FocusField::Slot(s);
-            }
-            UiTarget::UrlPreset(i) => self.doc.apply_url_preset(i),
-            UiTarget::WifiSec(i) => self.doc.set_wifi_security(WifiSecurity::ALL[i.min(2)]),
-            UiTarget::WifiHidden => self.doc.toggle_wifi_hidden(),
-            UiTarget::PlainTextToggle => self.doc.toggle_plain_text(),
-            UiTarget::EanPreset(i) => self.doc.apply_ean_preset(i),
-            UiTarget::ClearFields => self.doc.clear_active_template_fields(),
-            UiTarget::LoadSample => self.doc.load_template_sample(),
-            UiTarget::VerifyIso => {
-                self.doc.run_live_verify();
-            }
-            UiTarget::Ecc(i) => self.doc.set_ecc(QrEcc::from_index(i)),
-            UiTarget::Theme(i) => self.doc.set_theme(ColorTheme::ALL[i.min(4)]),
-            UiTarget::ModuleStyle(i) => {
-                self.doc.set_module_style(if i == 0 {
-                    ModuleStyle::Square
+                let nid = semantic::NID_SLOT_BASE + s as u32;
+                if self.doc.is_slot_secret(s) {
+                    self.doc.sem_log.log_secret(ts, LogActor::Human, nid, "focus", "Wi-Fi Passphrase");
                 } else {
-                    ModuleStyle::Rounded
-                });
+                    self.doc.sem_log.log_human(ts, nid, "focus", "Field", &format!("slot={s}"));
+                }
             }
-            UiTarget::QuietZone(i) => self.doc.set_quiet_modules(if i == 0 { 2 } else { 4 }),
-            UiTarget::CaptionInput => self.doc.focus = FocusField::Caption,
-            UiTarget::CaptionToggle => self.doc.toggle_caption(),
-            UiTarget::ProjectPath => self.doc.focus = FocusField::ProjectPath,
+            UiTarget::UrlPreset(i) => {
+                self.doc.apply_url_preset(i);
+                self.doc.sem_log.log_human(ts, semantic::NID_URL_PRESET_BASE + i as u32, "preset", "URL Preset", &format!("idx={i}"));
+            }
+            UiTarget::WifiSec(i) => {
+                let sec = WifiSecurity::ALL[i.min(2)];
+                self.doc.set_wifi_security(sec);
+                self.doc.sem_log.log_human(ts, semantic::NID_WIFI_SEC_BASE + i.min(2) as u32, "wifi.sec", "Wi-Fi Security", sec.label());
+            }
+            UiTarget::WifiHidden => {
+                self.doc.toggle_wifi_hidden();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_WIFI_HIDDEN,
+                    "toggle",
+                    "Hidden Wi-Fi",
+                    if self.doc.state.wifi_hidden { "on" } else { "off" },
+                );
+            }
+            UiTarget::PlainTextToggle => {
+                self.doc.toggle_plain_text();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_PLAIN_TEXT,
+                    "toggle",
+                    "Plain Text",
+                    if self.doc.state.plain_text_mode { "on" } else { "off" },
+                );
+            }
+            UiTarget::EanPreset(i) => {
+                self.doc.apply_ean_preset(i);
+                self.doc.sem_log.log_human(ts, semantic::NID_EAN_PRESET_BASE + i as u32, "preset", "EAN Preset", &format!("idx={i}"));
+            }
+            UiTarget::ClearFields => {
+                self.doc.clear_active_template_fields();
+                self.doc.sem_log.log_human(ts, semantic::NID_CLEAR_FIELDS, "clear", "Fields", self.doc.state.template.id_str());
+            }
+            UiTarget::LoadSample => {
+                self.doc.load_template_sample();
+                self.doc.sem_log.log_human(ts, semantic::NID_LOAD_SAMPLE, "sample", "Template", self.doc.state.template.id_str());
+            }
+            UiTarget::VerifyIso => {
+                let ok = self.doc.run_live_verify();
+                self.doc.sem_log.log_human(ts, semantic::NID_VERIFY_ISO, "verify", "ISO", if ok { "pass" } else { "fail" });
+            }
+            UiTarget::Ecc(i) => {
+                let ecc = QrEcc::from_index(i);
+                self.doc.set_ecc(ecc);
+                self.doc.sem_log.log_human(ts, semantic::NID_ECC_BASE + i as u32, "ecc", "QR ECC", ecc.short_code());
+            }
+            UiTarget::Theme(i) => {
+                let th = ColorTheme::ALL[i.min(4)];
+                self.doc.set_theme(th);
+                self.doc.sem_log.log_human(ts, semantic::NID_THEME_BASE + i.min(4) as u32, "theme", th.name(), th.id_str());
+            }
+            UiTarget::ModuleStyle(i) => {
+                let style = if i == 0 { ModuleStyle::Square } else { ModuleStyle::Rounded };
+                self.doc.set_module_style(style);
+                let nid = if i == 0 { semantic::NID_STYLE_SQUARE } else { semantic::NID_STYLE_ROUNDED };
+                self.doc.sem_log.log_human(ts, nid, "style", "Module Style", style.id_str());
+            }
+            UiTarget::QuietZone(i) => {
+                let q = if i == 0 { 2 } else { 4 };
+                self.doc.set_quiet_modules(q);
+                let nid = if i == 0 { semantic::NID_QUIET_2 } else { semantic::NID_QUIET_4 };
+                self.doc.sem_log.log_human(ts, nid, "quiet", "Quiet Zone", &format!("{q}"));
+            }
+            UiTarget::CaptionInput => {
+                self.doc.focus = FocusField::Caption;
+                self.doc.sem_log.log_human(ts, semantic::NID_CAPTION_INPUT, "focus", "Caption", "ok");
+            }
+            UiTarget::CaptionToggle => {
+                self.doc.toggle_caption();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_CAPTION_TOGGLE,
+                    "toggle",
+                    "Caption",
+                    if self.doc.state.show_caption { "on" } else { "off" },
+                );
+            }
+            UiTarget::ProjectPath => {
+                self.doc.focus = FocusField::ProjectPath;
+                self.doc.sem_log.log_human(ts, semantic::NID_PROJECT_PATH, "focus", "Project Path", "ok");
+            }
             UiTarget::PreviewCard => {
                 self.doc.focus = FocusField::None;
-                self.doc.run_live_verify();
+                let ok = self.doc.run_live_verify();
+                self.doc.sem_log.log_human(ts, semantic::NID_PREVIEW_STAGE, "verify", "Canvas", if ok { "pass" } else { "fail" });
             }
+        }
+    }
+
+    fn log_focused_edit(&mut self, verb: &str) {
+        let ts = now_ms();
+        match self.doc.focus {
+            FocusField::Slot(s) => {
+                let nid = semantic::NID_SLOT_BASE + s as u32;
+                if self.doc.is_slot_secret(s) {
+                    self.doc.sem_log.log_secret(ts, LogActor::Human, nid, verb, "Wi-Fi Passphrase");
+                } else {
+                    self.doc.sem_log.log_human(ts, nid, verb, "Field", &format!("slot={s}"));
+                }
+            }
+            FocusField::Caption => {
+                self.doc.sem_log.log_human(ts, semantic::NID_CAPTION_INPUT, verb, "Caption", "ok");
+            }
+            FocusField::ProjectPath => {
+                self.doc.sem_log.log_human(ts, semantic::NID_PROJECT_PATH, verb, "Project Path", "ok");
+            }
+            FocusField::None => {}
         }
     }
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
         let ctrl = (mods & MOD_CTRL) != 0;
+        let ts = now_ms();
 
         if ctrl {
             if let Some(b) = vk_to_ascii(vk, 0) {
                 match b.to_ascii_lowercase() {
-                    b'z' => return self.doc.undo(),
-                    b'y' => return self.doc.redo(),
+                    b'z' => {
+                        let ok = self.doc.undo();
+                        self.doc.sem_log.log_human(ts, semantic::NID_UNDO, "shortcut", "Ctrl+Z", if ok { "ok" } else { "empty" });
+                        return ok;
+                    }
+                    b'y' => {
+                        let ok = self.doc.redo();
+                        self.doc.sem_log.log_human(ts, semantic::NID_REDO, "shortcut", "Ctrl+Y", if ok { "ok" } else { "empty" });
+                        return ok;
+                    }
                     b's' => {
+                        self.doc.sem_log.log_human(ts, semantic::NID_SAVE, "shortcut", "Ctrl+S", "save");
                         if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
                             self.doc.status = format!("Save failed: {e}");
                         }
                         return true;
                     }
                     b'e' => {
+                        self.doc.sem_log.log_human(ts, semantic::NID_TB_SVG, "shortcut", "Ctrl+E", "export_svg");
                         if let Err(e) = self.doc.export_svg_to_fs(&mut self.fs) {
                             self.doc.status = format!("SVG export failed: {e}");
                         }
                         return true;
                     }
                     b'p' => {
+                        self.doc.sem_log.log_human(ts, semantic::NID_TB_PDF, "shortcut", "Ctrl+P", "export_pdf");
                         if let Err(e) = self.doc.export_pdf_to_fs(&mut self.fs) {
                             self.doc.status = format!("PDF export failed: {e}");
                         }
@@ -268,25 +426,32 @@ impl App {
         match vk {
             VK_TAB => {
                 self.doc.cycle_focus();
+                self.doc.sem_log.log_human(ts, NID_APP_CTL, "focus.next", "Tab", "ok");
                 return true;
             }
             VK_ESCAPE => {
                 self.doc.focus = FocusField::None;
+                self.doc.sem_log.log_human(ts, semantic::NID_PREVIEW_STAGE, "focus", "Canvas", "esc");
                 return true;
             }
             VK_RETURN => {
                 if self.doc.focus == FocusField::ProjectPath {
+                    self.doc.sem_log.log_human(ts, semantic::NID_SAVE, "key.enter", "Project Path", "save");
                     if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
                         self.doc.status = format!("Save failed: {e}");
                     }
                 } else {
-                    self.doc.run_live_verify();
+                    let ok = self.doc.run_live_verify();
+                    self.doc.sem_log.log_human(ts, semantic::NID_VERIFY_ISO, "verify", "Enter", if ok { "pass" } else { "fail" });
                 }
                 return true;
             }
             VK_BACK => {
                 if self.doc.focus != FocusField::None {
-                    return self.doc.backspace_focused();
+                    if self.doc.backspace_focused() {
+                        self.log_focused_edit("backspace");
+                        return true;
+                    }
                 }
                 return false;
             }
@@ -304,7 +469,10 @@ impl App {
                 })
             });
             if let Some(ch) = ch {
-                return self.doc.type_char(ch);
+                if self.doc.type_char(ch) {
+                    self.log_focused_edit("type");
+                    return true;
+                }
             }
             return false;
         }
@@ -314,18 +482,22 @@ impl App {
             match b {
                 b'1' => {
                     self.doc.set_mode(CodeMode::QrCode);
+                    self.doc.sem_log.log_human(ts, semantic::NID_MODE_BASE, "shortcut", "Key 1", "qr");
                     return true;
                 }
                 b'2' => {
                     self.doc.set_mode(CodeMode::Code128);
+                    self.doc.sem_log.log_human(ts, semantic::NID_MODE_BASE + 1, "shortcut", "Key 2", "code128");
                     return true;
                 }
                 b'3' => {
                     self.doc.set_mode(CodeMode::Ean13);
+                    self.doc.sem_log.log_human(ts, semantic::NID_MODE_BASE + 2, "shortcut", "Key 3", "ean13");
                     return true;
                 }
                 b'v' | b'V' => {
-                    self.doc.run_live_verify();
+                    let ok = self.doc.run_live_verify();
+                    self.doc.sem_log.log_human(ts, semantic::NID_VERIFY_ISO, "shortcut", "Key V", if ok { "pass" } else { "fail" });
                     return true;
                 }
                 _ => {}
@@ -1463,6 +1635,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-box App for 64 KiB bare-metal user stack safety
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1477,6 +1650,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1489,6 +1663,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1498,32 +1673,52 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                 }
                 UiEvent::SemanticAct(act) => {
-                    let node_id = act.node_id;
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let ts = now_ms();
+                    let act_id = act.act_id;
+                    let arg_len = (act.arg_len as usize).min(act.arg.len());
+                    let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
+                    let pre_tree =
+                        semantic::build_tree_for_dispatch(&app.doc, act.node_id, arg_str);
+                    let mut log_for_dispatch = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("qrstudio"),
+                    );
+                    let mut effect = SemanticEffect::None;
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log_for_dispatch,
+                        ts,
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
-                            semantic::handle_semantic_act(
+                            let (outcome, eff) = semantic::handle_semantic_act_with_effect(
                                 &mut app_ref.doc,
                                 &mut app_ref.fs,
                                 nid,
                                 action,
-                            )
+                            );
+                            effect = eff;
+                            outcome
                         },
                     );
+                    let domain_log =
+                        core::mem::replace(&mut app.doc.sem_log, log_for_dispatch);
+                    semantic::merge_semantic_log(&mut app.doc.sem_log, &domain_log, act_id);
                     if mutated {
-                        if node_id == semantic::NID_TB_COPY {
+                        if effect == SemanticEffect::CopyPayload {
                             let _ = clipboard::fs_set_text(&app.doc.payload);
                         }
                         redraw = true;
                         user_interaction = true;
                     }
+                    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
                 }
                 UiEvent::Pointer(p) => match p.kind {
                     POINTER_KIND_DOWN if (p.buttons & MK_LBUTTON) != 0 => {
                         if win.close_btn_rect().contains_point(p.x, p.y) {
+                            app.log_exit(&mut client, win.wid, "close_button");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -1573,6 +1768,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             last_win_pos = (win.x, win.y);
         }
 
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {
             return 0;

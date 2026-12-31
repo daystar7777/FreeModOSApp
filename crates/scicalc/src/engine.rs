@@ -5,6 +5,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use app_semantic::SemanticLogger;
 use gui_core::{Rect, FONT_W};
 
 use crate::expr::{
@@ -286,6 +287,10 @@ pub enum HitTarget {
 pub struct Layout;
 
 impl Layout {
+    pub fn app_control_rect() -> Rect {
+        Rect::from_xywh(0, 0, WIN_W as i32, TITLEBAR_H)
+    }
+
     pub fn topbar_rect() -> Rect {
         Rect::new(1, TITLEBAR_H, WIN_W as i32 - 1, 70)
     }
@@ -333,6 +338,10 @@ impl Layout {
         Rect::from_xywh(12, 126, 336, 404)
     }
 
+    pub fn history_list_rect() -> Rect {
+        Rect::from_xywh(16, 156, 328, 370)
+    }
+
     pub fn hist_scroll_up_rect() -> Rect {
         Rect::from_xywh(292, 130, 22, 20)
     }
@@ -364,6 +373,10 @@ impl Layout {
         Rect::from_xywh(12, 126, 796, 128)
     }
 
+    pub fn prog_bases_list_rect() -> Rect {
+        Rect::from_xywh(16, 130, 788, 120)
+    }
+
     pub fn prog_base_row_rect(kind: BaseKind) -> Rect {
         let y = 132 + (kind as i32) * 30;
         Rect::from_xywh(20, y, 780, 26)
@@ -385,6 +398,10 @@ impl Layout {
 
     pub fn bit_grid_panel_rect() -> Rect {
         Rect::from_xywh(12, 304, 584, 226)
+    }
+
+    pub fn bit_grid_body_rect() -> Rect {
+        Rect::from_xywh(20, 340, 568, 184)
     }
 
     pub fn bit_quick_rect(idx: usize) -> Rect {
@@ -440,8 +457,16 @@ impl Layout {
         Rect::from_xywh(12, 238, 386, 292)
     }
 
+    pub fn unit_from_list_rect() -> Rect {
+        Rect::from_xywh(16, 266, 378, 258)
+    }
+
     pub fn unit_to_panel_rect() -> Rect {
         Rect::from_xywh(410, 238, 398, 292)
+    }
+
+    pub fn unit_to_list_rect() -> Rect {
+        Rect::from_xywh(414, 266, 390, 258)
     }
 
     pub fn unit_from_row_rect(idx: usize) -> Rect {
@@ -458,6 +483,10 @@ impl Layout {
         Rect::from_xywh(12, 126, 412, 404)
     }
 
+    pub fn var_list_rect() -> Rect {
+        Rect::from_xywh(16, 160, 404, 364)
+    }
+
     pub fn var_reset_rect() -> Rect {
         Rect::from_xywh(324, 131, 92, 24)
     }
@@ -472,6 +501,10 @@ impl Layout {
 
     pub fn const_panel_rect() -> Rect {
         Rect::from_xywh(434, 126, 374, 224)
+    }
+
+    pub fn const_list_rect() -> Rect {
+        Rect::from_xywh(438, 156, 366, 188)
     }
 
     pub fn const_row_rect(idx: usize) -> Rect {
@@ -513,6 +546,8 @@ pub struct SciCalcState {
     pub status: String,
     pub status_is_err: bool,
     pub dirty_persist: bool,
+    // Bounded Semantic Log v1
+    pub sem_log: SemanticLogger,
 }
 
 impl Default for SciCalcState {
@@ -544,6 +579,7 @@ impl SciCalcState {
             status: String::from("Ready — SciCalc Scientific & Programmer Calculator"),
             status_is_err: false,
             dirty_persist: false,
+            sem_log: SemanticLogger::new("scicalc"),
         };
         s.seed_starter_history();
         s.set_expr("pi * r^2");
@@ -1221,24 +1257,28 @@ impl SciCalcState {
         None
     }
 
+    pub fn scroll_vars(&mut self, delta: i32) -> bool {
+        let max_s = self.var_entry_count().saturating_sub(VISIBLE_VAR_ROWS);
+        let next = if delta < 0 {
+            self.var_scroll.saturating_sub((-delta) as usize)
+        } else {
+            (self.var_scroll + delta as usize).min(max_s)
+        };
+        if next != self.var_scroll {
+            self.var_scroll = next;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn scroll_at(&mut self, x: i32, y: i32, delta: i32) -> bool {
         match self.tab {
             CalcTab::Scientific if Layout::history_panel_rect().contains_point(x, y) => {
                 self.scroll_history(delta)
             }
             CalcTab::Variables if Layout::var_panel_rect().contains_point(x, y) => {
-                let max_s = self.var_entry_count().saturating_sub(VISIBLE_VAR_ROWS);
-                let next = if delta < 0 {
-                    self.var_scroll.saturating_sub((-delta) as usize)
-                } else {
-                    (self.var_scroll + delta as usize).min(max_s)
-                };
-                if next != self.var_scroll {
-                    self.var_scroll = next;
-                    true
-                } else {
-                    false
-                }
+                self.scroll_vars(delta)
             }
             _ => false,
         }

@@ -73,6 +73,12 @@ pub enum UiTarget {
 }
 
 // ============================================================================
+// Root App Command Controller (`NID_APP_CTL = 1`) in titlebar band
+// ============================================================================
+
+pub fn app_control_rect() -> Rect { Rect::from_xywh(8, 4, 800, 24) }
+
+// ============================================================================
 // Top Toolbar (`y = 37..63`, `h = 26`, strictly inside `x = 0..880`)
 // ============================================================================
 
@@ -128,6 +134,10 @@ pub fn sample_swatch_rect() -> Rect { Rect::from_xywh(676, 278, 24, 24) }
 pub fn pin_color_rect() -> Rect { Rect::from_xywh(824, 278, 48, 24) }
 
 pub fn reset_showcase_rect() -> Rect { Rect::from_xywh(814, 311, 58, 18) }
+
+pub fn card_list_rect() -> Rect {
+    Rect::from_xywh(676, 333, 196, (MAX_VISIBLE_CARD_LIST as i32) * 19 - 2)
+}
 
 pub fn card_list_item_rect(row: usize) -> Rect {
     Rect::from_xywh(676, 333 + (row as i32) * 19, 196, 17)

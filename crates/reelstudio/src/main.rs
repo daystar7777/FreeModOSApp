@@ -21,12 +21,21 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::ReelDocument::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use alloc::{collections::BTreeSet, string::String};
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use alloc::{collections::BTreeSet, format, string::String};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE,
+        NID_APP_CTL, SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use studio_io::{decode_image, FsBackend, MemoryFs, RgbaImage};
 
     use crate::engine::{ReelDocument, MAX_UNDO};
@@ -38,13 +47,15 @@ mod tests {
     };
     use crate::render::{compute_crop_window, render_crop_minimap, render_vertical_frame};
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_BEAT_SNAP, NID_BPM_BASE, NID_CAPTION_INPUT,
-        NID_CLIP_BASE, NID_EXPORT_FFMPEG, NID_EXPORT_GIF, NID_EXPORT_PNG, NID_EXPORT_SRT,
-        NID_HOOK_INPUT, NID_LOAD, NID_LOOK_BASE, NID_NEW, NID_PAN_X_DEC, NID_PAN_X_INC,
-        NID_PAN_Y_DEC, NID_PAN_Y_INC, NID_PATH_INPUT, NID_PLAY_PAUSE, NID_POSITION_BASE, NID_REDO,
+        build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_BEAT_SNAP,
+        NID_BPM_BASE, NID_CAPTION_INPUT, NID_CLIPS_TRACK, NID_CLIP_BASE, NID_EXPORT_FFMPEG,
+        NID_EXPORT_GIF, NID_EXPORT_PNG, NID_EXPORT_SRT, NID_HOOK_INPUT, NID_LOAD, NID_LOOK_BASE,
+        NID_NEW, NID_PAN_X_DEC, NID_PAN_X_INC, NID_PAN_X_SLIDER, NID_PAN_Y_DEC, NID_PAN_Y_INC,
+        NID_PAN_Y_SLIDER, NID_PATH_INPUT, NID_PLAY_PAUSE, NID_POSITION_BASE, NID_REDO,
         NID_REFRAME_BASE, NID_RELOAD_DEMO, NID_SAFE_BASE, NID_SAVE, NID_SNAP_CUT, NID_STAGE,
-        NID_TEMPLATE_BASE, NID_TL_ADD, NID_TL_DEL, NID_TL_DUP, NID_TL_NEXT, NID_TL_PREV,
-        NID_TL_TRIM_LONGER, NID_TL_TRIM_SHORTER, NID_UNDO, NID_ZOOM_DEC, NID_ZOOM_INC,
+        NID_TEMPLATE_BASE, NID_TIMELINE_RULER, NID_TL_ADD, NID_TL_DEL, NID_TL_DUP, NID_TL_NEXT,
+        NID_TL_PREV, NID_TL_TRIM_LONGER, NID_TL_TRIM_SHORTER, NID_UNDO, NID_ZOOM_DEC,
+        NID_ZOOM_INC, NID_ZOOM_SLIDER,
     };
     use crate::showcase::SHOWCASE_TITLE;
 
@@ -326,16 +337,27 @@ mod tests {
         let mut fs = MemoryFs::new();
 
         let tree = build_semantic_tree(&doc);
-        tree.assert_valid(WIN_W, WIN_H);
-        assert_eq!(tree.len(), 60, "showcase semantic tree must expose exactly 60 nodes");
+        tree.assert_valid_v3(WIN_W, WIN_H);
+        assert_eq!(tree.len(), 66, "showcase semantic v3 tree must expose 66 nodes");
         assert!(tree.len() <= 96, "semantic tree must stay <= 96 nodes (got {})", tree.len());
+
+        let ctl = tree.find(NID_APP_CTL).expect("NID_APP_CTL missing");
+        assert_eq!(ctl.role, Role::Command);
+        assert_ne!(ctl.states & (CAP_COMMAND | CAP_SET_VALUE), 0);
+        assert_eq!(tree.find(NID_STAGE).unwrap().role, Role::Canvas);
+        assert_eq!(tree.find(NID_PAN_X_SLIDER).unwrap().role, Role::Slider);
+        assert_eq!(tree.find(NID_PAN_Y_SLIDER).unwrap().role, Role::Slider);
+        assert_eq!(tree.find(NID_ZOOM_SLIDER).unwrap().role, Role::Slider);
+        assert_eq!(tree.find(NID_TIMELINE_RULER).unwrap().role, Role::Slider);
+        assert_eq!(tree.find(NID_CLIPS_TRACK).unwrap().role, Role::ScrollArea);
+        assert_eq!(tree.find(NID_CLIP_BASE).unwrap().parent_id, NID_CLIPS_TRACK);
 
         let interactive = tree
             .nodes()
             .iter()
             .filter(|n| (n.states & ST_INTERACTIVE) != 0)
             .count();
-        assert_eq!(interactive, 59, "showcase semantic tree must expose 59 interactive controls");
+        assert_eq!(interactive, 65, "showcase semantic v3 tree must expose 65 interactive controls");
         assert!(
             (35..=80).contains(&interactive),
             "interactive control count must be in 35..=80 (got {interactive})"
@@ -516,7 +538,7 @@ mod tests {
         assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_RELOAD_DEMO, SemanticAction::Invoke), SemanticOutcome::Ok);
 
         let tree_after = build_semantic_tree(&doc);
-        tree_after.assert_valid(WIN_W, WIN_H);
+        tree_after.assert_valid_v3(WIN_W, WIN_H);
         assert_ne!(fp0, tree_after.fingerprint());
         assert_eq!(
             handle_semantic_act(&mut doc, &mut fs, 9999, SemanticAction::Invoke),
@@ -575,11 +597,237 @@ mod tests {
         }
         assert_eq!(doc.project.clips.len(), crate::model::MAX_CLIPS);
         let max_tree = build_semantic_tree(&doc);
-        max_tree.assert_valid(WIN_W, WIN_H);
+        max_tree.assert_valid_v3(WIN_W, WIN_H);
         assert!(max_tree.len() <= 96);
 
         // Malformed JSON and empty-clips JSON return clean errors without panicking
         assert!(crate::export::parse_project_json("not json").is_err());
         assert!(crate::export::parse_project_json("{\"title\":\"x\",\"clips\":[]}").is_err());
+    }
+
+    #[test]
+    fn semantic_v3_commands_set_value_fallback_scroll_and_adjust() {
+        let mut doc = ReelDocument::new();
+        let mut fs = MemoryFs::new();
+
+        // 1. Sliders: Adjust & SetValue on Pan X, Pan Y, Zoom, Timeline Ruler
+        let t = build_semantic_tree(&doc);
+        assert_ne!(t.find(NID_PAN_X_SLIDER).unwrap().states & CAP_ADJUST, 0);
+        assert_ne!(t.find(NID_CLIPS_TRACK).unwrap().states & CAP_SCROLL, 0);
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_PAN_X_SLIDER, SemanticAction::Adjust("+25")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active().pan_x, 25);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_PAN_Y_SLIDER, SemanticAction::Adjust("=-20")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active().pan_y, -20);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_ZOOM_SLIDER, SemanticAction::Adjust("max")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active().zoom_pct, 200);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_ZOOM_SLIDER, SemanticAction::Adjust("dec")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active().zoom_pct, 190);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_TIMELINE_RULER, SemanticAction::Adjust("+500")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.playhead_ms, 1100);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_TIMELINE_RULER, SemanticAction::Scroll("start")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.playhead_ms, 0);
+
+        // 2. Scroll on Clips Track & 9:16 Stage Canvas
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CLIPS_TRACK, SemanticAction::Scroll("next")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active_clip, 1);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CLIPS_TRACK, SemanticAction::Scroll("bottom")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active_clip, 3);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CLIPS_TRACK, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active_clip, 0);
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_STAGE, SemanticAction::Scroll("dx=-15 dy=10")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!((doc.active().pan_x, doc.active().pan_y), (10, -10));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_STAGE, SemanticAction::Adjust("=145")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active().zoom_pct, 145);
+
+        // 3. Complete NID_APP_CTL Command + SetValue fallback coverage
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("bpm 140")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.project.bpm, 140);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("beat_snap off")),
+            SemanticOutcome::Ok
+        );
+        assert!(!doc.project.beat_snap);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("beat_snap on")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.project.beat_snap);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("safe_zone tiktok")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.project.safe_zone, SafeZone::TikTok);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("reframe left")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active().reframe, ReframePreset::LeftFocus);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("pan x=15 y=-5")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!((doc.active().pan_x, doc.active().pan_y), (15, -5));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("zoom =175")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active().zoom_pct, 175);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("look bw")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active().look, ColorLook::HighContrastBw);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("hook \"V3 LAUNCH\"")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active().hook_text, "V3 LAUNCH");
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("caption \"Zero-coord control\"")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active().caption_text, "Zero-coord control");
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("template neon")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active().template, TitleTemplate::NeonPill);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command("position lower")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active().position, TitlePosition::LowerThird);
+
+        for cmd in [
+            "play on",
+            "pause",
+            "loop off",
+            "loop on",
+            "seek beat=3",
+            "clip.select 2",
+            "clip.add",
+            "clip.dup",
+            "clip.trim +1",
+            "clip.snap",
+            "clip.delete",
+            "path /home/v3_test.reel.json",
+            "save",
+            "export.gif",
+            "export.png",
+            "export.srt",
+            "export.ffmpeg",
+            "undo",
+            "redo",
+            "new",
+            "load /home/v3_test.reel.json",
+            "demo",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "command '{cmd}' must succeed"
+            );
+        }
+
+        // Malformed commands cleanly return Unsupported
+        for bad in ["", "unknown_cmd", "bpm 999", "safe_zone bogus", "reframe mars", "look neon", "clip.select 99", "zoom bogus"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "command '{bad}' should return Unsupported"
+            );
+        }
+
+        build_semantic_tree(&doc).assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_logger_bounded_and_redacted_contract() {
+        let mut doc = ReelDocument::new();
+        let mut fs = MemoryFs::new();
+        assert!(!doc.sem_log.is_empty(), "startup must emit app.start log");
+        assert_eq!(doc.sem_log.entries()[0].verb, "app.start");
+
+        let tree = build_semantic_tree(&doc);
+        let mut logger = SemanticLogger::new("reelstudio");
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            7,
+            Some(SemanticAction::SetValue("safe_zone reels")),
+            &mut logger,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(doc.project.safe_zone, SafeZone::InstagramReels);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().target, "ReelStudio Control");
+
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+        assert_logger_bounded_and_redacted(&mut logger);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_matches_checked_in_artifact() {
+        let doc = ReelDocument::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"reelstudio\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(json.contains(&needle), "schema missing verb {}", cmd.verb);
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&ReelDocument::new())"
+        );
     }
 }

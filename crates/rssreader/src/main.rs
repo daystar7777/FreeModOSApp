@@ -18,7 +18,10 @@ mod app {
     use alloc::vec::Vec;
 
     use abi::{Errno, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY};
-    use app_semantic::{dispatch_semantic_act, is_alt_f4};
+    use app_semantic::{
+        dispatch_semantic_act_logged, is_alt_f4, LogActor, LogKind, LogLevel, SemanticLogger,
+        NID_APP_CTL,
+    };
     use fetch::http::{parse_response_head, parse_url, resolve_redirect, ChunkedDecoder};
     use fetch::net::NetClient;
     use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
@@ -41,8 +44,21 @@ mod app {
         HitTarget, Layout, Pane, CARD_STEP, FEED_ROW_STEP, HEIGHT, WIDTH, WIN_X, WIN_Y,
     };
     use crate::samples::QUICK_PRESET_FEEDS;
-    use crate::semantic::{apply_semantic_act, build_semantic_tree, SemanticEffect};
+    use crate::semantic::{
+        apply_semantic_act, build_semantic_tree, merge_semantic_log, SemanticEffect,
+        NODE_ARTICLES_SCROLL, NODE_ARTICLE_BASE, NODE_BTN_ADD_CANCEL, NODE_BTN_ADD_FEED,
+        NODE_BTN_ADD_SUBMIT, NODE_BTN_EXPORT_OPML, NODE_BTN_IMPORT_OPML, NODE_BTN_MARK_ALL_READ,
+        NODE_BTN_PRESET_BASE, NODE_BTN_READER_COPY, NODE_BTN_READER_NEXT, NODE_BTN_READER_PREV,
+        NODE_BTN_READER_READ, NODE_BTN_READER_STAR, NODE_BTN_REFRESH, NODE_BTN_SEARCH_CLEAR,
+        NODE_BTN_SIDEBAR_ACTION, NODE_FEEDS_SCROLL, NODE_FEED_BASE, NODE_FILTER_ALL,
+        NODE_INPUT_ADD_URL, NODE_INPUT_SEARCH, NODE_READER_BODY, NODE_VIEW_ALL,
+    };
     use crate::xml::parse_feed_xml;
+
+    #[inline]
+    fn now_ms() -> u64 {
+        syscall::clock_ns() / 1_000_000
+    }
 
     const APPDATA_ROOT: &str = "/home/.appdata";
     const APPDATA_DIR: &str = "/home/.appdata/rssreader";
@@ -111,7 +127,33 @@ mod app {
 
     impl RssApp {
         fn new() -> Self {
-            let state = load_persisted_state().unwrap_or_else(ReaderState::with_samples);
+            let ts = now_ms();
+            let (mut state, restored) = match load_persisted_state() {
+                Some(st) => (st, true),
+                None => (ReaderState::with_samples(), false),
+            };
+            if restored {
+                state.sem_log.log_file(
+                    ts,
+                    LogActor::App,
+                    "state.load",
+                    STATE_FILE,
+                    &format!("{} feeds {} arts", state.feeds.len(), state.articles.len()),
+                );
+            }
+            state.sem_log.record(
+                ts,
+                NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::App,
+                false,
+                true,
+                "app.start",
+                "rssreader",
+                &format!("feeds={} unread={}", state.feeds.len(), state.unread_total()),
+            );
             Self {
                 state,
                 hover: None,
@@ -121,6 +163,23 @@ mod app {
                 last_reader_max_scroll: 0,
                 semantic_hash: 0,
             }
+        }
+
+        fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+            self.state.sem_log.record(
+                now_ms(),
+                NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::Human,
+                false,
+                true,
+                "app.exit",
+                "rssreader",
+                reason,
+            );
+            let _ = self.state.sem_log.flush_to_os(client, wid);
         }
 
         fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
@@ -137,19 +196,19 @@ mod app {
         ) {
             match eff {
                 SemanticEffect::None => {}
-                SemanticEffect::Persist => self.save(),
-                SemanticEffect::RefreshActiveFeed => self.refresh_active_feed(client, win, font),
+                SemanticEffect::Persist => self.save(LogActor::Agent),
+                SemanticEffect::RefreshActiveFeed => self.refresh_active_feed(client, win, font, LogActor::Agent),
                 SemanticEffect::FetchFeed(fid, is_new) => {
                     self.fetch_and_merge_feed(fid, client, win, font);
                     if !is_new && self.state.sync_badge == SyncBadge::Offline {
                         self.state.status_msg =
                             String::from("Already subscribed • offline mode (using local cache)");
                     }
-                    self.save();
+                    self.save(LogActor::Agent);
                 }
-                SemanticEffect::ExportOpml => self.do_export_opml(),
-                SemanticEffect::ImportOpml => self.do_import_opml(),
-                SemanticEffect::CopySelectedLink => self.copy_selected_link(client),
+                SemanticEffect::ExportOpml => self.do_export_opml(LogActor::Agent),
+                SemanticEffect::ImportOpml => self.do_import_opml(LogActor::Agent),
+                SemanticEffect::CopySelectedLink => self.copy_selected_link(client, LogActor::Agent),
             }
         }
 
@@ -157,8 +216,29 @@ mod app {
             Layout::compute(self.state.show_add_bar)
         }
 
-        fn save(&self) {
-            save_persisted_state(&self.state);
+        fn save(&mut self, actor: LogActor) {
+            let ts = now_ms();
+            let serialized = self.state.serialize_state();
+            match write_file_atomic(STATE_FILE, STATE_TMP, serialized.as_bytes()) {
+                Ok(()) => {
+                    self.state.sem_log.log_file(
+                        ts,
+                        actor,
+                        "state.save",
+                        STATE_FILE,
+                        &format!("{}B {} feeds", serialized.len(), self.state.feeds.len()),
+                    );
+                }
+                Err(_) => {
+                    self.state.sem_log.log_error(
+                        ts,
+                        0,
+                        "state.save",
+                        STATE_FILE,
+                        "atomic write failed",
+                    );
+                }
+            }
         }
 
         fn hit(&self, x: i32, y: i32) -> Option<HitTarget> {
@@ -207,19 +287,29 @@ mod app {
             }
             let delta = -steps * 22;
             let vis_count = self.state.visible_article_ids().len();
-            match lo.pane_at(x, y) {
+            let (nid, target_name) = match lo.pane_at(x, y) {
                 Some(Pane::Sidebar) => {
                     self.state.sidebar_scroll += delta;
+                    (NODE_FEEDS_SCROLL, "Subscribed Feeds")
                 }
                 Some(Pane::ArticleList) => {
                     self.state.list_scroll += delta;
+                    (NODE_ARTICLES_SCROLL, "Articles Scroll Area")
                 }
                 Some(Pane::Reader) => {
                     self.state.reader_scroll += delta;
+                    (NODE_READER_BODY, "Article Content")
                 }
                 None => return false,
-            }
+            };
             self.clamp_scrolls(&lo, vis_count);
+            self.state.sem_log.log_human(
+                now_ms(),
+                nid,
+                "wheel.scroll",
+                target_name,
+                &format!("dy={}", delta),
+            );
             true
         }
 
@@ -230,10 +320,14 @@ mod app {
             win: &mut ShmWindow,
             font: &Font8x16<'_>,
         ) -> bool {
+            let ts = now_ms();
             match target {
                 HitTarget::BtnRefresh => {
                     self.state.input_focus = InputFocus::None;
-                    self.refresh_active_feed(client, win, font);
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_BTN_REFRESH, "refresh", "Feed", "clicked");
+                    self.refresh_active_feed(client, win, font, LogActor::Human);
                     true
                 }
                 HitTarget::BtnAddFeed => {
@@ -246,40 +340,66 @@ mod app {
                         self.state.input_focus = InputFocus::None;
                         self.state.status_msg = String::from("Closed add feed bar");
                     }
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_ADD_FEED,
+                        "toggle",
+                        "Add Feed",
+                        if self.state.show_add_bar { "open" } else { "close" },
+                    );
                     true
                 }
                 HitTarget::BtnMarkAllRead => {
                     self.state.input_focus = InputFocus::None;
                     self.state.mark_current_view_read();
-                    self.save();
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_MARK_ALL_READ,
+                        "mark_all_read",
+                        "Article List",
+                        &self.state.status_msg,
+                    );
+                    self.save(LogActor::Human);
                     true
                 }
                 HitTarget::BtnExportOpml => {
                     self.state.input_focus = InputFocus::None;
-                    self.do_export_opml();
+                    self.do_export_opml(LogActor::Human);
                     true
                 }
                 HitTarget::BtnImportOpml => {
                     self.state.input_focus = InputFocus::None;
-                    self.do_import_opml();
+                    self.do_import_opml(LogActor::Human);
                     true
                 }
                 HitTarget::SearchInput => {
                     self.state.input_focus = InputFocus::Search;
                     self.state.status_msg =
                         String::from("Search focused: type to filter articles, Esc to cancel");
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_INPUT_SEARCH, "focus", "Search", "editing");
                     true
                 }
                 HitTarget::SearchClear => {
                     self.state.set_search_query("");
                     self.state.input_focus = InputFocus::None;
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_BTN_SEARCH_CLEAR, "search.clear", "Search", "cleared");
                     true
                 }
                 HitTarget::AddUrlInput => {
                     self.state.input_focus = InputFocus::AddUrl;
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_INPUT_ADD_URL, "focus", "Feed URL", "editing");
                     true
                 }
                 HitTarget::AddSubmit => {
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_BTN_ADD_SUBMIT, "feed.subscribe", "Add Feed", "submit");
                     self.submit_add_feed(client, win, font);
                     true
                 }
@@ -287,6 +407,9 @@ mod app {
                     self.state.show_add_bar = false;
                     self.state.input_focus = InputFocus::None;
                     self.state.status_msg = String::from("Cancelled adding feed");
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_BTN_ADD_CANCEL, "addbar.cancel", "Add Feed", "closed");
                     true
                 }
                 HitTarget::AddPreset(idx) => {
@@ -295,6 +418,13 @@ mod app {
                         self.state.input_focus = InputFocus::AddUrl;
                         self.state.status_msg =
                             format!("Preset selected: {} (click Subscribe or press Enter)", name);
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_BTN_PRESET_BASE + idx as u32,
+                            "feed.preset",
+                            name,
+                            url,
+                        );
                     }
                     true
                 }
@@ -307,6 +437,13 @@ mod app {
                         _ => SidebarView::Starred,
                     };
                     self.state.select_view(view);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_VIEW_ALL + idx as u32,
+                        "view.select",
+                        &self.state.active_view_title(),
+                        &self.state.status_msg,
+                    );
                     true
                 }
                 HitTarget::FeedRow(idx) => {
@@ -318,14 +455,28 @@ mod app {
                         let fmt = feed.format.label();
                         self.state.select_view(SidebarView::Feed(fid));
                         self.state.status_msg = format!("{} ({})", title, fmt);
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_FEED_BASE + (idx as u32).min(15),
+                            "feed.select",
+                            &title,
+                            fmt,
+                        );
                     }
                     true
                 }
                 HitTarget::SidebarRemoveFeed => {
                     self.state.input_focus = InputFocus::None;
                     self.state.focus_pane = FocusPane::Sidebar;
-                    if self.state.remove_selected_feed().is_some() {
-                        self.save();
+                    if let Some(removed) = self.state.remove_selected_feed() {
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_BTN_SIDEBAR_ACTION,
+                            "feed.remove",
+                            &removed,
+                            "unsubscribed",
+                        );
+                        self.save(LogActor::Human);
                     }
                     true
                 }
@@ -341,7 +492,14 @@ mod app {
                     } else {
                         String::from("All 5 built-in sample feeds are already present")
                     };
-                    self.save();
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_SIDEBAR_ACTION,
+                        "feed.restore",
+                        "Samples",
+                        &format!("added={}", added),
+                    );
+                    self.save(LogActor::Human);
                     true
                 }
                 HitTarget::FilterTab(idx) => {
@@ -353,13 +511,27 @@ mod app {
                         _ => FilterMode::Starred,
                     };
                     self.state.select_filter(filter);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_FILTER_ALL + idx as u32,
+                        "filter.select",
+                        "Article List",
+                        &self.state.status_msg,
+                    );
                     true
                 }
                 HitTarget::ArticleCard(vis_idx) => {
                     self.state.input_focus = InputFocus::None;
                     self.state.focus_pane = FocusPane::ArticleList;
                     self.state.select_article_by_visible_index(vis_idx, true);
-                    self.save();
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_ARTICLE_BASE + (vis_idx as u32).min(11),
+                        "article.select",
+                        "Article",
+                        &self.state.status_msg,
+                    );
+                    self.save(LogActor::Human);
                     true
                 }
                 HitTarget::ArticleStar(vis_idx) => {
@@ -368,7 +540,14 @@ mod app {
                     let vis = self.state.visible_article_ids();
                     if let Some(&aid) = vis.get(vis_idx) {
                         self.state.toggle_star(aid);
-                        self.save();
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_BTN_READER_STAR,
+                            "article.star",
+                            &format!("id={}", aid),
+                            &self.state.status_msg,
+                        );
+                        self.save(LogActor::Human);
                     }
                     true
                 }
@@ -376,7 +555,14 @@ mod app {
                     self.state.input_focus = InputFocus::None;
                     self.state.focus_pane = FocusPane::Reader;
                     if self.state.toggle_star_selected().is_some() {
-                        self.save();
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_BTN_READER_STAR,
+                            "article.star",
+                            "Reader",
+                            &self.state.status_msg,
+                        );
+                        self.save(LogActor::Human);
                     }
                     true
                 }
@@ -384,21 +570,35 @@ mod app {
                     self.state.input_focus = InputFocus::None;
                     self.state.focus_pane = FocusPane::Reader;
                     if self.state.toggle_read_selected().is_some() {
-                        self.save();
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_BTN_READER_READ,
+                            "article.read",
+                            "Reader",
+                            &self.state.status_msg,
+                        );
+                        self.save(LogActor::Human);
                     }
                     true
                 }
                 HitTarget::ReaderCopyLink => {
                     self.state.input_focus = InputFocus::None;
                     self.state.focus_pane = FocusPane::Reader;
-                    self.copy_selected_link(client);
+                    self.copy_selected_link(client, LogActor::Human);
                     true
                 }
                 HitTarget::ReaderPrev => {
                     self.state.input_focus = InputFocus::None;
                     self.state.focus_pane = FocusPane::ArticleList;
                     if self.state.step_article(-1) {
-                        self.save();
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_BTN_READER_PREV,
+                            "article.prev",
+                            "Reader",
+                            &self.state.status_msg,
+                        );
+                        self.save(LogActor::Human);
                     }
                     true
                 }
@@ -406,7 +606,14 @@ mod app {
                     self.state.input_focus = InputFocus::None;
                     self.state.focus_pane = FocusPane::ArticleList;
                     if self.state.step_article(1) {
-                        self.save();
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_BTN_READER_NEXT,
+                            "article.next",
+                            "Reader",
+                            &self.state.status_msg,
+                        );
+                        self.save(LogActor::Human);
                     }
                     true
                 }
@@ -469,29 +676,29 @@ mod app {
                     }
                     0x53 => {
                         // Ctrl+S -> Save local state cache immediately
-                        self.save();
+                        self.save(LogActor::Human);
                         self.state.status_msg =
                             String::from("Saved feeds & reading state to local cache");
                         return true;
                     }
                     0x45 => {
                         // Ctrl+E -> Export OPML
-                        self.do_export_opml();
+                        self.do_export_opml(LogActor::Human);
                         return true;
                     }
                     0x49 => {
                         // Ctrl+I -> Import OPML
-                        self.do_import_opml();
+                        self.do_import_opml(LogActor::Human);
                         return true;
                     }
                     0x52 => {
                         // Ctrl+R -> Refresh
-                        self.refresh_active_feed(client, win, font);
+                        self.refresh_active_feed(client, win, font, LogActor::Human);
                         return true;
                     }
                     0x43 if self.state.input_focus == InputFocus::None => {
                         // Ctrl+C -> Copy article link
-                        self.copy_selected_link(client);
+                        self.copy_selected_link(client, LogActor::Human);
                         return true;
                     }
                     0x56 if self.state.input_focus != InputFocus::None => {
@@ -603,6 +810,7 @@ mod app {
             }
 
             // Navigation & reader shortcuts (pane-aware arrows + universal J/K/M/S/R shortcuts)
+            let ts = now_ms();
             match vk {
                 VK_DOWN => {
                     match self.state.focus_pane {
@@ -613,10 +821,17 @@ mod app {
                         }
                         FocusPane::ArticleList => {
                             if self.state.step_article(1) {
-                                self.save();
+                                self.save(LogActor::Human);
                             }
                         }
                     }
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_ARTICLES_SCROLL,
+                        "key.down",
+                        self.state.focus_pane.label(),
+                        &self.state.status_msg,
+                    );
                     return true;
                 }
                 VK_UP => {
@@ -627,10 +842,17 @@ mod app {
                         }
                         FocusPane::ArticleList => {
                             if self.state.step_article(-1) {
-                                self.save();
+                                self.save(LogActor::Human);
                             }
                         }
                     }
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_ARTICLES_SCROLL,
+                        "key.up",
+                        self.state.focus_pane.label(),
+                        &self.state.status_msg,
+                    );
                     return true;
                 }
                 VK_HOME => {
@@ -639,7 +861,7 @@ mod app {
                         FocusPane::Reader => self.state.reader_scroll = 0,
                         FocusPane::ArticleList => {
                             if self.state.select_article_by_visible_index(0, true) {
-                                self.save();
+                                self.save(LogActor::Human);
                             }
                         }
                     }
@@ -660,7 +882,7 @@ mod app {
                             let len = self.state.visible_article_ids().len();
                             if len > 0 && self.state.select_article_by_visible_index(len - 1, true)
                             {
-                                self.save();
+                                self.save(LogActor::Human);
                             }
                         }
                     }
@@ -675,7 +897,7 @@ mod app {
                         FocusPane::ArticleList => {
                             if let Some(aid) = self.state.selected_article_id {
                                 self.state.select_article(aid, true);
-                                self.save();
+                                self.save(LogActor::Human);
                             }
                             self.state.focus_pane = FocusPane::Reader;
                             self.state.status_msg =
@@ -691,7 +913,7 @@ mod app {
                 VK_RIGHT => {
                     if self.state.focus_pane == FocusPane::Reader {
                         if self.state.step_article(1) {
-                            self.save();
+                            self.save(LogActor::Human);
                         }
                     } else {
                         self.state.step_sidebar_feed(1);
@@ -701,7 +923,7 @@ mod app {
                 VK_LEFT => {
                     if self.state.focus_pane == FocusPane::Reader {
                         if self.state.step_article(-1) {
-                            self.save();
+                            self.save(LogActor::Human);
                         }
                     } else {
                         self.state.step_sidebar_feed(-1);
@@ -711,15 +933,36 @@ mod app {
                 VK_NEXT | VK_SPACE => {
                     self.state.reader_scroll = (self.state.reader_scroll + 140)
                         .min(self.last_reader_max_scroll.max(0));
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_READER_BODY,
+                        "key.scroll",
+                        "Article Content",
+                        &format!("y={}", self.state.reader_scroll),
+                    );
                     return true;
                 }
                 VK_PRIOR => {
                     self.state.reader_scroll = (self.state.reader_scroll - 140).max(0);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_READER_BODY,
+                        "key.scroll",
+                        "Article Content",
+                        &format!("y={}", self.state.reader_scroll),
+                    );
                     return true;
                 }
                 VK_DELETE => {
-                    if self.state.remove_selected_feed().is_some() {
-                        self.save();
+                    if let Some(removed) = self.state.remove_selected_feed() {
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_BTN_SIDEBAR_ACTION,
+                            "key.feed_remove",
+                            &removed,
+                            "unsubscribed",
+                        );
+                        self.save(LogActor::Human);
                         return true;
                     }
                     return false;
@@ -731,40 +974,82 @@ mod app {
                 match b {
                     b'j' | b'J' => {
                         if self.state.step_article(1) {
-                            self.save();
+                            self.state.sem_log.log_human(
+                                ts,
+                                NODE_BTN_READER_NEXT,
+                                "key.next",
+                                "Article",
+                                &self.state.status_msg,
+                            );
+                            self.save(LogActor::Human);
                         }
                         return true;
                     }
                     b'k' | b'K' => {
                         if self.state.step_article(-1) {
-                            self.save();
+                            self.state.sem_log.log_human(
+                                ts,
+                                NODE_BTN_READER_PREV,
+                                "key.prev",
+                                "Article",
+                                &self.state.status_msg,
+                            );
+                            self.save(LogActor::Human);
                         }
                         return true;
                     }
                     b's' | b'S' => {
                         if self.state.toggle_star_selected().is_some() {
-                            self.save();
+                            self.state.sem_log.log_human(
+                                ts,
+                                NODE_BTN_READER_STAR,
+                                "key.star",
+                                "Article",
+                                &self.state.status_msg,
+                            );
+                            self.save(LogActor::Human);
                         }
                         return true;
                     }
                     b'm' | b'M' => {
                         if self.state.toggle_read_selected().is_some() {
-                            self.save();
+                            self.state.sem_log.log_human(
+                                ts,
+                                NODE_BTN_READER_READ,
+                                "key.read",
+                                "Article",
+                                &self.state.status_msg,
+                            );
+                            self.save(LogActor::Human);
                         }
                         return true;
                     }
                     b'a' if shift => {
                         self.state.mark_current_view_read();
-                        self.save();
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_BTN_MARK_ALL_READ,
+                            "key.mark_all_read",
+                            "View",
+                            &self.state.status_msg,
+                        );
+                        self.save(LogActor::Human);
                         return true;
                     }
                     b'A' => {
                         self.state.mark_current_view_read();
-                        self.save();
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_BTN_MARK_ALL_READ,
+                            "key.mark_all_read",
+                            "View",
+                            &self.state.status_msg,
+                        );
+                        self.save(LogActor::Human);
                         return true;
                     }
                     b'r' | b'R' => {
-                        self.refresh_active_feed(client, win, font);
+                        self.refresh_active_feed(client, win, font, LogActor::Human);
                         return true;
                     }
                     b'n' | b'N' => {
@@ -772,24 +1057,34 @@ mod app {
                         self.state.input_focus = InputFocus::AddUrl;
                         self.state.status_msg =
                             String::from("Enter RSS 2.0 or Atom feed URL, or pick a quick preset");
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_BTN_ADD_FEED,
+                            "key.add_feed",
+                            "Add Feed",
+                            "open",
+                        );
                         return true;
                     }
                     b'/' => {
                         self.state.input_focus = InputFocus::Search;
                         self.state.status_msg =
                             String::from("Search focused: type to filter articles, Esc to cancel");
+                        self.state
+                            .sem_log
+                            .log_human(ts, NODE_INPUT_SEARCH, "key.search", "Search", "focus");
                         return true;
                     }
                     b'e' | b'E' => {
-                        self.do_export_opml();
+                        self.do_export_opml(LogActor::Human);
                         return true;
                     }
                     b'i' | b'I' => {
-                        self.do_import_opml();
+                        self.do_import_opml(LogActor::Human);
                         return true;
                     }
                     b'c' | b'C' => {
-                        self.copy_selected_link(client);
+                        self.copy_selected_link(client, LogActor::Human);
                         return true;
                     }
                     b'[' => {
@@ -806,18 +1101,36 @@ mod app {
             false
         }
 
-        fn copy_selected_link(&mut self, client: &mut GuiClient) {
+        fn copy_selected_link(&mut self, client: &mut GuiClient, actor: LogActor) {
+            let ts = now_ms();
             if let Some(art) = self.state.selected_article() {
                 let link = art.link.clone();
                 if client.clipboard_set_text(&link).is_ok() {
                     self.state.status_msg = format!("Copied link: {}", link);
+                    if actor == LogActor::Human {
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_BTN_READER_COPY,
+                            "clipboard.copy",
+                            "Article URL",
+                            &link,
+                        );
+                    }
                 } else {
                     self.state.status_msg = String::from("Could not access clipboard");
+                    self.state.sem_log.log_error(
+                        ts,
+                        NODE_BTN_READER_COPY,
+                        "clipboard.copy",
+                        "Article URL",
+                        "clipboard unavailable",
+                    );
                 }
             }
         }
 
-        fn do_export_opml(&mut self) {
+        fn do_export_opml(&mut self, actor: LogActor) {
+            let ts = now_ms();
             let xml = self.state.export_opml_xml();
             ensure_appdata_dir();
             match write_file_atomic(OPML_FILE, "/home/.appdata/rssreader/subscriptions.tmp", xml.as_bytes()) {
@@ -827,15 +1140,30 @@ mod app {
                         self.state.feeds.len(),
                         OPML_FILE
                     );
+                    self.state.sem_log.log_file(
+                        ts,
+                        actor,
+                        "opml.export",
+                        OPML_FILE,
+                        &format!("{} feeds {}B", self.state.feeds.len(), xml.len()),
+                    );
                 }
                 Err(_) => {
                     self.state.status_msg =
                         String::from("Export failed: could not write OPML file");
+                    self.state.sem_log.log_error(
+                        ts,
+                        NODE_BTN_EXPORT_OPML,
+                        "opml.export",
+                        OPML_FILE,
+                        "write failed",
+                    );
                 }
             }
         }
 
-        fn do_import_opml(&mut self) {
+        fn do_import_opml(&mut self, actor: LogActor) {
+            let ts = now_ms();
             let raw = read_file_bounded(OPML_FILE, MAX_LOCAL_FILE)
                 .or_else(|| read_file_bounded(OPML_FALLBACK, MAX_LOCAL_FILE));
             let Some(bytes) = raw else {
@@ -843,18 +1171,39 @@ mod app {
                     "No OPML file found at {} (export first or place one there)",
                     OPML_FILE
                 );
+                self.state.sem_log.log_error(
+                    ts,
+                    NODE_BTN_IMPORT_OPML,
+                    "opml.import",
+                    OPML_FILE,
+                    "file not found",
+                );
                 return;
             };
             let text = String::from_utf8_lossy(&bytes);
             let (added, found) = self.state.import_opml_xml(&text);
             if found == 0 {
                 self.state.status_msg = String::from("OPML file contained no feed URLs");
+                self.state.sem_log.log_error(
+                    ts,
+                    NODE_BTN_IMPORT_OPML,
+                    "opml.import",
+                    OPML_FILE,
+                    "no feed urls found",
+                );
             } else {
                 self.state.status_msg = format!(
                     "OPML import: {} new feed(s) added ({} total in file)",
                     added, found
                 );
-                self.save();
+                self.state.sem_log.log_file(
+                    ts,
+                    actor,
+                    "opml.import",
+                    OPML_FILE,
+                    &format!("+{} of {}", added, found),
+                );
+                self.save(actor);
             }
         }
 
@@ -869,6 +1218,13 @@ mod app {
                 Ok(v) => v,
                 Err(err) => {
                     self.state.status_msg = err.to_string();
+                    self.state.sem_log.log_error(
+                        now_ms(),
+                        NODE_INPUT_ADD_URL,
+                        "feed.add",
+                        &raw,
+                        err,
+                    );
                     return;
                 }
             };
@@ -883,7 +1239,7 @@ mod app {
                 self.state.status_msg =
                     String::from("Already subscribed • offline mode (using local cache)");
             }
-            self.save();
+            self.save(LogActor::Human);
         }
 
         fn refresh_active_feed(
@@ -891,6 +1247,7 @@ mod app {
             client: &mut GuiClient,
             win: &mut ShmWindow,
             font: &Font8x16<'_>,
+            actor: LogActor,
         ) {
             let target_fid = match self.state.view {
                 SidebarView::Feed(fid) => Some(fid),
@@ -905,7 +1262,7 @@ mod app {
                 return;
             };
             self.fetch_and_merge_feed(fid, client, win, font);
-            self.save();
+            self.save(actor);
         }
 
         fn fetch_and_merge_feed(
@@ -915,6 +1272,7 @@ mod app {
             win: &mut ShmWindow,
             font: &Font8x16<'_>,
         ) {
+            let ts = now_ms();
             let Some((url, title)) = self
                 .state
                 .feed_by_id(feed_id)
@@ -925,6 +1283,9 @@ mod app {
 
             self.state.sync_badge = SyncBadge::Syncing;
             self.state.status_msg = format!("Syncing {} (5s timeout)...", title);
+            self.state
+                .sem_log
+                .log_net(ts, "feed.fetch", &title, &url);
             self.draw(client, win, font);
 
             match fetch_url_bounded(&url, NET_TIMEOUT_NS) {
@@ -943,6 +1304,12 @@ mod app {
                                 added,
                                 if added == 1 { "" } else { "s" }
                             );
+                            self.state.sem_log.log_net(
+                                now_ms(),
+                                "feed.synced",
+                                &title,
+                                &format!("{} +{} items", fmt, added),
+                            );
                         }
                         Err(e) => {
                             if let Some(f) = self.state.feed_by_id_mut(feed_id) {
@@ -950,6 +1317,13 @@ mod app {
                             }
                             self.state.sync_badge = SyncBadge::Offline;
                             self.state.status_msg = format!("Parse error for {}: {}", title, e);
+                            self.state.sem_log.log_error(
+                                now_ms(),
+                                NODE_BTN_REFRESH,
+                                "feed.parse",
+                                &title,
+                                e,
+                            );
                         }
                     }
                 }
@@ -960,6 +1334,13 @@ mod app {
                     self.state.sync_badge = SyncBadge::Offline;
                     self.state.status_msg =
                         format!("Offline ({}) • showing cached articles", err);
+                    self.state.sem_log.log_error(
+                        now_ms(),
+                        NODE_BTN_REFRESH,
+                        "feed.fetch",
+                        &title,
+                        err,
+                    );
                 }
             }
         }
@@ -2690,11 +3071,6 @@ mod app {
         ReaderState::deserialize_state(text)
     }
 
-    fn save_persisted_state(state: &ReaderState) {
-        let serialized = state.serialize_state();
-        let _ = write_file_atomic(STATE_FILE, STATE_TMP, serialized.as_bytes());
-    }
-
     // --- Bounded HTTP/HTTPS feed fetch (5-second deadline, ONLY on explicit user action) --------
 
     fn write_u16_ascii(mut v: u16, out: &mut Vec<u8>) {
@@ -2914,6 +3290,7 @@ mod app {
             return 2;
         };
         app.draw(&mut client, &mut win, &font);
+        let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
         let mut last_win_pos = (win.x, win.y);
 
         loop {
@@ -2926,21 +3303,39 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
-                        app.save();
+                        app.save(LogActor::Human);
+                        app.log_exit(&mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
                     UiEvent::SemanticAct(act) => {
+                        let ts = now_ms();
+                        let pre_tree = build_semantic_tree(&app.state);
                         let mut effect = SemanticEffect::None;
-                        let handled = dispatch_semantic_act(act, &win, &mut client, |nid, action| {
-                            let (outcome, eff) = apply_semantic_act(&mut app.state, nid, action);
-                            effect = eff;
-                            outcome
-                        });
+                        let mut log = core::mem::replace(
+                            &mut app.state.sem_log,
+                            SemanticLogger::new("rssreader"),
+                        );
+                        let handled = dispatch_semantic_act_logged(
+                            act,
+                            &win,
+                            &mut client,
+                            &mut log,
+                            ts,
+                            Some(&pre_tree),
+                            |nid, action| {
+                                let (outcome, eff) = apply_semantic_act(&mut app.state, nid, action);
+                                effect = eff;
+                                outcome
+                            },
+                        );
+                        let domain_log = core::mem::replace(&mut app.state.sem_log, log);
+                        merge_semantic_log(&mut app.state.sem_log, &domain_log);
                         if handled {
                             app.execute_semantic_effect(effect, &mut client, &mut win, &font);
                             redraw = true;
                         }
+                        let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
                     }
                     UiEvent::ThemeChanged(_) => redraw = true,
                     UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
@@ -2952,7 +3347,8 @@ mod app {
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if is_alt_f4(k.vk, k.modifiers) {
-                            app.save();
+                            app.save(LogActor::Human);
+                            app.log_exit(&mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -2962,7 +3358,8 @@ mod app {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             app.last_mouse = (p.x, p.y);
                             if win.close_btn_rect().contains_point(p.x, p.y) {
-                                app.save();
+                                app.save(LogActor::Human);
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -3033,6 +3430,7 @@ mod app {
                 app.publish_semantic(&mut client, &win);
                 last_win_pos = (win.x, win.y);
             }
+            let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -3044,4 +3442,9 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let state = engine::ReaderState::with_samples();
+        println!("{}", semantic::schema_json(&state));
+    }
+}

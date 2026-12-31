@@ -1,79 +1,33 @@
-//! Cross-target application state, Semantic UI tree builder, and `OP_SEMANTIC_ACT` dispatcher.
+//! Cross-target application state and Bounded Semantic Log v1 integration for Batch Renamer.
 //! Compiles on BOTH host (`cargo test`) and bare-metal FreeModOS (`x86_64-unknown-none`).
 
 use crate::{
     engine::{
         compute_preview, default_sample_items, execute_two_phase_rename, format_size, invert_batch,
-        join_path, parent_home_dir, sanitize_home_dir, sort_items, ApplyScope, CaseMode, FileItem,
-        FileSystemOps, NumberPos, PersistedState, PresetKind, PreviewRow, PreviewStatus,
-        PreviewSummary, RenameBatch, RenameRule, MAX_UNDO_BATCHES, SAMPLES_DIR,
+        join_path, parent_home_dir, sanitize_home_dir, sort_items, FileItem, FileSystemOps,
+        NumberPos, PersistedState, PresetKind, PreviewRow, PreviewStatus, PreviewSummary,
+        RenameBatch, RenameRule, MAX_UNDO_BATCHES, SAMPLES_DIR,
     },
     layout::{Hit, InputField, Layout, VISIBLE_ROWS},
+    semantic::{NID_APP_CTL, NID_BTN_APPLY, NID_BTN_UNDO, NID_INPUT_PATH},
 };
 use alloc::{format, string::String, vec::Vec};
-use app_semantic::{
-    sanitize_utf8, Role, SemanticAction, SemanticOutcome, SemanticTree, ST_CHECKED, ST_ENABLED,
-    ST_INTERACTIVE, ST_SELECTED, ST_VISIBLE,
-};
+use app_semantic::{sanitize_utf8, LogActor, LogKind, LogLevel, SemanticLogger};
 
-// Stable OS-native Semantic UI node IDs (<= 58 active nodes, well within MAX_NODES = 96).
-// 10..29: Navigation, presets, filter tabs, sort
-pub const NID_NAV_SAMPLES: u32 = 10;
-pub const NID_NAV_HOME: u32 = 11;
-pub const NID_NAV_UP: u32 = 12;
-pub const NID_BTN_REFRESH: u32 = 13;
-pub const NID_BTN_RESET_LAB: u32 = 14;
-pub const NID_PRESET_PHOTO_WEB: u32 = 20;
-pub const NID_PRESET_NUMBERED: u32 = 21;
-pub const NID_PRESET_DRAFT_FINAL: u32 = 22;
-pub const NID_PRESET_CLEAR: u32 = 23;
-pub const NID_FILTER_ALL: u32 = 24;
-pub const NID_FILTER_CHANGED: u32 = 25;
-pub const NID_BTN_SORT: u32 = 26;
-
-// 30..59: Checkboxes, rule mode buttons, steppers, primary action buttons
-pub const NID_CHK_MATCH_CASE: u32 = 30;
-pub const NID_CHK_WILDCARDS: u32 = 31;
-pub const NID_CHK_INCLUDE_DIRS: u32 = 32;
-pub const NID_CHK_SELECT_ALL: u32 = 33;
-pub const NID_CASE_KEEP: u32 = 34;
-pub const NID_CASE_LOWER: u32 = 35;
-pub const NID_CASE_UPPER: u32 = 36;
-pub const NID_CASE_TITLE: u32 = 37;
-pub const NID_CASE_SNAKE: u32 = 38;
-pub const NID_CASE_KEBAB: u32 = 39;
-pub const NID_SCOPE_STEM: u32 = 40;
-pub const NID_SCOPE_FULL: u32 = 41;
-pub const NID_SCOPE_EXT: u32 = 42;
-pub const NID_NUM_OFF: u32 = 43;
-pub const NID_NUM_PREFIX: u32 = 44;
-pub const NID_NUM_SUFFIX: u32 = 45;
-pub const NID_NUM_START_DEC: u32 = 46;
-pub const NID_NUM_START_INC: u32 = 47;
-pub const NID_NUM_PAD_DEC: u32 = 48;
-pub const NID_NUM_PAD_INC: u32 = 49;
-pub const NID_BTN_UNDO: u32 = 50;
-pub const NID_BTN_APPLY: u32 = 51;
-
-// 60..79: Textboxes / inputs
-pub const NID_INPUT_PATH: u32 = 60;
-pub const NID_INPUT_FIND: u32 = 61;
-pub const NID_INPUT_REPLACE: u32 = 62;
-pub const NID_INPUT_PREFIX: u32 = 63;
-pub const NID_INPUT_SUFFIX: u32 = 64;
-
-// 80..91: Visible preview table rows (VISIBLE_ROWS = 12 slots)
-pub const NID_ROW_BASE: u32 = 80;
-pub const NID_ROW_END: u32 = NID_ROW_BASE + VISIBLE_ROWS as u32 - 1;
-
-// 120..139: Output, summary, inspector, and status readouts
-pub const NID_LBL_SUMMARY: u32 = 120;
-pub const NID_LBL_NUM_START: u32 = 121;
-pub const NID_LBL_NUM_PAD: u32 = 122;
-pub const NID_LIST_PREVIEW: u32 = 123;
-pub const NID_LBL_INSPECTOR: u32 = 124;
-pub const NID_LBL_STATUS: u32 = 125;
-pub const NID_PANEL_RULES: u32 = 126;
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusTone {
@@ -145,6 +99,7 @@ pub struct AppState {
     pub virtual_mode: bool,
     pub batch_counter: u64,
     pub persist_dirty: bool,
+    pub sem_log: SemanticLogger,
 }
 
 impl AppState {
@@ -154,6 +109,7 @@ impl AppState {
         initial_nonce: u64,
     ) -> Self {
         let seeded = backend.seed_samples(false);
+        let restored = saved.is_some();
         let (dir, rule, active_preset, undo_stack) = if let Some(st) = saved {
             let preset = PresetKind::ALL.into_iter().find(|p| p.rule() == st.rule);
             (st.dir, st.rule, preset, st.undo_stack)
@@ -187,8 +143,32 @@ impl AppState {
             virtual_mode: !seeded,
             batch_counter: initial_nonce.max(1),
             persist_dirty: false,
+            sem_log: SemanticLogger::new("renamer"),
         };
         app.load_current_dir(backend, false);
+        let preset_name = app
+            .active_preset
+            .map(|p| p.label())
+            .unwrap_or("Custom");
+        app.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "renamer",
+            &format!(
+                "dir={} items={} preset={} restored={}",
+                app.dir,
+                app.items.len(),
+                preset_name,
+                restored
+            ),
+        );
         app
     }
 
@@ -231,6 +211,13 @@ impl AppState {
                 } else {
                     self.refresh_default_status();
                 }
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "dir.load",
+                    &self.dir,
+                    &format!("{} items", self.items.len()),
+                );
             }
             Err(err) => {
                 if self.dir.eq_ignore_ascii_case(SAMPLES_DIR) {
@@ -244,7 +231,16 @@ impl AppState {
                         StatusTone::Info,
                         "Sample Lab ready (in-memory sandbox).",
                     );
+                    self.sem_log.log_file(
+                        now_ms(),
+                        LogActor::App,
+                        "dir.sandbox",
+                        SAMPLES_DIR,
+                        &format!("{} virtual items", self.items.len()),
+                    );
                 } else {
+                    self.sem_log
+                        .log_error(now_ms(), NID_INPUT_PATH, "dir.load", &self.dir, &err);
                     self.set_status(StatusTone::Error, err);
                 }
             }
@@ -253,6 +249,13 @@ impl AppState {
 
     pub fn navigate_to<B: RenamerBackend>(&mut self, backend: &mut B, target: &str) {
         let Some(clean) = sanitize_home_dir(target) else {
+            self.sem_log.log_error(
+                now_ms(),
+                NID_INPUT_PATH,
+                "dir.blocked",
+                target,
+                "outside /home",
+            );
             self.set_status(
                 StatusTone::Warn,
                 "Only directories inside /home can be browsed.",
@@ -413,6 +416,18 @@ impl AppState {
     pub fn apply_rename<B: RenamerBackend>(&mut self, backend: &mut B) {
         if !self.summary.can_apply() {
             self.refresh_default_status();
+            if self.summary.collisions > 0 || self.summary.invalid > 0 {
+                self.sem_log.log_error(
+                    now_ms(),
+                    NID_BTN_APPLY,
+                    "rename.blocked",
+                    &self.dir,
+                    &format!(
+                        "conflicts={} invalid={}",
+                        self.summary.collisions, self.summary.invalid
+                    ),
+                );
+            }
             return;
         }
         let ops: Vec<(String, String)> = self
@@ -439,6 +454,7 @@ impl AppState {
 
         match res {
             Ok(n) => {
+                let log_dir = dir.clone();
                 self.undo_stack.push(RenameBatch { dir, ops });
                 if self.undo_stack.len() > MAX_UNDO_BATCHES {
                     self.undo_stack.remove(0);
@@ -453,9 +469,18 @@ impl AppState {
                     StatusTone::Ok,
                     format!("Renamed {n} item(s). Press Ctrl+Z or Undo to revert."),
                 );
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "rename.apply",
+                    &log_dir,
+                    &format!("{n} renamed, undo={}", self.undo_stack.len()),
+                );
                 self.persist_dirty = true;
             }
             Err(err) => {
+                self.sem_log
+                    .log_error(now_ms(), NID_BTN_APPLY, "rename.apply", &dir, &err);
                 self.set_status(StatusTone::Error, format!("Rename rolled back: {err}"));
             }
         }
@@ -480,6 +505,7 @@ impl AppState {
 
         match res {
             Ok(n) => {
+                let batch_dir = batch.dir.clone();
                 if self.dir != batch.dir {
                     self.dir = batch.dir.clone();
                     self.path_edit = batch.dir;
@@ -494,10 +520,20 @@ impl AppState {
                     StatusTone::Ok,
                     format!("Undid last batch ({n} item(s) restored)."),
                 );
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "rename.undo",
+                    &batch_dir,
+                    &format!("{n} restored, undo={}", self.undo_stack.len()),
+                );
                 self.persist_dirty = true;
             }
             Err(err) => {
+                let batch_dir = batch.dir.clone();
                 self.undo_stack.push(batch);
+                self.sem_log
+                    .log_error(now_ms(), NID_BTN_UNDO, "rename.undo", &batch_dir, &err);
                 self.set_status(StatusTone::Error, format!("Undo failed: {err}"));
             }
         }
@@ -640,6 +676,13 @@ impl AppState {
                 }
                 self.undo_stack.clear();
                 self.apply_preset(PresetKind::PhotoWeb);
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "samples.reset",
+                    SAMPLES_DIR,
+                    "10 demo files",
+                );
                 self.set_status(
                     StatusTone::Ok,
                     "Sample Lab restored with 10 fresh demo files.",
@@ -818,6 +861,120 @@ impl AppState {
         self.scroll != old
     }
 
+    pub fn set_num_start(&mut self, val: u32) {
+        self.rule.num_start = val.min(9999);
+        self.active_preset = None;
+        self.recompute();
+        if self.rule.num_pos == NumberPos::Off {
+            self.set_status(
+                StatusTone::Info,
+                format!(
+                    "Start index = {} (set Index to Prefix or Suffix to number files).",
+                    self.rule.num_start
+                ),
+            );
+        } else {
+            self.refresh_default_status();
+        }
+        self.persist_dirty = true;
+    }
+
+    pub fn set_num_pad(&mut self, val: u8) {
+        self.rule.num_pad = val.clamp(1, 6);
+        self.active_preset = None;
+        self.recompute();
+        if self.rule.num_pos == NumberPos::Off {
+            self.set_status(
+                StatusTone::Info,
+                format!(
+                    "Zero padding = {} digits (set Index to Prefix or Suffix to apply).",
+                    self.rule.num_pad
+                ),
+            );
+        } else {
+            self.refresh_default_status();
+        }
+        self.persist_dirty = true;
+    }
+
+    pub fn set_num_step(&mut self, val: u32) {
+        self.rule.num_step = val.clamp(1, 1000);
+        self.active_preset = None;
+        self.recompute();
+        self.refresh_default_status();
+        self.persist_dirty = true;
+    }
+
+    pub fn set_num_sep(&mut self, sep: &str) {
+        self.rule.num_sep = sanitize_utf8(sep, 16);
+        self.active_preset = None;
+        self.recompute();
+        self.refresh_default_status();
+        self.persist_dirty = true;
+    }
+
+    pub fn scroll_preview(&mut self, arg: &str) -> bool {
+        let s = arg.trim();
+        if s.is_empty() {
+            return false;
+        }
+        let vis_len = self.visible_indices().len();
+        let max_s = vis_len.saturating_sub(VISIBLE_ROWS);
+        let new_scroll = if s.eq_ignore_ascii_case("up") {
+            self.scroll.saturating_sub(1)
+        } else if s.eq_ignore_ascii_case("down") {
+            (self.scroll + 1).min(max_s)
+        } else if s.eq_ignore_ascii_case("page_up") || s.eq_ignore_ascii_case("pgup") {
+            self.scroll.saturating_sub(VISIBLE_ROWS)
+        } else if s.eq_ignore_ascii_case("page_down") || s.eq_ignore_ascii_case("pgdn") {
+            (self.scroll + VISIBLE_ROWS).min(max_s)
+        } else if s.eq_ignore_ascii_case("top") || s.eq_ignore_ascii_case("home") {
+            0
+        } else if s.eq_ignore_ascii_case("bottom") || s.eq_ignore_ascii_case("end") {
+            max_s
+        } else if let Some(rest) = s.strip_prefix('+') {
+            let Ok(d) = rest.parse::<usize>() else {
+                return false;
+            };
+            self.scroll.saturating_add(d).min(max_s)
+        } else if let Some(rest) = s.strip_prefix('-') {
+            let Ok(d) = rest.parse::<usize>() else {
+                return false;
+            };
+            self.scroll.saturating_sub(d)
+        } else if let Some(rest) = s.strip_prefix('=') {
+            let Ok(v) = rest.trim().parse::<usize>() else {
+                return false;
+            };
+            v.min(max_s)
+        } else if let Ok(v) = s.parse::<usize>() {
+            v.min(max_s)
+        } else {
+            return false;
+        };
+        self.scroll = new_scroll;
+        if vis_len > 0 {
+            if let Some(r) = self.focused_row {
+                if r < self.scroll {
+                    self.focused_row = Some(self.scroll);
+                } else if r >= self.scroll + VISIBLE_ROWS {
+                    self.focused_row = Some((self.scroll + VISIBLE_ROWS - 1).min(vis_len - 1));
+                }
+            }
+        }
+        true
+    }
+
+    pub fn set_all_selected(&mut self, select: bool) {
+        for it in &mut self.items {
+            if !it.protected && (!it.is_dir || self.rule.include_dirs) {
+                it.selected = select;
+            }
+        }
+        self.recompute();
+        self.refresh_default_status();
+    }
+
     /// Exact inspector string rendered in `preview_footer` and mirrored into semantic `NID_LBL_INSPECTOR`.
     pub fn footer_text(&self) -> String {
         let vis = self.visible_indices();
@@ -901,1002 +1058,5 @@ impl AppState {
         } else {
             String::from("Apply Rename")
         }
-    }
-
-    /// Builds the complete, deterministic OS-native Semantic UI tree from the exact painted layout.
-    pub fn build_semantic_tree(&self) -> SemanticTree {
-        let mut tree = SemanticTree::new();
-        let l = &self.layout;
-
-        let in_samples = self.dir.eq_ignore_ascii_case(SAMPLES_DIR);
-        let in_home = self.dir.eq_ignore_ascii_case("/home");
-
-        // 1. Navigation & top bar actions (10..14)
-        tree.button(NID_NAV_SAMPLES, l.nav_samples, "Samples", true, in_samples);
-        tree.button(NID_NAV_HOME, l.nav_home, "/home", true, in_home);
-        tree.button(NID_NAV_UP, l.nav_up, "Up Directory", !in_home, false);
-        tree.button(NID_BTN_REFRESH, l.btn_refresh, "Refresh", true, false);
-        tree.button(NID_BTN_RESET_LAB, l.btn_reset_lab, "Reset Lab", true, false);
-
-        // 2. Presets (20..23)
-        let preset_ids = [
-            NID_PRESET_PHOTO_WEB,
-            NID_PRESET_NUMBERED,
-            NID_PRESET_DRAFT_FINAL,
-            NID_PRESET_CLEAR,
-        ];
-        for (i, preset) in PresetKind::ALL.iter().enumerate() {
-            let lbl = format!("Preset: {}", preset.label());
-            tree.button(
-                preset_ids[i],
-                l.presets[i],
-                &lbl,
-                true,
-                self.active_preset == Some(*preset),
-            );
-        }
-
-        // 3. Filter tabs & sort toggle (24..26)
-        tree.tab(
-            NID_FILTER_ALL,
-            l.filter_all,
-            "Filter: All",
-            !self.filter_changed_only,
-            false,
-        );
-        tree.tab(
-            NID_FILTER_CHANGED,
-            l.filter_changed,
-            "Filter: Changed",
-            self.filter_changed_only,
-            false,
-        );
-        tree.button(
-            NID_BTN_SORT,
-            l.sort_btn,
-            if self.sort_asc {
-                "Sort A-Z"
-            } else {
-                "Sort Z-A"
-            },
-            true,
-            false,
-        );
-
-        // 4. Checkboxes (30..33)
-        tree.checkbox(
-            NID_CHK_MATCH_CASE,
-            l.toggle_match_case,
-            "Match case",
-            self.rule.case_sensitive,
-            true,
-        );
-        tree.checkbox(
-            NID_CHK_WILDCARDS,
-            l.toggle_wildcards,
-            "Wildcard * ?",
-            self.rule.use_wildcards,
-            true,
-        );
-        tree.checkbox(
-            NID_CHK_INCLUDE_DIRS,
-            l.toggle_include_dirs,
-            "Include folders in rename",
-            self.rule.include_dirs,
-            true,
-        );
-        tree.checkbox(
-            NID_CHK_SELECT_ALL,
-            l.select_all_box,
-            "Select all items",
-            self.all_selectable_selected(),
-            !self.items.is_empty(),
-        );
-
-        // 5. Case transform buttons (34..39)
-        let case_ids = [
-            NID_CASE_KEEP,
-            NID_CASE_LOWER,
-            NID_CASE_UPPER,
-            NID_CASE_TITLE,
-            NID_CASE_SNAKE,
-            NID_CASE_KEBAB,
-        ];
-        for (i, mode) in CaseMode::ALL.iter().enumerate() {
-            let lbl = format!("Case: {}", mode.label());
-            tree.button(
-                case_ids[i],
-                l.case_btns[i],
-                &lbl,
-                true,
-                self.rule.case_mode == *mode,
-            );
-        }
-
-        // 6. Scope buttons (40..42)
-        let scope_ids = [NID_SCOPE_STEM, NID_SCOPE_FULL, NID_SCOPE_EXT];
-        for (i, scope) in ApplyScope::ALL.iter().enumerate() {
-            let lbl = format!("Scope: {}", scope.label());
-            tree.button(
-                scope_ids[i],
-                l.scope_btns[i],
-                &lbl,
-                true,
-                self.rule.scope == *scope,
-            );
-        }
-
-        // 7. Numbering mode & steppers (43..49)
-        let num_ids = [NID_NUM_OFF, NID_NUM_PREFIX, NID_NUM_SUFFIX];
-        for (i, pos) in NumberPos::ALL.iter().enumerate() {
-            let lbl = format!("Index: {}", pos.label());
-            tree.button(
-                num_ids[i],
-                l.num_pos_btns[i],
-                &lbl,
-                true,
-                self.rule.num_pos == *pos,
-            );
-        }
-        tree.button(
-            NID_NUM_START_DEC,
-            l.num_start_dec,
-            "Decrease Start Index",
-            self.rule.num_start > 0,
-            false,
-        );
-        tree.button(
-            NID_NUM_START_INC,
-            l.num_start_inc,
-            "Increase Start Index",
-            self.rule.num_start < 9999,
-            false,
-        );
-        tree.button(
-            NID_NUM_PAD_DEC,
-            l.num_pad_dec,
-            "Decrease Zero Padding",
-            self.rule.num_pad > 1,
-            false,
-        );
-        tree.button(
-            NID_NUM_PAD_INC,
-            l.num_pad_inc,
-            "Increase Zero Padding",
-            self.rule.num_pad < 6,
-            false,
-        );
-
-        // 8. Bottom primary action buttons (50..51)
-        let undo_lbl = self.undo_button_label();
-        let apply_lbl = self.apply_button_label();
-        tree.button(
-            NID_BTN_UNDO,
-            l.btn_undo,
-            &undo_lbl,
-            !self.undo_stack.is_empty(),
-            false,
-        );
-        tree.button(
-            NID_BTN_APPLY,
-            l.btn_apply,
-            &apply_lbl,
-            self.summary.can_apply(),
-            false,
-        );
-
-        // 9. Textboxes (60..64)
-        tree.textbox(
-            NID_INPUT_PATH,
-            l.input_path,
-            "Directory Path",
-            &self.path_edit,
-            self.focused_input == Some(InputField::Path),
-        );
-        tree.textbox(
-            NID_INPUT_FIND,
-            l.input_find,
-            "Find",
-            &self.rule.find,
-            self.focused_input == Some(InputField::Find),
-        );
-        tree.textbox(
-            NID_INPUT_REPLACE,
-            l.input_replace,
-            "Replace With",
-            &self.rule.replace,
-            self.focused_input == Some(InputField::Replace),
-        );
-        tree.textbox(
-            NID_INPUT_PREFIX,
-            l.input_prefix,
-            "Prefix",
-            &self.rule.prefix,
-            self.focused_input == Some(InputField::Prefix),
-        );
-        tree.textbox(
-            NID_INPUT_SUFFIX,
-            l.input_suffix,
-            "Suffix",
-            &self.rule.suffix,
-            self.focused_input == Some(InputField::Suffix),
-        );
-
-        // 10. Visible preview table rows (80..91)
-        let vis = self.visible_indices();
-        for slot in 0..VISIBLE_ROWS {
-            let abs_pos = self.scroll + slot;
-            let Some(&pidx) = vis.get(abs_pos) else {
-                break;
-            };
-            let Some(row) = self.preview.get(pidx) else {
-                break;
-            };
-            let mut st = ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE;
-            if self.focused_row == Some(abs_pos) {
-                st |= ST_SELECTED;
-            }
-            if row.selected {
-                st |= ST_CHECKED;
-            }
-            let raw_lbl = if row.old_name.len() > 56 {
-                format!("#{} {}", abs_pos + 1, row.old_name)
-            } else {
-                row.old_name.clone()
-            };
-            let lbl = {
-                let s = sanitize_utf8(&raw_lbl, 64);
-                if s.trim().is_empty() {
-                    format!("Item {}", abs_pos + 1)
-                } else {
-                    s
-                }
-            };
-            let val = format!(
-                "-> {} [{}]{}",
-                row.new_name,
-                row.status.badge(),
-                if row.selected { " (checked)" } else { "" }
-            );
-            tree.push(
-                NID_ROW_BASE + slot as u32,
-                Role::ListItem,
-                st,
-                l.row_rect(slot),
-                &lbl,
-                &val,
-            );
-        }
-
-        // 11. Output, summary, inspector, and status readouts (120..126)
-        let summary_val = format!(
-            "{} items, {} ready, {} conflicts, {} invalid, {} selected",
-            self.summary.total,
-            self.summary.ready,
-            self.summary.collisions,
-            self.summary.invalid,
-            self.summary.selected
-        );
-        tree.label_val(
-            NID_LBL_SUMMARY,
-            l.summary_badge_area,
-            "Rename Summary",
-            &summary_val,
-        );
-
-        let start_val = format!("{}", self.rule.num_start);
-        tree.label_val(NID_LBL_NUM_START, l.num_start_val, "Index Start", &start_val);
-
-        let pad_val = format!("{}", self.rule.num_pad);
-        tree.label_val(NID_LBL_NUM_PAD, l.num_pad_val, "Index Pad", &pad_val);
-
-        let list_val = if vis.is_empty() {
-            if self.filter_changed_only {
-                format!("0 changed items | {}", self.dir)
-            } else {
-                format!("Empty folder | {}", self.dir)
-            }
-        } else {
-            let first = self.scroll + 1;
-            let last = (self.scroll + VISIBLE_ROWS).min(vis.len());
-            format!("Showing {first}-{last} of {} | {}", vis.len(), self.dir)
-        };
-        tree.list(NID_LIST_PREVIEW, l.table_body, "Live Preview Table", &list_val);
-
-        let footer = self.footer_text();
-        tree.label_val(
-            NID_LBL_INSPECTOR,
-            l.preview_footer,
-            "Selected Item Detail",
-            &footer,
-        );
-
-        tree.label_val(NID_LBL_STATUS, l.status_area, "Status", &self.status_msg);
-
-        let rules_val = self.rules_summary();
-        tree.panel(NID_PANEL_RULES, l.left_panel, "Active Rules", &rules_val);
-
-        tree
-    }
-
-    /// Direct zero-coordinate `OP_SEMANTIC_ACT` handler (shared by host tests & FreeModOS bare-metal).
-    pub fn handle_semantic_act<B: RenamerBackend>(
-        &mut self,
-        backend: &mut B,
-        node_id: u32,
-        action: SemanticAction<'_>,
-    ) -> SemanticOutcome {
-        match node_id {
-            // Navigation buttons
-            NID_NAV_SAMPLES => match action {
-                SemanticAction::Invoke | SemanticAction::Select => {
-                    self.handle_click(backend, Hit::NavSamples);
-                    SemanticOutcome::Ok
-                }
-                _ => SemanticOutcome::Unsupported,
-            },
-            NID_NAV_HOME => match action {
-                SemanticAction::Invoke | SemanticAction::Select => {
-                    self.handle_click(backend, Hit::NavHome);
-                    SemanticOutcome::Ok
-                }
-                _ => SemanticOutcome::Unsupported,
-            },
-            NID_NAV_UP => match action {
-                SemanticAction::Invoke => {
-                    self.handle_click(backend, Hit::NavUp);
-                    SemanticOutcome::Ok
-                }
-                _ => SemanticOutcome::Unsupported,
-            },
-            NID_BTN_REFRESH => match action {
-                SemanticAction::Invoke => {
-                    self.handle_click(backend, Hit::BtnRefresh);
-                    SemanticOutcome::Ok
-                }
-                _ => SemanticOutcome::Unsupported,
-            },
-            NID_BTN_RESET_LAB => match action {
-                SemanticAction::Invoke => {
-                    self.handle_click(backend, Hit::BtnResetLab);
-                    SemanticOutcome::Ok
-                }
-                _ => SemanticOutcome::Unsupported,
-            },
-
-            // Presets
-            NID_PRESET_PHOTO_WEB
-            | NID_PRESET_NUMBERED
-            | NID_PRESET_DRAFT_FINAL
-            | NID_PRESET_CLEAR => match action {
-                SemanticAction::Invoke | SemanticAction::Select => {
-                    let preset = match node_id {
-                        NID_PRESET_PHOTO_WEB => PresetKind::PhotoWeb,
-                        NID_PRESET_NUMBERED => PresetKind::Numbered,
-                        NID_PRESET_DRAFT_FINAL => PresetKind::DraftFinal,
-                        _ => PresetKind::Clear,
-                    };
-                    self.handle_click(backend, Hit::Preset(preset));
-                    SemanticOutcome::Ok
-                }
-                _ => SemanticOutcome::Unsupported,
-            },
-
-            // Filter tabs
-            NID_FILTER_ALL => match action {
-                SemanticAction::Select | SemanticAction::Invoke => {
-                    self.handle_click(backend, Hit::FilterAll);
-                    SemanticOutcome::Ok
-                }
-                _ => SemanticOutcome::Unsupported,
-            },
-            NID_FILTER_CHANGED => match action {
-                SemanticAction::Select | SemanticAction::Invoke => {
-                    self.handle_click(backend, Hit::FilterChanged);
-                    SemanticOutcome::Ok
-                }
-                _ => SemanticOutcome::Unsupported,
-            },
-
-            // Sort toggle button
-            NID_BTN_SORT => match action {
-                SemanticAction::Invoke | SemanticAction::Toggle => {
-                    self.handle_click(backend, Hit::ToggleSort);
-                    SemanticOutcome::Ok
-                }
-                _ => SemanticOutcome::Unsupported,
-            },
-
-            // Checkboxes
-            NID_CHK_MATCH_CASE => match action {
-                SemanticAction::Toggle | SemanticAction::Invoke => {
-                    self.handle_click(backend, Hit::ToggleMatchCase);
-                    SemanticOutcome::Ok
-                }
-                _ => SemanticOutcome::Unsupported,
-            },
-            NID_CHK_WILDCARDS => match action {
-                SemanticAction::Toggle | SemanticAction::Invoke => {
-                    self.handle_click(backend, Hit::ToggleWildcards);
-                    SemanticOutcome::Ok
-                }
-                _ => SemanticOutcome::Unsupported,
-            },
-            NID_CHK_INCLUDE_DIRS => match action {
-                SemanticAction::Toggle | SemanticAction::Invoke => {
-                    self.handle_click(backend, Hit::ToggleIncludeDirs);
-                    SemanticOutcome::Ok
-                }
-                _ => SemanticOutcome::Unsupported,
-            },
-            NID_CHK_SELECT_ALL => match action {
-                SemanticAction::Toggle | SemanticAction::Invoke => {
-                    self.handle_click(backend, Hit::ToggleSelectAll);
-                    SemanticOutcome::Ok
-                }
-                _ => SemanticOutcome::Unsupported,
-            },
-
-            // Case transform buttons
-            NID_CASE_KEEP..=NID_CASE_KEBAB => match action {
-                SemanticAction::Invoke | SemanticAction::Select => {
-                    let idx = (node_id - NID_CASE_KEEP) as usize;
-                    if let Some(&mode) = CaseMode::ALL.get(idx) {
-                        self.handle_click(backend, Hit::Case(mode));
-                        SemanticOutcome::Ok
-                    } else {
-                        SemanticOutcome::NotFound
-                    }
-                }
-                _ => SemanticOutcome::Unsupported,
-            },
-
-            // Scope buttons
-            NID_SCOPE_STEM..=NID_SCOPE_EXT => match action {
-                SemanticAction::Invoke | SemanticAction::Select => {
-                    let idx = (node_id - NID_SCOPE_STEM) as usize;
-                    if let Some(&scope) = ApplyScope::ALL.get(idx) {
-                        self.handle_click(backend, Hit::Scope(scope));
-                        SemanticOutcome::Ok
-                    } else {
-                        SemanticOutcome::NotFound
-                    }
-                }
-                _ => SemanticOutcome::Unsupported,
-            },
-
-            // Index / numbering buttons
-            NID_NUM_OFF..=NID_NUM_SUFFIX => match action {
-                SemanticAction::Invoke | SemanticAction::Select => {
-                    let idx = (node_id - NID_NUM_OFF) as usize;
-                    if let Some(&pos) = NumberPos::ALL.get(idx) {
-                        self.handle_click(backend, Hit::NumPos(pos));
-                        SemanticOutcome::Ok
-                    } else {
-                        SemanticOutcome::NotFound
-                    }
-                }
-                _ => SemanticOutcome::Unsupported,
-            },
-
-            // Start & Pad steppers
-            NID_NUM_START_DEC => match action {
-                SemanticAction::Invoke => {
-                    self.handle_click(backend, Hit::NumStartDec);
-                    SemanticOutcome::Ok
-                }
-                _ => SemanticOutcome::Unsupported,
-            },
-            NID_NUM_START_INC => match action {
-                SemanticAction::Invoke => {
-                    self.handle_click(backend, Hit::NumStartInc);
-                    SemanticOutcome::Ok
-                }
-                _ => SemanticOutcome::Unsupported,
-            },
-            NID_NUM_PAD_DEC => match action {
-                SemanticAction::Invoke => {
-                    self.handle_click(backend, Hit::NumPadDec);
-                    SemanticOutcome::Ok
-                }
-                _ => SemanticOutcome::Unsupported,
-            },
-            NID_NUM_PAD_INC => match action {
-                SemanticAction::Invoke => {
-                    self.handle_click(backend, Hit::NumPadInc);
-                    SemanticOutcome::Ok
-                }
-                _ => SemanticOutcome::Unsupported,
-            },
-
-            // Bottom primary actions
-            NID_BTN_UNDO => match action {
-                SemanticAction::Invoke => {
-                    self.handle_click(backend, Hit::BtnUndo);
-                    SemanticOutcome::Ok
-                }
-                _ => SemanticOutcome::Unsupported,
-            },
-            NID_BTN_APPLY => match action {
-                SemanticAction::Invoke => {
-                    self.handle_click(backend, Hit::BtnApply);
-                    SemanticOutcome::Ok
-                }
-                _ => SemanticOutcome::Unsupported,
-            },
-
-            // Textboxes
-            NID_INPUT_PATH | NID_INPUT_FIND | NID_INPUT_REPLACE | NID_INPUT_PREFIX
-            | NID_INPUT_SUFFIX => {
-                let field = match node_id {
-                    NID_INPUT_PATH => InputField::Path,
-                    NID_INPUT_FIND => InputField::Find,
-                    NID_INPUT_REPLACE => InputField::Replace,
-                    NID_INPUT_PREFIX => InputField::Prefix,
-                    _ => InputField::Suffix,
-                };
-                match action {
-                    SemanticAction::SetValue(text) => {
-                        self.set_input_value(backend, field, text);
-                        SemanticOutcome::Ok
-                    }
-                    SemanticAction::Focus | SemanticAction::Invoke => {
-                        self.focus_input(field);
-                        SemanticOutcome::Ok
-                    }
-                    _ => SemanticOutcome::Unsupported,
-                }
-            }
-
-            // Visible preview table rows
-            NID_ROW_BASE..=NID_ROW_END => {
-                let slot = (node_id - NID_ROW_BASE) as usize;
-                let vis = self.visible_indices();
-                let abs_pos = self.scroll + slot;
-                if abs_pos >= vis.len() {
-                    return SemanticOutcome::NotFound;
-                }
-                match action {
-                    SemanticAction::Select | SemanticAction::Focus => {
-                        self.focused_input = None;
-                        self.focused_row = Some(abs_pos);
-                        SemanticOutcome::Ok
-                    }
-                    SemanticAction::Toggle => {
-                        self.focused_input = None;
-                        let _ = self.toggle_row_at_visible_pos(abs_pos);
-                        SemanticOutcome::Ok
-                    }
-                    SemanticAction::Invoke => {
-                        let _ = self.activate_row_at_visible_pos(backend, abs_pos);
-                        SemanticOutcome::Ok
-                    }
-                    _ => SemanticOutcome::Unsupported,
-                }
-            }
-
-            // Read-only labels/panels/list container
-            NID_LBL_SUMMARY
-            | NID_LBL_NUM_START
-            | NID_LBL_NUM_PAD
-            | NID_LIST_PREVIEW
-            | NID_LBL_INSPECTOR
-            | NID_LBL_STATUS
-            | NID_PANEL_RULES => SemanticOutcome::Unsupported,
-
-            _ => SemanticOutcome::NotFound,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::layout::{WIN_H, WIN_W};
-    use alloc::{collections::BTreeMap, vec};
-    use app_semantic::{ST_FOCUSED, ST_SECRET};
-
-    struct MockBackend {
-        dirs: BTreeMap<String, Vec<FileItem>>,
-    }
-
-    impl MockBackend {
-        fn new() -> Self {
-            let mut dirs = BTreeMap::new();
-            dirs.insert(
-                String::from("/home"),
-                vec![
-                    FileItem::dir("apps", true),
-                    FileItem::dir("photos", false),
-                    FileItem::file("notes.txt", 42),
-                ],
-            );
-            dirs.insert(
-                String::from("/home/photos"),
-                vec![
-                    FileItem::file("A.JPG", 100),
-                    FileItem::file("B.JPG", 200),
-                ],
-            );
-            Self { dirs }
-        }
-    }
-
-    impl RenamerBackend for MockBackend {
-        fn list_dir(&mut self, dir: &str, ascending: bool) -> Result<Vec<FileItem>, String> {
-            let mut items = self
-                .dirs
-                .get(dir)
-                .cloned()
-                .ok_or_else(|| format!("Cannot open {dir} (ENOENT)"))?;
-            sort_items(&mut items, ascending);
-            Ok(items)
-        }
-
-        fn seed_samples(&mut self, reset: bool) -> bool {
-            if reset || !self.dirs.contains_key(SAMPLES_DIR) {
-                self.dirs
-                    .insert(String::from(SAMPLES_DIR), default_sample_items());
-            }
-            true
-        }
-
-        fn rename_batch(
-            &mut self,
-            dir: &str,
-            ops: &[(String, String)],
-            nonce: u64,
-        ) -> Result<usize, String> {
-            let Some(items) = self.dirs.get_mut(dir) else {
-                return Err(String::from("ENOENT"));
-            };
-            let mut vfs = VirtualFs { items };
-            execute_two_phase_rename(&mut vfs, dir, ops, nonce)
-        }
-    }
-
-    #[test]
-    fn semantic_tree_valid_in_default_and_alternate_states() {
-        let mut backend = MockBackend::new();
-        let mut state = AppState::new(&mut backend, None, 1);
-
-        // Default state (Photo & Web preset on 10 sample items)
-        let t0 = state.build_semantic_tree();
-        t0.assert_valid(WIN_W as i32, WIN_H as i32);
-        assert!(t0.len() <= app_semantic::MAX_NODES);
-        assert!(t0.find(NID_LBL_SUMMARY).unwrap().value.contains("8 ready"));
-        assert!(t0.find(NID_LBL_STATUS).unwrap().value.contains("8 of 10"));
-        assert_eq!(t0.find(NID_INPUT_FIND).unwrap().value, "IMG_2026_");
-        assert_eq!(t0.find(NID_INPUT_REPLACE).unwrap().value, "trip_");
-        assert!(t0
-            .find(NID_ROW_BASE)
-            .unwrap()
-            .value
-            .contains("capture_raw_01.png"));
-        // Verify zero secret nodes leaked
-        for n in t0.nodes() {
-            assert_eq!(n.states & ST_SECRET, 0);
-        }
-
-        // Alternate state 1: Numbered 001 preset
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_PRESET_NUMBERED, SemanticAction::Invoke),
-            SemanticOutcome::Ok
-        );
-        let t1 = state.build_semantic_tree();
-        t1.assert_valid(WIN_W as i32, WIN_H as i32);
-        assert_ne!(t0.fingerprint(), t1.fingerprint());
-        assert!(t1.find(NID_LBL_SUMMARY).unwrap().value.contains("10 ready"));
-        assert!(t1
-            .find(NID_ROW_BASE)
-            .unwrap()
-            .value
-            .contains("001_Capture_Raw_01.PNG"));
-
-        // Alternate state 2: Clear rules + Changed filter (empty visible list!)
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_PRESET_CLEAR, SemanticAction::Invoke),
-            SemanticOutcome::Ok
-        );
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_FILTER_CHANGED, SemanticAction::Select),
-            SemanticOutcome::Ok
-        );
-        let t2 = state.build_semantic_tree();
-        t2.assert_valid(WIN_W as i32, WIN_H as i32);
-        assert!(t2.find(NID_ROW_BASE).is_none());
-        assert!(t2
-            .find(NID_LIST_PREVIEW)
-            .unwrap()
-            .value
-            .contains("0 changed items"));
-
-        // Alternate state 3: Navigate to /home (has protected dir + normal dir + file)
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_FILTER_ALL, SemanticAction::Select),
-            SemanticOutcome::Ok
-        );
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_NAV_HOME, SemanticAction::Invoke),
-            SemanticOutcome::Ok
-        );
-        let t3 = state.build_semantic_tree();
-        t3.assert_valid(WIN_W as i32, WIN_H as i32);
-        assert_eq!(t3.find(NID_INPUT_PATH).unwrap().value, "/home");
-    }
-
-    #[test]
-    fn semantic_actions_cover_invoke_select_toggle_set_value_focus_and_errors() {
-        let mut backend = MockBackend::new();
-        let mut state = AppState::new(&mut backend, None, 10);
-
-        // Unknown ID -> NotFound
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, 999999, SemanticAction::Invoke),
-            SemanticOutcome::NotFound
-        );
-        // Out-of-bounds visible row slot (10 items -> slots 0..10; slot 11 does not exist)
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_ROW_BASE + 11, SemanticAction::Select),
-            SemanticOutcome::NotFound
-        );
-        // Unsupported action on read-only status label and on button
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_LBL_STATUS, SemanticAction::Invoke),
-            SemanticOutcome::Unsupported
-        );
-        assert_eq!(
-            state.handle_semantic_act(
-                &mut backend,
-                NID_BTN_APPLY,
-                SemanticAction::SetValue("nope")
-            ),
-            SemanticOutcome::Unsupported
-        );
-
-        // Focus textbox
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_INPUT_FIND, SemanticAction::Focus),
-            SemanticOutcome::Ok
-        );
-        let tf = state.build_semantic_tree();
-        assert_ne!(tf.find(NID_INPUT_FIND).unwrap().states & ST_FOCUSED, 0);
-
-        // SetValue on Find & Replace + Prefix
-        assert_eq!(
-            state.handle_semantic_act(
-                &mut backend,
-                NID_INPUT_FIND,
-                SemanticAction::SetValue("Draft")
-            ),
-            SemanticOutcome::Ok
-        );
-        assert_eq!(
-            state.handle_semantic_act(
-                &mut backend,
-                NID_INPUT_REPLACE,
-                SemanticAction::SetValue("Final")
-            ),
-            SemanticOutcome::Ok
-        );
-        assert_eq!(
-            state.handle_semantic_act(
-                &mut backend,
-                NID_INPUT_PREFIX,
-                SemanticAction::SetValue("2026_")
-            ),
-            SemanticOutcome::Ok
-        );
-        assert_eq!(state.rule.find, "Draft");
-        assert_eq!(state.rule.replace, "Final");
-        assert_eq!(state.rule.prefix, "2026_");
-        assert!(state.persist_dirty);
-
-        // Toggle checkboxes
-        assert!(!state.rule.case_sensitive);
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_CHK_MATCH_CASE, SemanticAction::Toggle),
-            SemanticOutcome::Ok
-        );
-        assert!(state.rule.case_sensitive);
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_CHK_WILDCARDS, SemanticAction::Toggle),
-            SemanticOutcome::Ok
-        );
-        assert!(state.rule.use_wildcards);
-
-        // Select case & scope & row
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_CASE_KEBAB, SemanticAction::Select),
-            SemanticOutcome::Ok
-        );
-        assert_eq!(state.rule.case_mode, CaseMode::Kebab);
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_SCOPE_STEM, SemanticAction::Select),
-            SemanticOutcome::Ok
-        );
-        assert_eq!(state.rule.scope, ApplyScope::NameOnly);
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_ROW_BASE + 2, SemanticAction::Select),
-            SemanticOutcome::Ok
-        );
-        assert_eq!(state.focused_row, Some(2));
-
-        // Toggle row checked state
-        let was_checked = state.preview[2].selected;
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_ROW_BASE + 2, SemanticAction::Toggle),
-            SemanticOutcome::Ok
-        );
-        assert_ne!(state.preview[2].selected, was_checked);
-
-        // SetValue on Directory Path navigates directly
-        assert_eq!(
-            state.handle_semantic_act(
-                &mut backend,
-                NID_INPUT_PATH,
-                SemanticAction::SetValue("/home/photos")
-            ),
-            SemanticOutcome::Ok
-        );
-        assert_eq!(state.dir, "/home/photos");
-        assert_eq!(state.items.len(), 2);
-
-        // Invalid path outside /home produces warning status without escaping /home
-        assert_eq!(
-            state.handle_semantic_act(
-                &mut backend,
-                NID_INPUT_PATH,
-                SemanticAction::SetValue("/etc/passwd")
-            ),
-            SemanticOutcome::Ok
-        );
-        assert_eq!(state.dir, "/home/photos");
-        assert_eq!(state.status_tone, StatusTone::Warn);
-    }
-
-    #[test]
-    fn full_llm_semantic_rename_and_undo_workflow() {
-        let mut backend = MockBackend::new();
-        let mut state = AppState::new(&mut backend, None, 100);
-
-        // Apply Numbered 001 preset via Invoke
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_PRESET_NUMBERED, SemanticAction::Invoke),
-            SemanticOutcome::Ok
-        );
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_NUM_START_INC, SemanticAction::Invoke),
-            SemanticOutcome::Ok
-        );
-        assert_eq!(state.rule.num_start, 2);
-
-        // Execute Apply Rename via semantic Invoke
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_BTN_APPLY, SemanticAction::Invoke),
-            SemanticOutcome::Ok
-        );
-        let after_apply = state.build_semantic_tree();
-        after_apply.assert_valid(WIN_W as i32, WIN_H as i32);
-        assert_eq!(after_apply.find(NID_BTN_UNDO).unwrap().label, "Undo (1)");
-        assert!(after_apply
-            .find(NID_LBL_STATUS)
-            .unwrap()
-            .value
-            .contains("Renamed 10 item(s)"));
-        assert!(state.items.iter().any(|it| it.name == "002_Capture_Raw_01.PNG"));
-
-        // Execute Undo via semantic Invoke and verify full restoration
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_BTN_UNDO, SemanticAction::Invoke),
-            SemanticOutcome::Ok
-        );
-        let after_undo = state.build_semantic_tree();
-        after_undo.assert_valid(WIN_W as i32, WIN_H as i32);
-        assert_eq!(after_undo.find(NID_BTN_UNDO).unwrap().label, "Undo");
-        assert!(state.items.iter().any(|it| it.name == "Capture_Raw_01.PNG"));
-    }
-
-    #[test]
-    fn interactive_labels_are_unique_and_conflict_invalid_states_report_cleanly() {
-        use alloc::collections::BTreeSet;
-        let mut backend = MockBackend::new();
-        let mut state = AppState::new(&mut backend, None, 200);
-
-        // Verify EVERY interactive node has a unique non-empty label <= 64 bytes
-        let t = state.build_semantic_tree();
-        t.assert_valid(WIN_W as i32, WIN_H as i32);
-        let mut labels = BTreeSet::new();
-        for n in t.nodes() {
-            if (n.states & ST_INTERACTIVE) != 0 {
-                assert!(n.label.len() <= app_semantic::LABEL_MAX);
-                assert!(
-                    labels.insert(n.label.clone()),
-                    "duplicate interactive label '{}' (id={})",
-                    n.label,
-                    n.id
-                );
-            }
-        }
-        assert_eq!(t.len(), 56); // 46 static/readout + 10 sample rows (max 58 with 12 rows)
-
-        // Stepper hint when Index is Off
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_NUM_START_INC, SemanticAction::Invoke),
-            SemanticOutcome::Ok
-        );
-        assert!(state.status_msg.contains("Start index = 2"));
-        assert!(state.status_msg.contains("Prefix or Suffix"));
-
-        // Invalid filename state disables Apply button & updates semantic summary + label
-        assert_eq!(
-            state.handle_semantic_act(
-                &mut backend,
-                NID_INPUT_PREFIX,
-                SemanticAction::SetValue("bad:prefix/")
-            ),
-            SemanticOutcome::Ok
-        );
-        let t_inv = state.build_semantic_tree();
-        t_inv.assert_valid(WIN_W as i32, WIN_H as i32);
-        let apply_node = t_inv.find(NID_BTN_APPLY).unwrap();
-        assert_eq!(apply_node.label, "Fix Invalid Names");
-        assert_eq!(apply_node.states & ST_ENABLED, 0);
-        assert!(t_inv.find(NID_LBL_SUMMARY).unwrap().value.contains("10 invalid"));
-
-        // Reset Lab restores clean Photo & Web state
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_BTN_RESET_LAB, SemanticAction::Invoke),
-            SemanticOutcome::Ok
-        );
-        assert_eq!(state.rule, PresetKind::PhotoWeb.rule());
-        assert_eq!(state.summary.ready, 8);
-
-        // Sort toggle + Select All toggle + folder navigation via Invoke on ListItem
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_BTN_SORT, SemanticAction::Invoke),
-            SemanticOutcome::Ok
-        );
-        assert!(!state.sort_asc);
-        assert_eq!(
-            state.build_semantic_tree().find(NID_BTN_SORT).unwrap().label,
-            "Sort Z-A"
-        );
-
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_CHK_SELECT_ALL, SemanticAction::Toggle),
-            SemanticOutcome::Ok
-        );
-        assert_eq!(state.summary.selected, 0);
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_CHK_SELECT_ALL, SemanticAction::Toggle),
-            SemanticOutcome::Ok
-        );
-        assert_eq!(state.summary.selected, 10);
-
-        // Navigate to /home, invoke 'photos' folder row to enter /home/photos, then Up back to /home
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_NAV_HOME, SemanticAction::Invoke),
-            SemanticOutcome::Ok
-        );
-        let photos_row = state
-            .preview
-            .iter()
-            .position(|r| r.old_name == "photos")
-            .expect("photos folder present");
-        assert_eq!(
-            state.handle_semantic_act(
-                &mut backend,
-                NID_ROW_BASE + photos_row as u32,
-                SemanticAction::Invoke
-            ),
-            SemanticOutcome::Ok
-        );
-        assert_eq!(state.dir, "/home/photos");
-        assert_eq!(
-            state.handle_semantic_act(&mut backend, NID_NAV_UP, SemanticAction::Invoke),
-            SemanticOutcome::Ok
-        );
-        assert_eq!(state.dir, "/home");
     }
 }

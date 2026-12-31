@@ -19,13 +19,17 @@ mod app {
         engine::{
             compute_stats, deserialize_state, format_app_version, format_size, push_recent_query,
             serialize_state, EntryKind, IndexedEntry, MatchMode, PersistedState, PreviewContent,
-            Scope, SizeFilter, SortMode,
+            Scope, SizeFilter, SortMode, STATE_PATH,
         },
         fs_os,
         layout::{Hit, InspectorTab, Layout, VISIBLE_PRESETS, VISIBLE_ROWS, WIN_H, WIN_W, WIN_X, WIN_Y},
-        semantic::{FocusTarget, QuickFindState, SemanticSideEffects, StatusTone},
+        semantic::{
+            self, now_ms, FocusTarget, QuickFindState, SemanticSideEffects, StatusTone,
+            NID_APP_CTL,
+        },
     };
     use alloc::{format, string::String, vec::Vec};
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
     use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
     use uitk::{
         clipboard, fonts, fonts::Weight, key_char, theme, vk_to_ascii, widgets, GuiClient,
@@ -92,7 +96,9 @@ mod app {
     impl App {
         fn new() -> Self {
             let _ = fs_os::seed_starter_workspace();
-            let persisted = fs_os::load_state_text()
+            let loaded_state = fs_os::load_state_text();
+            let loaded_ok = loaded_state.is_some();
+            let persisted = loaded_state
                 .map(|t| deserialize_state(&t))
                 .unwrap_or_else(PersistedState::default);
 
@@ -107,16 +113,57 @@ mod app {
                 drag: None,
                 last_row_click: None,
             };
+            if loaded_ok {
+                app.state.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "state.load",
+                    STATE_PATH,
+                    &format!("{} pins", app.state.pinned_paths.len()),
+                );
+            }
             app.sync_preview();
             app
         }
 
-        fn save_state(&self) {
+        fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+            self.state.sem_log.record(
+                now_ms(),
+                NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::Human,
+                false,
+                true,
+                "app.exit",
+                "quickfind",
+                reason,
+            );
+            let _ = self.state.sem_log.flush_to_os(client, wid);
+        }
+
+        fn save_state(&mut self) {
+            let ts = now_ms();
             let st = self.state.persisted_state();
-            fs_os::save_state_text(&serialize_state(&st));
+            let text = serialize_state(&st);
+            if fs_os::save_state_text(&text) {
+                self.state.sem_log.log_file(
+                    ts,
+                    LogActor::App,
+                    "state.save",
+                    STATE_PATH,
+                    &format!("{}B {} pins", text.len(), st.pinned_paths.len()),
+                );
+            } else {
+                self.state
+                    .sem_log
+                    .log_error(ts, 0, "state.save", STATE_PATH, "write failed");
+            }
         }
 
         fn reindex(&mut self) {
+            let ts = now_ms();
             let _ = fs_os::seed_starter_workspace();
             let (entries, scan_ms) = fs_os::index_home_and_apps();
             self.state.stats = compute_stats(&entries, scan_ms);
@@ -132,6 +179,16 @@ mod app {
                     self.state.stats.app_count,
                     self.state.stats.file_count,
                     self.state.stats.scan_ms
+                ),
+            );
+            self.state.sem_log.log_file(
+                ts,
+                LogActor::App,
+                "index.scan",
+                "/home",
+                &format!(
+                    "{} items ({}ms)",
+                    self.state.stats.total_entries, self.state.stats.scan_ms
                 ),
             );
         }
@@ -150,23 +207,41 @@ mod app {
         }
 
         fn copy_selected_path(&mut self) {
+            let ts = now_ms();
             let Some(entry) = self.state.selected_entry().cloned() else {
                 self.state
                     .set_status(StatusTone::Warn, "No item selected to copy.");
                 return;
             };
             match clipboard::fs_set(clipboard::CF_UTF8, entry.path.as_bytes()) {
-                Ok(()) => self
-                    .state
-                    .set_status(StatusTone::Ok, format!("Copied path: {}", entry.path)),
-                Err(e) => self.state.set_status(
-                    StatusTone::Warn,
-                    format!("Clipboard error ({}): {}", io::errno_name(e), entry.path),
-                ),
+                Ok(()) => {
+                    self.state
+                        .set_status(StatusTone::Ok, format!("Copied path: {}", entry.path));
+                    self.state.sem_log.log_state(
+                        ts,
+                        "clipboard.copy",
+                        &entry.name,
+                        &entry.path,
+                    );
+                }
+                Err(e) => {
+                    self.state.set_status(
+                        StatusTone::Warn,
+                        format!("Clipboard error ({}): {}", io::errno_name(e), entry.path),
+                    );
+                    self.state.sem_log.log_error(
+                        ts,
+                        semantic::NODE_BTN_ACTION_COPY,
+                        "clipboard.copy",
+                        &entry.path,
+                        io::errno_name(e),
+                    );
+                }
             }
         }
 
         fn open_selected(&mut self, client: &mut GuiClient) {
+            let ts = now_ms();
             if !self.state.query.trim().is_empty() {
                 push_recent_query(&mut self.state.recent_queries, &self.state.query);
                 self.save_state();
@@ -186,6 +261,9 @@ mod app {
                     StatusTone::Info,
                     format!("Scoped into folder {}", entry.path),
                 );
+                self.state
+                    .sem_log
+                    .log_state(ts, "dir.scope", &entry.name, &entry.path);
                 return;
             }
 
@@ -205,6 +283,12 @@ mod app {
                             StatusTone::Ok,
                             format!("Launched {} (pid {})", entry.name, pid),
                         );
+                        self.state.sem_log.log_state(
+                            ts,
+                            "app.launch",
+                            &entry.name,
+                            &format!("pid={pid} {target}"),
+                        );
                     }
                     Err(e) => {
                         let _ = clipboard::fs_set(clipboard::CF_UTF8, target.as_bytes());
@@ -215,6 +299,13 @@ mod app {
                                 io::errno_name(e),
                                 target
                             ),
+                        );
+                        self.state.sem_log.log_error(
+                            ts,
+                            semantic::NODE_BTN_ACTION_OPEN,
+                            "app.launch",
+                            target,
+                            io::errno_name(e),
                         );
                     }
                 }
@@ -238,6 +329,12 @@ mod app {
                         StatusTone::Ok,
                         format!("Opened {} with {} (pid {})", entry.name, handler.label, pid),
                     );
+                    self.state.sem_log.log_state(
+                        ts,
+                        "file.open",
+                        &entry.name,
+                        &format!("pid={pid} {}", handler.label),
+                    );
                     return;
                 }
             }
@@ -249,6 +346,9 @@ mod app {
                 StatusTone::Info,
                 format!("Previewing {} ({})", entry.name, format_size(entry.size)),
             );
+            self.state
+                .sem_log
+                .log_state(ts, "file.preview", &entry.name, &entry.path);
         }
 
         fn apply_side_effects(&mut self, fx: SemanticSideEffects, client: &mut GuiClient) {
@@ -477,46 +577,99 @@ mod app {
         }
 
         fn handle_click(&mut self, hit: Hit, time_ns: u64, client: &mut GuiClient) {
+            let ts = now_ms();
             match hit {
                 Hit::SearchInput => {
                     self.state.focus = FocusTarget::SearchInput;
                     self.state.caret = self.state.query_char_len();
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_SEARCH_INPUT,
+                        "focus",
+                        "Search Query",
+                        "click",
+                    );
                 }
                 Hit::ClearBtn => {
                     self.state.clear_all();
+                    self.state
+                        .sem_log
+                        .log_human(ts, semantic::NODE_BTN_CLEAR, "clear", "Search", "click");
                     self.save_state();
                     self.sync_preview();
                 }
                 Hit::ReindexBtn => {
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_BTN_REINDEX,
+                        "reindex",
+                        "Files",
+                        "click",
+                    );
                     self.reindex();
                 }
                 Hit::ScopeTab(scope) => {
                     self.state.set_scope(scope);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::scope_node_id(scope),
+                        "scope",
+                        scope.label(),
+                        scope.id(),
+                    );
                     self.save_state();
                     self.sync_preview();
                 }
                 Hit::SizeFilterBtn => {
                     self.state.cycle_size_filter();
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_BTN_SIZE_FILTER,
+                        "size",
+                        "Size Filter",
+                        self.state.size_filter.label(),
+                    );
                     self.sync_preview();
                 }
                 Hit::SortBtn => {
                     self.state.cycle_sort();
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_BTN_SORT,
+                        "sort",
+                        "Sort Mode",
+                        self.state.sort.id(),
+                    );
                     self.save_state();
                     self.sync_preview();
                 }
                 Hit::ModeBtn => {
                     self.state.cycle_mode();
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_BTN_MATCH_MODE,
+                        "mode",
+                        "Match Mode",
+                        self.state.mode.id(),
+                    );
                     self.save_state();
                     self.sync_preview();
                 }
                 Hit::ResultRow(vis_idx) => {
                     let abs_idx = self.state.scroll + vis_idx;
                     if abs_idx < self.state.hits.len() {
-                        let is_double = self.last_row_click.is_some_and(|(prev, ts)| {
-                            prev == abs_idx && time_ns.saturating_sub(ts) < 450_000_000
+                        let is_double = self.last_row_click.is_some_and(|(prev, ts_prev)| {
+                            prev == abs_idx && time_ns.saturating_sub(ts_prev) < 450_000_000
                         });
                         self.state.select_abs(abs_idx);
                         self.sync_preview();
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_RESULT_ROW_BASE + vis_idx as u32,
+                            if is_double { "open" } else { "select" },
+                            "Result",
+                            &format!("idx={abs_idx}"),
+                        );
                         self.last_row_click = Some((abs_idx, time_ns));
                         if is_double {
                             self.open_selected(client);
@@ -524,25 +677,60 @@ mod app {
                     }
                 }
                 Hit::ActionOpen => {
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_BTN_ACTION_OPEN,
+                        "open",
+                        "Selected",
+                        "click",
+                    );
                     self.open_selected(client);
                 }
                 Hit::ActionCopy => {
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NODE_BTN_ACTION_COPY,
+                        "copy",
+                        "Selected",
+                        "click",
+                    );
                     self.copy_selected_path();
                 }
                 Hit::ActionPin => {
                     if self.state.toggle_pin_selected() {
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_CHK_ACTION_PIN,
+                            "pin",
+                            "Selected",
+                            "toggle",
+                        );
                         self.save_state();
                         self.sync_preview();
                     }
                 }
                 Hit::InspectorTabBtn(tab) => {
                     self.state.set_inspector_tab(tab);
+                    let nid = match tab {
+                        InspectorTab::Preview => semantic::NODE_TAB_INSPECTOR_PREVIEW,
+                        InspectorTab::Queries => semantic::NODE_TAB_INSPECTOR_QUERIES,
+                    };
+                    self.state
+                        .sem_log
+                        .log_human(ts, nid, "inspector", "Tab", &format!("{tab:?}"));
                     if tab == InspectorTab::Preview {
                         self.sync_preview();
                     }
                 }
                 Hit::PresetQueryRow(idx) => {
                     if self.state.apply_preset(idx) {
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NODE_PRESET_ROW_BASE + idx as u32,
+                            "preset",
+                            "Query Preset",
+                            &format!("idx={idx}"),
+                        );
                         self.sync_preview();
                     }
                 }
@@ -1834,6 +2022,7 @@ mod app {
 
         app.draw(&mut client, &mut win, &font);
         app.publish_semantic(&mut client, &win, &mut semantic_hash);
+        let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -1845,6 +2034,7 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
+                        app.log_exit(&mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1857,28 +2047,53 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::SemanticAct(act) => {
+                        let ts = now_ms();
+                        let act_id = act.act_id;
+                        let pre_tree = app.state.build_semantic_tree(&app.layout);
+                        let mut log_for_dispatch = core::mem::replace(
+                            &mut app.state.sem_log,
+                            SemanticLogger::new("quickfind"),
+                        );
                         let mut fx = SemanticSideEffects::default();
-                        let handled = app_semantic::dispatch_semantic_act(
+                        let handled = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut log_for_dispatch,
+                            ts,
+                            Some(&pre_tree),
                             |nid, action| app.state.handle_semantic_act(nid, action, &mut fx),
                         );
+                        let domain_log =
+                            core::mem::replace(&mut app.state.sem_log, log_for_dispatch);
+                        semantic::merge_semantic_log(&mut app.state.sem_log, &domain_log, act_id);
                         if handled {
                             app.apply_side_effects(fx, &mut client);
                             redraw = true;
                         }
+                        let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            app.log_exit(&mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
-                        redraw |= app.handle_key(k.vk, k.modifiers, k.input, &mut client);
+                        if app.handle_key(k.vk, k.modifiers, k.input, &mut client) {
+                            app.state.sem_log.log_human(
+                                now_ms(),
+                                semantic::NODE_SEARCH_INPUT,
+                                "key",
+                                "Keyboard",
+                                &format!("vk=0x{:02X}", k.vk),
+                            );
+                            redraw = true;
+                        }
                     }
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1955,7 +2170,16 @@ mod app {
                                 } else if p.wheel < 0 {
                                     app.state.scroll = (app.state.scroll + 2).min(max_scroll);
                                 }
-                                redraw |= app.state.scroll != old;
+                                if app.state.scroll != old {
+                                    app.state.sem_log.log_human(
+                                        now_ms(),
+                                        semantic::NODE_RESULTS_LIST,
+                                        "scroll",
+                                        "Results",
+                                        if p.wheel > 0 { "wheel_up" } else { "wheel_down" },
+                                    );
+                                    redraw = true;
+                                }
                             }
                         }
                         _ => {}
@@ -1971,6 +2195,7 @@ mod app {
                 app.publish_semantic(&mut client, &win, &mut semantic_hash);
                 last_win_pos = (win.x, win.y);
             }
+            let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -1982,4 +2207,13 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let entries = engine::fallback_sample_entries();
+        let stats = engine::compute_stats(&entries, 4);
+        let mut st = semantic::QuickFindState::new(entries, stats, engine::PersistedState::default());
+        st.sync_preview_pure();
+        let layout = layout::Layout::compute();
+        println!("{}", semantic::schema_json(&st, &layout));
+    }
+}

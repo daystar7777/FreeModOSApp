@@ -5,6 +5,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::Rect;
 use studio_io::FsBackend;
 
@@ -23,6 +24,22 @@ pub const WIN_Y: i32 = 64;
 pub const MAX_VIS_ROWS_FULL: usize = 8;
 pub const MAX_VIS_ROWS_INSTANT: usize = 6;
 pub const MAX_FILE_SCAN: usize = 128;
+
+/// Cross-target timestamp in milliseconds (pure integer, zero float).
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 
 pub const QUICK_CHIPS: [(&str, &str); 6] = [
     ("(128+256)*4", "(128 + 256) * 4"),
@@ -226,6 +243,18 @@ pub enum ActionEffect {
 pub struct Layout;
 
 impl Layout {
+    pub fn app_ctl_rect() -> Rect {
+        Rect::from_xywh(0, 0, WIN_W as i32, 32)
+    }
+
+    pub fn results_scroll_rect(has_instant: bool) -> Rect {
+        if has_instant {
+            Rect::from_xywh(14, 250, 496, 238)
+        } else {
+            Rect::from_xywh(14, 170, 496, 318)
+        }
+    }
+
     pub fn scope_tab_rect(idx: usize) -> Rect {
         const WIDTHS: [i32; 5] = [62, 74, 72, 92, 72];
         let mut x = 14;
@@ -405,12 +434,27 @@ pub struct QuickBarState {
     pub last_clipboard: String,
     pub status_text: String,
     pub status_is_err: bool,
+    pub sem_log: SemanticLogger,
 }
 
 impl QuickBarState {
     pub fn new() -> Self {
         let config = QuickBarConfig::default_config();
         let scope = config.default_scope;
+        let mut sem_log = SemanticLogger::new("quickbar");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "quickbar",
+            "scope=all",
+        );
         let mut st = Self {
             config,
             scope,
@@ -435,6 +479,7 @@ impl QuickBarState {
                 "Ready — Type an app, file, math expr, unit conversion, #color, or snippet alias",
             ),
             status_is_err: false,
+            sem_log,
         };
         st.rebuild_results();
         st
@@ -599,6 +644,13 @@ impl QuickBarState {
             ),
             false,
         );
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "os.rescan",
+            "/home",
+            &format!("{} apps {} files", self.apps.len(), self.files.len()),
+        );
     }
 
     // =======================================================================
@@ -606,6 +658,7 @@ impl QuickBarState {
     // =======================================================================
 
     pub fn save_config<F: FsBackend>(&mut self, fs: &mut F) -> bool {
+        let ts = now_ms();
         let json = model::serialize_config_json(&self.config);
         match model::write_file_atomic(fs, CONFIG_PATH, CONFIG_TMP_PATH, json.as_bytes()) {
             Ok(()) => {
@@ -613,16 +666,26 @@ impl QuickBarState {
                     format!("Saved config atomically ({} bytes) -> {CONFIG_PATH}", json.len()),
                     false,
                 );
+                self.sem_log.log_file(
+                    ts,
+                    LogActor::App,
+                    "config.save",
+                    CONFIG_PATH,
+                    &format!("{}B {} snips", json.len(), self.config.snippets.len()),
+                );
                 true
             }
             Err(e) => {
                 self.set_status(format!("Save config failed: {e}"), true);
+                self.sem_log
+                    .log_error(ts, 16, "config.save", CONFIG_PATH, &e);
                 false
             }
         }
     }
 
     pub fn load_config<F: FsBackend>(&mut self, fs: &F) -> bool {
+        let ts = now_ms();
         match fs.read_file(CONFIG_PATH, 256 * 1024) {
             Ok(bytes) => match core::str::from_utf8(&bytes) {
                 Ok(txt) => match model::parse_config_json(txt) {
@@ -637,15 +700,26 @@ impl QuickBarState {
                             ),
                             false,
                         );
+                        self.sem_log.log_file(
+                            ts,
+                            LogActor::App,
+                            "config.load",
+                            CONFIG_PATH,
+                            &format!("{} snips", self.config.snippets.len()),
+                        );
                         true
                     }
                     Err(e) => {
                         self.set_status(format!("Parse config failed: {e}"), true);
+                        self.sem_log
+                            .log_error(ts, 17, "config.load", CONFIG_PATH, &e);
                         false
                     }
                 },
                 Err(_) => {
                     self.set_status("Config file is not valid UTF-8", true);
+                    self.sem_log
+                        .log_error(ts, 17, "config.load", CONFIG_PATH, "invalid utf-8");
                     false
                 }
             },
@@ -657,6 +731,7 @@ impl QuickBarState {
     }
 
     pub fn export_config_json<F: FsBackend>(&mut self, fs: &mut F) -> bool {
+        let ts = now_ms();
         let json = model::serialize_config_json(&self.config);
         match fs.write_file(EXPORT_JSON_PATH, json.as_bytes()) {
             Ok(()) => {
@@ -664,16 +739,26 @@ impl QuickBarState {
                     format!("Exported {} bytes -> {EXPORT_JSON_PATH}", json.len()),
                     false,
                 );
+                self.sem_log.log_file(
+                    ts,
+                    LogActor::App,
+                    "export.json",
+                    EXPORT_JSON_PATH,
+                    &format!("{}B", json.len()),
+                );
                 true
             }
             Err(e) => {
                 self.set_status(format!("JSON export failed: {e}"), true);
+                self.sem_log
+                    .log_error(ts, 18, "export.json", EXPORT_JSON_PATH, &e);
                 false
             }
         }
     }
 
     pub fn export_workflows_md<F: FsBackend>(&mut self, fs: &mut F) -> bool {
+        let ts = now_ms();
         let md = model::export_workflows_markdown(&self.config, self.apps.len(), self.files.len());
         match fs.write_file(EXPORT_MD_PATH, md.as_bytes()) {
             Ok(()) => {
@@ -681,10 +766,19 @@ impl QuickBarState {
                     format!("Exported {} bytes -> {EXPORT_MD_PATH}", md.len()),
                     false,
                 );
+                self.sem_log.log_file(
+                    ts,
+                    LogActor::App,
+                    "export.md",
+                    EXPORT_MD_PATH,
+                    &format!("{}B", md.len()),
+                );
                 true
             }
             Err(e) => {
                 self.set_status(format!("Markdown export failed: {e}"), true);
+                self.sem_log
+                    .log_error(ts, 19, "export.md", EXPORT_MD_PATH, &e);
                 false
             }
         }
@@ -720,6 +814,33 @@ impl QuickBarState {
         if self.config.recent_queries.len() > 8 {
             self.config.recent_queries.truncate(8);
         }
+    }
+
+    pub fn recall_recent_query(&mut self, idx: usize) -> bool {
+        let Some(q) = self.config.recent_queries.get(idx).cloned() else {
+            return false;
+        };
+        self.focus = FocusField::Query;
+        self.set_query(q.clone());
+        self.set_status(format!("Recalled history #{idx}: {q}"), false);
+        true
+    }
+
+    pub fn clear_recent_queries(&mut self) {
+        self.config.recent_queries.clear();
+        self.set_status("Cleared recent query history", false);
+    }
+
+    pub fn select_hit_index(&mut self, idx: usize) -> bool {
+        if idx >= self.hits.len() {
+            return false;
+        }
+        self.selected = idx;
+        self.ensure_selection_visible();
+        if let Some(h) = self.hits.get(idx) {
+            self.set_status(format!("Selected [{}] {}", h.badge, h.title), false);
+        }
+        true
     }
 
     pub fn rebuild_results(&mut self) {

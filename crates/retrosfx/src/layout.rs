@@ -13,6 +13,9 @@ pub const WIN_H: i32 = 580;
 pub const TITLEBAR_H: i32 = 32;
 pub const BANK_VISIBLE_ROWS: usize = 8;
 
+pub const APP_CTL_RECT: Rect = Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H);
+pub const BANK_LIST_RECT: Rect = Rect::from_xywh(8, 276, 192, 228);
+
 pub const TOOLBAR_RECT: Rect = Rect::from_xywh(0, TITLEBAR_H, WIN_W, 36);
 pub const LEFT_RAIL_RECT: Rect = Rect::from_xywh(0, 68, 208, 486);
 pub const WORKSPACE_RECT: Rect = Rect::from_xywh(208, 68, WIN_W - 208, 486);

@@ -16,6 +16,14 @@ pub const WIN_H: i32 = 580;
 
 pub const TITLEBAR_H: i32 = 32;
 pub const TOOLBAR_RECT: Rect = Rect::from_xywh(0, TITLEBAR_H, WIN_W, 36);
+
+pub fn app_control_rect() -> Rect {
+    Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H)
+}
+
+pub fn timeline_strip_rect() -> Rect {
+    Rect::from_xywh(8, 452, 864, 98)
+}
 pub const STYLE_PANEL_RECT: Rect = Rect::from_xywh(0, 68, 172, 352);
 pub const STAGE_RECT: Rect = Rect::from_xywh(172, 68, 496, 352);
 pub const STAGE_IMG_RECT: Rect = Rect::from_xywh(188, 98, 464, 290); // exact 16:10

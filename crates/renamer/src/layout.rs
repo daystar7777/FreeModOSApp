@@ -13,6 +13,10 @@ pub const TITLEBAR_H: i32 = 32;
 pub const VISIBLE_ROWS: usize = 12;
 pub const ROW_H: i32 = 28;
 
+pub const fn app_control_rect() -> Rect {
+    Rect::from_xywh(0, 0, WIN_W as i32, TITLEBAR_H)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputField {
     Path,
