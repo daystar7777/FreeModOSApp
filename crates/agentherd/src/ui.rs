@@ -31,7 +31,7 @@ use crate::model::{
 };
 use crate::os_bridge::bare_metal::{ensure_parent_dirs, NativeOsBridge};
 use crate::semantic;
-use crate::store::{HerdController, BUS_TOPICS};
+use crate::store::{now_ms, HerdController, BUS_TOPICS};
 
 // Mission Control dark-glass palette accents
 const COL_SKY: Color = Color::rgb(56, 189, 248);
@@ -1367,13 +1367,22 @@ impl App {
             self.flush_ime();
             self.ctrl.input_focused = false;
         }
+        let ts = now_ms();
         match target {
             UiTarget::NavTab(i) => {
                 self.ctrl.active_tab = WorkspaceTab::from_index(i);
                 self.ctrl.status = format!("View: {}", self.ctrl.active_tab.label(self.ctrl.korean));
                 self.ctrl.status_alert = false;
+                self.ctrl.sem_log.log_human(
+                    ts,
+                    semantic::NID_NAV_TAB_BASE + i as u32,
+                    "tab",
+                    semantic::tab_slug(self.ctrl.active_tab),
+                    "click",
+                );
             }
             UiTarget::QuickSave => {
+                self.ctrl.sem_log.log_human(ts, semantic::NID_QUICK_SAVE, "invoke", "quick_save", "click");
                 let nm = if self.ctrl.input_text.trim().is_empty() {
                     String::from("quick-save")
                 } else {
@@ -1381,66 +1390,176 @@ impl App {
                 };
                 let _ = self.ctrl.save_checkpoint(&nm, "Quick toolbar checkpoint");
             }
-            UiTarget::ActionBtn(i) => semantic::run_action_button(&mut self.ctrl, &mut self.bridge, i),
-            UiTarget::InputBar => self.ctrl.input_focused = true,
-            UiTarget::InputSubmit => semantic::submit_input_for_tab(&mut self.ctrl, &mut self.bridge),
-            UiTarget::LaneCard(i) => self.ctrl.selected_lane = i,
-            UiTarget::LaneFooter(0) => self.ctrl.approve_selected_hitl(&mut self.bridge),
-            UiTarget::LaneFooter(1) => self.ctrl.run_ultrawork_step(),
-            UiTarget::LaneFooter(_) => self.ctrl.probe_fmos_bus(&mut self.bridge),
-            UiTarget::DagTaskCard(i) => self.ctrl.selected_task = i,
-            UiTarget::DagFooter(0) => self.ctrl.run_ultrawork_step(),
+            UiTarget::ActionBtn(i) => {
+                let (labels, _, _) = semantic::action_labels_for_tab(self.ctrl.active_tab);
+                self.ctrl.sem_log.log_human(
+                    ts,
+                    semantic::NID_ACTION_BASE + i as u32,
+                    "invoke",
+                    labels.get(i).copied().unwrap_or("action"),
+                    "click",
+                );
+                semantic::run_action_button(&mut self.ctrl, &mut self.bridge, i);
+            }
+            UiTarget::InputBar => {
+                self.ctrl.input_focused = true;
+                self.ctrl.sem_log.log_human(ts, semantic::NID_INPUT_BAR, "focus", "input_bar", "click");
+            }
+            UiTarget::InputSubmit => {
+                self.ctrl.sem_log.log_human(
+                    ts,
+                    semantic::NID_INPUT_SUBMIT,
+                    "invoke",
+                    semantic::tab_slug(self.ctrl.active_tab),
+                    "submit",
+                );
+                semantic::submit_input_for_tab(&mut self.ctrl, &mut self.bridge);
+            }
+            UiTarget::LaneCard(i) => {
+                self.ctrl.selected_lane = i;
+                self.ctrl.sem_log.log_human(
+                    ts,
+                    semantic::NID_LANE_BASE + i as u32,
+                    "select",
+                    "lane",
+                    &format!("idx={i}"),
+                );
+            }
+            UiTarget::LaneFooter(0) => {
+                self.ctrl.sem_log.log_human(ts, semantic::NID_LANE_FOOTER_BASE, "invoke", "lane.approve", "click");
+                self.ctrl.approve_selected_hitl(&mut self.bridge);
+            }
+            UiTarget::LaneFooter(1) => {
+                self.ctrl.sem_log.log_human(ts, semantic::NID_LANE_FOOTER_BASE + 1, "invoke", "dag.step", "click");
+                self.ctrl.run_ultrawork_step();
+            }
+            UiTarget::LaneFooter(_) => {
+                self.ctrl.sem_log.log_human(ts, semantic::NID_LANE_FOOTER_BASE + 2, "invoke", "bus.probe", "click");
+                self.ctrl.probe_fmos_bus(&mut self.bridge);
+            }
+            UiTarget::DagTaskCard(i) => {
+                self.ctrl.selected_task = i;
+                self.ctrl.sem_log.log_human(
+                    ts,
+                    semantic::NID_TASK_BASE + i as u32,
+                    "select",
+                    "dag.task",
+                    &format!("idx={i}"),
+                );
+            }
+            UiTarget::DagFooter(0) => {
+                self.ctrl.sem_log.log_human(ts, semantic::NID_DAG_FOOTER_BASE, "invoke", "dag.step", "click");
+                self.ctrl.run_ultrawork_step();
+            }
             UiTarget::DagFooter(_) => {
+                self.ctrl.sem_log.log_human(ts, semantic::NID_DAG_FOOTER_BASE + 1, "invoke", "tm.save", "click");
                 let _ = self.ctrl.save_checkpoint("dag-snap", "UltraWork checkpoint");
             }
-            UiTarget::BusPeer(i) => self.ctrl.bus_target_idx = i,
-            UiTarget::BusFooter(0) => self.ctrl.probe_fmos_bus(&mut self.bridge),
+            UiTarget::BusPeer(i) => {
+                self.ctrl.bus_target_idx = i;
+                self.ctrl.sem_log.log_human(
+                    ts,
+                    semantic::NID_BUS_PEER_BASE + i as u32,
+                    "select",
+                    "bus.peer",
+                    &format!("idx={i}"),
+                );
+            }
+            UiTarget::BusFooter(0) => {
+                self.ctrl.sem_log.log_human(ts, semantic::NID_BUS_FOOTER_BASE, "invoke", "bus.probe", "click");
+                self.ctrl.probe_fmos_bus(&mut self.bridge);
+            }
             UiTarget::BusFooter(1) => {
                 self.ctrl.bus_topic_idx = (self.ctrl.bus_topic_idx + 1) % BUS_TOPICS.len();
+                let topic = BUS_TOPICS[self.ctrl.bus_topic_idx];
+                self.ctrl.status = format!("Bus topic -> {topic}");
+                self.ctrl.sem_log.log_human(ts, semantic::NID_BUS_FOOTER_BASE + 1, "invoke", "bus.topic", topic);
             }
-            UiTarget::BusFooter(_) => self.ctrl.request_host_fmsave(&mut self.bridge, None),
+            UiTarget::BusFooter(_) => {
+                self.ctrl.sem_log.log_human(ts, semantic::NID_BUS_FOOTER_BASE + 2, "invoke", "bus.export_host", "click");
+                self.ctrl.request_host_fmsave(&mut self.bridge, None);
+            }
             UiTarget::DiffFile(i) => {
                 self.ctrl.selected_diff_file = i;
                 self.ctrl.selected_diff_line = 0;
+                self.ctrl.sem_log.log_human(
+                    ts,
+                    semantic::NID_DIFF_FILE_BASE + i as u32,
+                    "select",
+                    "diff.file",
+                    &format!("idx={i}"),
+                );
             }
-            UiTarget::DiffLine(i) => self.ctrl.selected_diff_line = i,
-            UiTarget::DiffFooter(0) => self.ctrl.annotate_selected_diff_line(None),
+            UiTarget::DiffLine(i) => {
+                self.ctrl.selected_diff_line = i;
+                self.ctrl.sem_log.log_human(
+                    ts,
+                    semantic::NID_DIFF_LINE_BASE + i as u32,
+                    "select",
+                    "diff.line",
+                    &format!("idx={i}"),
+                );
+            }
+            UiTarget::DiffFooter(0) => {
+                self.ctrl.sem_log.log_human(ts, semantic::NID_DIFF_FOOTER_BASE, "invoke", "diff.annotate", "click");
+                self.ctrl.annotate_selected_diff_line(None);
+            }
             UiTarget::DiffFooter(1) => {
+                self.ctrl.sem_log.log_human(ts, semantic::NID_DIFF_FOOTER_BASE + 1, "invoke", "diff.send_review", "click");
                 self.ctrl.send_review_notes_to_agent(&mut self.bridge);
             }
-            UiTarget::DiffFooter(_) => self.ctrl.accept_selected_diff(),
+            UiTarget::DiffFooter(_) => {
+                self.ctrl.sem_log.log_human(ts, semantic::NID_DIFF_FOOTER_BASE + 2, "toggle", "diff.accept", "click");
+                self.ctrl.accept_selected_diff();
+            }
             UiTarget::CpRow(i) => {
                 let start = self.ctrl.swarm.checkpoints.len().saturating_sub(VISIBLE_CPS);
                 self.ctrl.selected_cp = start + i;
+                self.ctrl.sem_log.log_human(
+                    ts,
+                    semantic::NID_CP_BASE + i as u32,
+                    "select",
+                    "tm.cp",
+                    &format!("idx={}", self.ctrl.selected_cp),
+                );
             }
-            UiTarget::TmFooter(0) => self.ctrl.restore_selected_checkpoint(),
+            UiTarget::TmFooter(0) => {
+                self.ctrl.sem_log.log_human(ts, semantic::NID_TM_FOOTER_BASE, "invoke", "tm.restore", "click");
+                self.ctrl.restore_selected_checkpoint();
+            }
             UiTarget::TmFooter(1) => {
+                self.ctrl.sem_log.log_human(ts, semantic::NID_TM_FOOTER_BASE + 1, "invoke", "tm.fork", "click");
                 let br = if self.ctrl.input_text.trim().is_empty() { None } else { Some(self.ctrl.input_text.clone()) };
                 let _ = self.ctrl.fork_from_selected(br.as_deref());
                 self.ctrl.input_text.clear();
             }
             UiTarget::TmFooter(_) => {
+                self.ctrl.sem_log.log_human(ts, semantic::NID_TM_FOOTER_BASE + 2, "invoke", "tm.import", "click");
                 let _ = self.ctrl.import_bundle(&self.bridge, None);
             }
         }
     }
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
+        let ts = now_ms();
         if (mods & MOD_CTRL) != 0 {
             if let Some(ch) = uitk::vk_to_ascii(vk, 0) {
                 match ch.to_ascii_lowercase() {
                     b's' => {
                         self.flush_ime();
+                        self.ctrl.sem_log.log_human(ts, semantic::NID_QUICK_SAVE, "shortcut", "ctrl+s", "save");
                         let _ = self.ctrl.save_checkpoint("ctrl-s", "Shortcut Ctrl+S checkpoint");
                         return true;
                     }
                     b'u' => {
                         self.flush_ime();
+                        self.ctrl.sem_log.log_human(ts, semantic::NID_DAG_FOOTER_BASE, "shortcut", "ctrl+u", "dag.step");
                         self.ctrl.run_ultrawork_step();
                         return true;
                     }
                     b'r' => {
                         self.flush_ime();
+                        self.ctrl.sem_log.log_human(ts, semantic::NID_TM_FOOTER_BASE, "shortcut", "ctrl+r", "tm.restore");
                         self.ctrl.restore_selected_checkpoint();
                         return true;
                     }
@@ -1451,7 +1570,15 @@ impl App {
         if !self.ctrl.input_focused {
             if let Some(ch) = uitk::vk_to_ascii(vk, 0) {
                 if (b'1'..=b'5').contains(&ch) {
-                    self.ctrl.active_tab = WorkspaceTab::from_index((ch - b'1') as usize);
+                    let idx = (ch - b'1') as usize;
+                    self.ctrl.active_tab = WorkspaceTab::from_index(idx);
+                    self.ctrl.sem_log.log_human(
+                        ts,
+                        semantic::NID_NAV_TAB_BASE + idx as u32,
+                        "tab",
+                        semantic::tab_slug(self.ctrl.active_tab),
+                        "key",
+                    );
                     return true;
                 }
             }
@@ -1465,6 +1592,13 @@ impl App {
             }
             VK_RETURN => {
                 self.flush_ime();
+                self.ctrl.sem_log.log_human(
+                    ts,
+                    semantic::NID_INPUT_SUBMIT,
+                    "submit",
+                    semantic::tab_slug(self.ctrl.active_tab),
+                    "key",
+                );
                 semantic::submit_input_for_tab(&mut self.ctrl, &mut self.bridge);
                 true
             }
@@ -1491,26 +1625,14 @@ impl App {
     }
 
     fn move_list(&mut self, delta: i32) {
-        let step = |cur: &mut usize, len: usize| {
-            if len == 0 {
-                return;
-            }
-            if delta < 0 {
-                *cur = cur.saturating_sub(1);
-            } else {
-                *cur = (*cur + 1).min(len - 1);
-            }
-        };
-        match self.ctrl.active_tab {
-            WorkspaceTab::Cockpit => step(&mut self.ctrl.selected_lane, self.ctrl.swarm.lanes.len()),
-            WorkspaceTab::UltraWork => step(&mut self.ctrl.selected_task, self.ctrl.swarm.tasks.len()),
-            WorkspaceTab::AgentBus => step(&mut self.ctrl.bus_target_idx, self.ctrl.swarm.bus_peers.len()),
-            WorkspaceTab::DiffReview => {
-                let len = self.ctrl.swarm.diffs.get(self.ctrl.selected_diff_file).map(|d| d.lines.len()).unwrap_or(0);
-                step(&mut self.ctrl.selected_diff_line, len);
-            }
-            WorkspaceTab::TimeMachine => step(&mut self.ctrl.selected_cp, self.ctrl.swarm.checkpoints.len()),
-        }
+        self.ctrl.scroll_active_list(delta);
+        self.ctrl.sem_log.log_human(
+            now_ms(),
+            0,
+            "scroll",
+            semantic::tab_slug(self.ctrl.active_tab),
+            if delta < 0 { "up" } else { "down" },
+        );
     }
 }
 
@@ -1534,6 +1656,7 @@ pub fn run_gui() -> i32 {
 
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.ctrl.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_pos = (win.x, win.y);
 
     loop {
@@ -1551,6 +1674,20 @@ pub fn run_gui() -> i32 {
                     return 0;
                 }
                 UiEvent::CloseRequest(_) => {
+                    app.ctrl.sem_log.record(
+                        now_ms(),
+                        0,
+                        0,
+                        app_semantic::LogKind::Lifecycle,
+                        app_semantic::LogLevel::Info,
+                        app_semantic::LogActor::Human,
+                        false,
+                        true,
+                        "app.close",
+                        "agentherd",
+                        "close_request",
+                    );
+                    let _ = app.ctrl.sem_log.flush_to_os(&mut client, win.wid);
                     app.ctrl.close_store();
                     let _ = client.destroy_window(win.wid);
                     return 0;
@@ -1564,6 +1701,20 @@ pub fn run_gui() -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.ctrl.sem_log.record(
+                            now_ms(),
+                            0,
+                            0,
+                            app_semantic::LogKind::Lifecycle,
+                            app_semantic::LogLevel::Info,
+                            app_semantic::LogActor::Human,
+                            false,
+                            true,
+                            "app.close",
+                            "agentherd",
+                            "alt_f4",
+                        );
+                        let _ = app.ctrl.sem_log.flush_to_os(&mut client, win.wid);
                         app.ctrl.close_store();
                         let _ = client.destroy_window(win.wid);
                         return 0;
@@ -1575,15 +1726,27 @@ pub fn run_gui() -> i32 {
                 }
                 UiEvent::SemanticAct(act) => {
                     app.flush_ime();
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let ts_ms = now_ms();
+                    let tree = semantic::build_semantic_tree(&app.ctrl);
+                    let mut log = core::mem::replace(
+                        &mut app.ctrl.sem_log,
+                        app_semantic::SemanticLogger::new("agentherd"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log,
+                        ts_ms,
+                        Some(&tree),
                         |nid, action| {
                             let a = &mut *app;
                             semantic::handle_semantic_act(&mut a.ctrl, &mut a.bridge, nid, action)
                         },
                     );
+                    let domain_log = core::mem::replace(&mut app.ctrl.sem_log, log);
+                    semantic::merge_semantic_log(&mut app.ctrl.sem_log, &domain_log);
+                    let _ = app.ctrl.sem_log.flush_to_os(&mut client, win.wid);
                     if mutated {
                         redraw = true;
                         pub_sem = true;
@@ -1593,6 +1756,20 @@ pub fn run_gui() -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.ctrl.sem_log.record(
+                                    now_ms(),
+                                    0,
+                                    0,
+                                    app_semantic::LogKind::Lifecycle,
+                                    app_semantic::LogLevel::Info,
+                                    app_semantic::LogActor::Human,
+                                    false,
+                                    true,
+                                    "app.close",
+                                    "agentherd",
+                                    "close_btn",
+                                );
+                                let _ = app.ctrl.sem_log.flush_to_os(&mut client, win.wid);
                                 app.ctrl.close_store();
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
@@ -1652,6 +1829,7 @@ pub fn run_gui() -> i32 {
 
         if redraw {
             app.draw(&mut client, &mut win, pub_sem);
+            let _ = app.ctrl.sem_log.flush_to_os(&mut client, win.wid);
             last_pos = (win.x, win.y);
         } else if (win.x, win.y) != last_pos {
             app.publish_semantic(&mut client, &win);

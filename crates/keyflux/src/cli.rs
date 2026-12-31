@@ -153,6 +153,16 @@ pub fn run_cli(args: &[String], storage: &dyn CliStorage) -> CliOutput {
                 crate::server::SERVER_VERSION
             ),
         },
+        "schema" | "--schema" => {
+            let st = crate::engine::KeyFluxState::new(
+                RedisServer::starter(),
+                String::from("Ready"),
+            );
+            CliOutput {
+                exit_code: 0,
+                stdout: format!("{}\n", crate::semantic::schema_json(&st)),
+            }
+        }
         "exec" => run_exec(&args[1..], storage),
         "info" => {
             let (srv, note) = load_server_from_storage(storage, SNAP_PATH, AOF_PATH);

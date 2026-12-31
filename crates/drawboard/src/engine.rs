@@ -42,6 +42,26 @@ impl Tool {
         Self::ALL.get(i).copied().unwrap_or(Self::Select)
     }
 
+    pub fn from_name(s: &str) -> Option<Self> {
+        if s.eq_ignore_ascii_case("select") {
+            Some(Self::Select)
+        } else if s.eq_ignore_ascii_case("rect") || s.eq_ignore_ascii_case("box") {
+            Some(Self::Rect)
+        } else if s.eq_ignore_ascii_case("ellipse") || s.eq_ignore_ascii_case("oval") {
+            Some(Self::Ellipse)
+        } else if s.eq_ignore_ascii_case("diamond") {
+            Some(Self::Diamond)
+        } else if s.eq_ignore_ascii_case("line") {
+            Some(Self::Line)
+        } else if s.eq_ignore_ascii_case("arrow") {
+            Some(Self::Arrow)
+        } else if s.eq_ignore_ascii_case("text") {
+            Some(Self::Text)
+        } else {
+            None
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Select => "Select",
@@ -112,6 +132,24 @@ impl ShapeKind {
         }
     }
 
+    pub fn from_name(s: &str) -> Option<Self> {
+        if s.eq_ignore_ascii_case("rect") || s.eq_ignore_ascii_case("box") {
+            Some(Self::Rect)
+        } else if s.eq_ignore_ascii_case("ellipse") || s.eq_ignore_ascii_case("oval") {
+            Some(Self::Ellipse)
+        } else if s.eq_ignore_ascii_case("diamond") {
+            Some(Self::Diamond)
+        } else if s.eq_ignore_ascii_case("line") {
+            Some(Self::Line)
+        } else if s.eq_ignore_ascii_case("arrow") {
+            Some(Self::Arrow)
+        } else if s.eq_ignore_ascii_case("text") {
+            Some(Self::Text)
+        } else {
+            None
+        }
+    }
+
     pub fn is_linear(self) -> bool {
         matches!(self, Self::Line | Self::Arrow)
     }
@@ -152,6 +190,18 @@ impl StrokeStyle {
             "dashed" => Self::Dashed,
             "sketch" => Self::Sketch,
             _ => Self::Solid,
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        if s.eq_ignore_ascii_case("solid") {
+            Some(Self::Solid)
+        } else if s.eq_ignore_ascii_case("dash") || s.eq_ignore_ascii_case("dashed") {
+            Some(Self::Dashed)
+        } else if s.eq_ignore_ascii_case("sketch") {
+            Some(Self::Sketch)
+        } else {
+            None
         }
     }
 }
@@ -356,6 +406,12 @@ pub enum PresetKind {
 }
 
 impl PresetKind {
+    pub const ALL: [Self; 3] = [Self::OsArchitecture, Self::CiPipeline, Self::MindMap];
+
+    pub fn from_index(i: usize) -> Option<Self> {
+        Self::ALL.get(i).copied()
+    }
+
     pub fn next(self) -> Self {
         match self {
             Self::OsArchitecture => Self::CiPipeline,
@@ -719,11 +775,134 @@ impl Document {
         };
         self.push_undo();
         if let Some(el) = self.elements.iter_mut().find(|e| e.id == id) {
-            el.x += dx;
-            el.y += dy;
+            el.x = (el.x + dx).clamp(-2000, 4000);
+            el.y = (el.y + dy).clamp(-2000, 4000);
             return true;
         }
         false
+    }
+
+    /// Create a shape at explicit world coordinates (used by Semantic Control v3 `draw` command).
+    pub fn draw_shape(
+        &mut self,
+        kind: ShapeKind,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        label: Option<&str>,
+    ) -> Option<u32> {
+        let cx = x.clamp(-2000, 4000);
+        let cy = y.clamp(-2000, 4000);
+        let (cw, ch) = if kind.is_linear() {
+            (w.clamp(-2000, 2000), h.clamp(-2000, 2000))
+        } else {
+            (w.clamp(12, 2000), h.clamp(12, 2000))
+        };
+        let clean_label = match label {
+            Some(raw) => sanitize_label(raw),
+            None => {
+                if kind == ShapeKind::Text {
+                    String::from("Note")
+                } else {
+                    String::new()
+                }
+            }
+        };
+        let el = Element {
+            id: 0,
+            kind,
+            x: cx,
+            y: cy,
+            w: cw,
+            h: ch,
+            stroke_idx: self.active_stroke,
+            fill_idx: if kind.is_linear() || kind == ShapeKind::Text {
+                0
+            } else {
+                self.active_fill
+            },
+            stroke_width: self.active_width,
+            style: if kind == ShapeKind::Text {
+                StrokeStyle::Solid
+            } else {
+                self.active_style
+            },
+            label: clean_label,
+        };
+        let id = self.add_element(el, true);
+        if id == 0 {
+            return None;
+        }
+        self.set_editing_label(false);
+        self.set_status(
+            format!("Created {} #{} ({},{} {}x{})", kind.code(), id, cx, cy, cw, ch),
+            true,
+        );
+        Some(id)
+    }
+
+    /// Move the currently selected element by `(dx, dy)` in world coordinates.
+    pub fn move_selected(&mut self, dx: i32, dy: i32) -> bool {
+        let Some(id) = self.selected else {
+            self.set_status("No element selected to move", false);
+            return false;
+        };
+        self.push_undo();
+        if let Some(el) = self.elements.iter_mut().find(|e| e.id == id) {
+            el.x = (el.x + dx).clamp(-2000, 4000);
+            el.y = (el.y + dy).clamp(-2000, 4000);
+            let (nx, ny) = (el.x, el.y);
+            self.set_status(format!("Moved #{} to ({},{})", id, nx, ny), true);
+            return true;
+        }
+        false
+    }
+
+    /// Resize the currently selected element to explicit world `(w, h)`.
+    pub fn resize_selected(&mut self, new_w: Option<i32>, new_h: Option<i32>) -> bool {
+        let Some(id) = self.selected else {
+            self.set_status("No element selected to resize", false);
+            return false;
+        };
+        if new_w.is_none() && new_h.is_none() {
+            return false;
+        }
+        self.push_undo();
+        if let Some(el) = self.elements.iter_mut().find(|e| e.id == id) {
+            if el.kind.is_linear() {
+                if let Some(w) = new_w {
+                    el.w = w.clamp(-2000, 2000);
+                }
+                if let Some(h) = new_h {
+                    el.h = h.clamp(-2000, 2000);
+                }
+            } else {
+                if let Some(w) = new_w {
+                    el.w = w.clamp(12, 2000);
+                }
+                if let Some(h) = new_h {
+                    el.h = h.clamp(12, 2000);
+                }
+            }
+            let (rw, rh) = (el.w, el.h);
+            self.set_status(format!("Resized #{} to {}x{}", id, rw, rh), true);
+            return true;
+        }
+        false
+    }
+
+    /// Pan the canvas viewport by `(dx, dy)` screen pixels.
+    pub fn pan_by(&mut self, dx: i32, dy: i32) {
+        self.pan_x = (self.pan_x + dx).clamp(-400, 400);
+        self.pan_y = (self.pan_y + dy).clamp(-400, 400);
+        self.set_status(format!("Pan ({},{})", self.pan_x, self.pan_y), false);
+    }
+
+    /// Set zoom percentage cleanly clamped to `75..=150`.
+    pub fn set_zoom(&mut self, pct: i32) {
+        self.zoom_pct = pct.clamp(75, 150);
+        self.set_status(format!("Zoom {}%", self.zoom_pct), false);
     }
 
     pub fn cycle_selection(&mut self) {
@@ -824,20 +1003,12 @@ impl Document {
     }
 
     pub fn zoom_in(&mut self) {
-        self.zoom_pct = match self.zoom_pct {
-            ..=75 => 100,
-            76..=100 => 125,
-            _ => 150,
-        };
+        self.zoom_pct = (self.zoom_pct + 25).min(150);
         self.set_status(format!("Zoom {}%", self.zoom_pct), false);
     }
 
     pub fn zoom_out(&mut self) {
-        self.zoom_pct = match self.zoom_pct {
-            150.. => 125,
-            125..=149 => 100,
-            _ => 75,
-        };
+        self.zoom_pct = (self.zoom_pct - 25).max(75);
         self.set_status(format!("Zoom {}%", self.zoom_pct), false);
     }
 
@@ -926,18 +1097,7 @@ impl Document {
         let Some(id) = self.selected else {
             return false;
         };
-        let mut clean = String::new();
-        for ch in raw.chars() {
-            let mapped = match ch {
-                '\n' | '\r' | '\t' => ' ',
-                c if (c as u32) < 0x20 || (c as u32) == 0x7F => continue,
-                c => c,
-            };
-            if clean.chars().count() >= MAX_LABEL_LEN {
-                break;
-            }
-            clean.push(mapped);
-        }
+        let clean = sanitize_label(raw);
         let changed = self
             .elements
             .iter()
@@ -2000,6 +2160,22 @@ impl Document {
         let _ = writeln!(svg, "</svg>");
         svg
     }
+}
+
+fn sanitize_label(raw: &str) -> String {
+    let mut clean = String::new();
+    for ch in raw.chars() {
+        let mapped = match ch {
+            '\n' | '\r' | '\t' => ' ',
+            c if (c as u32) < 0x20 || (c as u32) == 0x7F => continue,
+            c => c,
+        };
+        if clean.chars().count() >= MAX_LABEL_LEN {
+            break;
+        }
+        clean.push(mapped);
+    }
+    clean
 }
 
 fn hit_single_element(el: &Element, wx: i32, wy: i32) -> bool {

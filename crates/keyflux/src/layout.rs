@@ -49,6 +49,55 @@ impl ViewTab {
             Self::PersistStats => "5. Persist",
         }
     }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::KeyExplorer => "keys",
+            Self::RespConsole => "console",
+            Self::PubSubStreams => "pubsub",
+            Self::Server6379 => "server",
+            Self::PersistStats => "persist",
+        }
+    }
+
+    pub fn from_slug(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("keys")
+            || t.eq_ignore_ascii_case("key")
+            || t.eq_ignore_ascii_case("explorer")
+            || t == "1"
+        {
+            Some(Self::KeyExplorer)
+        } else if t.eq_ignore_ascii_case("console")
+            || t.eq_ignore_ascii_case("resp")
+            || t.eq_ignore_ascii_case("cmd")
+            || t == "2"
+        {
+            Some(Self::RespConsole)
+        } else if t.eq_ignore_ascii_case("pubsub")
+            || t.eq_ignore_ascii_case("pub")
+            || t.eq_ignore_ascii_case("streams")
+            || t.eq_ignore_ascii_case("stream")
+            || t == "3"
+        {
+            Some(Self::PubSubStreams)
+        } else if t.eq_ignore_ascii_case("server")
+            || t.eq_ignore_ascii_case("srv")
+            || t.eq_ignore_ascii_case("tcp")
+            || t == "6379"
+            || t == "4"
+        {
+            Some(Self::Server6379)
+        } else if t.eq_ignore_ascii_case("persist")
+            || t.eq_ignore_ascii_case("stats")
+            || t.eq_ignore_ascii_case("info")
+            || t == "5"
+        {
+            Some(Self::PersistStats)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +141,42 @@ impl TypeFilter {
             Self::ZSet => "ZSET",
             Self::Stream => "STRM",
             Self::Hll => "HLL",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Str => "string",
+            Self::Hash => "hash",
+            Self::List => "list",
+            Self::Set => "set",
+            Self::ZSet => "zset",
+            Self::Stream => "stream",
+            Self::Hll => "hll",
+        }
+    }
+
+    pub fn from_slug(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("all") {
+            Some(Self::All)
+        } else if t.eq_ignore_ascii_case("string") || t.eq_ignore_ascii_case("str") {
+            Some(Self::Str)
+        } else if t.eq_ignore_ascii_case("hash") {
+            Some(Self::Hash)
+        } else if t.eq_ignore_ascii_case("list") {
+            Some(Self::List)
+        } else if t.eq_ignore_ascii_case("set") {
+            Some(Self::Set)
+        } else if t.eq_ignore_ascii_case("zset") || t.eq_ignore_ascii_case("sortedset") {
+            Some(Self::ZSet)
+        } else if t.eq_ignore_ascii_case("stream") || t.eq_ignore_ascii_case("strm") {
+            Some(Self::Stream)
+        } else if t.eq_ignore_ascii_case("hll") || t.eq_ignore_ascii_case("hyperloglog") {
+            Some(Self::Hll)
+        } else {
+            None
         }
     }
 }
@@ -140,6 +225,7 @@ pub enum Hit {
 
 #[derive(Debug, Clone)]
 pub struct Layout {
+    pub app_ctl_rect: Rect,
     pub mode_bar: Rect,
     pub tabs: [Rect; 5],
     pub engine_badge: Rect,
@@ -222,6 +308,9 @@ impl Layout {
     pub fn compute(w: u32, h: u32) -> Self {
         let w = w as i32;
         let h = h as i32;
+
+        // Reserved non-overlapping semantic v3 app_control rect inside window titlebar (y=4..28)
+        let app_ctl_rect = Rect::from_xywh(8, 4, (w - 96).max(160), 24);
 
         // Top mode bar below 32px window titlebar (y=32..66)
         let mode_bar = Rect::from_xywh(1, 32, w - 2, 34);
@@ -388,6 +477,7 @@ impl Layout {
         let status_bar = Rect::from_xywh(1, h - status_h - 1, w - 2, status_h);
 
         Self {
+            app_ctl_rect,
             mode_bar,
             tabs,
             engine_badge,

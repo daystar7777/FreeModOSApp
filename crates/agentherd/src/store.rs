@@ -7,6 +7,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use fmonto::env::{Config, Env, StoreStats};
 use fmonto_onto::{
     Fact, OntoOp, OntoStore, ScanQuery, TermVal, C_ACYCLIC, C_CLASS, C_TRANSITIVE, GRAPH_SCHEMA,
@@ -18,6 +19,22 @@ use crate::model::{
     SwarmState, TaskStatus, WorkspaceTab, DEFAULT_BUNDLE_PATH, MAX_LANES, MAX_TASKS,
 };
 use crate::os_bridge::OsBridge;
+
+/// Cross-target monotonic/wall timestamp in milliseconds (pure integer, zero float).
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 
 pub struct HerdController<E: Env + Clone> {
     pub korean: bool,
@@ -39,6 +56,7 @@ pub struct HerdController<E: Env + Clone> {
     pub last_verified_blocks: u32,
     pub status: String,
     pub status_alert: bool,
+    pub sem_log: SemanticLogger,
 }
 
 pub const BUS_TOPICS: [&str; 5] = [
@@ -71,7 +89,21 @@ impl<E: Env + Clone> HerdController<E> {
             last_verified_blocks: 0,
             status: String::new(),
             status_alert: false,
+            sem_log: SemanticLogger::new("agentherd"),
         };
+        c.sem_log.record(
+            now_ms(),
+            0,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "agentherd",
+            &format!("db={db_path} lanes={}", c.swarm.lanes.len()),
+        );
         c.open_or_init_store();
         c
     }
@@ -216,6 +248,13 @@ impl<E: Env + Clone> HerdController<E> {
                         format!("Restored active fmonto checkpoint '{cp_name}'")
                     };
                     self.status_alert = false;
+                    self.sem_log.log_file(
+                        now_ms(),
+                        LogActor::App,
+                        "tm.open_restore",
+                        &self.db_path,
+                        &cp_name,
+                    );
                 } else {
                     self.seed_initial_checkpoints();
                 }
@@ -229,6 +268,13 @@ impl<E: Env + Clone> HerdController<E> {
                 Err(e) => {
                     self.status = format!("fmonto init error: {e:?}");
                     self.status_alert = true;
+                    self.sem_log.log_error(
+                        now_ms(),
+                        0,
+                        "tm.init",
+                        &self.db_path,
+                        &format!("{e:?}"),
+                    );
                 }
             },
         }
@@ -280,46 +326,55 @@ impl<E: Env + Clone> HerdController<E> {
         );
 
         let commit_no = if let Some(ref mut onto) = self.onto {
-            let g = Self::intern_durable(onto, TermVal::Entity(format!("herd:{}", self.swarm.active_branch)), 0, 0)?;
-            let cp_ent = Self::intern_durable(onto, TermVal::Entity(cp_id.clone()), g, 1)?;
-            let c_cp = Self::intern_durable(onto, TermVal::Entity("herd:Checkpoint".into()), 0, 0)?;
-            let p_meta = Self::intern_durable(onto, TermVal::Entity("herd:meta".into()), 0, 0)?;
-            let p_chunk = Self::intern_durable(onto, TermVal::Entity("herd:snapChunk".into()), 0, 0)?;
-            let p_fork = Self::intern_durable(onto, TermVal::Entity("herd:forkedFrom".into()), 0, 0)?;
-            let t_lbl = Self::intern_durable(onto, TermVal::Str(cp_name.clone()), 0, 0)?;
-            let t_meta = Self::intern_durable(onto, TermVal::Str(meta_line), 0, 0)?;
+            let commit_res: Result<u64, String> = (|| {
+                let g = Self::intern_durable(onto, TermVal::Entity(format!("herd:{}", self.swarm.active_branch)), 0, 0)?;
+                let cp_ent = Self::intern_durable(onto, TermVal::Entity(cp_id.clone()), g, 1)?;
+                let c_cp = Self::intern_durable(onto, TermVal::Entity("herd:Checkpoint".into()), 0, 0)?;
+                let p_meta = Self::intern_durable(onto, TermVal::Entity("herd:meta".into()), 0, 0)?;
+                let p_chunk = Self::intern_durable(onto, TermVal::Entity("herd:snapChunk".into()), 0, 0)?;
+                let p_fork = Self::intern_durable(onto, TermVal::Entity("herd:forkedFrom".into()), 0, 0)?;
+                let t_lbl = Self::intern_durable(onto, TermVal::Str(cp_name.clone()), 0, 0)?;
+                let t_meta = Self::intern_durable(onto, TermVal::Str(meta_line), 0, 0)?;
 
-            let mut ops = vec![
-                OntoOp::Assert(Fact::live(g, cp_ent, P_TYPE, c_cp)),
-                OntoOp::Assert(Fact::live(g, cp_ent, P_LABEL, t_lbl)),
-                OntoOp::Assert(Fact::live(g, cp_ent, p_meta, t_meta)),
-            ];
-            // Split snapshot payload into UTF-8-safe <= 480-byte chunks (strictly under fmonto MAX_KEY=1024)
-            let mut chunk_idx: i64 = 0;
-            let mut cur = String::new();
-            for ch in snap_payload.chars() {
-                if cur.len() + ch.len_utf8() > 480 {
-                    let t_c = Self::intern_durable(onto, TermVal::Str(core::mem::take(&mut cur)), 0, 0)?;
+                let mut ops = vec![
+                    OntoOp::Assert(Fact::live(g, cp_ent, P_TYPE, c_cp)),
+                    OntoOp::Assert(Fact::live(g, cp_ent, P_LABEL, t_lbl)),
+                    OntoOp::Assert(Fact::live(g, cp_ent, p_meta, t_meta)),
+                ];
+                // Split snapshot payload into UTF-8-safe <= 480-byte chunks (strictly under fmonto MAX_KEY=1024)
+                let mut chunk_idx: i64 = 0;
+                let mut cur = String::new();
+                for ch in snap_payload.chars() {
+                    if cur.len() + ch.len_utf8() > 480 {
+                        let t_c = Self::intern_durable(onto, TermVal::Str(core::mem::take(&mut cur)), 0, 0)?;
+                        let mut fact = Fact::live(g, cp_ent, p_chunk, t_c);
+                        fact.key.detail = chunk_idx;
+                        ops.push(OntoOp::Assert(fact));
+                        chunk_idx += 1;
+                    }
+                    cur.push(ch);
+                }
+                if !cur.is_empty() {
+                    let t_c = Self::intern_durable(onto, TermVal::Str(cur), 0, 0)?;
                     let mut fact = Fact::live(g, cp_ent, p_chunk, t_c);
                     fact.key.detail = chunk_idx;
                     ops.push(OntoOp::Assert(fact));
-                    chunk_idx += 1;
                 }
-                cur.push(ch);
-            }
-            if !cur.is_empty() {
-                let t_c = Self::intern_durable(onto, TermVal::Str(cur), 0, 0)?;
-                let mut fact = Fact::live(g, cp_ent, p_chunk, t_c);
-                fact.key.detail = chunk_idx;
-                ops.push(OntoOp::Assert(fact));
-            }
-            if !parent_id.is_empty() && parent_id != cp_id {
-                if let Ok(Some(parent_term)) = onto.lookup_term(&TermVal::Entity(parent_id.clone())) {
-                    ops.push(OntoOp::Assert(Fact::live(g, cp_ent, p_fork, parent_term)));
+                if !parent_id.is_empty() && parent_id != cp_id {
+                    if let Ok(Some(parent_term)) = onto.lookup_term(&TermVal::Entity(parent_id.clone())) {
+                        ops.push(OntoOp::Assert(Fact::live(g, cp_ent, p_fork, parent_term)));
+                    }
+                }
+                let rep = Self::commit_durable(onto, &ops, b"herd:checkpoint")?;
+                Ok(rep.commit_no)
+            })();
+            match commit_res {
+                Ok(cno) => cno,
+                Err(e) => {
+                    self.sem_log.log_error(now_ms(), 0, "tm.save", &cp_name, &e);
+                    return Err(e);
                 }
             }
-            let rep = Self::commit_durable(onto, &ops, b"herd:checkpoint")?;
-            rep.commit_no
         } else {
             0
         };
@@ -345,6 +400,13 @@ impl<E: Env + Clone> HerdController<E> {
             format!("Saved checkpoint '{cp_name}' ({})", format_commit_short(commit_no))
         };
         self.status_alert = false;
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "tm.save",
+            &cp_id,
+            &format!("branch={} commit={commit_no}", self.swarm.active_branch),
+        );
         Ok(cp_id)
     }
 
@@ -430,15 +492,19 @@ impl<E: Env + Clone> HerdController<E> {
 
     /// Restores the entire swarm state from a persisted `fmonto` checkpoint ID or name.
     pub fn restore_checkpoint_by_id(&mut self, query: &str) -> Result<(), String> {
-        let target = self
+        let Some(target) = self
             .swarm
             .checkpoints
             .iter()
             .find(|c| c.id == query || c.name == query)
             .cloned()
-            .ok_or_else(|| format!("checkpoint not found: {query}"))?;
+        else {
+            let err = format!("checkpoint not found: {query}");
+            self.sem_log.log_error(now_ms(), 0, "tm.restore", query, &err);
+            return Err(err);
+        };
 
-        let snap_raw = {
+        let snap_res: Result<String, String> = (|| {
             let onto = self.onto.as_mut().ok_or("store closed")?;
             let cp_ent = onto
                 .lookup_term(&TermVal::Entity(target.id.clone()))
@@ -473,12 +539,25 @@ impl<E: Env + Clone> HerdController<E> {
             for (_, part) in chunks {
                 joined.push_str(&part);
             }
-            joined
+            Ok(joined)
+        })();
+        let snap_raw = match snap_res {
+            Ok(s) => s,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "tm.restore", &target.id, &e);
+                return Err(e);
+            }
         };
 
         let saved_cps = self.swarm.checkpoints.clone();
         let next_seq = self.swarm.next_cp_seq;
-        let mut restored = SwarmState::decode_snapshot(&snap_raw, saved_cps)?;
+        let mut restored = match SwarmState::decode_snapshot(&snap_raw, saved_cps) {
+            Ok(r) => r,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "tm.restore", &target.id, &e);
+                return Err(e);
+            }
+        };
         restored.next_cp_seq = next_seq.max(restored.next_cp_seq);
         restored.active_checkpoint = target.id.clone();
         self.swarm = restored;
@@ -490,6 +569,13 @@ impl<E: Env + Clone> HerdController<E> {
             format!("Restored checkpoint '{}' (branch={})", target.name, target.branch)
         };
         self.status_alert = false;
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "tm.restore",
+            &target.id,
+            &format!("branch={}", target.branch),
+        );
         Ok(())
     }
 
@@ -499,18 +585,21 @@ impl<E: Env + Clone> HerdController<E> {
                 self.status = format!("Restore failed: {e}");
                 self.status_alert = true;
             }
+        } else {
+            self.status = String::from("No checkpoint selected");
+            self.status_alert = true;
+            self.sem_log.log_error(now_ms(), 0, "tm.restore", "none", "no checkpoint selected");
         }
     }
 
     /// Forks an independent experiment branch from the selected checkpoint (recording
     /// `herd:forkedFrom` transitive lineage in `fmonto`).
     pub fn fork_from_selected(&mut self, custom_branch: Option<&str>) -> Result<String, String> {
-        let src = self
-            .swarm
-            .checkpoints
-            .get(self.selected_cp)
-            .cloned()
-            .ok_or("no checkpoint selected")?;
+        let Some(src) = self.swarm.checkpoints.get(self.selected_cp).cloned() else {
+            let err = String::from("no checkpoint selected");
+            self.sem_log.log_error(now_ms(), 0, "tm.fork", custom_branch.unwrap_or("auto"), &err);
+            return Err(err);
+        };
         self.restore_checkpoint_by_id(&src.id)?;
         let branch_name = match custom_branch {
             Some(b) if !b.trim().is_empty() => String::from(b.trim()),
@@ -527,6 +616,13 @@ impl<E: Env + Clone> HerdController<E> {
             format!("Forked branch '{branch_name}' from {}", src.name),
             false,
         );
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "tm.fork",
+            &branch_name,
+            &format!("from={} cp={id}", src.name),
+        );
         Ok(id)
     }
 
@@ -534,6 +630,7 @@ impl<E: Env + Clone> HerdController<E> {
         let Some(ref mut onto) = self.onto else {
             self.status = String::from("Store not open");
             self.status_alert = true;
+            self.sem_log.log_error(now_ms(), 0, "tm.verify", &self.db_path, "store not open");
             return false;
         };
         let rep = onto.store_mut().verify_all_blocks();
@@ -546,10 +643,18 @@ impl<E: Env + Clone> HerdController<E> {
                 format!("VERIFY OK — CRC32C intact ({} blocks)", rep.blocks_checked)
             };
             self.status_alert = false;
+            self.sem_log.log_file(
+                now_ms(),
+                LogActor::App,
+                "tm.verify",
+                &self.db_path,
+                &format!("ok blocks={}", rep.blocks_checked),
+            );
             true
         } else {
             self.status = format!("VERIFY FAILED: {}", rep.why);
             self.status_alert = true;
+            self.sem_log.log_error(now_ms(), 0, "tm.verify", &self.db_path, &rep.why);
             false
         }
     }
@@ -557,21 +662,43 @@ impl<E: Env + Clone> HerdController<E> {
     pub fn export_bundle(&mut self, bridge: &mut dyn OsBridge, path: Option<&str>) -> Result<usize, String> {
         let target = path.unwrap_or(DEFAULT_BUNDLE_PATH);
         let snap = self.swarm.encode_snapshot();
-        bridge.write_file(target, snap.as_bytes())?;
+        if let Err(e) = bridge.write_file(target, snap.as_bytes()) {
+            self.sem_log.log_error(now_ms(), 0, "tm.export", target, &e);
+            return Err(e);
+        }
         self.status = if self.korean {
             format!("번들 내보내기 완료 ({} B -> {target})", snap.len())
         } else {
             format!("Exported swarm bundle ({} B -> {target})", snap.len())
         };
         self.status_alert = false;
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "tm.export",
+            target,
+            &format!("{}B", snap.len()),
+        );
         Ok(snap.len())
     }
 
     pub fn import_bundle(&mut self, bridge: &dyn OsBridge, path: Option<&str>) -> Result<(), String> {
         let target = path.unwrap_or(DEFAULT_BUNDLE_PATH);
-        let raw = bridge.read_file(target)?;
+        let raw = match bridge.read_file(target) {
+            Ok(r) => r,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "tm.import", target, &e);
+                return Err(e);
+            }
+        };
         let saved_cps = self.swarm.checkpoints.clone();
-        let restored = SwarmState::decode_snapshot(&raw, saved_cps)?;
+        let restored = match SwarmState::decode_snapshot(&raw, saved_cps) {
+            Ok(r) => r,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "tm.import", target, &e);
+                return Err(e);
+            }
+        };
         self.swarm = restored;
         self.clamp_selections();
         let _ = self.save_checkpoint("imported-bundle", &format!("Imported from {target}"));
@@ -581,6 +708,7 @@ impl<E: Env + Clone> HerdController<E> {
             format!("Imported & restored bundle from {target}")
         };
         self.status_alert = false;
+        self.sem_log.log_file(now_ms(), LogActor::App, "tm.import", target, "restored");
         Ok(())
     }
 
@@ -590,6 +718,13 @@ impl<E: Env + Clone> HerdController<E> {
         if self.swarm.lanes.len() >= MAX_LANES {
             self.status = format!("Max {MAX_LANES} parallel lanes reached");
             self.status_alert = true;
+            self.sem_log.log_error(
+                now_ms(),
+                0,
+                "lane.spawn",
+                name_opt.unwrap_or("auto"),
+                &self.status,
+            );
             return Err(self.status.clone());
         }
         let n = self.swarm.next_lane_num;
@@ -632,6 +767,14 @@ impl<E: Env + Clone> HerdController<E> {
             format!("Spawned worker lane '{name}' ({id})")
         };
         self.status_alert = false;
+        self.sem_log.log_cmd(
+            now_ms(),
+            LogActor::App,
+            0,
+            "lane.spawn",
+            &id,
+            &format!("{name} {}", profile.profile_id()),
+        );
         Ok(id)
     }
 
@@ -639,6 +782,7 @@ impl<E: Env + Clone> HerdController<E> {
         if self.swarm.lanes.len() <= 1 {
             self.status = String::from("Cannot remove last remaining lane");
             self.status_alert = true;
+            self.sem_log.log_error(now_ms(), 0, "lane.kill", "last", &self.status);
             return;
         }
         if self.selected_lane < self.swarm.lanes.len() {
@@ -657,6 +801,14 @@ impl<E: Env + Clone> HerdController<E> {
                 format!("Terminated lane {} ({})", removed.id, removed.name)
             };
             self.status_alert = false;
+            self.sem_log.log_cmd(
+                now_ms(),
+                LogActor::App,
+                0,
+                "lane.kill",
+                &removed.id,
+                &removed.name,
+            );
         }
     }
 
@@ -667,6 +819,7 @@ impl<E: Env + Clone> HerdController<E> {
         if lane.state != LaneState::Blocked {
             self.status = format!("Lane {name} is not HITL-blocked");
             self.status_alert = false;
+            self.sem_log.log_state(now_ms(), "lane.approve", &lane_id, "not blocked");
             return;
         }
         lane.state = LaneState::Working;
@@ -682,7 +835,7 @@ impl<E: Env + Clone> HerdController<E> {
         let res = bridge.bus_send(&lane_id, "hitl.approved", "operator approved execution");
         self.swarm.push_bus_message(
             "operator",
-            lane_id,
+            lane_id.clone(),
             "hitl.approved",
             format!("Approved {name} to resume"),
             res.exit_code == 0,
@@ -693,14 +846,25 @@ impl<E: Env + Clone> HerdController<E> {
             format!("HITL approved — {name} resumed (WORKING)")
         };
         self.status_alert = false;
+        self.sem_log.log_cmd(
+            now_ms(),
+            LogActor::App,
+            0,
+            "lane.approve",
+            &lane_id,
+            &format!("resumed {name}"),
+        );
     }
 
     pub fn ack_selected_done(&mut self) {
         let Some(lane) = self.swarm.lanes.get_mut(self.selected_lane) else { return };
+        let lane_id = lane.id.clone();
         let name = lane.name.clone();
+        let next_state;
         match lane.state {
             LaneState::Done => {
                 lane.state = LaneState::Idle;
+                next_state = "idle";
                 lane.push_log("[ack] Completion reviewed -> IDLE (ready for next prompt)");
                 self.status = if self.korean {
                     format!("{name} 완료 확인 -> 대기(IDLE)")
@@ -710,29 +874,35 @@ impl<E: Env + Clone> HerdController<E> {
             }
             LaneState::Working => {
                 lane.state = LaneState::Done;
+                next_state = "done";
                 lane.push_log("[turn] Turn finished -> DONE (awaiting review)");
                 self.status = format!("{name} marked DONE");
             }
             LaneState::Idle => {
                 lane.state = LaneState::Working;
+                next_state = "working";
                 lane.push_log("[wake] Lane activated -> WORKING");
                 self.status = format!("{name} activated -> WORKING");
             }
             LaneState::Blocked => {
+                next_state = "blocked";
                 self.status = format!("{name} is HITL-blocked — use Approve HITL");
             }
         }
         self.status_alert = false;
+        self.sem_log.log_state(now_ms(), "lane.ack", &lane_id, next_state);
     }
 
     pub fn cycle_selected_profile(&mut self) {
         let Some(lane) = self.swarm.lanes.get_mut(self.selected_lane) else { return };
+        let lane_id = lane.id.clone();
         lane.profile = lane.profile.cycle();
         let pid = lane.profile.profile_id();
         let name = lane.name.clone();
         lane.push_log(format!("[router] Switched X-FMOS-Profile -> {pid} (zero-secret)"));
         self.status = format!("{name} model route -> {pid}");
         self.status_alert = false;
+        self.sem_log.log_state(now_ms(), "lane.model", &lane_id, pid);
     }
 
     pub fn send_prompt_to_selected(&mut self, bridge: &mut dyn OsBridge, prompt_override: Option<&str>) {
@@ -748,8 +918,9 @@ impl<E: Env + Clone> HerdController<E> {
 
         // Optional real shell command execution if prefixed with `!`
         if let Some(shell_cmd) = text.strip_prefix('!') {
-            let res = bridge.run_shell(shell_cmd.trim());
-            lane.push_log(format!("$ {}", shell_cmd.trim()));
+            let trimmed_cmd = shell_cmd.trim();
+            let res = bridge.run_shell(trimmed_cmd);
+            lane.push_log(format!("$ {trimmed_cmd}"));
             for ln in res.output.lines().take(5) {
                 lane.push_log(String::from(ln));
             }
@@ -757,6 +928,16 @@ impl<E: Env + Clone> HerdController<E> {
             self.input_text.clear();
             self.status = format!("Executed shell in {name} (exit={})", res.exit_code);
             self.status_alert = res.exit_code != 0;
+            self.sem_log.log_cmd(now_ms(), LogActor::App, 0, "lane.shell", &lane_id, trimmed_cmd);
+            if res.exit_code != 0 {
+                self.sem_log.log_error(
+                    now_ms(),
+                    0,
+                    "lane.shell",
+                    &lane_id,
+                    &format!("exit={}", res.exit_code),
+                );
+            }
             return;
         }
 
@@ -771,7 +952,7 @@ impl<E: Env + Clone> HerdController<E> {
         if bus_res.exit_code == 0 {
             lane.push_log("[fmos-bus] Delivered to live peer");
         }
-        self.swarm.push_bus_message("operator", lane_id, "agent.prompt", text.clone(), bus_res.exit_code == 0);
+        self.swarm.push_bus_message("operator", lane_id.clone(), "agent.prompt", text.clone(), bus_res.exit_code == 0);
         self.input_text.clear();
         self.status = if self.korean {
             format!("{name}에게 프롬프트 전달 완료 ({prof})")
@@ -779,6 +960,7 @@ impl<E: Env + Clone> HerdController<E> {
             format!("Dispatched prompt to {name} ({prof})")
         };
         self.status_alert = false;
+        self.sem_log.log_cmd(now_ms(), LogActor::App, 0, "lane.prompt", &lane_id, &text);
     }
 
     // === UltraWork DAG Actions ===
@@ -788,12 +970,24 @@ impl<E: Env + Clone> HerdController<E> {
         let msg = self.swarm.ultrawork_step();
         self.status = msg;
         self.status_alert = self.status.contains("Budget Guard") || self.status.contains("LoopGuard");
+        self.sem_log.log_cmd(
+            now_ms(),
+            LogActor::App,
+            0,
+            "dag.step",
+            &self.swarm.active_branch,
+            &self.status,
+        );
+        if self.status_alert {
+            self.sem_log.log_error(now_ms(), 0, "dag.guard", &self.swarm.active_branch, &self.status);
+        }
     }
 
     pub fn add_dag_task(&mut self, title_opt: Option<&str>) {
         if self.swarm.tasks.len() >= MAX_TASKS {
             self.status = format!("Max {MAX_TASKS} DAG tasks reached");
             self.status_alert = true;
+            self.sem_log.log_error(now_ms(), 0, "dag.add", "max_tasks", &self.status);
             return;
         }
         let n = self.swarm.next_task_num;
@@ -832,6 +1026,7 @@ impl<E: Env + Clone> HerdController<E> {
         self.input_text.clear();
         self.status = format!("Added DAG task {id}: {title}");
         self.status_alert = false;
+        self.sem_log.log_cmd(now_ms(), LogActor::App, 0, "dag.add", &id, &title);
     }
 
     // === AgentBus Live Control ===
@@ -904,6 +1099,12 @@ impl<E: Env + Clone> HerdController<E> {
                 self.swarm.bus_peers.len()
             );
             self.status_alert = false;
+            self.sem_log.log_net(
+                now_ms(),
+                "bus.probe",
+                &self.swarm.bus_identity,
+                &format!("online peers={}", self.swarm.bus_peers.len()),
+            );
         } else {
             self.swarm.bus_online = false;
             self.swarm.bus_identity = String::from("local-sandbox");
@@ -920,6 +1121,7 @@ impl<E: Env + Clone> HerdController<E> {
                 String::from("fmos-bus local sandbox mode (in-guest bus active)")
             };
             self.status_alert = false;
+            self.sem_log.log_net(now_ms(), "bus.probe", "local-sandbox", "detached");
         }
     }
 
@@ -941,7 +1143,7 @@ impl<E: Env + Clone> HerdController<E> {
             self.swarm.bus_identity.clone(),
             to.clone(),
             topic,
-            body,
+            body.clone(),
             res.exit_code == 0,
         );
         self.input_text.clear();
@@ -950,6 +1152,7 @@ impl<E: Env + Clone> HerdController<E> {
             if res.exit_code == 0 { "live-sent" } else { "queued-local" }
         );
         self.status_alert = false;
+        self.sem_log.log_net(now_ms(), "bus.send", &to, &format!("[{topic}] {body}"));
     }
 
     pub fn poll_bus_inbox(&mut self, bridge: &mut dyn OsBridge) {
@@ -958,12 +1161,14 @@ impl<E: Env + Clone> HerdController<E> {
             let line = res.output.trim();
             self.swarm.push_bus_message("peer", "agentherd", "bus.recv", String::from(line), true);
             self.status = format!("Received bus message: {}", line.chars().take(48).collect::<String>());
+            self.sem_log.log_net(now_ms(), "bus.poll", &self.swarm.bus_identity, line);
         } else {
             self.status = if self.korean {
                 String::from("fmos-bus 수신함 비어 있음")
             } else {
                 String::from("fmos-bus inbox empty")
             };
+            self.sem_log.log_net(now_ms(), "bus.poll", &self.swarm.bus_identity, "empty");
         }
         self.status_alert = false;
     }
@@ -1012,6 +1217,7 @@ impl<E: Env + Clone> HerdController<E> {
             format!("Requested host Tier-2 VM snapshot: {fmsave_file}")
         };
         self.status_alert = false;
+        self.sem_log.log_net(now_ms(), "bus.export_host", "host", &fmsave_file);
     }
 
     // === Orca Diff & Review Feedback Loop ===
@@ -1022,14 +1228,20 @@ impl<E: Env + Clone> HerdController<E> {
             _ if !self.input_text.trim().is_empty() => String::from(self.input_text.trim()),
             _ => String::from("Add explicit error handling & unit test for edge case"),
         };
+        let mut logged_target: Option<String> = None;
         if let Some(df) = self.swarm.diffs.get_mut(self.selected_diff_file) {
             if let Some(dl) = df.lines.get_mut(self.selected_diff_line) {
                 dl.note = Some(note.clone());
                 dl.note_sent = false;
                 self.input_text.clear();
-                self.status = format!("Annotated {}:L{}", df.path, dl.line_no);
+                let loc = format!("{}:L{}", df.path, dl.line_no);
+                self.status = format!("Annotated {loc}");
                 self.status_alert = false;
+                logged_target = Some(loc);
             }
+        }
+        if let Some(loc) = logged_target {
+            self.sem_log.log_state(now_ms(), "diff.annotate", &loc, &note);
         }
     }
 
@@ -1051,6 +1263,7 @@ impl<E: Env + Clone> HerdController<E> {
         if compiled.is_empty() {
             self.status = String::from("No unsent review annotations on this file");
             self.status_alert = false;
+            self.sem_log.log_state(now_ms(), "diff.send_review", &path, "none");
             return 0;
         }
         let count = compiled.len();
@@ -1061,17 +1274,24 @@ impl<E: Env + Clone> HerdController<E> {
             lane.current_task = format!("Address {count} review notes in {path}");
             lane.push_log(format!("[orca-review] {body}"));
         }
-        self.swarm.push_bus_message("reviewer", lane_id, "review.feedback", body, res.exit_code == 0);
+        self.swarm.push_bus_message("reviewer", lane_id.clone(), "review.feedback", body, res.exit_code == 0);
         self.status = if self.korean {
             format!("리뷰 코멘트 {count}건을 {path} 담당 에이전트로 전송 완료")
         } else {
             format!("Sent {count} review note(s) on {path} -> owning agent")
         };
         self.status_alert = false;
+        self.sem_log.log_net(
+            now_ms(),
+            "diff.send_review",
+            &lane_id,
+            &format!("{path} notes={count}"),
+        );
         count
     }
 
     pub fn accept_selected_diff(&mut self) {
+        let mut logged: Option<(String, bool)> = None;
         if let Some(df) = self.swarm.diffs.get_mut(self.selected_diff_file) {
             df.accepted = !df.accepted;
             let p = df.path.clone();
@@ -1082,7 +1302,75 @@ impl<E: Env + Clone> HerdController<E> {
                 format!("Unmarked patch: {p}")
             };
             self.status_alert = false;
+            logged = Some((p, acc));
         }
+        if let Some((p, acc)) = logged {
+            self.sem_log.log_state(
+                now_ms(),
+                "diff.accept",
+                &p,
+                if acc { "accepted" } else { "review" },
+            );
+        }
+    }
+
+    /// Scrolls/steps the currently active list (or tab selection) by `delta` rows.
+    pub fn scroll_active_list(&mut self, delta: i32) {
+        let step = |cur: &mut usize, len: usize| {
+            if len == 0 {
+                return;
+            }
+            if delta < 0 {
+                *cur = cur.saturating_sub((-delta) as usize);
+            } else if delta > 0 {
+                *cur = (*cur + (delta as usize)).min(len - 1);
+            }
+        };
+        match self.active_tab {
+            WorkspaceTab::Cockpit => step(&mut self.selected_lane, self.swarm.lanes.len()),
+            WorkspaceTab::UltraWork => step(&mut self.selected_task, self.swarm.tasks.len()),
+            WorkspaceTab::AgentBus => step(&mut self.bus_target_idx, self.swarm.bus_peers.len()),
+            WorkspaceTab::DiffReview => {
+                let len = self
+                    .swarm
+                    .diffs
+                    .get(self.selected_diff_file)
+                    .map(|d| d.lines.len())
+                    .unwrap_or(0);
+                step(&mut self.selected_diff_line, len);
+            }
+            WorkspaceTab::TimeMachine => step(&mut self.selected_cp, self.swarm.checkpoints.len()),
+        }
+    }
+
+    /// Parses a semantic scroll direction (`up`, `down`, `page_up`, `page_down`, `top`, `bottom`,
+    /// `prev`, `next`, `+N`, `-N`) and applies it to the active tab's list.
+    pub fn scroll_list_by_direction(&mut self, dir: &str) -> bool {
+        let d = dir.trim();
+        if d.eq_ignore_ascii_case("up") || d.eq_ignore_ascii_case("prev") {
+            self.scroll_active_list(-1);
+        } else if d.eq_ignore_ascii_case("down") || d.eq_ignore_ascii_case("next") {
+            self.scroll_active_list(1);
+        } else if d.eq_ignore_ascii_case("page_up") {
+            self.scroll_active_list(-3);
+        } else if d.eq_ignore_ascii_case("page_down") {
+            self.scroll_active_list(3);
+        } else if d.eq_ignore_ascii_case("top") || d.eq_ignore_ascii_case("home") {
+            self.scroll_active_list(-1024);
+        } else if d.eq_ignore_ascii_case("bottom") || d.eq_ignore_ascii_case("end") {
+            self.scroll_active_list(1024);
+        } else if let Ok(n) = d.parse::<i32>() {
+            if n == 0 {
+                return false;
+            }
+            self.scroll_active_list(n);
+        } else {
+            return false;
+        }
+        self.status = format!("Scrolled {} ({})", self.active_tab.label(self.korean), d);
+        self.status_alert = false;
+        self.sem_log.log_state(now_ms(), "scroll", self.active_tab.semantic_label(), d);
+        true
     }
 
     pub fn clamp_selections(&mut self) {

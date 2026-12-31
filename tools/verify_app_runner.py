@@ -255,6 +255,7 @@ def verify_one_app(
     work_dir: Path,
     save_to_dist: bool = True,
     launch_wait: float = 16.0,
+    require_v3: bool = False,
 ) -> dict:
     w_d, _, rgb_desk = desk_img
     w_t, _, rgb_term = term_img
@@ -392,6 +393,18 @@ def verify_one_app(
     # 5. Live semantic interaction (`fmos-bus ui-act --wid W --node N --action A`) + second screenshot
     inter_png = out_dir / "03_app_interacted.png"
     act_ok = False
+    primary_wid = app_wins[0].get("wid") if sem_summary["app_windows"] else None
+    has_app_ctl = any(
+        (n.get("id") == f"n:{primary_wid}:1" and n.get("r") == "command" and "cmd" in (n.get("a") or []))
+        for n in (children if sem_tree and isinstance(sem_tree.get("nodes"), list) else [])
+    ) if primary_wid else False
+    cap_nodes = sum(
+        1 for n in (children if sem_tree and isinstance(sem_tree.get("nodes"), list) else [])
+        if "int" in (n.get("s") or []) and bool(n.get("a"))
+    )
+    sem_summary["v3_app_ctl"] = has_app_ctl
+    sem_summary["v3_cap_nodes"] = cap_nodes
+
     if chosen_node and chosen_node.get("id") is not None:
         nid_str = str(chosen_node["id"])
         nid_parts = nid_str.split(":")
@@ -412,10 +425,73 @@ def verify_one_app(
             time.sleep(0.8)
     vm.screenshot(str(inter_png))
     report["screenshots"]["interacted"] = str(inter_png)
+
+    # 5b. Semantic Control v3 Command + Schema + Bounded Semantic Log verification
+    v3_cmd_ok = False
+    v3_schema_ok = False
+    v3_log_ok = False
+    if primary_wid and has_app_ctl:
+        cmd_res = vm.exec(
+            f"run /bin/fmos-bus.elf ui-act --wid {primary_wid} --node 1 --action command --arg status",
+            timeout_ms=15000,
+        )
+        cmd_json = parse_json_from_serial(cmd_res.get("output", ""))
+        v3_cmd_ok = bool(cmd_res.get("exit_code") == 0 and cmd_json and cmd_json.get("ok") is True)
+        sem_summary["v3_command_act"] = cmd_json
+
+        sch_res = vm.exec(
+            f"run /bin/fmos-bus.elf ui-schema --wid {primary_wid} --app {aid}",
+            timeout_ms=15000,
+        )
+        sch_json = parse_json_from_serial(sch_res.get("output", ""))
+        v3_schema_ok = bool(
+            sch_res.get("exit_code") == 0
+            and isinstance(sch_json, dict)
+            and isinstance(sch_json.get("controls"), list)
+            and len(sch_json["controls"]) >= 5
+            and isinstance(sch_json.get("schema"), dict)
+            and bool(sch_json["schema"].get("commands"))
+        )
+        sem_summary["v3_schema_cmds"] = len((sch_json or {}).get("schema", {}).get("commands", [])) if isinstance((sch_json or {}).get("schema"), dict) else 0
+
+    if primary_wid:
+        log_res = vm.exec(
+            f"run /bin/fmos-bus.elf ui-log --wid {primary_wid} --limit 64",
+            timeout_ms=15000,
+        )
+        log_json = parse_json_from_serial(log_res.get("output", ""))
+        entries = (log_json or {}).get("entries") if isinstance(log_json, dict) else None
+        log_leaks = 0
+        if isinstance(entries, list):
+            for ent in entries:
+                det = str(ent.get("det") or "").lower()
+                if any(tok in det for tok in ("bearer ", "sk-", "ghp_", "-----begin", "password=")):
+                    log_leaks += 1
+        v3_log_ok = bool(
+            log_res.get("exit_code") == 0
+            and isinstance(entries, list)
+            and 1 <= len(entries) <= 64
+            and log_leaks == 0
+        )
+        sem_summary["v3_log"] = {
+            "ok": v3_log_ok,
+            "count": len(entries) if isinstance(entries, list) else 0,
+            "latest_seq": (log_json or {}).get("latest_seq", 0) if isinstance(log_json, dict) else 0,
+            "dropped": (log_json or {}).get("dropped", 0) if isinstance(log_json, dict) else 0,
+            "leaks": log_leaks,
+            "sample_verbs": [e.get("verb") for e in (entries or [])[-4:]],
+        }
+
+    sem_summary["v3_ok"] = bool(has_app_ctl and v3_cmd_ok and v3_schema_ok and v3_log_ok)
     sem_summary["ok"] = bool(act_ok and sem_summary["secret_leaks"] == 0)
     report["semantic"] = sem_summary
     if not act_ok:
         raise RuntimeError(f"{aid}: semantic ui-act failed: {sem_summary['ui_act']}")
+    if require_v3 and not sem_summary["v3_ok"]:
+        raise RuntimeError(
+            f"{aid}: Semantic v3 check failed: app_ctl={has_app_ctl}, cmd={v3_cmd_ok}, "
+            f"schema={v3_schema_ok} (cmds={sem_summary.get('v3_schema_cmds')}), log={sem_summary.get('v3_log')}"
+        )
 
     # 6. Clean Alt+F4 close & verify Terminal returns
     vm.key_combo(["alt", "f4"])
@@ -449,7 +525,7 @@ def verify_one_app(
     return report
 
 
-def run_session(app_ids: list[str], *, live: bool = False, sys_img_path: Path | None = None) -> list[dict]:
+def run_session(app_ids: list[str], *, live: bool = False, sys_img_path: Path | None = None, require_v3: bool = False) -> list[dict]:
     assert RUNNER_BIN.is_file(), f"Missing native runner: {RUNNER_BIN}"
     assert KERNEL_ELF.is_file(), f"Missing slim-guest kernel: {KERNEL_ELF}"
     sys_img = sys_img_path or STAGING_SYS_IMG
@@ -524,14 +600,17 @@ def run_session(app_ids: list[str], *, live: bool = False, sys_img_path: Path | 
                     rep = verify_one_app(
                         vm, aid, entry, desk_img, term_img, com2_path, work,
                         save_to_dist=not live,
+                        require_v3=require_v3,
                     )
                     rep["elapsed_s"] = round(time.monotonic() - t_app, 2)
                     reports.append(rep)
                     sem = rep["semantic"]
+                    vlog = sem.get("v3_log") or {}
                     print(
                         f"[RUNNER PASS] {aid:15s} ({rep['elapsed_s']:4.1f}s) | diff={rep['steps']['launch_diff_px']:6d}px | "
-                        f"nodes={sem['child_count']:2d} (inter={sem['labeled_interactive_count']:2d}) | "
-                        f"ui-act={sem['ui_act']['label']!r} | leaks={sem['secret_leaks']} | fatals={rep['com2_fatals']}",
+                        f"nodes={sem['child_count']:2d} (inter={sem['labeled_interactive_count']:2d}, caps={sem.get('v3_cap_nodes', 0):2d}) | "
+                        f"ui-act={sem['ui_act']['label']!r} | v3={'OK' if sem.get('v3_ok') else 'legacy'} "
+                        f"(cmds={sem.get('v3_schema_cmds', 0)}, logs={vlog.get('count', 0)}) | leaks={sem['secret_leaks']} | fatals={rep['com2_fatals']}",
                         flush=True,
                     )
 
@@ -565,8 +644,9 @@ def main() -> None:
     ap.add_argument("--ids", nargs="+", required=True)
     ap.add_argument("--live", action="store_true")
     ap.add_argument("--sys-img", type=Path, default=None)
+    ap.add_argument("--require-v3", action="store_true", help="Enforce Semantic Control v3 (NID_APP_CTL, ui-schema, command act) + Bounded Semantic Log (ui-log)")
     args = ap.parse_args()
-    run_session(args.ids, live=args.live, sys_img_path=args.sys_img)
+    run_session(args.ids, live=args.live, sys_img_path=args.sys_img, require_v3=args.require_v3)
 
 
 if __name__ == "__main__":

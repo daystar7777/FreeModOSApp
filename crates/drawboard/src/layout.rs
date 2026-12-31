@@ -55,6 +55,14 @@ pub enum UiTarget {
     Canvas,
 }
 
+pub fn app_control_rect() -> Rect {
+    Rect::from_xywh(0, 0, WIN_W as i32, TITLEBAR_H)
+}
+
+pub fn layers_list_rect() -> Rect {
+    Rect::from_xywh(10, WORK_TOP + 291, 182, (MAX_VISIBLE_LAYERS as i32) * 23 - 2)
+}
+
 pub fn tool_rect(idx: usize) -> Rect {
     let x = 6 + (idx as i32) * 40;
     Rect::from_xywh(x, TOOLBAR_Y + 5, 38, 28)

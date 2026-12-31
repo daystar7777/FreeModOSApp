@@ -373,9 +373,30 @@ impl RedisServer {
             None => return (vec![RespValue::err("ERR unknown client")], None),
         };
 
-        // Summary for MONITOR log (mask AUTH passwords)
+        // Summary for MONITOR log (mask AUTH, CONFIG SET requirepass/masterauth, HELLO AUTH, ACL)
+        let is_config_secret = cmd_upper == "CONFIG"
+            && argv.get(1).is_some_and(|a| arg_upper(a) == "SET")
+            && argv.get(2).is_some_and(|a| {
+                let k = arg_upper(a);
+                k.contains("PASS") || k.contains("AUTH") || k.contains("SECRET") || k.contains("TOKEN")
+            });
+        let is_hello_auth = cmd_upper == "HELLO"
+            && argv.iter().skip(1).any(|a| arg_upper(a) == "AUTH");
+        let is_acl_secret = cmd_upper == "ACL"
+            && argv.get(1).is_some_and(|a| arg_upper(a) == "SETUSER");
+
         let summary = if cmd_upper == "AUTH" {
             String::from("AUTH ****")
+        } else if is_config_secret {
+            let key_name = argv
+                .get(2)
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .unwrap_or_else(|| String::from("requirepass"));
+            format!("CONFIG SET {key_name} ****")
+        } else if is_hello_auth {
+            String::from("HELLO AUTH ****")
+        } else if is_acl_secret {
+            String::from("ACL SETUSER ****")
         } else {
             let parts: Vec<String> = argv
                 .iter()

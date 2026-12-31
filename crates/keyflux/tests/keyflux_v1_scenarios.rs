@@ -2,20 +2,24 @@
 
 use keyflux::{
     cli::{load_server_from_storage, run_cli, save_snapshot_to_storage, CliStorage, AOF_PATH, SNAP_PATH},
-    engine::KeyFluxState,
-    layout::ViewTab,
+    engine::{AppEffect, KeyFluxState},
+    layout::{Hit, TypeFilter, ViewTab, VISIBLE_CONSOLE_LINES, VISIBLE_KEYS, WIN_H, WIN_W},
     persist::{decode_snapshot, encode_snapshot, generate_aof_rewrite},
     resp::{encode_command_vecs, pop_resp_value, split_console_commands, RespValue},
     script::sha1_hex,
     semantic::{
-        build_semantic_tree, handle_semantic_act, NODE_BTN_ADD_KEY, NODE_BTN_PS_PUBLISH,
-        NODE_BTN_RUN, NODE_BTN_STRM_ACK, NODE_BTN_STRM_ADD, NODE_BTN_STRM_READ, NODE_INPUT_CMD,
-        NODE_PRESET_BASE, NODE_TAB_CONSOLE, NODE_TAB_KEYS, NODE_TAB_PERSIST, NODE_TAB_PUBSUB,
-        NODE_TAB_SERVER,
+        build_semantic_tree, build_semantic_tree_for_dispatch, handle_semantic_act, schema_json,
+        COMMANDS, NODE_BTN_ADD_KEY, NODE_BTN_PS_PUBLISH, NODE_BTN_RUN, NODE_BTN_STRM_ACK,
+        NODE_BTN_STRM_ADD, NODE_BTN_STRM_READ, NODE_CON_OUTPUT, NODE_DYNAMIC_BASE, NODE_INPUT_CMD,
+        NODE_KEYS_SCROLL, NODE_PRESET_BASE, NODE_TAB_CONSOLE, NODE_TAB_KEYS, NODE_TAB_PERSIST,
+        NODE_TAB_PUBSUB, NODE_TAB_SERVER,
     },
     server::RedisServer,
 };
-use app_semantic::{SemanticAction, SemanticOutcome};
+use app_semantic::{
+    assert_logger_bounded_and_redacted, dispatch_action_logged, LogActor, LogKind, Role,
+    SemanticAction, SemanticOutcome, CAP_SCROLL, NID_APP_CTL, SCHEMA_JSON_MAX,
+};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -385,4 +389,696 @@ fn test_cli_persistence_end_to_end() {
     let r_self = run_cli(&["self-test".into()], &storage);
     assert_eq!(r_self.exit_code, 0, "self-test failed: {}", r_self.stdout);
     assert!(r_self.stdout.contains("PASS keyflux self-test"));
+}
+
+/// Strict zero-dependency JSON parser for verifying `schema_json` and `semantic.schema.json`.
+fn validate_json_strict(s: &str) -> Result<(), String> {
+    struct Parser<'a> {
+        b: &'a [u8],
+        i: usize,
+    }
+    impl<'a> Parser<'a> {
+        fn ws(&mut self) {
+            while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t') {
+                self.i += 1;
+            }
+        }
+        fn peek(&self) -> Option<u8> {
+            self.b.get(self.i).copied()
+        }
+        fn value(&mut self) -> Result<(), String> {
+            self.ws();
+            match self.peek() {
+                Some(b'{') => self.object(),
+                Some(b'[') => self.array(),
+                Some(b'"') => self.string(),
+                Some(b'0'..=b'9' | b'-') => self.number(),
+                Some(b't') if self.b[self.i..].starts_with(b"true") => {
+                    self.i += 4;
+                    Ok(())
+                }
+                Some(b'f') if self.b[self.i..].starts_with(b"false") => {
+                    self.i += 5;
+                    Ok(())
+                }
+                Some(b'n') if self.b[self.i..].starts_with(b"null") => {
+                    self.i += 4;
+                    Ok(())
+                }
+                other => Err(format!("unexpected {:?} at {}", other, self.i)),
+            }
+        }
+        fn object(&mut self) -> Result<(), String> {
+            self.i += 1;
+            self.ws();
+            if self.peek() == Some(b'}') {
+                self.i += 1;
+                return Ok(());
+            }
+            loop {
+                self.ws();
+                self.string()?;
+                self.ws();
+                if self.peek() != Some(b':') {
+                    return Err(format!("expected ':' at {}", self.i));
+                }
+                self.i += 1;
+                self.value()?;
+                self.ws();
+                match self.peek() {
+                    Some(b',') => self.i += 1,
+                    Some(b'}') => {
+                        self.i += 1;
+                        return Ok(());
+                    }
+                    other => return Err(format!("expected ',' or '}}' at {}: {:?}", self.i, other)),
+                }
+            }
+        }
+        fn array(&mut self) -> Result<(), String> {
+            self.i += 1;
+            self.ws();
+            if self.peek() == Some(b']') {
+                self.i += 1;
+                return Ok(());
+            }
+            loop {
+                self.value()?;
+                self.ws();
+                match self.peek() {
+                    Some(b',') => self.i += 1,
+                    Some(b']') => {
+                        self.i += 1;
+                        return Ok(());
+                    }
+                    other => return Err(format!("expected ',' or ']' at {}: {:?}", self.i, other)),
+                }
+            }
+        }
+        fn string(&mut self) -> Result<(), String> {
+            if self.peek() != Some(b'"') {
+                return Err(format!("expected '\"' at {}", self.i));
+            }
+            self.i += 1;
+            while self.i < self.b.len() {
+                match self.b[self.i] {
+                    b'"' => {
+                        self.i += 1;
+                        return Ok(());
+                    }
+                    b'\\' => {
+                        self.i += 1;
+                        match self.peek() {
+                            Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
+                                self.i += 1;
+                            }
+                            Some(b'u') => {
+                                self.i += 1;
+                                if self.i + 4 > self.b.len()
+                                    || !self.b[self.i..self.i + 4]
+                                        .iter()
+                                        .all(|c| c.is_ascii_hexdigit())
+                                {
+                                    return Err(format!("bad \\u escape at {}", self.i));
+                                }
+                                self.i += 4;
+                            }
+                            other => return Err(format!("bad escape {:?} at {}", other, self.i)),
+                        }
+                    }
+                    c if c < 0x20 => {
+                        return Err(format!("unescaped control byte {} at {}", c, self.i));
+                    }
+                    _ => self.i += 1,
+                }
+            }
+            Err(String::from("unterminated string"))
+        }
+        fn number(&mut self) -> Result<(), String> {
+            if self.peek() == Some(b'-') {
+                self.i += 1;
+            }
+            let start = self.i;
+            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                self.i += 1;
+            }
+            if self.i == start {
+                return Err(format!("bad number at {}", self.i));
+            }
+            Ok(())
+        }
+    }
+    let mut p = Parser { b: s.as_bytes(), i: 0 };
+    p.value()?;
+    p.ws();
+    if p.i != p.b.len() {
+        return Err(format!("trailing bytes at {}", p.i));
+    }
+    Ok(())
+}
+
+fn rects_overlap(a: gui_core::Rect, b: gui_core::Rect) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+#[test]
+fn test_semantic_v3_assert_valid_all_5_tabs_and_hierarchy() {
+    let srv = RedisServer::starter();
+    let mut st = KeyFluxState::new(srv, String::from("Boot OK"));
+
+    for (tab, slug) in [
+        (ViewTab::KeyExplorer, "keys"),
+        (ViewTab::RespConsole, "console"),
+        (ViewTab::PubSubStreams, "pubsub"),
+        (ViewTab::Server6379, "server"),
+        (ViewTab::PersistStats, "persist"),
+    ] {
+        let cmd = format!("tab {slug}");
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command(&cmd)),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.tab, tab);
+
+        let tree = build_semantic_tree(&st);
+        tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+
+        // Verify NID_APP_CTL is unique id=1, Role::Command, labeled, non-overlapping.
+        let ctl = tree.find(NID_APP_CTL).expect("NID_APP_CTL missing");
+        assert_eq!(ctl.role, Role::Command);
+        assert_eq!(ctl.label, "KeyFlux Control");
+        assert!(ctl.value.contains(&format!("tab={slug}")));
+        for other in tree.nodes() {
+            if other.id != NID_APP_CTL {
+                assert!(
+                    !rects_overlap(ctl.rect, other.rect),
+                    "NID_APP_CTL rect {:?} overlaps node {} ('{}') rect {:?} on tab {:?}",
+                    ctl.rect, other.id, other.label, other.rect, tab
+                );
+            }
+        }
+
+        // Verify ScrollArea containers and parent_id hierarchy on Tabs 1 & 2.
+        if tab == ViewTab::KeyExplorer {
+            let sa = tree.find(NODE_KEYS_SCROLL).expect("NODE_KEYS_SCROLL missing");
+            assert_eq!(sa.role, Role::ScrollArea);
+            assert_ne!(sa.states & CAP_SCROLL, 0);
+            let row0 = tree.find(NODE_DYNAMIC_BASE).expect("first key row missing");
+            assert_eq!(row0.parent_id, NODE_KEYS_SCROLL);
+        }
+        if tab == ViewTab::RespConsole {
+            let sa = tree.find(NODE_CON_OUTPUT).expect("NODE_CON_OUTPUT missing");
+            assert_eq!(sa.role, Role::ScrollArea);
+            assert_ne!(sa.states & CAP_SCROLL, 0);
+            let row0 = tree.find(NODE_DYNAMIC_BASE).expect("first console line missing");
+            assert_eq!(row0.parent_id, NODE_CON_OUTPUT);
+        }
+
+        // Verify schema_json on every tab is strictly valid JSON <= 8 KiB.
+        let js = schema_json(&st);
+        assert!(
+            js.len() <= SCHEMA_JSON_MAX,
+            "schema_json on {tab:?} exceeded 8 KiB: {} bytes",
+            js.len()
+        );
+        validate_json_strict(&js).expect("schema_json must be valid JSON");
+        assert!(js.contains("\"app_id\":\"keyflux\""));
+        assert!(js.contains("\"version\":\"1.0.0\""));
+        assert!(js.contains("\"id\":1,\"role\":\"command\",\"label\":\"KeyFlux Control\""));
+        for spec in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", spec.verb);
+            assert!(
+                js.contains(&needle),
+                "schema_json missing command verb '{}'",
+                spec.verb
+            );
+        }
+    }
+}
+
+#[test]
+fn test_semantic_v3_app_control_all_commands_and_scrolling() {
+    let srv = RedisServer::starter();
+    let mut st = KeyFluxState::new(srv, String::from("Boot OK"));
+
+    // 1. Tab switching via Command AND SetValue fallback on NID_APP_CTL
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::SetValue("tab server")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(st.tab, ViewTab::Server6379);
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("tab bogus")),
+        SemanticOutcome::Unsupported
+    );
+
+    // 2. exec <RESP_COMMAND...> works from ANY tab without switching tabs
+    assert_eq!(
+        handle_semantic_act(
+            &mut st,
+            NID_APP_CTL,
+            SemanticAction::Command("exec SET sem:v3 ok_from_server_tab; GET sem:v3")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(st.tab, ViewTab::Server6379);
+    assert!(st.console_lines.iter().any(|l| l.contains("\"ok_from_server_tab\"")));
+    assert_eq!(
+        exec(&mut st.server, 1, "GET sem:v3"),
+        RespValue::bulk_str("ok_from_server_tab")
+    );
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("exec DEL sem:v3")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(exec(&mut st.server, 1, "GET sem:v3"), RespValue::Null);
+
+    // 3. DB switching & filters
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("tab keys")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("db 1")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(st.active_db, 1);
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("db 99")),
+        SemanticOutcome::Unsupported
+    );
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("db 0")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(st.active_db, 0);
+
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("filter.type zset")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(st.type_filter, TypeFilter::ZSet);
+    assert!(!st.key_rows.is_empty());
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("filter.type all")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("filter.pattern app:*")),
+        SemanticOutcome::Ok
+    );
+    assert!(st.key_rows.iter().all(|r| r.key.starts_with("app:")));
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("clear")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(st.filter_pattern, "*");
+
+    // 4. Key lifecycle: key.add, key.select, key.expire, key.persist, key.delete
+    let before_keys = st.key_rows.len();
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("key.add")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(st.key_rows.len(), before_keys + 1);
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("key.select app:version")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(st.selected_key_name(), Some("app:version"));
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("key.expire 120")),
+        SemanticOutcome::Ok
+    );
+    assert!(matches!(
+        exec(&mut st.server, 1, "PTTL app:version"),
+        RespValue::Integer(ms) if ms > 100_000
+    ));
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("key.persist")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        exec(&mut st.server, 1, "PTTL app:version"),
+        RespValue::Integer(-1)
+    );
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("key.select note:item:1")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("key.delete")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(exec(&mut st.server, 1, "GET note:item:1"), RespValue::Null);
+
+    // 5. Pub/Sub & Streams via NID_APP_CTL
+    let ps_before = st.server.pubsub_log.len();
+    assert_eq!(
+        handle_semantic_act(
+            &mut st,
+            NID_APP_CTL,
+            SemanticAction::Command("pubsub.publish agent:events hello-v3")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(st.server.pubsub_log.len(), ps_before + 1);
+    let last_ps = st.server.pubsub_log.back().unwrap();
+    assert_eq!(last_ps.channel, "agent:events");
+    assert_eq!(last_ps.payload, "hello-v3");
+    assert_eq!(last_ps.receivers, 1);
+
+    assert!(st.local_sub_active);
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("pubsub.toggle")),
+        SemanticOutcome::Ok
+    );
+    assert!(!st.local_sub_active);
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("pubsub.toggle")),
+        SemanticOutcome::Ok
+    );
+    assert!(st.local_sub_active);
+
+    let (slen_before, _, _) = st.stream_panel_summary();
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("stream.add")),
+        SemanticOutcome::Ok
+    );
+    let (slen_after, _, _) = st.stream_panel_summary();
+    assert_eq!(slen_after, slen_before + 1);
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("stream.read")),
+        SemanticOutcome::Ok
+    );
+    let (_, pel_after_read, _) = st.stream_panel_summary();
+    assert!(pel_after_read >= 1);
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("stream.ack")),
+        SemanticOutcome::Ok
+    );
+    let (_, pel_after_ack, _) = st.stream_panel_summary();
+    assert_eq!(pel_after_ack, pel_after_read - 1);
+
+    // 6. Server :6379 commands
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("server.start")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(st.take_effect(), Some(AppEffect::StartServer(6379)));
+    st.tcp_running = true;
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("server.toggle")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(st.take_effect(), Some(AppEffect::StopServer));
+    st.tcp_running = false;
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("server.stop")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(st.take_effect(), Some(AppEffect::StopServer));
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("server.selftest")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(st.take_effect(), Some(AppEffect::RunTcpSelfTest));
+
+    // 7. Persistence commands
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("persist.save")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(st.take_effect(), Some(AppEffect::SaveSnapshot));
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("persist.rewrite")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(st.take_effect(), Some(AppEffect::RewriteAof));
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("persist.flush")),
+        SemanticOutcome::Ok
+    );
+    assert!(st.key_rows.is_empty());
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("persist.reseed")),
+        SemanticOutcome::Ok
+    );
+    assert!(st.key_rows.len() >= 10);
+
+    // 8. Scrolling via SemanticAction::Scroll on ScrollArea AND NID_APP_CTL `scroll`
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("tab keys")),
+        SemanticOutcome::Ok
+    );
+    for i in 0..10 {
+        let cmd = format!("exec SET scroll:k{i:02} v{i}");
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command(&cmd)),
+            SemanticOutcome::Ok
+        );
+    }
+    assert!(st.key_rows.len() > VISIBLE_KEYS);
+    assert_eq!(
+        handle_semantic_act(&mut st, NODE_KEYS_SCROLL, SemanticAction::Scroll("down")),
+        SemanticOutcome::Ok
+    );
+    assert!(st.key_scroll > 0);
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("scroll bottom")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(st.key_scroll, st.key_rows.len() - VISIBLE_KEYS);
+    assert_eq!(
+        handle_semantic_act(&mut st, NODE_KEYS_SCROLL, SemanticAction::Scroll("top")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(st.key_scroll, 0);
+
+    // Console scrolling
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("tab console")),
+        SemanticOutcome::Ok
+    );
+    assert!(st.console_lines.len() > VISIBLE_CONSOLE_LINES);
+    assert_eq!(
+        handle_semantic_act(&mut st, NODE_CON_OUTPUT, SemanticAction::Scroll("top")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(st.console_scroll, 0);
+    assert_eq!(
+        handle_semantic_act(&mut st, NODE_CON_OUTPUT, SemanticAction::Scroll("down")),
+        SemanticOutcome::Ok
+    );
+    assert!(st.console_scroll > 0);
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("scroll bottom")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        st.console_scroll,
+        st.console_lines.len() - VISIBLE_CONSOLE_LINES
+    );
+
+    // 9. Presets, help, schema, status
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("preset 0")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("preset 4")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("preset 9")),
+        SemanticOutcome::Unsupported
+    );
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("help")),
+        SemanticOutcome::Ok
+    );
+    assert!(st.status_msg.contains("exec"));
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("schema")),
+        SemanticOutcome::Ok
+    );
+    assert!(st.status_msg.contains("schema"));
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("status")),
+        SemanticOutcome::Ok
+    );
+    assert!(st.status_msg.contains("tab="));
+}
+
+#[test]
+fn test_semantic_logger_hooks_bounded_and_auth_redaction() {
+    let srv = RedisServer::starter();
+    let mut st = KeyFluxState::new(srv, String::from("Boot OK"));
+
+    // 1. Startup lifecycle entry must be recorded immediately
+    assert!(
+        st.sem_log
+            .entries()
+            .iter()
+            .any(|e| e.kind == LogKind::Lifecycle && e.verb == "app.start"),
+        "expected app.start lifecycle entry in sem_log"
+    );
+
+    // 2. Human UI clicks record Human actor, FileIo, NetSrv, Cmd entries
+    st.handle_hit(Hit::Tab(ViewTab::RespConsole));
+    st.handle_hit(Hit::PresetBtn(0));
+    st.handle_hit(Hit::BtnSaveSnap);
+    let _ = st.take_effect();
+    st.handle_hit(Hit::BtnToggleServer);
+    let _ = st.take_effect();
+    st.handle_hit(Hit::Tab(ViewTab::KeyExplorer));
+    st.handle_hit(Hit::DbPill(1));
+    st.handle_hit(Hit::DbPill(0));
+
+    assert!(st.sem_log.entries().iter().any(|e| e.actor == LogActor::Human));
+    assert!(st.sem_log.entries().iter().any(|e| e.kind == LogKind::Cmd));
+    assert!(st.sem_log.entries().iter().any(|e| e.kind == LogKind::FileIo));
+    assert!(st.sem_log.entries().iter().any(|e| e.kind == LogKind::NetSrv));
+
+    // 3. AUTH supersecret & CONFIG SET requirepass supersecret MUST be redacted everywhere!
+    assert_eq!(
+        handle_semantic_act(
+            &mut st,
+            NID_APP_CTL,
+            SemanticAction::Command("exec AUTH supersecret")
+        ),
+        SemanticOutcome::Ok
+    );
+
+    // Also test the exact dispatch_action_logged + build_semantic_tree_for_dispatch OS path!
+    let arg_cfg = "exec CONFIG SET requirepass supersecret";
+    let tree_cfg = build_semantic_tree_for_dispatch(&st, NID_APP_CTL, arg_cfg);
+    let mut dispatch_log = app_semantic::SemanticLogger::new("keyflux");
+    let out_cfg = dispatch_action_logged(
+        NID_APP_CTL,
+        101,
+        Some(SemanticAction::Command(arg_cfg)),
+        &mut dispatch_log,
+        st.now_ms(),
+        Some(&tree_cfg),
+        |nid, act| handle_semantic_act(&mut st, nid, act),
+    );
+    assert_eq!(out_cfg, SemanticOutcome::Ok);
+
+    let arg_auth = "exec AUTH supersecret";
+    let tree_auth = build_semantic_tree_for_dispatch(&st, NID_APP_CTL, arg_auth);
+    let out_auth = dispatch_action_logged(
+        NID_APP_CTL,
+        102,
+        Some(SemanticAction::Command(arg_auth)),
+        &mut dispatch_log,
+        st.now_ms() + 10,
+        Some(&tree_auth),
+        |nid, act| handle_semantic_act(&mut st, nid, act),
+    );
+    assert_eq!(out_auth, SemanticOutcome::Ok);
+
+    // Also test console textbox SetValue + tree + Run with AUTH supersecret
+    assert_eq!(
+        handle_semantic_act(&mut st, NODE_TAB_CONSOLE, SemanticAction::Invoke),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(
+            &mut st,
+            NODE_INPUT_CMD,
+            SemanticAction::SetValue("AUTH supersecret")
+        ),
+        SemanticOutcome::Ok
+    );
+    let tree_before_run = build_semantic_tree(&st);
+    for n in tree_before_run.nodes() {
+        assert!(
+            !n.value.contains("supersecret") && !n.label.contains("supersecret"),
+            "semantic tree leaked password before Run: {:?}",
+            n
+        );
+    }
+    assert_eq!(
+        handle_semantic_act(&mut st, NODE_BTN_RUN, SemanticAction::Invoke),
+        SemanticOutcome::Ok
+    );
+
+    // Verify ZERO plaintext secret leaks anywhere in sem_log, dispatch_log, console, wire_log, or tree
+    for e in st.sem_log.entries().iter().chain(dispatch_log.entries().iter()) {
+        assert!(
+            !e.detail.contains("supersecret")
+                && !e.target.contains("supersecret")
+                && !e.verb.contains("supersecret"),
+            "plaintext password leaked in semantic log: {:?}",
+            e
+        );
+    }
+    assert!(
+        st.sem_log
+            .entries()
+            .iter()
+            .any(|e| e.sensitive && e.detail == "[REDACTED]" && e.target == "AUTH"),
+        "expected redacted sensitive AUTH entry in sem_log"
+    );
+    assert!(
+        dispatch_log
+            .entries()
+            .iter()
+            .all(|e| e.sensitive && e.detail == "[REDACTED]"),
+        "expected dispatch_log entries for sensitive commands to be redacted"
+    );
+    for line in &st.console_lines {
+        assert!(
+            !line.contains("supersecret"),
+            "console_lines leaked password: {line}"
+        );
+    }
+    for m in &st.server.wire_log {
+        assert!(
+            !m.cmd_summary.contains("supersecret"),
+            "wire_log leaked password: {}",
+            m.cmd_summary
+        );
+    }
+    assert!(!st.cmd_input.contains("supersecret"));
+
+    // 4. Error logging check
+    assert_eq!(
+        handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("unknown_verb")),
+        SemanticOutcome::Unsupported
+    );
+    assert!(st.sem_log.entries().iter().any(|e| e.kind == LogKind::Error));
+
+    // 5. Standard app_semantic bounded + redaction contract verifier
+    assert_logger_bounded_and_redacted(&mut st.sem_log);
+}
+
+#[test]
+fn test_semantic_schema_json_file_valid_and_in_sync() {
+    let raw = include_str!("../semantic.schema.json").trim();
+    assert!(
+        raw.len() <= SCHEMA_JSON_MAX,
+        "semantic.schema.json exceeds 8 KiB: {} bytes",
+        raw.len()
+    );
+    validate_json_strict(raw).expect("semantic.schema.json must be valid JSON");
+    assert!(raw.contains("\"app_id\":\"keyflux\""));
+    assert!(raw.contains("\"version\":\"1.0.0\""));
+    assert!(raw.contains("\"id\":1,\"role\":\"command\",\"label\":\"KeyFlux Control\""));
+    for spec in COMMANDS {
+        let needle = format!("\"verb\":\"{}\"", spec.verb);
+        assert!(
+            raw.contains(&needle),
+            "semantic.schema.json missing command verb '{}'",
+            spec.verb
+        );
+    }
+
+    let st = KeyFluxState::new(RedisServer::starter(), String::from("Ready"));
+    assert_eq!(
+        raw,
+        schema_json(&st),
+        "semantic.schema.json drifted from semantic::schema_json()"
+    );
 }

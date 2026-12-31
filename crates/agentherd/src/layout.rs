@@ -20,6 +20,17 @@ pub const VISIBLE_CPS: usize = 8;
 
 pub const STATUS_RECT: Rect = Rect::from_xywh(14, 608, 932, 26);
 
+/// Reserved root `NID_APP_CTL` (`id=1`) semantic command controller rect in the window
+/// titlebar band (strictly in-bounds, disjoint from close/minimize buttons and Row 1).
+pub const APP_CTL_RECT: Rect = Rect::from_xywh(14, 4, 860, 24);
+
+/// Non-overlapping pane header strips (`y = 114..138`) used for `ScrollArea` parent nodes
+/// across all 5 tabs so every semantic node rect stays strictly pairwise disjoint.
+pub const LEFT_PANE_HDR: Rect = Rect::from_xywh(16, 114, 408, 24);
+pub const RIGHT_PANE_HDR: Rect = Rect::from_xywh(438, 114, 506, 24);
+pub const DAG_LEFT_HDR: Rect = Rect::from_xywh(16, 114, 590, 24);
+pub const DAG_RIGHT_HDR: Rect = Rect::from_xywh(620, 114, 324, 24);
+
 // Row 1 (y = 38..68): 5 Workspace Tabs + Herdr Fleet Summary Pills + Quick Save/UltraWork
 pub const fn nav_tab_rect(i: usize) -> Rect {
     match i {

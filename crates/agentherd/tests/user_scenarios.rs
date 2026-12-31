@@ -24,12 +24,18 @@ use agentherd::model::{
 };
 use agentherd::os_bridge::MockOsBridge;
 use agentherd::semantic::{
-    build_semantic_tree, handle_semantic_act, NID_ACTION_BASE, NID_BUS_FOOTER_BASE,
-    NID_DIFF_FOOTER_BASE, NID_INPUT_BAR, NID_INPUT_SUBMIT, NID_LANE_BASE, NID_NAV_TAB_BASE,
-    NID_QUICK_SAVE, NID_TM_FOOTER_BASE,
+    build_semantic_tree, handle_semantic_act, merge_semantic_log, schema_json, COMMANDS,
+    NID_ACTION_BASE, NID_APP_CTL, NID_BUS_FOOTER_BASE, NID_BUS_MSG_SCROLL, NID_BUS_PEER_SCROLL,
+    NID_CP_SCROLL, NID_DAG_SCROLL, NID_DIFF_FILE_SCROLL, NID_DIFF_FOOTER_BASE,
+    NID_DIFF_LINE_SCROLL, NID_INPUT_BAR, NID_INPUT_SUBMIT, NID_LANE_BASE, NID_LANE_SCROLL,
+    NID_LANE_TERM, NID_NAV_TAB_BASE, NID_QUICK_SAVE, NID_TM_FOOTER_BASE,
 };
 use agentherd::store::HerdController;
-use app_semantic::{SemanticAction, SemanticOutcome, SemanticTree, ST_INTERACTIVE};
+use app_semantic::{
+    assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+    SemanticLogger, SemanticOutcome, SemanticTree, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE,
+    CAP_TOGGLE, SCHEMA_JSON_MAX, ST_CHECKED, ST_INTERACTIVE,
+};
 use fmonto::std_env::StdEnv;
 use gui_core::Rect;
 
@@ -346,7 +352,7 @@ fn scenario_12_semantic_invariants_all_5_tabs_and_op_semantic_act_routes() {
     for tab in WorkspaceTab::ALL {
         ctrl.active_tab = tab;
         let tree = build_semantic_tree(&ctrl);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
         assert_strictly_non_overlapping(&tree, tab.semantic_label());
         let inter = tree
             .nodes()
@@ -480,5 +486,560 @@ fn scenario_14_live_fmos_bus_whoami_parsing_and_fmsave_ref_persistence() {
     let ctrl2 = HerdController::new(StdEnv::new(d.join("HERD")), &d.join("HERD").to_string_lossy(), false);
     let cp = ctrl2.swarm.checkpoints.iter().find(|c| c.id == target_cp).unwrap();
     assert_eq!(cp.tier2_fmsave_ref, "persist-snap.fmsave");
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// Strict zero-dependency RFC-8259 JSON parser for validating `schema_json` and `semantic.schema.json`.
+fn validate_json(s: &str) -> Result<(), String> {
+    struct Parser<'a> {
+        b: &'a [u8],
+        i: usize,
+    }
+    impl<'a> Parser<'a> {
+        fn ws(&mut self) {
+            while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t') {
+                self.i += 1;
+            }
+        }
+        fn peek(&self) -> Option<u8> {
+            self.b.get(self.i).copied()
+        }
+        fn value(&mut self) -> Result<(), String> {
+            self.ws();
+            match self.peek() {
+                Some(b'{') => self.object(),
+                Some(b'[') => self.array(),
+                Some(b'"') => self.string(),
+                Some(b'0'..=b'9' | b'-') => self.number(),
+                Some(b't') if self.b[self.i..].starts_with(b"true") => {
+                    self.i += 4;
+                    Ok(())
+                }
+                Some(b'f') if self.b[self.i..].starts_with(b"false") => {
+                    self.i += 5;
+                    Ok(())
+                }
+                Some(b'n') if self.b[self.i..].starts_with(b"null") => {
+                    self.i += 4;
+                    Ok(())
+                }
+                other => Err(format!("unexpected {:?} at {}", other, self.i)),
+            }
+        }
+        fn object(&mut self) -> Result<(), String> {
+            self.i += 1;
+            self.ws();
+            if self.peek() == Some(b'}') {
+                self.i += 1;
+                return Ok(());
+            }
+            loop {
+                self.ws();
+                self.string()?;
+                self.ws();
+                if self.peek() != Some(b':') {
+                    return Err(format!("expected ':' at {}", self.i));
+                }
+                self.i += 1;
+                self.value()?;
+                self.ws();
+                match self.peek() {
+                    Some(b',') => self.i += 1,
+                    Some(b'}') => {
+                        self.i += 1;
+                        return Ok(());
+                    }
+                    other => return Err(format!("expected ',' or '}}' at {}: {:?}", self.i, other)),
+                }
+            }
+        }
+        fn array(&mut self) -> Result<(), String> {
+            self.i += 1;
+            self.ws();
+            if self.peek() == Some(b']') {
+                self.i += 1;
+                return Ok(());
+            }
+            loop {
+                self.value()?;
+                self.ws();
+                match self.peek() {
+                    Some(b',') => self.i += 1,
+                    Some(b']') => {
+                        self.i += 1;
+                        return Ok(());
+                    }
+                    other => return Err(format!("expected ',' or ']' at {}: {:?}", self.i, other)),
+                }
+            }
+        }
+        fn string(&mut self) -> Result<(), String> {
+            if self.peek() != Some(b'"') {
+                return Err(format!("expected '\"' at {}", self.i));
+            }
+            self.i += 1;
+            while self.i < self.b.len() {
+                match self.b[self.i] {
+                    b'"' => {
+                        self.i += 1;
+                        return Ok(());
+                    }
+                    b'\\' => {
+                        self.i += 1;
+                        match self.peek() {
+                            Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
+                                self.i += 1;
+                            }
+                            Some(b'u') => {
+                                self.i += 1;
+                                if self.i + 4 > self.b.len()
+                                    || !self.b[self.i..self.i + 4]
+                                        .iter()
+                                        .all(|c| c.is_ascii_hexdigit())
+                                {
+                                    return Err(format!("bad \\u escape at {}", self.i));
+                                }
+                                self.i += 4;
+                            }
+                            other => return Err(format!("bad escape {:?} at {}", other, self.i)),
+                        }
+                    }
+                    c if c < 0x20 => {
+                        return Err(format!("unescaped control byte {} at {}", c, self.i));
+                    }
+                    _ => self.i += 1,
+                }
+            }
+            Err(String::from("unterminated string"))
+        }
+        fn number(&mut self) -> Result<(), String> {
+            if self.peek() == Some(b'-') {
+                self.i += 1;
+            }
+            let start = self.i;
+            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                self.i += 1;
+            }
+            if self.i == start {
+                return Err(format!("bad number at {}", self.i));
+            }
+            Ok(())
+        }
+    }
+    let mut p = Parser { b: s.as_bytes(), i: 0 };
+    p.value()?;
+    p.ws();
+    if p.i != p.b.len() {
+        return Err(format!("trailing bytes at {}", p.i));
+    }
+    Ok(())
+}
+
+#[test]
+fn scenario_15_semantic_v3_invariants_scrollareas_and_hierarchy_all_5_tabs() {
+    let (d, mut ctrl, mut bridge) = new_ctrl("s15_v3_tree");
+
+    for tab in WorkspaceTab::ALL {
+        ctrl.active_tab = tab;
+        let tree = build_semantic_tree(&ctrl);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+        assert_strictly_non_overlapping(&tree, tab.semantic_label());
+
+        let ctl = tree.find(NID_APP_CTL).expect("NID_APP_CTL must exist on every tab");
+        assert_eq!(ctl.role, Role::Command);
+        assert_eq!(ctl.label, "AgentHerd Control");
+        assert_ne!(ctl.states & CAP_COMMAND, 0);
+        assert_ne!(ctl.states & CAP_SET_VALUE, 0);
+        assert!(!ctl.value.is_empty());
+
+        let scroll_areas: Vec<u32> = tree
+            .nodes()
+            .iter()
+            .filter(|n| n.role == Role::ScrollArea && (n.states & CAP_SCROLL) != 0)
+            .map(|n| n.id)
+            .collect();
+        assert!(
+            !scroll_areas.is_empty(),
+            "tab {tab:?} must expose at least one ScrollArea with CAP_SCROLL"
+        );
+    }
+
+    // Exercise ScrollArea CAP_SCROLL routes across all 5 tabs
+    ctrl.active_tab = WorkspaceTab::Cockpit;
+    ctrl.selected_lane = 0;
+    assert_eq!(
+        handle_semantic_act(&mut ctrl, &mut bridge, NID_LANE_SCROLL, SemanticAction::Scroll("down")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(ctrl.selected_lane, 1);
+    assert_eq!(
+        handle_semantic_act(&mut ctrl, &mut bridge, NID_LANE_TERM, SemanticAction::Scroll("up")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(ctrl.selected_lane, 0);
+
+    ctrl.active_tab = WorkspaceTab::UltraWork;
+    ctrl.selected_task = 0;
+    assert_eq!(
+        handle_semantic_act(&mut ctrl, &mut bridge, NID_DAG_SCROLL, SemanticAction::Scroll("down")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(ctrl.selected_task, 1);
+
+    ctrl.active_tab = WorkspaceTab::AgentBus;
+    ctrl.bus_target_idx = 0;
+    assert_eq!(
+        handle_semantic_act(&mut ctrl, &mut bridge, NID_BUS_PEER_SCROLL, SemanticAction::Scroll("down")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(ctrl.bus_target_idx, 1);
+    assert_eq!(
+        handle_semantic_act(&mut ctrl, &mut bridge, NID_BUS_MSG_SCROLL, SemanticAction::Scroll("up")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(ctrl.bus_target_idx, 0);
+
+    ctrl.active_tab = WorkspaceTab::DiffReview;
+    ctrl.selected_diff_file = 0;
+    ctrl.selected_diff_line = 0;
+    assert_eq!(
+        handle_semantic_act(&mut ctrl, &mut bridge, NID_DIFF_FILE_SCROLL, SemanticAction::Scroll("down")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(ctrl.selected_diff_file, 1);
+    assert_eq!(
+        handle_semantic_act(&mut ctrl, &mut bridge, NID_DIFF_LINE_SCROLL, SemanticAction::Scroll("down")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(ctrl.selected_diff_line, 1);
+
+    // Verify Checkbox CAP_TOGGLE + ST_CHECKED reflects Diff acceptance state
+    let tree_before = build_semantic_tree(&ctrl);
+    let chk = tree_before.find(NID_DIFF_FOOTER_BASE + 2).unwrap();
+    assert_eq!(chk.role, Role::Checkbox);
+    assert_ne!(chk.states & CAP_TOGGLE, 0);
+    assert_eq!(chk.states & ST_CHECKED, 0);
+    assert_eq!(
+        handle_semantic_act(&mut ctrl, &mut bridge, NID_DIFF_FOOTER_BASE + 2, SemanticAction::Toggle),
+        SemanticOutcome::Ok
+    );
+    let tree_after = build_semantic_tree(&ctrl);
+    assert_ne!(tree_after.find(NID_DIFF_FOOTER_BASE + 2).unwrap().states & ST_CHECKED, 0);
+
+    ctrl.active_tab = WorkspaceTab::TimeMachine;
+    let _ = ctrl.save_checkpoint("scroll-cp", "second cp for scroll");
+    ctrl.selected_cp = 0;
+    assert_eq!(
+        handle_semantic_act(&mut ctrl, &mut bridge, NID_CP_SCROLL, SemanticAction::Scroll("down")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(ctrl.selected_cp, 1);
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn scenario_16_nid_app_ctl_full_command_workflows_all_5_tabs() {
+    let (d, mut ctrl, mut bridge) = new_ctrl("s16_app_ctl");
+
+    let run_cmd = |ctrl: &mut HerdController<StdEnv>,
+                   bridge: &mut MockOsBridge,
+                   act_id: u32,
+                   cmd: &str|
+     -> SemanticOutcome {
+        let tree = build_semantic_tree(ctrl);
+        let mut log = std::mem::replace(&mut ctrl.sem_log, SemanticLogger::new("agentherd"));
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            act_id,
+            Some(SemanticAction::Command(cmd)),
+            &mut log,
+            1000 + (act_id as u64) * 600,
+            Some(&tree),
+            |nid, a| handle_semantic_act(ctrl, bridge, nid, a),
+        );
+        let domain = std::mem::replace(&mut ctrl.sem_log, log);
+        merge_semantic_log(&mut ctrl.sem_log, &domain);
+        out
+    };
+
+    // Meta commands: help, schema, status
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 1, "help"), SemanticOutcome::Ok);
+    assert!(ctrl.status.contains("lane."));
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 2, "schema"), SemanticOutcome::Ok);
+    assert!(ctrl.status.contains("schema v3:"));
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 3, "status"), SemanticOutcome::Ok);
+    assert!(ctrl.status.contains("tab=cockpit"));
+
+    // --- Tab 0: Cockpit full workflow ---
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 4, "tab cockpit"), SemanticOutcome::Ok);
+    assert_eq!(ctrl.active_tab, WorkspaceTab::Cockpit);
+    let orig_lanes = ctrl.swarm.lanes.len();
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 5, "lane.spawn AutoWorker"), SemanticOutcome::Ok);
+    assert_eq!(ctrl.swarm.lanes.len(), orig_lanes + 1);
+    assert_eq!(ctrl.swarm.lanes[ctrl.selected_lane].name, "AutoWorker");
+
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 6, "lane.select 3"), SemanticOutcome::Ok);
+    assert_eq!(ctrl.selected_lane, 3);
+    assert_eq!(ctrl.swarm.lanes[3].state, LaneState::Blocked);
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 7, "lane.approve"), SemanticOutcome::Ok);
+    assert_eq!(ctrl.swarm.lanes[3].state, LaneState::Working);
+
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 8, "lane.select 0"), SemanticOutcome::Ok);
+    assert_eq!(ctrl.swarm.lanes[0].state, LaneState::Done);
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 9, "lane.ack"), SemanticOutcome::Ok);
+    assert_eq!(ctrl.swarm.lanes[0].state, LaneState::Idle);
+
+    let prof_before = ctrl.swarm.lanes[0].profile;
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 10, "lane.model"), SemanticOutcome::Ok);
+    assert_ne!(ctrl.swarm.lanes[0].profile, prof_before);
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 11, "lane.model claude-opus"), SemanticOutcome::Ok);
+    assert_eq!(ctrl.swarm.lanes[0].profile, ModelProfile::ClaudeOpus);
+
+    assert_eq!(
+        run_cmd(&mut ctrl, &mut bridge, 12, "lane.prompt Audit semantic v3"),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(ctrl.swarm.lanes[0].state, LaneState::Working);
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 13, "scroll down"), SemanticOutcome::Ok);
+    assert_eq!(ctrl.selected_lane, 1);
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 14, "scroll up"), SemanticOutcome::Ok);
+    assert_eq!(ctrl.selected_lane, 0);
+
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 15, "lane.select AutoWorker"), SemanticOutcome::Ok);
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 16, "lane.kill"), SemanticOutcome::Ok);
+    assert_eq!(ctrl.swarm.lanes.len(), orig_lanes);
+
+    // --- Tab 1: UltraWork DAG full workflow ---
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 17, "tab ultrawork"), SemanticOutcome::Ok);
+    assert_eq!(ctrl.active_tab, WorkspaceTab::UltraWork);
+    let orig_tasks = ctrl.swarm.tasks.len();
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 18, "dag.select 1"), SemanticOutcome::Ok);
+    assert_eq!(ctrl.selected_task, 1);
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 19, "dag.add Audit v3 router"), SemanticOutcome::Ok);
+    assert_eq!(ctrl.swarm.tasks.len(), orig_tasks + 1);
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 20, "dag.step"), SemanticOutcome::Ok);
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 21, "dag.step 2"), SemanticOutcome::Ok);
+
+    // --- Tab 2: AgentBus full workflow ---
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 22, "tab agentbus"), SemanticOutcome::Ok);
+    assert_eq!(ctrl.active_tab, WorkspaceTab::AgentBus);
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 23, "bus.probe"), SemanticOutcome::Ok);
+    assert!(ctrl.swarm.bus_online);
+    bridge.inbox.push(String::from("from=peer1 topic=ping body=hello-v3"));
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 24, "bus.poll"), SemanticOutcome::Ok);
+    assert!(ctrl.swarm.messages.iter().any(|m| m.body.contains("hello-v3")));
+    let topic_before = ctrl.bus_topic_idx;
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 25, "bus.topic"), SemanticOutcome::Ok);
+    assert_ne!(ctrl.bus_topic_idx, topic_before);
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 26, "bus.peer host"), SemanticOutcome::Ok);
+    assert_eq!(ctrl.swarm.bus_peers[ctrl.bus_target_idx], "host");
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 27, "bus.send Sync semantic v3"), SemanticOutcome::Ok);
+    assert!(bridge.calls.iter().any(|(_, a)| a.contains("Sync semantic v3")));
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 28, "bus.export_host v3-host-snap"), SemanticOutcome::Ok);
+    assert_eq!(
+        ctrl.swarm.checkpoints[ctrl.selected_cp].tier2_fmsave_ref,
+        "v3-host-snap.fmsave"
+    );
+
+    // --- Tab 3: DiffReview full workflow ---
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 29, "tab diff"), SemanticOutcome::Ok);
+    assert_eq!(ctrl.active_tab, WorkspaceTab::DiffReview);
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 30, "diff.file 0"), SemanticOutcome::Ok);
+    assert_eq!(ctrl.selected_diff_file, 0);
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 31, "diff.line 4"), SemanticOutcome::Ok);
+    assert_eq!(ctrl.selected_diff_line, 4);
+    assert_eq!(
+        run_cmd(&mut ctrl, &mut bridge, 32, "diff.annotate Verify CAP_SCROLL bit"),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        ctrl.swarm.diffs[0].lines[4].note.as_deref(),
+        Some("Verify CAP_SCROLL bit")
+    );
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 33, "diff.send_review"), SemanticOutcome::Ok);
+    assert!(ctrl.swarm.diffs[0].lines[4].note_sent);
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 34, "diff.accept"), SemanticOutcome::Ok);
+    assert!(ctrl.swarm.diffs[0].accepted);
+
+    // --- Tab 4: TimeMachine full workflow ---
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 35, "tab timemachine"), SemanticOutcome::Ok);
+    assert_eq!(ctrl.active_tab, WorkspaceTab::TimeMachine);
+    let cp_before = ctrl.swarm.checkpoints.len();
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 36, "tm.save v3-baseline"), SemanticOutcome::Ok);
+    assert_eq!(ctrl.swarm.checkpoints.len(), cp_before + 1);
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 37, "tm.verify"), SemanticOutcome::Ok);
+    assert_eq!(ctrl.last_verify_ok, Some(true));
+    assert_eq!(
+        run_cmd(&mut ctrl, &mut bridge, 38, "tm.export /home/v3_cmd_export.herd"),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 39, "tm.fork v3-exp"), SemanticOutcome::Ok);
+    assert_eq!(ctrl.swarm.active_branch, "v3-exp");
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 40, "tm.restore 0"), SemanticOutcome::Ok);
+    assert_eq!(ctrl.swarm.active_branch, "main");
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 41, "tm.restore v3-baseline"), SemanticOutcome::Ok);
+    assert_eq!(
+        run_cmd(&mut ctrl, &mut bridge, 42, "tm.import /home/v3_cmd_export.herd"),
+        SemanticOutcome::Ok
+    );
+
+    // --- SetValue fallback on NID_APP_CTL ---
+    assert_eq!(
+        handle_semantic_act(&mut ctrl, &mut bridge, NID_APP_CTL, SemanticAction::SetValue("tab cockpit")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(ctrl.active_tab, WorkspaceTab::Cockpit);
+    assert_eq!(
+        handle_semantic_act(&mut ctrl, &mut bridge, NID_APP_CTL, SemanticAction::SetValue("status")),
+        SemanticOutcome::Ok
+    );
+    assert!(ctrl.status.contains("tab=cockpit"));
+
+    // --- Invalid / error paths ---
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 43, "nonexistent.cmd"), SemanticOutcome::Unsupported);
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 44, "tab bogus"), SemanticOutcome::Unsupported);
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 45, "lane.select 99"), SemanticOutcome::Unsupported);
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 46, "scroll sideways"), SemanticOutcome::Unsupported);
+    assert_eq!(run_cmd(&mut ctrl, &mut bridge, 47, "tm.restore 999"), SemanticOutcome::Unsupported);
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn scenario_17_semantic_logger_hooks_bounded_and_redacted() {
+    let (d, mut ctrl, mut bridge) = new_ctrl("s17_sem_log");
+
+    // 1. Startup lifecycle hook recorded on controller init
+    assert!(
+        ctrl.sem_log
+            .entries()
+            .iter()
+            .any(|e| e.kind == LogKind::Lifecycle && e.verb == "app.start"),
+        "expected app.start lifecycle entry in sem_log"
+    );
+
+    // 2. Exercise representative actions across all 5 tabs + secret prompt redaction + error hook
+    ctrl.spawn_lane(Some("LogBot"), AgentRole::Coder, ModelProfile::CodexFast).unwrap();
+    ctrl.send_prompt_to_selected(&mut bridge, Some("Use Authorization Bearer sk-secret-999"));
+    ctrl.selected_lane = 3;
+    ctrl.approve_selected_hitl(&mut bridge);
+    ctrl.add_dag_task(Some("Check log hook"));
+    ctrl.run_ultrawork_step();
+    ctrl.probe_fmos_bus(&mut bridge);
+    ctrl.poll_bus_inbox(&mut bridge);
+    ctrl.send_bus_console_msg(&mut bridge, Some("api_key=super-secret-value"));
+    ctrl.annotate_selected_diff_line(Some("Check redaction"));
+    ctrl.accept_selected_diff();
+    ctrl.save_checkpoint("log-cp", "verify log").unwrap();
+    assert!(ctrl.verify_store());
+    let _ = ctrl.restore_checkpoint_by_id("missing-checkpoint-id");
+
+    // Confirm zero plaintext secrets leaked into sem_log
+    for e in ctrl.sem_log.entries() {
+        assert!(
+            !e.detail.contains("sk-secret-999") && !e.detail.contains("super-secret-value"),
+            "plaintext secret leaked into sem_log: {:?}",
+            e
+        );
+    }
+    assert!(ctrl.sem_log.entries().iter().any(|e| e.kind == LogKind::Cmd && e.verb == "lane.spawn"));
+    assert!(ctrl.sem_log.entries().iter().any(|e| e.kind == LogKind::Cmd && e.verb == "dag.step"));
+    assert!(ctrl.sem_log.entries().iter().any(|e| e.kind == LogKind::NetSrv && e.verb == "bus.probe"));
+    assert!(ctrl.sem_log.entries().iter().any(|e| e.kind == LogKind::FileIo && e.verb == "tm.save"));
+    assert!(ctrl.sem_log.entries().iter().any(|e| e.kind == LogKind::FileIo && e.verb == "tm.verify"));
+    assert!(ctrl.sem_log.entries().iter().any(|e| e.kind == LogKind::Error && e.verb == "tm.restore"));
+
+    // 3. Official app-semantic v2 bounded + coalesced + redacted contract verifier!
+    assert_logger_bounded_and_redacted(&mut ctrl.sem_log);
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn scenario_18_schema_json_valid_bounded_and_matches_file() {
+    let (d, mut ctrl, _bridge) = new_ctrl("s18_schema");
+
+    const REQUIRED_VERBS: &[&str] = &[
+        "tab",
+        "lane.spawn",
+        "lane.select",
+        "lane.approve",
+        "lane.ack",
+        "lane.model",
+        "lane.kill",
+        "lane.prompt",
+        "dag.step",
+        "dag.add",
+        "dag.select",
+        "bus.probe",
+        "bus.poll",
+        "bus.topic",
+        "bus.peer",
+        "bus.send",
+        "bus.export_host",
+        "diff.file",
+        "diff.line",
+        "diff.annotate",
+        "diff.send_review",
+        "diff.accept",
+        "tm.save",
+        "tm.restore",
+        "tm.fork",
+        "tm.verify",
+        "tm.export",
+        "scroll",
+        "help",
+        "schema",
+        "status",
+    ];
+
+    // Validate live schema_json across all 5 tabs
+    for tab in WorkspaceTab::ALL {
+        ctrl.active_tab = tab;
+        let js = schema_json(&ctrl);
+        assert!(
+            js.len() <= SCHEMA_JSON_MAX,
+            "schema_json on {tab:?} exceeded 8 KiB ({} bytes)",
+            js.len()
+        );
+        validate_json(&js).unwrap_or_else(|e| panic!("invalid schema_json on {tab:?}: {e}"));
+        assert!(js.contains("\"app_id\":\"agentherd\""));
+        assert!(js.contains("\"commands\":["));
+        assert!(js.contains("\"controls\":["));
+        assert!(js.contains("\"label\":\"AgentHerd Control\""));
+        for &verb in REQUIRED_VERBS {
+            assert!(
+                js.contains(&format!("\"verb\":\"{verb}\"")),
+                "schema_json missing required verb '{verb}'"
+            );
+        }
+    }
+
+    // Validate checked-in semantic.schema.json file on disk
+    let schema_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("semantic.schema.json");
+    let disk_json = fs::read_to_string(&schema_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", schema_path.display()));
+    assert!(
+        disk_json.len() <= SCHEMA_JSON_MAX,
+        "semantic.schema.json exceeded 8 KiB ({} bytes)",
+        disk_json.len()
+    );
+    validate_json(&disk_json).expect("semantic.schema.json must be valid JSON");
+    assert!(disk_json.contains("\"app_id\":\"agentherd\""));
+    ctrl.active_tab = WorkspaceTab::Cockpit;
+    assert_eq!(
+        disk_json.trim(),
+        schema_json(&ctrl),
+        "semantic.schema.json must match live schema_json(&ctrl) on default Cockpit tab"
+    );
+    for cmd in COMMANDS {
+        assert!(
+            disk_json.contains(&format!("\"verb\":\"{}\"", cmd.verb)),
+            "semantic.schema.json missing COMMANDS verb '{}'",
+            cmd.verb
+        );
+    }
+
     let _ = fs::remove_dir_all(&d);
 }

@@ -17,18 +17,23 @@ extern crate alloc;
 mod bare_metal {
     use abi::FD_STDOUT;
     use alloc::{boxed::Box, format, string::String, vec::Vec};
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
     use gui_core::Font8x16;
     use keyflux::{
         cli::{
             flush_aof_delta_to_storage, load_server_from_storage, rewrite_aof_to_storage, run_cli,
             save_snapshot_to_storage, split_cli_args, AOF_PATH, SNAP_PATH,
         },
-        engine::{AppEffect, KeyFluxState, StatusTone},
+        engine::{is_sensitive_command_text, AppEffect, KeyFluxState, StatusTone},
         fs_os::OsStorage,
         layout::{FocusTarget, Hit, ViewTab, WIN_H, WIN_W, WIN_X, WIN_Y},
         net_os::{run_redis_tcp_cmd, TcpRedisListener, DEFAULT_REDIS_PORT},
         resp::{encode_command_vecs, pop_resp_value, split_console_commands, RespValue},
-        semantic::{build_semantic_tree, handle_semantic_act},
+        semantic::{
+            build_semantic_tree, build_semantic_tree_for_dispatch, handle_semantic_act,
+            NODE_BTN_REWRITE_AOF, NODE_BTN_SAVE_SNAP, NODE_BTN_SRV_SELFTEST, NODE_BTN_TOGGLE_SRV,
+            NODE_INPUT_CMD, NODE_KEYS_SCROLL,
+        },
         server::RedisServer,
         store::format_bytes_human,
         ui::{self, RenderOverlay},
@@ -402,10 +407,47 @@ mod bare_metal {
             tree.commit_if_changed(client, win, &mut self.semantic_hash);
         }
 
+        fn flush_sem_log(&mut self, client: &mut GuiClient, win: &ShmWindow) {
+            let _ = self.state.sem_log.flush_to_os(client, win.wid);
+        }
+
+        fn log_shutdown(&mut self, reason: &str) {
+            let ts = clock_ms();
+            self.state.sem_log.record(
+                ts,
+                NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::App,
+                false,
+                true,
+                "app.stop",
+                "keyflux",
+                reason,
+            );
+        }
+
         fn sync_aof_if_dirty(&mut self) {
             if self.state.server.dirty_persist {
                 let storage = OsStorage;
-                let _ = flush_aof_delta_to_storage(&storage, &mut self.state.server, AOF_PATH);
+                let ts = clock_ms();
+                match flush_aof_delta_to_storage(&storage, &mut self.state.server, AOF_PATH) {
+                    Ok(bytes) => {
+                        self.state.sem_log.log_file(
+                            ts,
+                            LogActor::App,
+                            "persist.aof",
+                            AOF_PATH,
+                            &format!("flushed {}", format_bytes_human(bytes)),
+                        );
+                    }
+                    Err(e) => {
+                        self.state
+                            .sem_log
+                            .log_error(ts, 0, "persist.aof", AOF_PATH, &e);
+                    }
+                }
             }
         }
 
@@ -422,7 +464,8 @@ mod bare_metal {
         }
 
         fn poll_tcp(&mut self) -> bool {
-            self.state.server.ks.set_clock_ms(clock_ms());
+            let ts = clock_ms();
+            self.state.server.ks.set_clock_ms(ts);
             let expired = self.state.server.ks.active_expire_cycle();
             let Some(ref mut listener) = self.tcp_listener else {
                 if expired > 0 {
@@ -432,6 +475,20 @@ mod bare_metal {
                 return false;
             };
             let logs = listener.poll_once(&mut self.state.server);
+            for l in &logs {
+                if l.is_error {
+                    self.state
+                        .sem_log
+                        .log_error(ts, 0, "tcp.cmd_err", &l.peer, &l.cmd_summary);
+                } else {
+                    self.state.sem_log.log_net(
+                        ts,
+                        "tcp.activity",
+                        &l.peer,
+                        &format!("db{} {}", l.db, l.cmd_summary),
+                    );
+                }
+            }
             let changed = expired > 0
                 || !logs.is_empty()
                 || self.state.tcp_clients_count != listener.peers.len()
@@ -454,6 +511,7 @@ mod bare_metal {
                 return;
             };
             let storage = OsStorage;
+            let ts = clock_ms();
             match eff {
                 AppEffect::SaveSnapshot => {
                     match save_snapshot_to_storage(&storage, &mut self.state.server, SNAP_PATH, AOF_PATH) {
@@ -466,8 +524,24 @@ mod bare_metal {
                                     format_bytes_human(bytes)
                                 ),
                             );
+                            self.state.sem_log.log_file(
+                                ts,
+                                LogActor::App,
+                                "persist.save",
+                                SNAP_PATH,
+                                &format!("{} crc=0x{crc:08x}", format_bytes_human(bytes)),
+                            );
                         }
-                        Err(e) => self.state.set_status(StatusTone::Error, format!("Save snapshot failed: {e}")),
+                        Err(e) => {
+                            self.state.set_status(StatusTone::Error, format!("Save snapshot failed: {e}"));
+                            self.state.sem_log.log_error(
+                                ts,
+                                NODE_BTN_SAVE_SNAP,
+                                "persist.save",
+                                SNAP_PATH,
+                                &e,
+                            );
+                        }
                     }
                 }
                 AppEffect::RewriteAof => {
@@ -481,8 +555,24 @@ mod bare_metal {
                                     format_bytes_human(bytes)
                                 ),
                             );
+                            self.state.sem_log.log_file(
+                                ts,
+                                LogActor::App,
+                                "persist.rewrite",
+                                AOF_PATH,
+                                &format_bytes_human(bytes),
+                            );
                         }
-                        Err(e) => self.state.set_status(StatusTone::Error, format!("AOF rewrite failed: {e}")),
+                        Err(e) => {
+                            self.state.set_status(StatusTone::Error, format!("AOF rewrite failed: {e}"));
+                            self.state.sem_log.log_error(
+                                ts,
+                                NODE_BTN_REWRITE_AOF,
+                                "persist.rewrite",
+                                AOF_PATH,
+                                &e,
+                            );
+                        }
                     }
                 }
                 AppEffect::StartServer(port) => {
@@ -491,19 +581,33 @@ mod bare_metal {
                     }
                     match TcpRedisListener::start([127, 0, 0, 1], port) {
                         Ok(listener) => {
-                            self.state.tcp_bind_addr = listener.bind_label();
+                            let bind_lbl = listener.bind_label();
+                            self.state.tcp_bind_addr = bind_lbl.clone();
                             self.state.tcp_port = listener.bound_port;
                             self.state.tcp_running = true;
                             self.state.exec_status = format!(":{} ONLINE", listener.bound_port);
                             self.state.set_status(
                                 StatusTone::Ok,
-                                format!("RESP2/RESP3 Server ONLINE on tcp://{}", listener.bind_label()),
+                                format!("RESP2/RESP3 Server ONLINE on tcp://{bind_lbl}"),
+                            );
+                            self.state.sem_log.log_net(
+                                ts,
+                                "server.start",
+                                &bind_lbl,
+                                "TCP RESP2/RESP3 listening",
                             );
                             self.tcp_listener = Some(listener);
                         }
                         Err(e) => {
                             self.state.tcp_running = false;
-                            self.state.set_status(StatusTone::Error, format!("Start :6379 failed: {e}"));
+                            self.state.set_status(StatusTone::Error, format!("Start :{port} failed: {e}"));
+                            self.state.sem_log.log_error(
+                                ts,
+                                NODE_BTN_TOGGLE_SRV,
+                                "server.start",
+                                &format!(":{port}"),
+                                &e,
+                            );
                         }
                     }
                 }
@@ -515,18 +619,30 @@ mod bare_metal {
                     self.state.tcp_clients_count = 0;
                     self.state.exec_status = String::from(":6379 OFF");
                     self.state.set_status(StatusTone::Info, "TCP :6379 Server stopped.");
+                    let bind_lbl = self.state.tcp_bind_addr.clone();
+                    self.state
+                        .sem_log
+                        .log_net(ts, "server.stop", &bind_lbl, "TCP listener stopped");
                 }
                 AppEffect::RunTcpSelfTest => {
                     if self.tcp_listener.is_none() {
                         if let Ok(listener) = TcpRedisListener::start([127, 0, 0, 1], self.state.tcp_port) {
-                            self.state.tcp_bind_addr = listener.bind_label();
+                            let bind_lbl = listener.bind_label();
+                            self.state.tcp_bind_addr = bind_lbl.clone();
                             self.state.tcp_port = listener.bound_port;
                             self.state.tcp_running = true;
+                            self.state.sem_log.log_net(
+                                ts,
+                                "server.start",
+                                &bind_lbl,
+                                "auto-started for loopback self-test",
+                            );
                             self.tcp_listener = Some(listener);
                         }
                     }
                     if let Some(ref mut listener) = self.tcp_listener {
                         let port = listener.bound_port;
+                        let bind_lbl = self.state.tcp_bind_addr.clone();
                         match exec_live_loopback_probe(listener, &mut self.state.server, port) {
                             Ok(summary) => {
                                 self.state.tcp_total_accepted = listener.total_accepted;
@@ -538,11 +654,34 @@ mod bare_metal {
                                     StatusTone::Ok,
                                     format!("Live TCP Self-Test PASS: {summary}"),
                                 );
+                                self.state.sem_log.log_net(
+                                    ts,
+                                    "server.selftest",
+                                    &bind_lbl,
+                                    &summary,
+                                );
                             }
-                            Err(e) => self.state.set_status(StatusTone::Error, format!("TCP Self-Test failed: {e}")),
+                            Err(e) => {
+                                self.state.set_status(StatusTone::Error, format!("TCP Self-Test failed: {e}"));
+                                self.state.sem_log.log_error(
+                                    ts,
+                                    NODE_BTN_SRV_SELFTEST,
+                                    "server.selftest",
+                                    &bind_lbl,
+                                    &e,
+                                );
+                            }
                         }
                     } else {
                         self.state.set_status(StatusTone::Error, "Cannot bind TCP :6379 on netsrv");
+                        let bind_lbl = self.state.tcp_bind_addr.clone();
+                        self.state.sem_log.log_error(
+                            ts,
+                            NODE_BTN_SRV_SELFTEST,
+                            "server.selftest",
+                            &bind_lbl,
+                            "cannot bind TCP listener on netsrv",
+                        );
                     }
                 }
             }
@@ -555,13 +694,18 @@ mod bare_metal {
         }
 
         fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
+            let ts = clock_ms();
+            self.state.server.ks.set_clock_ms(ts);
             let ctrl = (mods & MOD_CTRL) != 0;
             let alt = (mods & MOD_ALT) != 0;
 
             if alt {
                 match vk {
                     0x31..=0x35 => {
-                        self.state.set_tab(ViewTab::ALL[(vk - 0x31) as usize]);
+                        self.state.set_tab_with_actor(
+                            ViewTab::ALL[(vk - 0x31) as usize],
+                            LogActor::Human,
+                        );
                         return true;
                     }
                     _ => {}
@@ -602,6 +746,22 @@ mod bare_metal {
                         if !txt.is_empty() {
                             let _ = clipboard::session_set_text(&txt);
                             self.state.set_status(StatusTone::Ok, "Copied to clipboard.");
+                            let detail = if is_sensitive_command_text(&txt) {
+                                "[REDACTED]"
+                            } else {
+                                "copied"
+                            };
+                            self.state.sem_log.log_human(
+                                ts,
+                                if self.state.tab == ViewTab::RespConsole {
+                                    NODE_INPUT_CMD
+                                } else {
+                                    NODE_KEYS_SCROLL
+                                },
+                                "clipboard.copy",
+                                self.state.tab.slug(),
+                                detail,
+                            );
                         }
                         return true;
                     }
@@ -612,6 +772,18 @@ mod bare_metal {
                                 for ch in clip.chars() {
                                     self.state.insert_text_char(ch);
                                 }
+                                let detail = if is_sensitive_command_text(&clip) {
+                                    "[REDACTED]"
+                                } else {
+                                    "pasted"
+                                };
+                                self.state.sem_log.log_human(
+                                    ts,
+                                    NODE_INPUT_CMD,
+                                    "clipboard.paste",
+                                    "cmd_input",
+                                    detail,
+                                );
                             }
                         }
                         return true;
@@ -626,7 +798,8 @@ mod bare_metal {
                         if self.state.focus == FocusTarget::CmdInput {
                             self.run_cmd_timed();
                         } else {
-                            self.state.refresh_keys();
+                            let pat = self.state.filter_pattern.clone();
+                            self.state.set_filter_pattern_with_actor(&pat, LogActor::Human);
                         }
                         return true;
                     }
@@ -652,6 +825,15 @@ mod bare_metal {
                         if self.state.selected_key_idx < self.state.key_scroll {
                             self.state.key_scroll = self.state.selected_key_idx;
                         }
+                        if let Some(kname) = self.state.selected_key_name().map(String::from) {
+                            self.state.sem_log.log_human(
+                                ts,
+                                NODE_KEYS_SCROLL,
+                                "key.select",
+                                &kname,
+                                "up",
+                            );
+                        }
                         return true;
                     }
                     VK_DOWN => {
@@ -661,11 +843,20 @@ mod bare_metal {
                             if self.state.selected_key_idx >= self.state.key_scroll + keyflux::layout::VISIBLE_KEYS {
                                 self.state.key_scroll = self.state.selected_key_idx + 1 - keyflux::layout::VISIBLE_KEYS;
                             }
+                            if let Some(kname) = self.state.selected_key_name().map(String::from) {
+                                self.state.sem_log.log_human(
+                                    ts,
+                                    NODE_KEYS_SCROLL,
+                                    "key.select",
+                                    &kname,
+                                    "down",
+                                );
+                            }
                         }
                         return true;
                     }
                     VK_DELETE if self.state.tab == ViewTab::KeyExplorer => {
-                        self.state.delete_selected_key();
+                        let _ = self.state.delete_key_opt(None, LogActor::Human);
                         return true;
                     }
                     _ => {}
@@ -695,11 +886,13 @@ mod bare_metal {
 
         let font = Font8x16::embedded();
         let mut app = App::new();
+        app.flush_sem_log(&mut client, &win);
         let mut dirty = true;
         let mut last_pos = (win.x, win.y);
 
         loop {
             if app.poll_tcp() {
+                app.flush_sem_log(&mut client, &win);
                 dirty = true;
             }
 
@@ -719,6 +912,8 @@ mod bare_metal {
                         if let Some(l) = app.tcp_listener.take() {
                             l.stop(&mut app.state.server);
                         }
+                        app.log_shutdown("close_request");
+                        app.flush_sem_log(&mut client, &win);
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -729,27 +924,62 @@ mod bare_metal {
                         dirty = true;
                     }
                     UiEvent::SemanticAct(act) => {
-                        let mutated = app_semantic::dispatch_semantic_act(
+                        let ts = clock_ms();
+                        app.state.server.ks.set_clock_ms(ts);
+                        let arg_len = (act.arg_len as usize).min(act.arg.len());
+                        let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
+                        let tree_snap =
+                            build_semantic_tree_for_dispatch(&app.state, act.node_id, arg_str);
+                        let act_id = act.act_id;
+                        let mut log_for_dispatch = core::mem::replace(
+                            &mut app.state.sem_log,
+                            SemanticLogger::new("keyflux"),
+                        );
+                        let mutated = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut log_for_dispatch,
+                            ts,
+                            Some(&tree_snap),
                             |nid, action| handle_semantic_act(&mut app.state, nid, action),
                         );
+                        let inner_logs =
+                            core::mem::replace(&mut app.state.sem_log, log_for_dispatch);
+                        for e in inner_logs.entries() {
+                            app.state.sem_log.record(
+                                e.ts_ms,
+                                e.node_id,
+                                if e.act_id != 0 { e.act_id } else { act_id },
+                                e.kind,
+                                e.level,
+                                e.actor,
+                                e.sensitive,
+                                e.no_coalesce,
+                                &e.verb,
+                                &e.target,
+                                &e.detail,
+                            );
+                        }
                         if mutated {
                             app.flush_effect();
                             dirty = true;
                         }
+                        app.flush_sem_log(&mut client, &win);
                     }
                     UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
                             if let Some(l) = app.tcp_listener.take() {
                                 l.stop(&mut app.state.server);
                             }
+                            app.log_shutdown("alt_f4");
+                            app.flush_sem_log(&mut client, &win);
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
                         if app.handle_key(k.vk, k.modifiers, k.input) {
                             app.flush_effect();
+                            app.flush_sem_log(&mut client, &win);
                             dirty = true;
                         }
                     }
@@ -759,6 +989,8 @@ mod bare_metal {
                                 if let Some(l) = app.tcp_listener.take() {
                                     l.stop(&mut app.state.server);
                                 }
+                                app.log_shutdown("close_button");
+                                app.flush_sem_log(&mut client, &win);
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -787,18 +1019,21 @@ mod bare_metal {
                             app.drag = None;
                             if let Some(pr) = app.pressed.take() {
                                 if app.hit_at(p.x, p.y) == Some(pr) {
+                                    app.state.server.ks.set_clock_ms(clock_ms());
                                     if pr == Hit::BtnRunCmd {
                                         app.run_cmd_timed();
                                     } else {
                                         app.state.handle_hit(pr);
                                     }
                                     app.flush_effect();
+                                    app.flush_sem_log(&mut client, &win);
                                 }
                                 dirty = true;
                             }
                         }
                         POINTER_KIND_WHEEL => {
                             if p.wheel != 0 {
+                                app.state.server.ks.set_clock_ms(clock_ms());
                                 if app.state.tab == ViewTab::RespConsole {
                                     if p.wheel > 0 {
                                         app.state.handle_hit(Hit::BtnConsoleUp);
@@ -810,6 +1045,7 @@ mod bare_metal {
                                 } else {
                                     app.state.handle_hit(Hit::BtnKeysDown);
                                 }
+                                app.flush_sem_log(&mut client, &win);
                                 dirty = true;
                             }
                         }

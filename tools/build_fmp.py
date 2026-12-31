@@ -207,6 +207,16 @@ def main() -> int:
             raise SystemExit(f"Expected PKGPATH=SRC for --extra-file, got {spec!r}")
         pkg_files.append((dst, Path(src).read_bytes()))
 
+    # Auto-bundle Semantic v3 declarative command schema (`semantic.schema.json`) into `/home/apps/<id>/semantic.schema.json`
+    if not any(p == "semantic.schema.json" for p, _ in pkg_files):
+        schema_src = ROOT / "crates" / app["id"] / "semantic.schema.json"
+        if not schema_src.is_file() and app["id"].startswith("up-"):
+            schema_src = ROOT / "crates" / "upget" / "semantic.schema.json"
+        if schema_src.is_file():
+            raw_schema = schema_src.read_bytes()
+            json.loads(raw_schema.decode("utf-8"))  # validate JSON strictly
+            pkg_files.append(("semantic.schema.json", raw_schema))
+
     if len(pkg_files) > fmpkg.MAX_FILES:
         raise SystemExit(f"Package has {len(pkg_files)} files, exceeding fmpkg limit {fmpkg.MAX_FILES}")
 
