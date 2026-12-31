@@ -78,6 +78,9 @@ pub enum UiTarget {
     PrimaryInc(usize),
 }
 
+// --- Reserved Root Command/Action Controller (`NID_APP_CTL = 1`, titlebar band) ---
+pub const fn app_control_rect() -> Rect { Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H) }
+
 // --- Top Toolbar (`y = 37, h = 24`) ---
 pub const fn open_img_rect() -> Rect { Rect::from_xywh(6, 37, 68, 24) }
 pub const fn export_png_rect() -> Rect { Rect::from_xywh(78, 37, 72, 24) }

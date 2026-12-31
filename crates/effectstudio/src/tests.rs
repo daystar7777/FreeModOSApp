@@ -266,11 +266,11 @@ fn semantic_tree_and_agentic_workflow_all_tabs() {
     let mut fs = MemoryFs::new();
     let mut state = AppState::new();
 
-    // Validate Transform tab semantic tree (50+ controls, <= 96 max)
+    // Validate Transform tab semantic tree (50+ controls, <= MAX_NODES)
     let tree_xf = build_semantic_tree(&state, &l);
-    tree_xf.assert_valid(WIN_W, WIN_H);
-    assert!(tree_xf.len() >= 45 && tree_xf.len() <= 96, "unexpected node count {}", tree_xf.len());
-    assert_eq!(tree_xf.find(NID_VIEWPORT).unwrap().role, Role::Document);
+    tree_xf.assert_valid_v3(WIN_W, WIN_H);
+    assert!(tree_xf.len() >= 45 && tree_xf.len() <= app_semantic::MAX_NODES, "unexpected node count {}", tree_xf.len());
+    assert_eq!(tree_xf.find(NID_VIEWPORT).unwrap().role, Role::Canvas);
     assert_eq!(tree_xf.find(NID_FILENAME).unwrap().role, Role::Textbox);
 
     // Transport, FPS, Layer Add, Keyframe, Easing, Blend, Transform props, Layer VFX
@@ -307,8 +307,8 @@ fn semantic_tree_and_agentic_workflow_all_tabs() {
     assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_TAB_VFX, SemanticAction::Select), SemanticOutcome::Ok);
     assert_eq!(state.inspector_tab, InspectorTab::VfxStack);
     let tree_vfx = build_semantic_tree(&state, &l);
-    tree_vfx.assert_valid(WIN_W, WIN_H);
-    assert!(tree_vfx.len() >= 55 && tree_vfx.len() <= 96);
+    tree_vfx.assert_valid_v3(WIN_W, WIN_H);
+    assert!(tree_vfx.len() >= 55 && tree_vfx.len() <= app_semantic::MAX_NODES);
     assert_ne!(tree_vfx.find(NID_TAB_VFX).unwrap().states & ST_SELECTED, 0);
     assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_VFX_PRESET, SemanticAction::Invoke), SemanticOutcome::Ok);
     assert!(state.comp.vfx.scanlines.enabled);
@@ -327,7 +327,7 @@ fn semantic_tree_and_agentic_workflow_all_tabs() {
     assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_EXP_STRIP, SemanticAction::Invoke), SemanticOutcome::Ok);
     assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_LOAD_ECOMP, SemanticAction::Invoke), SemanticOutcome::Ok);
     let tree_proj = build_semantic_tree(&state, &l);
-    tree_proj.assert_valid(WIN_W, WIN_H);
+    tree_proj.assert_valid_v3(WIN_W, WIN_H);
     assert!(fs.read_file("/home/agent_comp.gif", 4 * 1024 * 1024).is_ok());
     assert!(fs.read_file("/home/agent_comp.png", 4 * 1024 * 1024).is_ok());
     assert!(fs.read_file("/home/agent_comp_strip.png", 4 * 1024 * 1024).is_ok());
@@ -336,6 +336,223 @@ fn semantic_tree_and_agentic_workflow_all_tabs() {
     assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_TAB_TRANSFORM, SemanticAction::Select), SemanticOutcome::Ok);
     assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_VFX_PRESET, SemanticAction::Invoke), SemanticOutcome::NotFound);
     let _ = VfxKind::Bloom;
+}
+
+#[test]
+fn semantic_v3_tree_capabilities_sliders_parents_and_all_8_actions() {
+    use crate::semantic::{
+        NID_APP_CTL, NID_COLOR_SWATCH_BASE, NID_FILE_ITEM_BASE, NID_FILE_LIST,
+        NID_LAYER_TRACK_BASE, NID_PROP_SLIDER_BASE, NID_TIMELINE_AREA, NID_TIMELINE_RULER,
+        NID_VFX_SLIDER_BASE,
+    };
+    use app_semantic::{CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE};
+
+    let l = layout();
+    let mut fs = MemoryFs::new();
+    let mut state = AppState::new();
+    let tree = build_semantic_tree(&state, &l);
+    tree.assert_valid_v3(WIN_W, WIN_H);
+
+    let ctl = tree.find(NID_APP_CTL).unwrap();
+    assert_eq!(ctl.role, Role::Command);
+    assert_eq!(ctl.label, "EffectStudio Control");
+    assert_ne!(ctl.states & (CAP_COMMAND | CAP_SET_VALUE), 0);
+
+    let vp = tree.find(NID_VIEWPORT).unwrap();
+    assert_eq!(vp.role, Role::Canvas);
+    assert_ne!(vp.states & CAP_COMMAND, 0);
+    assert_ne!(vp.states & CAP_SCROLL, 0);
+
+    let ruler = tree.find(NID_TIMELINE_RULER).unwrap();
+    assert_eq!(ruler.role, Role::Slider);
+    assert_ne!(ruler.states & CAP_ADJUST, 0);
+
+    let fps_node = tree.find(NID_FPS).unwrap();
+    assert_eq!(fps_node.role, Role::Slider);
+    assert_ne!(fps_node.states & CAP_ADJUST, 0);
+
+    let tl_area = tree.find(NID_TIMELINE_AREA).unwrap();
+    assert_eq!(tl_area.role, Role::ScrollArea);
+    assert_eq!(tree.find(NID_LAYER_TRACK_BASE).unwrap().parent_id, NID_TIMELINE_AREA);
+
+    let prop_slider = tree.find(NID_PROP_SLIDER_BASE).unwrap();
+    assert_eq!(prop_slider.role, Role::Slider);
+    assert_ne!(prop_slider.states & CAP_ADJUST, 0);
+
+    // Adjust sliders: timeline ruler, FPS, Transform property, and VFX intensity
+    assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_TIMELINE_RULER, SemanticAction::Adjust("+5")), SemanticOutcome::Ok);
+    assert_eq!(state.comp.playhead, 19);
+    assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_FPS, SemanticAction::Adjust("=24")), SemanticOutcome::Ok);
+    assert_eq!(state.comp.fps, 24);
+    assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_PROP_SLIDER_BASE + 2, SemanticAction::Adjust("=140")), SemanticOutcome::Ok);
+    assert_eq!(state.comp.active().evaluate(state.comp.playhead).scale, 140);
+    assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_COLOR_SWATCH_BASE + 2, SemanticAction::Select), SemanticOutcome::Ok);
+
+    // Scroll on Canvas and Timeline ScrollArea
+    assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_VIEWPORT, SemanticAction::Scroll("next")), SemanticOutcome::Ok);
+    assert_eq!(state.comp.playhead, 20);
+    for _ in 0..4 {
+        state.comp.add_layer(LayerKind::GlowOrb);
+    }
+    assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_TIMELINE_AREA, SemanticAction::Scroll("down")), SemanticOutcome::Ok);
+    assert_eq!(state.layer_scroll, 1);
+
+    // VFX Stack tab Slider + Adjust
+    assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_TAB_VFX, SemanticAction::Select), SemanticOutcome::Ok);
+    let tv = build_semantic_tree(&state, &l);
+    tv.assert_valid_v3(WIN_W, WIN_H);
+    assert_eq!(tv.find(NID_VFX_SLIDER_BASE).unwrap().role, Role::Slider);
+    assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_VFX_SLIDER_BASE, SemanticAction::Adjust("=85")), SemanticOutcome::Ok);
+    assert_eq!(state.comp.vfx.bloom.intensity, 85);
+
+    // Project tab ScrollArea + parent_id on file items
+    assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_TAB_PROJECT, SemanticAction::Select), SemanticOutcome::Ok);
+    state.save_ecomp(&mut fs).unwrap();
+    let tp = build_semantic_tree(&state, &l);
+    tp.assert_valid_v3(WIN_W, WIN_H);
+    assert_eq!(tp.find(NID_FILE_LIST).unwrap().role, Role::ScrollArea);
+    assert_eq!(tp.find(NID_FILE_ITEM_BASE).unwrap().parent_id, NID_FILE_LIST);
+    assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_FILE_LIST, SemanticAction::Scroll("top")), SemanticOutcome::Ok);
+
+    // SetValue fallback + Focus + Command on NID_APP_CTL and Viewport
+    assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Focus), SemanticOutcome::Ok);
+    assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::SetValue("frame 5")), SemanticOutcome::Ok);
+    assert_eq!(state.comp.playhead, 5);
+    assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_VIEWPORT, SemanticAction::Command("scale 120")), SemanticOutcome::Ok);
+    assert_eq!(state.comp.active().evaluate(5).scale, 120);
+}
+
+#[test]
+fn semantic_v3_commands_cover_all_effectstudio_features() {
+    use crate::semantic::NID_APP_CTL;
+
+    let l = layout();
+    let mut fs = MemoryFs::new();
+    let mut state = AppState::new();
+
+    for cmd in [
+        "tab vfx",
+        "tab project",
+        "tab transform",
+        "play on",
+        "play off",
+        "frame 10",
+        "frame next",
+        "frame prev",
+        "frame start",
+        "frame end",
+        "fps 24",
+        "fps next",
+        "layer.add orb",
+        "layer.select 0",
+        "layer.select Glow",
+        "layer.dup",
+        "layer.move down",
+        "layer.move up",
+        "layer.mute on",
+        "layer.mute off",
+        "layer.solo on",
+        "layer.solo off",
+        "layer.blend add",
+        "layer.color 3",
+        "layer.text COSMIC V3",
+        "layer.vfx wave on",
+        "transform x=16 y=-12 scale=130 rot=45 opacity=90",
+        "key.add",
+        "easing ease_out_bounce",
+        "key.delete",
+        "vfx.toggle scanlines on",
+        "vfx.intensity scanlines =75",
+        "vfx.preset cyber",
+        "vfx.preset reset",
+        "timeline.scroll down",
+        "timeline.scroll top",
+        "undo",
+        "redo",
+        "layer.delete",
+        "filename cmd_v3.ecomp",
+        "save",
+        "export gif",
+        "export png",
+        "export strip",
+        "files.refresh",
+        "comp.new",
+        "load cmd_v3.ecomp",
+        "comp.demo",
+        "help",
+        "schema",
+        "status",
+    ] {
+        assert_eq!(
+            handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+            SemanticOutcome::Ok,
+            "command failed: {cmd}"
+        );
+    }
+
+    for bad in ["", "unknown_cmd", "tab bogus", "layer.add laser", "vfx.toggle neon on", "export mp4", "layer.color 99"] {
+        assert_eq!(
+            handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+            SemanticOutcome::Unsupported,
+            "expected Unsupported for {bad:?}"
+        );
+    }
+
+    build_semantic_tree(&state, &l).assert_valid_v3(WIN_W, WIN_H);
+}
+
+#[test]
+fn semantic_logger_bounded_redacted_and_lifecycle() {
+    use crate::semantic::NID_APP_CTL;
+    use app_semantic::{assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, SemanticLogger};
+
+    let l = layout();
+    let mut fs = MemoryFs::new();
+    let mut state = AppState::new();
+    assert_eq!(
+        state.sem_log.entries().first().map(|e| e.verb.as_str()),
+        Some("app.start")
+    );
+
+    let tree = build_semantic_tree(&state, &l);
+    let mut logger = core::mem::replace(&mut state.sem_log, SemanticLogger::new("effectstudio"));
+    let out = dispatch_action_logged(
+        NID_APP_CTL,
+        33,
+        Some(SemanticAction::SetValue("vfx.preset cyber")),
+        &mut logger,
+        1000,
+        Some(&tree),
+        |nid, act| handle_semantic_act(&mut state, &l, &mut fs, nid, act),
+    );
+    assert_eq!(out, SemanticOutcome::Ok);
+    assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+    assert_eq!(logger.last().unwrap().target, "EffectStudio Control");
+
+    assert_logger_bounded_and_redacted(&mut logger);
+    assert_logger_bounded_and_redacted(&mut state.sem_log);
+}
+
+#[test]
+fn semantic_schema_json_valid_bounded_and_synced() {
+    use crate::semantic::{schema_json, COMMANDS};
+
+    let l = layout();
+    let state = AppState::new();
+    let json = schema_json(&state, &l);
+    assert!(json.len() <= app_semantic::SCHEMA_JSON_MAX);
+    assert!(json.contains("\"app_id\":\"effectstudio\""));
+    for cmd in COMMANDS {
+        let needle = format!("\"verb\":\"{}\"", cmd.verb);
+        assert!(json.contains(&needle), "missing command verb {}", cmd.verb);
+    }
+
+    let disk = include_str!("../semantic.schema.json").trim();
+    assert!(disk.len() <= app_semantic::SCHEMA_JSON_MAX);
+    assert_eq!(
+        disk, json,
+        "checked-in effectstudio/semantic.schema.json must match schema_json()"
+    );
 }
 
 #[test]

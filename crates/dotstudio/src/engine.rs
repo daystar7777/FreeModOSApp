@@ -2,7 +2,20 @@
 //! Pure-integer (`#![deny(clippy::float_arithmetic)]`), heap-allocated, 24-level Undo/Redo.
 
 use alloc::{format, string::String, vec, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use studio_io::{parent_dir, FsBackend, RgbaImage};
+
+#[inline]
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
 
 use crate::export::{
     deserialize_project_json, render_animated_gif, render_atlas_json, render_spritesheet_png,
@@ -104,6 +117,7 @@ pub struct DotDocument {
     pub file_path: String,
     pub status: String,
     pub dirty: bool,
+    pub sem_log: SemanticLogger,
 
     undo_stack: Vec<UndoSnapshot>,
     redo_stack: Vec<UndoSnapshot>,
@@ -117,6 +131,20 @@ impl DotDocument {
         let fg_color = palette[fg_idx].to_argb();
         let bg_color = palette[bg_idx].to_argb();
         let frames = build_knight_showcase();
+        let mut sem_log = SemanticLogger::new("dotstudio");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "dotstudio",
+            &format!("{}x{} {}f showcase", DEFAULT_W, DEFAULT_H, frames.len()),
+        );
         Self {
             width: DEFAULT_W,
             height: DEFAULT_H,
@@ -158,6 +186,7 @@ impl DotDocument {
             file_path: String::from("/home/project.dot.json"),
             status: String::from("Knight 8f showcase (F2/8, Onion ON) — Space: Play, B/E/G/D/S Tools"),
             dirty: false,
+            sem_log,
 
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -300,7 +329,11 @@ impl DotDocument {
     }
 
     pub fn adjust_zoom(&mut self, delta: i32) {
-        self.zoom = (self.zoom + delta).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.set_zoom(self.zoom + delta);
+    }
+
+    pub fn set_zoom(&mut self, z: i32) {
+        self.zoom = z.clamp(MIN_ZOOM, MAX_ZOOM);
         self.status = format!("Zoom: {}x", self.zoom);
     }
 
@@ -1339,10 +1372,25 @@ impl DotDocument {
             self.file_path.clone()
         };
         let data = self.serialize_project();
-        fs.write_file(&path, data.as_bytes())?;
-        self.dirty = false;
-        self.status = format!("Saved {} ({} B)", path, data.len());
-        Ok(path)
+        match fs.write_file(&path, data.as_bytes()) {
+            Ok(()) => {
+                self.dirty = false;
+                self.status = format!("Saved {} ({} B)", path, data.len());
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "project.save",
+                    &path,
+                    &format!("{}B {}f", data.len(), self.frames.len()),
+                );
+                Ok(path)
+            }
+            Err(e) => {
+                self.sem_log
+                    .log_error(now_ms(), 0, "project.save", &path, &e);
+                Err(e)
+            }
+        }
     }
 
     pub fn load_project_from_fs(&mut self, fs: &dyn FsBackend) -> Result<String, String> {
@@ -1351,10 +1399,36 @@ impl DotDocument {
         } else {
             self.file_path.clone()
         };
-        let bytes = fs.read_file(&path, 4 * 1024 * 1024)?;
-        let txt = core::str::from_utf8(&bytes).map_err(|_| String::from("Invalid UTF-8 project"))?;
-        self.load_project_str(txt)?;
+        let bytes = match fs.read_file(&path, 4 * 1024 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log
+                    .log_error(now_ms(), 0, "project.load", &path, &e);
+                return Err(e);
+            }
+        };
+        let txt = match core::str::from_utf8(&bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                let err = String::from("Invalid UTF-8 project");
+                self.sem_log
+                    .log_error(now_ms(), 0, "project.load", &path, &err);
+                return Err(err);
+            }
+        };
+        if let Err(e) = self.load_project_str(txt) {
+            self.sem_log
+                .log_error(now_ms(), 0, "project.load", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Loaded {path}");
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "project.load",
+            &path,
+            &format!("{}x{} {}f", self.width, self.height, self.frames.len()),
+        );
         Ok(path)
     }
 
@@ -1362,53 +1436,148 @@ impl DotDocument {
         let path = self.export_path("sprite.gif");
         let bytes = self.render_gif_bytes();
         if bytes.is_empty() {
-            return Err(String::from("Empty GIF output"));
+            let err = String::from("Empty GIF output");
+            self.sem_log
+                .log_error(now_ms(), 0, "export.gif", &path, &err);
+            return Err(err);
         }
-        fs.write_file(&path, &bytes)?;
-        self.status = format!("Exported GIF {path} ({} B)", bytes.len());
-        Ok(path)
+        match fs.write_file(&path, &bytes) {
+            Ok(()) => {
+                self.status = format!("Exported GIF {path} ({} B)", bytes.len());
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "export.gif",
+                    &path,
+                    &format!("{}B {}f", bytes.len(), self.frames.len()),
+                );
+                Ok(path)
+            }
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "export.gif", &path, &e);
+                Err(e)
+            }
+        }
     }
 
     pub fn export_spritesheet_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<String, String> {
         let path = self.export_path("spritesheet.png");
-        let (w, h, bytes) = self
-            .render_spritesheet_bytes()
-            .ok_or_else(|| String::from("Spritesheet render failed"))?;
-        fs.write_file(&path, &bytes)?;
-        self.status = format!("Exported PNG {path} ({w}x{h}, {} B)", bytes.len());
-        Ok(path)
+        let (w, h, bytes) = match self.render_spritesheet_bytes() {
+            Some(v) => v,
+            None => {
+                let err = String::from("Spritesheet render failed");
+                self.sem_log
+                    .log_error(now_ms(), 0, "export.sheet", &path, &err);
+                return Err(err);
+            }
+        };
+        match fs.write_file(&path, &bytes) {
+            Ok(()) => {
+                self.status = format!("Exported PNG {path} ({w}x{h}, {} B)", bytes.len());
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "export.sheet",
+                    &path,
+                    &format!("{w}x{h} {}B", bytes.len()),
+                );
+                Ok(path)
+            }
+            Err(e) => {
+                self.sem_log
+                    .log_error(now_ms(), 0, "export.sheet", &path, &e);
+                Err(e)
+            }
+        }
     }
 
     pub fn export_atlas_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<String, String> {
         let path = self.export_path("atlas.json");
         let json = self.render_atlas_string();
-        fs.write_file(&path, json.as_bytes())?;
-        self.status = format!("Exported Atlas {path} ({} B)", json.len());
-        Ok(path)
+        match fs.write_file(&path, json.as_bytes()) {
+            Ok(()) => {
+                self.status = format!("Exported Atlas {path} ({} B)", json.len());
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "export.atlas",
+                    &path,
+                    &format!("{}B", json.len()),
+                );
+                Ok(path)
+            }
+            Err(e) => {
+                self.sem_log
+                    .log_error(now_ms(), 0, "export.atlas", &path, &e);
+                Err(e)
+            }
+        }
     }
 
     pub fn export_gpl_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<String, String> {
         let path = self.export_path("palette.gpl");
         let txt = self.render_gpl_string();
-        fs.write_file(&path, txt.as_bytes())?;
-        self.status = format!("Exported GPL {path} ({} colors)", self.palette.len());
-        Ok(path)
+        match fs.write_file(&path, txt.as_bytes()) {
+            Ok(()) => {
+                self.status = format!("Exported GPL {path} ({} colors)", self.palette.len());
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "export.gpl",
+                    &path,
+                    &format!("{} colors", self.palette.len()),
+                );
+                Ok(path)
+            }
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "export.gpl", &path, &e);
+                Err(e)
+            }
+        }
     }
 
     pub fn export_hex_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<String, String> {
         let path = self.export_path("palette.hex");
         let txt = self.render_hex_string();
-        fs.write_file(&path, txt.as_bytes())?;
-        self.status = format!("Exported HEX {path} ({} colors)", self.palette.len());
-        Ok(path)
+        match fs.write_file(&path, txt.as_bytes()) {
+            Ok(()) => {
+                self.status = format!("Exported HEX {path} ({} colors)", self.palette.len());
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "export.hex",
+                    &path,
+                    &format!("{} colors", self.palette.len()),
+                );
+                Ok(path)
+            }
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "export.hex", &path, &e);
+                Err(e)
+            }
+        }
     }
 
     pub fn export_jasc_pal_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<String, String> {
         let path = self.export_path("palette.pal");
         let txt = self.render_jasc_pal_string();
-        fs.write_file(&path, txt.as_bytes())?;
-        self.status = format!("Exported PAL {path} ({} colors)", self.palette.len());
-        Ok(path)
+        match fs.write_file(&path, txt.as_bytes()) {
+            Ok(()) => {
+                self.status = format!("Exported PAL {path} ({} colors)", self.palette.len());
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "export.pal",
+                    &path,
+                    &format!("{} colors", self.palette.len()),
+                );
+                Ok(path)
+            }
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "export.pal", &path, &e);
+                Err(e)
+            }
+        }
     }
 
     /// Try importing `palette.gpl`, `palette.pal`, or `palette.hex` from the export directory;
@@ -1420,6 +1589,13 @@ impl DotDocument {
                 if let Ok(txt) = core::str::from_utf8(&bytes) {
                     if let Ok(cnt) = self.import_palette_text(txt) {
                         self.status = format!("Imported {p} ({cnt} colors)");
+                        self.sem_log.log_file(
+                            now_ms(),
+                            LogActor::App,
+                            "palette.import",
+                            &p,
+                            &format!("{cnt} colors"),
+                        );
                         return true;
                     }
                 }

@@ -3,7 +3,7 @@
 //! player, live CSS inspector, and OS event loop.
 
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
-use app_semantic::{SemanticAction, SemanticOutcome};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{Color, Font8x16, PixelFormat, Rect, Surface, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -14,13 +14,11 @@ use uitk::{
 use winproto::{
     CLIENT_FLAG_NONE, CURSOR_ARROW, CURSOR_CROSS, CURSOR_HAND, CURSOR_IBEAM, CURSOR_SIZEALL,
     KEY_FLAG_DOWN, MK_LBUTTON, MOD_CTRL, POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP,
-    SEM_ACT_FOCUS, SEM_ACT_INVOKE, SEM_ACT_RES_FALLBACK_RECOMMENDED, SEM_ACT_RES_WIN32_NATIVE,
-    SEM_ACT_SELECT, SEM_ACT_SET_VALUE, SEM_ACT_STATUS_NOT_FOUND, SEM_ACT_STATUS_OK,
-    SEM_ACT_STATUS_UNSUPPORTED, SEM_ACT_TOGGLE, VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT,
-    VK_RETURN, VK_RIGHT, VK_UP, WS_VISIBLE,
+    POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
+    VK_UP, WS_VISIBLE,
 };
 
-use crate::engine::{AlignKind, Document, FocusField, InspectorTab, StudioMode, ToolKind};
+use crate::engine::{now_ms, AlignKind, Document, FocusField, InspectorTab, StudioMode, ToolKind};
 use crate::layout::{
     self, UiTarget, INSPECTOR_RECT, LEFT_RAIL_RECT, MAX_VISIBLE_FILES, MAX_VISIBLE_LAYERS,
     MAX_VISIBLE_LINK_TARGETS, MAX_VISIBLE_SCREENS, STATUS_RECT, TOOLBAR_RECT, VIEWPORT_RECT,
@@ -34,7 +32,7 @@ use crate::render::{
     draw_compact_text, draw_flow_arrow, fit_compact_ellipsis, measure_compact_text,
     render_node_box, CompactFontSize, SurfaceTarget,
 };
-use crate::semantic;
+use crate::semantic::{self, NID_APP_CTL, NID_CANVAS, NID_FILE_PATH, NID_LAYERS_LIST, NID_NODE_TEXT};
 
 #[inline]
 fn c(rgb: u32) -> Color {
@@ -152,6 +150,19 @@ impl App {
         let mut doc = Document::new();
         let fs = NativeFs::new();
         doc.refresh_home_files(&fs);
+        doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "figstudio",
+            &format!("screens={} nodes={}", doc.top_frames().len(), doc.nodes.len()),
+        );
         Self {
             doc,
             fs,
@@ -164,6 +175,23 @@ impl App {
             viewport_cache_hash: 0,
             viewport_cache_fmt: None,
         }
+    }
+
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "figstudio",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
     }
 
     fn viewport_fingerprint(&self, fmt: PixelFormat) -> u64 {
@@ -234,11 +262,15 @@ impl App {
     }
 
     fn hit_test_ui(&self, x: i32, y: i32) -> Option<UiTarget> {
+        let total_layers = self.doc.inspector_layer_ids().len();
+        let visible_layers = total_layers
+            .saturating_sub(self.doc.layer_scroll)
+            .min(MAX_VISIBLE_LAYERS);
         layout::hit_ui(
             x,
             y,
             self.doc.inspector_tab,
-            self.doc.inspector_layer_ids().len().min(MAX_VISIBLE_LAYERS),
+            visible_layers,
             self.doc.top_frames().len().min(MAX_VISIBLE_SCREENS),
             self.doc.top_frames().len().min(MAX_VISIBLE_LINK_TARGETS),
             self.doc.home_files.len().min(MAX_VISIBLE_FILES),
@@ -246,141 +278,360 @@ impl App {
     }
 
     fn handle_ui_click(&mut self, target: UiTarget) {
+        let ts = now_ms();
         self.doc.focus = FocusField::None;
         match target {
-            UiTarget::NewProject => self.doc.new_blank_project(),
+            UiTarget::NewProject => {
+                self.doc.new_blank_project();
+                self.doc.layer_scroll = 0;
+                self.doc.sem_log.log_human(ts, semantic::NID_NEW, "new", "Project", "blank");
+            }
             UiTarget::SaveJson | UiTarget::QuickSaveJson | UiTarget::InspectSaveJson => {
                 if let Err(e) = self.doc.save_json_to_fs(&mut self.fs) {
                     self.doc.status = format!("Save JSON failed: {e}");
+                } else {
+                    let path = self.doc.file_path.clone();
+                    self.doc.sem_log.log_human(ts, semantic::NID_SAVE_JSON, "save", &path, "ok");
                 }
             }
             UiTarget::LoadJson | UiTarget::InspectLoadJson => {
                 let p = self.doc.normalized_json_path();
                 if let Err(e) = self.doc.load_json_from_fs(&self.fs, &p) {
                     self.doc.status = format!("Load JSON failed: {e}");
+                } else {
+                    self.doc.layer_scroll = 0;
+                    self.doc.sem_log.log_human(ts, semantic::NID_LOAD_JSON, "load", &p, "ok");
                 }
             }
             UiTarget::ExportHtml | UiTarget::QuickExportHtml | UiTarget::InspectExportHtml => {
                 if let Err(e) = self.doc.export_html_to_fs(&mut self.fs) {
                     self.doc.status = format!("Export HTML failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, semantic::NID_EXPORT_HTML, "export", "html", "ok");
                 }
             }
             UiTarget::ExportSvg | UiTarget::InspectExportSvg => {
                 if let Err(e) = self.doc.export_svg_to_fs(&mut self.fs) {
                     self.doc.status = format!("Export SVG failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, semantic::NID_EXPORT_SVG, "export", "svg", "ok");
                 }
             }
             UiTarget::ExportPng | UiTarget::InspectExportPng => {
                 if let Err(e) = self.doc.export_png_to_fs(&mut self.fs) {
                     self.doc.status = format!("Export PNG failed: {e}");
+                } else {
+                    self.doc.sem_log.log_human(ts, semantic::NID_EXPORT_PNG, "export", "png", "ok");
                 }
             }
             UiTarget::InspectRefresh => {
                 self.doc.refresh_home_files(&self.fs);
                 self.doc.status = format!("Found {} .json files in /home", self.doc.home_files.len());
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_INSPECT_REFRESH,
+                    "refresh",
+                    "/home",
+                    &format!("{} files", self.doc.home_files.len()),
+                );
             }
-            UiTarget::Undo => { self.doc.undo(); }
-            UiTarget::Redo => { self.doc.redo(); }
-            UiTarget::Dup => { self.doc.duplicate_selected(); }
-            UiTarget::Del => { self.doc.delete_selected(); }
+            UiTarget::Undo => {
+                self.doc.undo();
+                self.doc.clamp_layer_scroll();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_UNDO, "undo", "Document", &st);
+            }
+            UiTarget::Redo => {
+                self.doc.redo();
+                self.doc.clamp_layer_scroll();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_REDO, "redo", "Document", &st);
+            }
+            UiTarget::Dup => {
+                self.doc.duplicate_selected();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_DUP, "duplicate", "Selection", &st);
+            }
+            UiTarget::Del => {
+                self.doc.delete_selected();
+                self.doc.clamp_layer_scroll();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_DEL, "delete", "Selection", &st);
+            }
             UiTarget::Align(i) => {
                 if let Some(&a) = AlignKind::ALL.get(i) {
                     self.doc.align_selected(a);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_ALIGN_BASE + (i as u32),
+                        "align",
+                        a.name(),
+                        "ok",
+                    );
                 }
             }
-            UiTarget::ZoomOut => self.doc.zoom_out(),
-            UiTarget::ZoomFit => self.doc.zoom_fit(),
-            UiTarget::ZoomIn => self.doc.zoom_in(),
+            UiTarget::ZoomOut => {
+                self.doc.zoom_out();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_ZOOM_OUT, "zoom", "out", &st);
+            }
+            UiTarget::ZoomFit => {
+                self.doc.zoom_fit();
+                self.doc.sem_log.log_human(ts, semantic::NID_ZOOM_FIT, "zoom", "fit", "Fit");
+            }
+            UiTarget::ZoomIn => {
+                self.doc.zoom_in();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_ZOOM_IN, "zoom", "in", &st);
+            }
             UiTarget::FlowsToggle => {
                 self.doc.show_flows = !self.doc.show_flows;
-                self.doc.status = String::from(if self.doc.show_flows {
+                let on = self.doc.show_flows;
+                self.doc.status = String::from(if on {
                     "Prototype Flow Connectors ON"
                 } else {
                     "Prototype Flow Connectors OFF"
                 });
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_FLOWS,
+                    "toggle",
+                    "Show Prototype Flows",
+                    if on { "on" } else { "off" },
+                );
             }
-            UiTarget::TogglePreview | UiTarget::ProtoToggleBig => self.doc.toggle_preview_mode(),
-            UiTarget::ProtoBack | UiTarget::ProtoPreviewBack => { self.doc.preview_go_back(); }
+            UiTarget::TogglePreview | UiTarget::ProtoToggleBig => {
+                self.doc.toggle_preview_mode();
+                let mode = if self.doc.mode == StudioMode::Prototype { "preview" } else { "design" };
+                self.doc.sem_log.log_human(ts, semantic::NID_PREVIEW_TOGGLE, "preview", mode, "toggle");
+            }
+            UiTarget::ProtoBack | UiTarget::ProtoPreviewBack => {
+                self.doc.preview_go_back();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_PROTO_BACK, "preview.back", "History", &st);
+            }
 
             UiTarget::Tool(i) => {
                 let tool = ToolKind::from_index(i);
                 if let Some(nk) = tool.to_node_kind() {
-                    self.doc.add_element(nk);
+                    let id = self.doc.add_element(nk);
                     self.doc.tool = ToolKind::Select;
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_TOOL_BASE + (i as u32),
+                        "add.node",
+                        nk.name(),
+                        &format!("#{id}"),
+                    );
                 } else {
                     self.doc.tool = ToolKind::Select;
                     self.doc.status = String::from("Tool: Select");
+                    self.doc.sem_log.log_human(ts, semantic::NID_TOOL_BASE, "tool", "Select", "ok");
                 }
             }
             UiTarget::FramePreset(i) => {
                 if let Some(&p) = FramePreset::ALL.get(i) {
-                    self.doc.add_frame_preset(p);
+                    let id = self.doc.add_frame_preset(p);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_PRESET_BASE + (i as u32),
+                        "add.frame",
+                        p.name(),
+                        &format!("#{id}"),
+                    );
                 }
             }
             UiTarget::Component(i) => {
                 if let Some(&comp) = ComponentKind::ALL.get(i) {
-                    self.doc.insert_component(comp);
+                    let id = self.doc.insert_component(comp);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_COMPONENT_BASE + (i as u32),
+                        "add.component",
+                        comp.name(),
+                        &format!("#{id}"),
+                    );
                 }
             }
-            UiTarget::ColorToken(i) => self.doc.apply_color_token(i),
-            UiTarget::ScreenJump(i) => { self.doc.select_screen_by_index(i); }
+            UiTarget::ColorToken(i) => {
+                self.doc.apply_color_token(i);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_TOKEN_BASE + (i as u32),
+                    "token",
+                    crate::model::token_name(i),
+                    &format!("idx={i}"),
+                );
+            }
+            UiTarget::ScreenJump(i) => {
+                if self.doc.select_screen_by_index(i) {
+                    self.doc.layer_scroll = 0;
+                    let name = self.doc.node_name(self.doc.active_frame_id);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_SCREEN_JUMP_BASE + (i as u32),
+                        "screen",
+                        &name,
+                        &format!("idx={i}"),
+                    );
+                }
+            }
             UiTarget::CanvasTheme => {
                 self.doc.canvas_dark = !self.doc.canvas_dark;
-                self.doc.status = String::from(if self.doc.canvas_dark {
+                let dark = self.doc.canvas_dark;
+                self.doc.status = String::from(if dark {
                     "Canvas: Dark Theme"
                 } else {
                     "Canvas: Light Theme"
                 });
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_CANVAS_THEME,
+                    "theme",
+                    "Canvas",
+                    if dark { "dark" } else { "light" },
+                );
             }
-            UiTarget::ResetDemo => self.doc.reset_starter_prototype(),
+            UiTarget::ResetDemo => {
+                self.doc.reset_starter_prototype();
+                self.doc.layer_scroll = 0;
+                self.doc.sem_log.log_human(ts, semantic::NID_RESET_DEMO, "reset_demo", "Project", "3-screen");
+            }
 
-            UiTarget::TabDesign => self.doc.inspector_tab = InspectorTab::Design,
-            UiTarget::TabProto => self.doc.inspector_tab = InspectorTab::Prototype,
+            UiTarget::TabDesign => {
+                self.doc.inspector_tab = InspectorTab::Design;
+                self.doc.sem_log.log_human(ts, semantic::NID_TAB_DESIGN, "tab", "Design", "select");
+            }
+            UiTarget::TabProto => {
+                self.doc.inspector_tab = InspectorTab::Prototype;
+                self.doc.sem_log.log_human(ts, semantic::NID_TAB_PROTO, "tab", "Prototype", "select");
+            }
             UiTarget::TabInspect => {
                 self.doc.inspector_tab = InspectorTab::Inspect;
                 self.doc.refresh_home_files(&self.fs);
+                self.doc.sem_log.log_human(ts, semantic::NID_TAB_INSPECT, "tab", "Inspect", "select");
             }
 
             UiTarget::LayerRow(r) => {
                 let layers = self.doc.inspector_layer_ids();
-                if let Some(&(nid, _)) = layers.get(r) {
+                let idx = self.doc.layer_scroll.saturating_add(r);
+                if let Some(&(nid, _)) = layers.get(idx) {
                     self.doc.select_node(Some(nid));
-                    self.doc.status = format!("Selected {}", self.doc.node_name(nid));
+                    let name = self.doc.node_name(nid);
+                    self.doc.status = format!("Selected {name}");
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_LAYER_ROW_BASE + (r as u32),
+                        "layer.select",
+                        &name,
+                        &format!("#{nid}"),
+                    );
                 }
             }
-            UiTarget::AutoNone => { self.doc.set_auto_layout(AutoLayoutMode::None); }
-            UiTarget::AutoVert => { self.doc.set_auto_layout(AutoLayoutMode::Vertical); }
-            UiTarget::AutoHoriz => { self.doc.set_auto_layout(AutoLayoutMode::Horizontal); }
-            UiTarget::GapDown => { self.doc.adjust_gap(-4); }
-            UiTarget::GapUp => { self.doc.adjust_gap(4); }
-            UiTarget::PadDown => { self.doc.adjust_padding(-4); }
-            UiTarget::PadUp => { self.doc.adjust_padding(4); }
-            UiTarget::RadDown => { self.doc.adjust_radius(-4); }
-            UiTarget::RadUp => { self.doc.adjust_radius(4); }
-            UiTarget::ShadowToggle => { self.doc.toggle_shadow(); }
-            UiTarget::BoldToggle => { self.doc.toggle_bold(); }
+            UiTarget::AutoNone => {
+                self.doc.set_auto_layout(AutoLayoutMode::None);
+                self.doc.sem_log.log_human(ts, semantic::NID_AUTO_NONE, "autolayout", "None", "ok");
+            }
+            UiTarget::AutoVert => {
+                self.doc.set_auto_layout(AutoLayoutMode::Vertical);
+                self.doc.sem_log.log_human(ts, semantic::NID_AUTO_VERT, "autolayout", "Vertical", "ok");
+            }
+            UiTarget::AutoHoriz => {
+                self.doc.set_auto_layout(AutoLayoutMode::Horizontal);
+                self.doc.sem_log.log_human(ts, semantic::NID_AUTO_HORIZ, "autolayout", "Horizontal", "ok");
+            }
+            UiTarget::GapDown => {
+                self.doc.adjust_gap(-4);
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_GAP_DOWN, "gap", "-4", &st);
+            }
+            UiTarget::GapUp => {
+                self.doc.adjust_gap(4);
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_GAP_UP, "gap", "+4", &st);
+            }
+            UiTarget::PadDown => {
+                self.doc.adjust_padding(-4);
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_PAD_DOWN, "padding", "-4", &st);
+            }
+            UiTarget::PadUp => {
+                self.doc.adjust_padding(4);
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_PAD_UP, "padding", "+4", &st);
+            }
+            UiTarget::RadDown => {
+                self.doc.adjust_radius(-4);
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_RAD_DOWN, "radius", "-4", &st);
+            }
+            UiTarget::RadUp => {
+                self.doc.adjust_radius(4);
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_RAD_UP, "radius", "+4", &st);
+            }
+            UiTarget::ShadowToggle => {
+                self.doc.toggle_shadow();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_SHADOW_TOGGLE, "shadow", "toggle", &st);
+            }
+            UiTarget::BoldToggle => {
+                self.doc.toggle_bold();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_BOLD_TOGGLE, "bold", "toggle", &st);
+            }
             UiTarget::NodeTextInput => {
                 self.doc.focus = FocusField::NodeText;
                 self.doc.status = String::from("Editing element text — Enter to finish");
+                self.doc.sem_log.log_human(ts, NID_NODE_TEXT, "focus", "Element Text", "edit");
             }
             UiTarget::FilePathInput => {
                 self.doc.focus = FocusField::FilePath;
                 self.doc.status = String::from("Editing file path — Enter to save JSON");
+                self.doc.sem_log.log_human(ts, NID_FILE_PATH, "focus", "Project File Path", "edit");
             }
 
-            UiTarget::ProtoCycleTarget => { self.doc.cycle_link_target(); }
-            UiTarget::ProtoToggleBack => { self.doc.toggle_link_back(); }
-            UiTarget::ProtoClearLink => { self.doc.set_link_target(None); }
+            UiTarget::ProtoCycleTarget => {
+                self.doc.cycle_link_target();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_PROTO_CYCLE_LINK, "link", "cycle", &st);
+            }
+            UiTarget::ProtoToggleBack => {
+                self.doc.toggle_link_back();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_PROTO_TOGGLE_BACK, "link", "back", &st);
+            }
+            UiTarget::ProtoClearLink => {
+                self.doc.set_link_target(None);
+                self.doc.sem_log.log_human(ts, semantic::NID_PROTO_CLEAR_LINK, "link", "clear", "ok");
+            }
             UiTarget::ProtoTargetFrame(r) => {
                 let targets: Vec<u32> = self.doc.top_frames().into_iter().map(|f| f.id).collect();
                 if let Some(&fid) = targets.get(r) {
                     self.doc.set_link_target(Some(fid));
+                    let name = self.doc.node_name(fid);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_PROTO_TARGET_BASE + (r as u32),
+                        "link",
+                        &name,
+                        &format!("frame#{fid}"),
+                    );
                 }
             }
             UiTarget::FileRow(r) => {
                 if let Some(path) = self.doc.home_files.get(r).cloned() {
                     if let Err(e) = self.doc.load_json_from_fs(&self.fs, &path) {
                         self.doc.status = format!("Open failed: {e}");
+                    } else {
+                        self.doc.layer_scroll = 0;
+                        self.doc.sem_log.log_human(
+                            ts,
+                            semantic::NID_FILE_ROW_BASE + (r as u32),
+                            "file.open",
+                            &path,
+                            "ok",
+                        );
                     }
                 }
             }
@@ -389,6 +640,7 @@ impl App {
     }
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
+        let ts = now_ms();
         let ctrl = (mods & MOD_CTRL) != 0;
 
         if self.doc.focus != FocusField::None && !ctrl {
@@ -399,9 +651,15 @@ impl App {
                 }
                 VK_RETURN => {
                     if self.doc.focus == FocusField::FilePath {
+                        let path = self.doc.file_path.clone();
                         if let Err(e) = self.doc.save_json_to_fs(&mut self.fs) {
                             self.doc.status = format!("Save failed: {e}");
+                        } else {
+                            self.doc.sem_log.log_human(ts, NID_FILE_PATH, "path.commit", &path, "saved");
                         }
+                    } else if self.doc.focus == FocusField::NodeText {
+                        let txt = String::from(self.doc.selected_text());
+                        self.doc.sem_log.log_human(ts, NID_NODE_TEXT, "text.commit", "Element Text", &txt);
                     }
                     self.doc.focus = FocusField::None;
                     return true;
@@ -452,18 +710,42 @@ impl App {
         if ctrl {
             if let Some(b) = vk_to_ascii(vk, 0) {
                 match b.to_ascii_lowercase() {
-                    b'z' => return self.doc.undo(),
-                    b'y' => return self.doc.redo(),
-                    b'd' => return self.doc.duplicate_selected(),
+                    b'z' => {
+                        let ok = self.doc.undo();
+                        self.doc.clamp_layer_scroll();
+                        if ok {
+                            self.doc.sem_log.log_human(ts, semantic::NID_UNDO, "shortcut", "Ctrl+Z", "undo");
+                        }
+                        return ok;
+                    }
+                    b'y' => {
+                        let ok = self.doc.redo();
+                        self.doc.clamp_layer_scroll();
+                        if ok {
+                            self.doc.sem_log.log_human(ts, semantic::NID_REDO, "shortcut", "Ctrl+Y", "redo");
+                        }
+                        return ok;
+                    }
+                    b'd' => {
+                        let ok = self.doc.duplicate_selected();
+                        if ok {
+                            self.doc.sem_log.log_human(ts, semantic::NID_DUP, "shortcut", "Ctrl+D", "duplicate");
+                        }
+                        return ok;
+                    }
                     b's' => {
                         if let Err(e) = self.doc.save_json_to_fs(&mut self.fs) {
                             self.doc.status = format!("Save failed: {e}");
+                        } else {
+                            self.doc.sem_log.log_human(ts, semantic::NID_SAVE_JSON, "shortcut", "Ctrl+S", "save");
                         }
                         return true;
                     }
                     b'e' => {
                         if let Err(e) = self.doc.export_html_to_fs(&mut self.fs) {
                             self.doc.status = format!("Export HTML failed: {e}");
+                        } else {
+                            self.doc.sem_log.log_human(ts, semantic::NID_EXPORT_HTML, "shortcut", "Ctrl+E", "export_html");
                         }
                         return true;
                     }
@@ -476,23 +758,57 @@ impl App {
         match vk {
             VK_DELETE | VK_BACK => {
                 if self.doc.mode == StudioMode::Prototype {
-                    return self.doc.preview_go_back();
+                    let ok = self.doc.preview_go_back();
+                    if ok {
+                        self.doc.sem_log.log_human(ts, semantic::NID_PROTO_BACK, "key", "Back", "preview_back");
+                    }
+                    return ok;
                 }
-                return self.doc.delete_selected();
+                let ok = self.doc.delete_selected();
+                self.doc.clamp_layer_scroll();
+                if ok {
+                    self.doc.sem_log.log_human(ts, semantic::NID_DEL, "key", "Delete", "deleted");
+                }
+                return ok;
             }
             VK_ESCAPE => {
                 if self.doc.mode == StudioMode::Prototype {
                     self.doc.toggle_preview_mode();
+                    self.doc.sem_log.log_human(ts, semantic::NID_PREVIEW_TOGGLE, "key", "Esc", "exit_preview");
                     return true;
                 }
                 self.doc.selected_id = None;
                 self.doc.drag = None;
                 return true;
             }
-            VK_LEFT => return self.doc.nudge_selected(-8, 0),
-            VK_RIGHT => return self.doc.nudge_selected(8, 0),
-            VK_UP => return self.doc.nudge_selected(0, -8),
-            VK_DOWN => return self.doc.nudge_selected(0, 8),
+            VK_LEFT => {
+                let ok = self.doc.nudge_selected(-8, 0);
+                if ok {
+                    self.doc.sem_log.log_human(ts, NID_CANVAS, "nudge", "selection", "dx=-8 dy=0");
+                }
+                return ok;
+            }
+            VK_RIGHT => {
+                let ok = self.doc.nudge_selected(8, 0);
+                if ok {
+                    self.doc.sem_log.log_human(ts, NID_CANVAS, "nudge", "selection", "dx=8 dy=0");
+                }
+                return ok;
+            }
+            VK_UP => {
+                let ok = self.doc.nudge_selected(0, -8);
+                if ok {
+                    self.doc.sem_log.log_human(ts, NID_CANVAS, "nudge", "selection", "dx=0 dy=-8");
+                }
+                return ok;
+            }
+            VK_DOWN => {
+                let ok = self.doc.nudge_selected(0, 8);
+                if ok {
+                    self.doc.sem_log.log_human(ts, NID_CANVAS, "nudge", "selection", "dx=0 dy=8");
+                }
+                return ok;
+            }
             _ => {}
         }
 
@@ -500,35 +816,43 @@ impl App {
             match b.to_ascii_lowercase() {
                 b'p' => {
                     self.doc.toggle_preview_mode();
+                    self.doc.sem_log.log_human(ts, semantic::NID_PREVIEW_TOGGLE, "shortcut", "P", "toggle_preview");
                     return true;
                 }
                 b'v' => {
                     self.doc.tool = ToolKind::Select;
                     self.doc.status = String::from("Tool: Select");
+                    self.doc.sem_log.log_human(ts, semantic::NID_TOOL_BASE, "shortcut", "V", "select");
                     return true;
                 }
                 b'f' => {
                     self.doc.add_frame_preset(FramePreset::Mobile390);
+                    self.doc.sem_log.log_human(ts, semantic::NID_PRESET_BASE + 1, "shortcut", "F", "mobile_frame");
                     return true;
                 }
                 b'b' => {
                     self.doc.add_element(NodeKind::Button);
+                    self.doc.sem_log.log_human(ts, semantic::NID_TOOL_BASE + 2, "shortcut", "B", "add_button");
                     return true;
                 }
                 b't' => {
                     self.doc.add_element(NodeKind::Text);
+                    self.doc.sem_log.log_human(ts, semantic::NID_TOOL_BASE + 3, "shortcut", "T", "add_text");
                     return true;
                 }
                 b'c' => {
                     self.doc.add_element(NodeKind::Card);
+                    self.doc.sem_log.log_human(ts, semantic::NID_TOOL_BASE + 5, "shortcut", "C", "add_card");
                     return true;
                 }
                 b'i' => {
                     self.doc.add_element(NodeKind::Input);
+                    self.doc.sem_log.log_human(ts, semantic::NID_TOOL_BASE + 4, "shortcut", "I", "add_input");
                     return true;
                 }
                 b'0' => {
                     self.doc.zoom_fit();
+                    self.doc.sem_log.log_human(ts, semantic::NID_ZOOM_FIT, "shortcut", "0", "zoom_fit");
                     return true;
                 }
                 _ => {}
@@ -811,7 +1135,9 @@ impl App {
     fn draw_inspector_design(&self, surf: &mut SurfaceMut<'_>, p: &gui_core::appearance::Palette) {
         fonts::draw_text(surf, &self.font, Weight::Bold, 11, 664, 106, "Layers & Components", c(p.muted), INSPECTOR_RECT);
         let layers = self.doc.inspector_layer_ids();
-        for (row, &(nid, depth)) in layers.iter().take(MAX_VISIBLE_LAYERS).enumerate() {
+        let max_scroll = layers.len().saturating_sub(MAX_VISIBLE_LAYERS);
+        let scroll = self.doc.layer_scroll.min(max_scroll);
+        for (row, &(nid, depth)) in layers.iter().skip(scroll).take(MAX_VISIBLE_LAYERS).enumerate() {
             if let Some(n) = self.doc.nodes.iter().find(|x| x.id == nid) {
                 let prefix = match depth {
                     0 => "",
@@ -1372,6 +1698,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
 
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1385,6 +1712,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1402,77 +1730,49 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
                     redraw |= app.handle_key(k.vk, k.modifiers, k.input);
                 }
                 UiEvent::SemanticAct(act) => {
-                    if act.wid != win.wid {
-                        let _ = client.reply_semantic_act(
-                            act.act_id,
-                            act.wid,
-                            SEM_ACT_STATUS_NOT_FOUND,
-                            SEM_ACT_RES_FALLBACK_RECOMMENDED,
-                        );
-                    } else {
-                        let arg_len = (act.arg_len as usize).min(act.arg.len());
-                        let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
-                        let parsed = match act.action {
-                            SEM_ACT_INVOKE => Some(SemanticAction::Invoke),
-                            SEM_ACT_SET_VALUE => Some(SemanticAction::SetValue(arg_str)),
-                            SEM_ACT_TOGGLE => Some(SemanticAction::Toggle),
-                            SEM_ACT_SELECT => Some(SemanticAction::Select),
-                            SEM_ACT_FOCUS => Some(SemanticAction::Focus),
-                            _ => None,
-                        };
-                        let outcome = match parsed {
-                            Some(a) => {
-                                let app_ref = &mut *app;
-                                semantic::handle_semantic_act(
-                                    &mut app_ref.doc,
-                                    &mut app_ref.fs,
-                                    act.node_id,
-                                    a,
-                                )
-                            }
-                            None => SemanticOutcome::Unsupported,
-                        };
-                        match outcome {
-                            SemanticOutcome::Ok => {
-                                app.draw(&mut client, &mut win);
-                                last_win_pos = (win.x, win.y);
-                                redraw = false;
-                                let _ = client.reply_semantic_act(
-                                    act.act_id,
-                                    act.wid,
-                                    SEM_ACT_STATUS_OK,
-                                    SEM_ACT_RES_WIN32_NATIVE,
-                                );
-                            }
-                            SemanticOutcome::Unsupported => {
-                                let _ = client.reply_semantic_act(
-                                    act.act_id,
-                                    act.wid,
-                                    SEM_ACT_STATUS_UNSUPPORTED,
-                                    SEM_ACT_RES_FALLBACK_RECOMMENDED,
-                                );
-                            }
-                            SemanticOutcome::NotFound => {
-                                let _ = client.reply_semantic_act(
-                                    act.act_id,
-                                    act.wid,
-                                    SEM_ACT_STATUS_NOT_FOUND,
-                                    SEM_ACT_RES_FALLBACK_RECOMMENDED,
-                                );
-                            }
-                        }
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let mut log = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("figstudio"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
+                        act,
+                        &win,
+                        &mut client,
+                        &mut log,
+                        now_ms(),
+                        Some(&pre_tree),
+                        |nid, action| {
+                            let app_ref = &mut *app;
+                            semantic::handle_semantic_act(
+                                &mut app_ref.doc,
+                                &mut app_ref.fs,
+                                nid,
+                                action,
+                            )
+                        },
+                    );
+                    let domain_log = core::mem::replace(&mut app.doc.sem_log, log);
+                    semantic::merge_semantic_log(&mut app.doc.sem_log, &domain_log);
+                    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
+                    if mutated {
+                        app.draw(&mut client, &mut win);
+                        last_win_pos = (win.x, win.y);
+                        redraw = false;
                     }
                 }
                 UiEvent::Pointer(p) => match p.kind {
                     POINTER_KIND_DOWN => {
                         if p.buttons & MK_LBUTTON != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1485,6 +1785,14 @@ pub fn run_main(_args: &[u8]) -> i32 {
                                     let xf = layout::viewport_xform(&app.doc);
                                     let (cx, cy) = xf.unmap(p.x as f32, p.y as f32);
                                     app.doc.begin_canvas_press(cx, cy);
+                                    let st = app.doc.status.clone();
+                                    app.doc.sem_log.log_human(
+                                        now_ms(),
+                                        NID_CANVAS,
+                                        "canvas.click",
+                                        "FigStudio Canvas",
+                                        &st,
+                                    );
                                     redraw = true;
                                 }
                                 Some(target) => {
@@ -1498,6 +1806,37 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             }
                         }
                         let _ = client.set_cursor(app.cursor_for_pos(p.x, p.y));
+                    }
+                    POINTER_KIND_WHEEL => {
+                        let ts = now_ms();
+                        if app.doc.inspector_tab == InspectorTab::Design
+                            && layout::layers_list_rect().contains_point(p.x, p.y)
+                        {
+                            let total = app.doc.inspector_layer_ids().len();
+                            let max_scroll = total.saturating_sub(MAX_VISIBLE_LAYERS);
+                            if p.wheel > 0 {
+                                app.doc.layer_scroll = app.doc.layer_scroll.saturating_sub(1);
+                            } else if p.wheel < 0 {
+                                app.doc.layer_scroll = (app.doc.layer_scroll + 1).min(max_scroll);
+                            }
+                            app.doc.sem_log.log_human(
+                                ts,
+                                NID_LAYERS_LIST,
+                                "scroll",
+                                "Layers List",
+                                &format!("offset={}", app.doc.layer_scroll),
+                            );
+                            redraw = true;
+                        } else if VIEWPORT_RECT.contains_point(p.x, p.y) {
+                            if p.wheel > 0 {
+                                app.doc.zoom_in();
+                            } else if p.wheel < 0 {
+                                app.doc.zoom_out();
+                            }
+                            let st = app.doc.status.clone();
+                            app.doc.sem_log.log_human(ts, NID_CANVAS, "wheel", "FigStudio Canvas", &st);
+                            redraw = true;
+                        }
                     }
                     POINTER_KIND_MOVE => {
                         if let Some((dx, dy)) = app.win_drag {
@@ -1534,6 +1873,15 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         app.win_drag = None;
                         if app.doc.drag.is_some() {
                             redraw |= app.doc.finish_canvas_drag();
+                            if redraw {
+                                app.doc.sem_log.log_human(
+                                    now_ms(),
+                                    NID_CANVAS,
+                                    "canvas.drag",
+                                    "FigStudio Canvas",
+                                    "move_end",
+                                );
+                            }
                         }
                         let _ = client.set_cursor(app.cursor_for_pos(p.x, p.y));
                     }
@@ -1549,6 +1897,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             app.publish_semantic(&mut client, &win);
             last_win_pos = (win.x, win.y);
         }
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {
             return 0;

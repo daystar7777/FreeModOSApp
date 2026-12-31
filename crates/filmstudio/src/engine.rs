@@ -7,8 +7,24 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use app_semantic::{LogActor, SemanticLogger};
 use gui_core::Rect;
 use studio_io::{FsBackend, RgbaImage};
+
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 
 use crate::project::{deserialize_fproj, serialize_fproj};
 use crate::render::{
@@ -78,6 +94,7 @@ pub enum Hit {
 
 #[derive(Debug, Clone)]
 pub struct Layout {
+    pub app_control: Rect,
     // Toolbar Row 1
     pub toolbar: Rect,
     pub btn_new: Rect,
@@ -173,6 +190,7 @@ pub fn layout() -> Layout {
     ];
 
     Layout {
+        app_control: Rect::from_xywh(0, 0, WIN_W, 32),
         toolbar: Rect::new(8, 36, 892, 66),
         btn_new: Rect::new(14, 40, 54, 62),
         btn_save: Rect::new(58, 40, 106, 62),
@@ -297,6 +315,7 @@ pub struct AppState {
     pub preview: RgbaImage,
     pub audio_level: u8,
     pub last_export_path: String,
+    pub sem_log: SemanticLogger,
 }
 
 impl AppState {
@@ -313,6 +332,7 @@ impl AppState {
             preview,
             audio_level,
             last_export_path: String::new(),
+            sem_log: SemanticLogger::new("filmstudio"),
         }
     }
 
@@ -477,6 +497,36 @@ impl AppState {
         );
     }
 
+    pub fn set_grade_field(&mut self, field: GradeField, value: i32) {
+        self.timeline.push_undo();
+        match field {
+            GradeField::Exposure => self.timeline.grade.exposure = value.clamp(-100, 100) as i16,
+            GradeField::Contrast => self.timeline.grade.contrast = value.clamp(-100, 100) as i16,
+            GradeField::Saturation => self.timeline.grade.saturation = value.clamp(-100, 100) as i16,
+            GradeField::Temperature => {
+                self.timeline.grade.temperature = value.clamp(-100, 100) as i16
+            }
+            GradeField::Vignette => self.timeline.grade.vignette = value.clamp(0, 100) as u8,
+        }
+        self.timeline.grade.preset = GradePreset::Custom;
+        self.refresh_preview();
+        self.status = format!(
+            "{}: {}",
+            field.label(),
+            self.timeline.grade.field_value_string(field)
+        );
+    }
+
+    pub fn grade_field_value(&self, field: GradeField) -> i32 {
+        match field {
+            GradeField::Exposure => self.timeline.grade.exposure as i32,
+            GradeField::Contrast => self.timeline.grade.contrast as i32,
+            GradeField::Saturation => self.timeline.grade.saturation as i32,
+            GradeField::Temperature => self.timeline.grade.temperature as i32,
+            GradeField::Vignette => self.timeline.grade.vignette as i32,
+        }
+    }
+
     pub fn reset_grade(&mut self) {
         self.timeline.reset_grade();
         self.refresh_preview();
@@ -524,9 +574,19 @@ impl AppState {
         let stem = sanitize_filename_stem(&self.filename);
         let path = format!("{}/{}.fproj", APPDATA_DIR, stem);
         let json = serialize_fproj(&self.timeline);
-        fs.write_file(&path, json.as_bytes())?;
+        if let Err(e) = fs.write_file(&path, json.as_bytes()) {
+            self.sem_log.log_error(now_ms(), 0, "project.save", &path, &e);
+            return Err(e);
+        }
         self.last_export_path = path.clone();
         self.status = format!("Saved {} ({} B)", path, json.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "project.save",
+            &path,
+            &format!("{}B {} clips", json.len(), self.timeline.clips.len()),
+        );
         Ok(path)
     }
 
@@ -537,18 +597,41 @@ impl AppState {
         let fallback = format!("{}/{}.fproj", HOME_DIR, stem);
         let (path, bytes) = match fs.read_file(&primary, 256 * 1024) {
             Ok(b) => (primary, b),
+            Err(_) => match fs.read_file(&fallback, 256 * 1024) {
+                Ok(b) => (fallback, b),
+                Err(e) => {
+                    self.sem_log.log_error(now_ms(), 0, "project.load", &primary, &e);
+                    return Err(e);
+                }
+            },
+        };
+        let text = match core::str::from_utf8(&bytes) {
+            Ok(t) => t,
             Err(_) => {
-                let b = fs.read_file(&fallback, 256 * 1024)?;
-                (fallback, b)
+                let msg = String::from("Invalid UTF-8 in .fproj");
+                self.sem_log.log_error(now_ms(), 0, "project.load", &path, &msg);
+                return Err(msg);
             }
         };
-        let text = core::str::from_utf8(&bytes).map_err(|_| String::from("Invalid UTF-8 in .fproj"))?;
-        let tl = deserialize_fproj(text)?;
+        let tl = match deserialize_fproj(text) {
+            Ok(t) => t,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "project.load", &path, &e);
+                return Err(e);
+            }
+        };
         self.playing = false;
         self.timeline = tl;
         self.refresh_preview();
         self.last_export_path = path.clone();
         self.status = format!("Loaded {} ({} clips)", path, self.timeline.clips.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "project.load",
+            &path,
+            &format!("{}B {} clips", bytes.len(), self.timeline.clips.len()),
+        );
         Ok(path)
     }
 
@@ -558,11 +641,23 @@ impl AppState {
         let path = format!("{}/{}.gif", HOME_DIR, stem);
         let bytes = export_gif_bytes(&self.timeline);
         if bytes.is_empty() {
-            return Err(String::from("Empty GIF output"));
+            let msg = String::from("Empty GIF output");
+            self.sem_log.log_error(now_ms(), 0, "export.gif", &path, &msg);
+            return Err(msg);
         }
-        fs.write_file(&path, &bytes)?;
+        if let Err(e) = fs.write_file(&path, &bytes) {
+            self.sem_log.log_error(now_ms(), 0, "export.gif", &path, &e);
+            return Err(e);
+        }
         self.last_export_path = path.clone();
         self.status = format!("Exported {} ({} KiB)", path, (bytes.len() + 1023) / 1024);
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.gif",
+            &path,
+            &format!("{}B", bytes.len()),
+        );
         Ok(path)
     }
 
@@ -571,9 +666,19 @@ impl AppState {
         let stem = sanitize_filename_stem(&self.filename);
         let path = format!("{}/{}.wav", HOME_DIR, stem);
         let bytes = export_wav_bytes(&self.timeline);
-        fs.write_file(&path, &bytes)?;
+        if let Err(e) = fs.write_file(&path, &bytes) {
+            self.sem_log.log_error(now_ms(), 0, "export.wav", &path, &e);
+            return Err(e);
+        }
         self.last_export_path = path.clone();
         self.status = format!("Exported {} ({} KiB)", path, (bytes.len() + 1023) / 1024);
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.wav",
+            &path,
+            &format!("{}B", bytes.len()),
+        );
         Ok(path)
     }
 
@@ -582,9 +687,19 @@ impl AppState {
         let stem = sanitize_filename_stem(&self.filename);
         let path = format!("{}/{}.png", HOME_DIR, stem);
         let bytes = export_png_bytes(&self.timeline);
-        fs.write_file(&path, &bytes)?;
+        if let Err(e) = fs.write_file(&path, &bytes) {
+            self.sem_log.log_error(now_ms(), 0, "export.png", &path, &e);
+            return Err(e);
+        }
         self.last_export_path = path.clone();
         self.status = format!("Exported {} ({} KiB)", path, (bytes.len() + 1023) / 1024);
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.png",
+            &path,
+            &format!("{}B", bytes.len()),
+        );
         Ok(path)
     }
 
@@ -593,9 +708,19 @@ impl AppState {
         let stem = sanitize_filename_stem(&self.filename);
         let path = format!("{}/{}.pdf", HOME_DIR, stem);
         let bytes = export_storyboard_pdf_bytes(&self.timeline, &stem);
-        fs.write_file(&path, &bytes)?;
+        if let Err(e) = fs.write_file(&path, &bytes) {
+            self.sem_log.log_error(now_ms(), 0, "export.pdf", &path, &e);
+            return Err(e);
+        }
         self.last_export_path = path.clone();
         self.status = format!("Exported {} ({} KiB)", path, (bytes.len() + 1023) / 1024);
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.pdf",
+            &path,
+            &format!("{}B", bytes.len()),
+        );
         Ok(path)
     }
 

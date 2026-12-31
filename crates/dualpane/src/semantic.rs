@@ -1,28 +1,36 @@
-//! OS-Native Semantic UI tree builder and direct `OP_SEMANTIC_ACT` router for DualPane Commander.
+//! OS-Native Semantic Control v3 tree builder, `NID_APP_CTL` command dispatcher,
+//! declarative JSON schema, and direct `OP_SEMANTIC_ACT` router for DualPane Commander.
 //!
 //! Pure `no_std + alloc` (zero float) so all semantic invariants and direct action handlers
 //! are verified on both host (`cargo test`) and bare-metal FreeModOS (`x86_64-unknown-none`).
+#![cfg_attr(not(target_os = "none"), allow(dead_code))]
 
-use alloc::{format, string::String};
+use alloc::{format, string::String, vec::Vec};
 use app_semantic::{
-    Role, SemanticAction, SemanticOutcome, SemanticTree, ST_CHECKED, ST_ENABLED, ST_FOCUSED,
-    ST_INTERACTIVE, ST_SELECTED, ST_VISIBLE,
+    format_schema_json, parse_adjust_delta, parse_command_line, parse_kv_arg, verb_eq, CommandSpec,
+    LogActor, Role, SemanticAction, SemanticOutcome, SemanticTree, CAP_ADJUST, CAP_INVOKE,
+    CAP_SCROLL, CAP_SELECT, CAP_TOGGLE, ST_CHECKED, ST_ENABLED, ST_FOCUSED, ST_INTERACTIVE,
+    ST_SELECTED, ST_VISIBLE,
 };
 use gui_core::Rect;
 
+pub use app_semantic::NID_APP_CTL;
+
 use crate::{
     engine::{
-        format_size, pane_summary_text, truncate_right, CommanderEngine, FsBackend, ModalState,
-        PreviewMode, StatusKind, APPS_DIR, HOME_DIR, WORKSPACE_DIR, WORKSPACE_DOCS_DIR,
+        file_name, format_size, is_protected_path, is_valid_name, join_path, normalize_path,
+        now_ms, pane_summary_text, parent_path, plural, truncate_right, CommanderEngine,
+        CopyStats, FsBackend, ModalState, PreviewMode, SortDir, StatusKind, APPS_DIR, HOME_DIR,
+        WORKSPACE_DIR, WORKSPACE_DOCS_DIR,
     },
     layout::{
-        dialog_modal_layout, editor_modal_layout, viewer_modal_layout, AppLayout, PaneSide,
-        SortColumn,
+        app_control_rect, dialog_modal_layout, editor_modal_layout, viewer_modal_layout,
+        AppLayout, PaneSide, SortColumn,
     },
 };
 
 // ============================================================================
-// Stable Semantic Node ID Constants
+// Stable Semantic Node ID Constants (NID_APP_CTL = 1 is reserved)
 // ============================================================================
 
 // Navigation bookmarks & pane tabs (10..29)
@@ -77,10 +85,12 @@ pub const NODE_LEFT_ROW_END: u32 = 99;
 pub const NODE_RIGHT_ROW_BASE: u32 = 100;
 pub const NODE_RIGHT_ROW_END: u32 = 119;
 
-// Status & summary readouts (120..139)
+// Status, summary readouts, and pane scroll containers (120..139)
 pub const NODE_STATUS: u32 = 120;
 pub const NODE_LEFT_SUMMARY: u32 = 121;
 pub const NODE_RIGHT_SUMMARY: u32 = 122;
+pub const NODE_LEFT_LIST: u32 = 123;
+pub const NODE_RIGHT_LIST: u32 = 124;
 
 // Modal overlays (200..239)
 pub const NODE_VIEWER_HEADER: u32 = 200;
@@ -109,6 +119,140 @@ pub const NODE_DELETE_SUMMARY: u32 = 231;
 pub const NODE_DELETE_OK: u32 = 232;
 pub const NODE_DELETE_CANCEL: u32 = 233;
 
+/// Complete declarative Semantic Control v3 command catalog on `NID_APP_CTL`.
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        verb: "pane",
+        args: "<left|right|toggle>",
+        summary: "Switch active file pane",
+    },
+    CommandSpec {
+        verb: "cd",
+        args: "<PATH|home|work|docs|apps|..> [pane=left|right]",
+        summary: "Navigate pane to directory",
+    },
+    CommandSpec {
+        verb: "select",
+        args: "<NAME|INDEX|first|last|up|down>",
+        summary: "Select file or folder in active pane",
+    },
+    CommandSpec {
+        verb: "open",
+        args: "[NAME]",
+        summary: "Enter directory or open selected file in F3 viewer",
+    },
+    CommandSpec {
+        verb: "mark",
+        args: "<NAME|toggle|all|clear>",
+        summary: "Mark or unmark entries for batch operations",
+    },
+    CommandSpec {
+        verb: "filter",
+        args: "<TEXT|clear>",
+        summary: "Filter active pane entries by substring",
+    },
+    CommandSpec {
+        verb: "swap",
+        args: "",
+        summary: "Swap Left and Right panes",
+    },
+    CommandSpec {
+        verb: "sync",
+        args: "[left|right]",
+        summary: "Sync opposite pane to active or named pane",
+    },
+    CommandSpec {
+        verb: "sort",
+        args: "<name|ext|size> [asc|desc] [pane=left|right]",
+        summary: "Sort pane by column and direction",
+    },
+    CommandSpec {
+        verb: "hidden",
+        args: "[on|off|toggle]",
+        summary: "Show or hide dotfiles",
+    },
+    CommandSpec {
+        verb: "preview",
+        args: "<on|off|toggle|text|hex>",
+        summary: "Control Quick Preview drawer and Text/Hex mode",
+    },
+    CommandSpec {
+        verb: "refresh",
+        args: "",
+        summary: "Reload both panes from filesystem",
+    },
+    CommandSpec {
+        verb: "scroll",
+        args: "<up|down|page_up|page_down|top|bottom> [pane=left|right]",
+        summary: "Scroll active or specified pane list",
+    },
+    CommandSpec {
+        verb: "view",
+        args: "[NAME]",
+        summary: "Open F3 Text/Hex file viewer modal",
+    },
+    CommandSpec {
+        verb: "edit",
+        args: "[NAME]",
+        summary: "Open F4 quick text editor modal",
+    },
+    CommandSpec {
+        verb: "write",
+        args: "<PATH> content=<TEXT>",
+        summary: "Write text file directly and refresh panes",
+    },
+    CommandSpec {
+        verb: "copy",
+        args: "[src=<PATH>] [dst=<PATH>]",
+        summary: "Copy marked/selected or named entry to destination",
+    },
+    CommandSpec {
+        verb: "move",
+        args: "[src=<PATH>] [dst=<PATH>]",
+        summary: "Move marked/selected or named entry to destination",
+    },
+    CommandSpec {
+        verb: "rename",
+        args: "<NEW_NAME> [src=<PATH>]",
+        summary: "Rename selected or named entry",
+    },
+    CommandSpec {
+        verb: "mkdir",
+        args: "<NAME>",
+        summary: "Create new directory in active pane",
+    },
+    CommandSpec {
+        verb: "delete",
+        args: "[PATH]",
+        summary: "Safely delete selected/named entry (root-protected)",
+    },
+    CommandSpec {
+        verb: "modal",
+        args: "<ok|cancel|save|close>",
+        summary: "Confirm, save, or cancel active modal dialog",
+    },
+    CommandSpec {
+        verb: "copy_path",
+        args: "",
+        summary: "Copy selected item path to clipboard",
+    },
+    CommandSpec {
+        verb: "help",
+        args: "",
+        summary: "List available commands in status bar",
+    },
+    CommandSpec {
+        verb: "schema",
+        args: "",
+        summary: "Report Semantic Control v3 JSON schema summary",
+    },
+    CommandSpec {
+        verb: "status",
+        args: "",
+        summary: "Refresh full dual-pane commander status summary",
+    },
+];
+
 /// Side effects requested by `handle_semantic_act` for the bare-metal event loop to execute.
 #[derive(Debug, Default)]
 pub struct SemanticSideEffects {
@@ -116,9 +260,39 @@ pub struct SemanticSideEffects {
     pub copy_clipboard: Option<(String, &'static str)>,
 }
 
-/// Build a deterministic, bounded OS-native semantic tree matching the exact painted layout.
+/// Format compact Semantic Control v3 JSON schema (`<= 8 KiB`) for DualPane Commander.
+pub fn schema_json(engine: &CommanderEngine, layout: &AppLayout) -> String {
+    let tree = build_semantic_tree(engine, layout);
+    format_schema_json("dualpane", env!("CARGO_PKG_VERSION"), COMMANDS, &tree)
+}
+
+fn push_app_control(tree: &mut SemanticTree, engine: &CommanderEngine) {
+    let side_lbl = if engine.active == PaneSide::Left { "L" } else { "R" };
+    let modal_lbl = match &engine.modal {
+        ModalState::None => "main",
+        ModalState::Viewer { .. } => "viewer",
+        ModalState::Editor { .. } => "editor",
+        ModalState::Input { .. } => "dialog",
+        ModalState::ConfirmDelete { .. } => "confirm_delete",
+    };
+    let summary = format!(
+        "{}:{} | L:{} R:{} | {} | {}",
+        side_lbl,
+        engine.active_pane().cwd,
+        engine.left.entries.len(),
+        engine.right.entries.len(),
+        modal_lbl,
+        engine.status
+    );
+    tree.app_control(app_control_rect(), "DualPane Control", &summary);
+}
+
+/// Build a deterministic, bounded OS-native Semantic Control v3 tree matching the exact painted layout.
 pub fn build_semantic_tree(engine: &CommanderEngine, layout: &AppLayout) -> SemanticTree {
     let mut tree = SemanticTree::new();
+
+    // 0. Always expose root Command/Action Controller (`NID_APP_CTL = 1`, Role::Command)
+    push_app_control(&mut tree, engine);
 
     match &engine.modal {
         ModalState::Viewer {
@@ -514,12 +688,42 @@ pub fn build_semantic_tree(engine: &CommanderEngine, layout: &AppLayout) -> Sema
         );
     }
 
-    // 7. Visible entries in Left and Right panes
+    // 7. ScrollArea containers + hierarchical visible entries in Left and Right panes
+    let left_list_val = format!(
+        "{} ({} items, scroll {})",
+        engine.left.cwd,
+        engine.left.entries.len(),
+        engine.left.scroll
+    );
+    tree.push(
+        NODE_LEFT_LIST,
+        Role::ScrollArea,
+        ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_SCROLL | CAP_ADJUST,
+        layout.left.list_rect,
+        "Left File List",
+        &left_list_val,
+    );
+    let right_list_val = format!(
+        "{} ({} items, scroll {})",
+        engine.right.cwd,
+        engine.right.entries.len(),
+        engine.right.scroll
+    );
+    tree.push(
+        NODE_RIGHT_LIST,
+        Role::ScrollArea,
+        ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_SCROLL | CAP_ADJUST,
+        layout.right.list_rect,
+        "Right File List",
+        &right_list_val,
+    );
+
     push_pane_rows(
         &mut tree,
         engine,
         PaneSide::Left,
         layout,
+        NODE_LEFT_LIST,
         NODE_LEFT_ROW_BASE,
         NODE_LEFT_ROW_END,
         "Left",
@@ -529,6 +733,7 @@ pub fn build_semantic_tree(engine: &CommanderEngine, layout: &AppLayout) -> Sema
         engine,
         PaneSide::Right,
         layout,
+        NODE_RIGHT_LIST,
         NODE_RIGHT_ROW_BASE,
         NODE_RIGHT_ROW_END,
         "Right",
@@ -549,7 +754,756 @@ pub fn build_semantic_tree(engine: &CommanderEngine, layout: &AppLayout) -> Sema
     tree
 }
 
+fn parse_pane_side(tok: &str) -> Option<PaneSide> {
+    if verb_eq(tok, "left") || verb_eq(tok, "l") {
+        Some(PaneSide::Left)
+    } else if verb_eq(tok, "right") || verb_eq(tok, "r") {
+        Some(PaneSide::Right)
+    } else {
+        None
+    }
+}
+
+fn handle_pane_scroll(
+    engine: &mut CommanderEngine,
+    side: PaneSide,
+    vr: usize,
+    raw: &str,
+) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let max_scroll = engine.pane(side).entries.len().saturating_sub(vr.max(1));
+    if verb_eq(s, "up") {
+        engine.scroll_pane(side, -1, vr);
+    } else if verb_eq(s, "down") {
+        engine.scroll_pane(side, 1, vr);
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        engine.scroll_pane(side, -(vr as isize), vr);
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        engine.scroll_pane(side, vr as isize, vr);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        engine.pane_mut(side).scroll = 0;
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        engine.pane_mut(side).scroll = max_scroll;
+    } else if let Some(next) =
+        parse_adjust_delta(s, engine.pane(side).scroll as i32, 3, 0, max_scroll as i32)
+    {
+        engine.pane_mut(side).scroll = next.max(0) as usize;
+    } else {
+        return SemanticOutcome::Unsupported;
+    }
+    SemanticOutcome::Ok
+}
+
+fn handle_pane_cursor_adjust<F: FsBackend>(
+    engine: &mut CommanderEngine,
+    fs: &F,
+    side: PaneSide,
+    vr: usize,
+    raw: &str,
+) -> SemanticOutcome {
+    let count = engine.pane(side).entries.len();
+    if count == 0 {
+        return SemanticOutcome::Ok;
+    }
+    let cur = engine.pane(side).cursor as i32;
+    let Some(next) = parse_adjust_delta(raw, cur, 1, 0, (count - 1) as i32) else {
+        return SemanticOutcome::Unsupported;
+    };
+    engine.active = side;
+    engine.pane_mut(side).cursor = next.max(0) as usize;
+    engine.pane_mut(side).ensure_cursor_visible(vr);
+    engine.refresh_preview(fs);
+    SemanticOutcome::Ok
+}
+
+fn handle_viewer_scroll_arg(engine: &mut CommanderEngine, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let vl = viewer_modal_layout();
+    if verb_eq(s, "up") {
+        engine.viewer_scroll(-1, vl.visible_lines);
+    } else if verb_eq(s, "down") {
+        engine.viewer_scroll(1, vl.visible_lines);
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        engine.viewer_scroll(-(vl.visible_lines as isize), vl.visible_lines);
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        engine.viewer_scroll(vl.visible_lines as isize, vl.visible_lines);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        engine.viewer_scroll(-100_000, vl.visible_lines);
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        engine.viewer_scroll(100_000, vl.visible_lines);
+    } else if let Some(delta) = parse_adjust_delta(s, 0, 3, -100_000, 100_000) {
+        engine.viewer_scroll(delta as isize, vl.visible_lines);
+    } else {
+        return SemanticOutcome::Unsupported;
+    }
+    SemanticOutcome::Ok
+}
+
+fn resolve_entry_path(cwd: &str, arg: &str) -> String {
+    let t = arg.trim();
+    if t.starts_with('/') {
+        normalize_path(t)
+    } else {
+        join_path(cwd, t)
+    }
+}
+
+fn select_entry_by_name_or_index<F: FsBackend>(
+    engine: &mut CommanderEngine,
+    fs: &F,
+    arg: &str,
+    vr: usize,
+) -> bool {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let side = engine.active;
+    if let Some(pos) = engine
+        .pane(side)
+        .entries
+        .iter()
+        .position(|e| e.name.eq_ignore_ascii_case(trimmed))
+    {
+        engine.pane_mut(side).cursor = pos;
+        engine.pane_mut(side).ensure_cursor_visible(vr);
+        engine.refresh_preview(fs);
+        return true;
+    }
+    if let Ok(idx) = trimmed.parse::<usize>() {
+        if idx < engine.pane(side).entries.len() {
+            engine.pane_mut(side).cursor = idx;
+            engine.pane_mut(side).ensure_cursor_visible(vr);
+            engine.refresh_preview(fs);
+            return true;
+        }
+    }
+    false
+}
+
+/// Execute a Semantic Control v3 command on `NID_APP_CTL`.
+pub fn execute_command<F: FsBackend>(
+    engine: &mut CommanderEngine,
+    fs: &mut F,
+    layout: &mut AppLayout,
+    raw: &str,
+    effects: &mut SemanticSideEffects,
+) -> SemanticOutcome {
+    let (verb, args) = parse_command_line(raw);
+    if verb.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let ts = now_ms();
+    let vr = layout.left.visible_rows;
+
+    if verb_eq(verb, "modal") {
+        let (tok, _) = parse_command_line(args);
+        if verb_eq(tok, "ok") || verb_eq(tok, "confirm") {
+            match &engine.modal {
+                ModalState::Input { .. } | ModalState::ConfirmDelete { .. } => {
+                    engine.confirm_modal(fs, vr);
+                    engine.sem_log.log_cmd(ts, LogActor::Agent, 0, "cmd.modal", "ok", "confirmed");
+                    return SemanticOutcome::Ok;
+                }
+                ModalState::Editor { .. } => {
+                    engine.save_editor(fs, vr);
+                    engine.sem_log.log_cmd(ts, LogActor::Agent, 0, "cmd.modal", "save", "saved");
+                    return SemanticOutcome::Ok;
+                }
+                _ => return SemanticOutcome::Unsupported,
+            }
+        } else if verb_eq(tok, "save") {
+            if matches!(engine.modal, ModalState::Editor { .. }) {
+                engine.save_editor(fs, vr);
+                engine.sem_log.log_cmd(ts, LogActor::Agent, 0, "cmd.modal", "save", "saved");
+                return SemanticOutcome::Ok;
+            }
+            return SemanticOutcome::Unsupported;
+        } else if verb_eq(tok, "cancel") || verb_eq(tok, "close") {
+            engine.cancel_modal();
+            engine.set_status("Modal closed", StatusKind::Info);
+            engine.sem_log.log_cmd(ts, LogActor::Agent, 0, "cmd.modal", "close", "closed");
+            return SemanticOutcome::Ok;
+        }
+        return SemanticOutcome::Unsupported;
+    }
+
+    if verb_eq(verb, "help") {
+        engine.set_status(
+            "Cmds: pane cd select open mark filter swap sync sort hidden preview scroll view edit write copy move rename mkdir delete modal",
+            StatusKind::Info,
+        );
+        engine.sem_log.log_cmd(ts, LogActor::Agent, 0, "cmd.help", "dualpane", "ok");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "schema") {
+        let js = schema_json(engine, layout);
+        engine.set_status(
+            format!("Schema v3: {} cmds, {} bytes", COMMANDS.len(), js.len()),
+            StatusKind::Info,
+        );
+        engine.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "cmd.schema",
+            "dualpane",
+            &format!("{} cmds {}B", COMMANDS.len(), js.len()),
+        );
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "status") {
+        let active_lbl = if engine.active == PaneSide::Left { "Left" } else { "Right" };
+        engine.set_status(
+            format!(
+                "Active: {} ({}) | Other: {} | Hidden:{} | Preview:{}/{:?}",
+                active_lbl,
+                engine.active_pane().cwd,
+                engine.other_pane().cwd,
+                if engine.show_hidden { "ON" } else { "OFF" },
+                if engine.preview_open { "ON" } else { "OFF" },
+                engine.preview_mode
+            ),
+            StatusKind::Info,
+        );
+        engine.sem_log
+            .log_cmd(ts, LogActor::Agent, 0, "cmd.status", "dualpane", &engine.status.clone());
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "pane") {
+        let (tok, _) = parse_command_line(args);
+        if tok.is_empty() || verb_eq(tok, "toggle") {
+            engine.toggle_active_pane(fs);
+        } else if let Some(side) = parse_pane_side(tok) {
+            engine.switch_pane(fs, side);
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        effects.persist = true;
+        engine.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "cmd.pane",
+            if engine.active == PaneSide::Left { "left" } else { "right" },
+            &engine.active_pane().cwd.clone(),
+        );
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "cd") {
+        let target_side = parse_kv_arg(args, "pane")
+            .and_then(parse_pane_side)
+            .unwrap_or(engine.active);
+        let (tok, _) = parse_command_line(args);
+        if tok.is_empty() || tok.contains('=') {
+            return SemanticOutcome::Unsupported;
+        }
+        engine.filter_focused = false;
+        let ok = if verb_eq(tok, "home") {
+            engine.navigate_pane(fs, target_side, HOME_DIR, None, vr)
+        } else if verb_eq(tok, "work") || verb_eq(tok, "workspace") {
+            engine.navigate_pane(fs, target_side, WORKSPACE_DIR, None, vr)
+        } else if verb_eq(tok, "docs") {
+            engine.navigate_pane(fs, target_side, WORKSPACE_DOCS_DIR, None, vr)
+        } else if verb_eq(tok, "apps") {
+            engine.navigate_pane(fs, target_side, APPS_DIR, None, vr)
+        } else if tok == ".." {
+            engine.go_parent(fs, target_side, vr);
+            true
+        } else {
+            let dest = resolve_entry_path(&engine.pane(target_side).cwd, tok);
+            engine.navigate_pane(fs, target_side, &dest, None, vr)
+        };
+        if ok {
+            effects.persist = true;
+            engine.sem_log.log_cmd(
+                ts,
+                LogActor::Agent,
+                0,
+                "cmd.cd",
+                &engine.pane(target_side).cwd.clone(),
+                "ok",
+            );
+            return SemanticOutcome::Ok;
+        }
+        return SemanticOutcome::Unsupported;
+    }
+
+    if verb_eq(verb, "select") {
+        let (tok, _) = parse_command_line(args);
+        if tok.is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        if verb_eq(tok, "first") || verb_eq(tok, "home") {
+            engine.jump_cursor(fs, false, vr);
+        } else if verb_eq(tok, "last") || verb_eq(tok, "end") {
+            engine.jump_cursor(fs, true, vr);
+        } else if verb_eq(tok, "up") {
+            engine.move_cursor(fs, -1, vr);
+        } else if verb_eq(tok, "down") {
+            engine.move_cursor(fs, 1, vr);
+        } else if !select_entry_by_name_or_index(engine, fs, args, vr) {
+            return SemanticOutcome::Unsupported;
+        }
+        let sel = engine
+            .active_pane()
+            .selected_entry()
+            .map(|e| e.name.clone())
+            .unwrap_or_default();
+        engine.sem_log.log_cmd(ts, LogActor::Agent, 0, "cmd.select", &sel, "ok");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "open") {
+        if !args.trim().is_empty() && !select_entry_by_name_or_index(engine, fs, args, vr) {
+            return SemanticOutcome::Unsupported;
+        }
+        engine.enter_selected(fs, vr);
+        effects.persist = true;
+        engine.sem_log
+            .log_cmd(ts, LogActor::Agent, 0, "cmd.open", &engine.active_pane().cwd.clone(), "ok");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "mark") {
+        let (tok, _) = parse_command_line(args);
+        if tok.is_empty() || verb_eq(tok, "toggle") {
+            engine.toggle_mark_current(fs, vr);
+        } else if verb_eq(tok, "all") {
+            engine.toggle_select_all();
+        } else if verb_eq(tok, "clear") {
+            engine.active_pane_mut().marked.clear();
+            engine.set_status("Cleared all marks in active pane", StatusKind::Info);
+        } else {
+            if !select_entry_by_name_or_index(engine, fs, args, vr) {
+                return SemanticOutcome::Unsupported;
+            }
+            engine.toggle_mark_current(fs, vr);
+        }
+        engine.sem_log
+            .log_cmd(ts, LogActor::Agent, 0, "cmd.mark", tok, &format!("{} marked", engine.active_pane().marked.len()));
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "filter") {
+        let t = args.trim();
+        if t.is_empty() || verb_eq(t, "clear") {
+            engine.clear_filter(fs, vr);
+        } else {
+            let clipped: String = t.chars().filter(|c| !c.is_control()).take(32).collect();
+            engine.apply_filter(fs, clipped, vr);
+        }
+        engine.sem_log
+            .log_cmd(ts, LogActor::Agent, 0, "cmd.filter", &engine.active_pane().filter.clone(), "ok");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "swap") {
+        engine.filter_focused = false;
+        engine.swap_panes(fs, vr);
+        effects.persist = true;
+        engine.sem_log.log_cmd(ts, LogActor::Agent, 0, "cmd.swap", "panes", "swapped");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "sync") {
+        let (tok, _) = parse_command_line(args);
+        let side = if tok.is_empty() {
+            engine.active
+        } else if let Some(s) = parse_pane_side(tok) {
+            s
+        } else {
+            return SemanticOutcome::Unsupported;
+        };
+        engine.filter_focused = false;
+        engine.sync_pane_to(fs, side, vr);
+        effects.persist = true;
+        engine.sem_log
+            .log_cmd(ts, LogActor::Agent, 0, "cmd.sync", &engine.pane(side).cwd.clone(), "synced");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "sort") {
+        let (col_tok, rest) = parse_command_line(args);
+        let col = if verb_eq(col_tok, "name") {
+            SortColumn::Name
+        } else if verb_eq(col_tok, "ext") {
+            SortColumn::Ext
+        } else if verb_eq(col_tok, "size") {
+            SortColumn::Size
+        } else {
+            return SemanticOutcome::Unsupported;
+        };
+        let side = parse_kv_arg(args, "pane")
+            .and_then(parse_pane_side)
+            .unwrap_or(engine.active);
+        engine.set_sort(fs, side, col, vr);
+        let (dir_tok, _) = parse_command_line(rest);
+        if verb_eq(dir_tok, "asc") && engine.pane(side).sort_dir != SortDir::Asc {
+            engine.set_sort(fs, side, col, vr);
+        } else if verb_eq(dir_tok, "desc") && engine.pane(side).sort_dir != SortDir::Desc {
+            engine.set_sort(fs, side, col, vr);
+        }
+        effects.persist = true;
+        engine.sem_log
+            .log_cmd(ts, LogActor::Agent, 0, "cmd.sort", col_tok, &engine.status.clone());
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "hidden") {
+        let a = args.trim();
+        let target = if a.is_empty() || verb_eq(a, "toggle") {
+            !engine.show_hidden
+        } else if verb_eq(a, "on") || a == "1" || verb_eq(a, "true") {
+            true
+        } else if verb_eq(a, "off") || a == "0" || verb_eq(a, "false") {
+            false
+        } else {
+            return SemanticOutcome::Unsupported;
+        };
+        if target != engine.show_hidden {
+            engine.toggle_hidden(fs, vr);
+        }
+        effects.persist = true;
+        engine.sem_log.log_cmd(
+            ts,
+            LogActor::Agent,
+            0,
+            "cmd.hidden",
+            "dotfiles",
+            if engine.show_hidden { "on" } else { "off" },
+        );
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "preview") {
+        let (tok, _) = parse_command_line(args);
+        if tok.is_empty() || verb_eq(tok, "toggle") {
+            let next_layout = AppLayout::compute(!engine.preview_open);
+            engine.toggle_preview(fs, next_layout.left.visible_rows);
+            *layout = next_layout;
+        } else if verb_eq(tok, "on") || tok == "1" {
+            if !engine.preview_open {
+                let next_layout = AppLayout::compute(true);
+                engine.toggle_preview(fs, next_layout.left.visible_rows);
+                *layout = next_layout;
+            }
+        } else if verb_eq(tok, "off") || tok == "0" {
+            if engine.preview_open {
+                let next_layout = AppLayout::compute(false);
+                engine.toggle_preview(fs, next_layout.left.visible_rows);
+                *layout = next_layout;
+            }
+        } else if verb_eq(tok, "text") {
+            engine.preview_mode = PreviewMode::Text;
+            if let ModalState::Viewer { mode, scroll, .. } = &mut engine.modal {
+                *mode = PreviewMode::Text;
+                *scroll = 0;
+            }
+            engine.set_status("Preview mode: Text", StatusKind::Info);
+        } else if verb_eq(tok, "hex") {
+            engine.preview_mode = PreviewMode::Hex;
+            if let ModalState::Viewer { mode, scroll, .. } = &mut engine.modal {
+                *mode = PreviewMode::Hex;
+                *scroll = 0;
+            }
+            engine.set_status("Preview mode: Hex", StatusKind::Info);
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        effects.persist = true;
+        engine.sem_log.log_cmd(ts, LogActor::Agent, 0, "cmd.preview", tok, "ok");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "refresh") {
+        engine.reload_both(fs, vr);
+        engine.set_status("Reloaded both panes", StatusKind::Info);
+        engine.sem_log.log_cmd(ts, LogActor::Agent, 0, "cmd.refresh", "panes", "reloaded");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "scroll") {
+        if matches!(engine.modal, ModalState::Viewer { .. }) {
+            let (dir, _) = parse_command_line(args);
+            let res = handle_viewer_scroll_arg(engine, dir);
+            if res == SemanticOutcome::Ok {
+                engine.sem_log.log_cmd(ts, LogActor::Agent, 0, "cmd.scroll", "viewer", dir);
+            }
+            return res;
+        }
+        let side = parse_kv_arg(args, "pane")
+            .and_then(parse_pane_side)
+            .unwrap_or(engine.active);
+        let (dir, _) = parse_command_line(args);
+        let res = handle_pane_scroll(engine, side, vr, dir);
+        if res == SemanticOutcome::Ok {
+            engine.sem_log.log_cmd(ts, LogActor::Agent, 0, "cmd.scroll", "pane", dir);
+        }
+        return res;
+    }
+
+    if verb_eq(verb, "view") {
+        if !args.trim().is_empty() && !select_entry_by_name_or_index(engine, fs, args, vr) {
+            return SemanticOutcome::Unsupported;
+        }
+        engine.open_viewer(fs);
+        engine.sem_log
+            .log_cmd(ts, LogActor::Agent, 0, "cmd.view", &engine.preview.name.clone(), "viewer");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "edit") {
+        if !args.trim().is_empty() && !select_entry_by_name_or_index(engine, fs, args, vr) {
+            return SemanticOutcome::Unsupported;
+        }
+        engine.open_editor(fs);
+        engine.sem_log
+            .log_cmd(ts, LogActor::Agent, 0, "cmd.edit", &engine.preview.name.clone(), "editor");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "write") {
+        let (tok, rest) = parse_command_line(args);
+        if tok.is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        let target = resolve_entry_path(&engine.active_pane().cwd, tok);
+        if is_protected_path(&target) {
+            engine.sem_log.log_error(ts, NID_APP_CTL, "cmd.write", &target, "protected path");
+            return SemanticOutcome::Unsupported;
+        }
+        let content = parse_kv_arg(rest, "content").unwrap_or(rest).replace("\\n", "\n");
+        if let Err(e) = fs.write_file(&target, content.as_bytes()) {
+            engine.sem_log.log_error(ts, NID_APP_CTL, "cmd.write", &target, &e.message);
+            engine.set_status(format!("Write failed: {}", e.message), StatusKind::Error);
+            return SemanticOutcome::Unsupported;
+        }
+        engine.sem_log.log_file(ts, LogActor::Agent, "file.write", &target, &format!("{}B", content.len()));
+        engine.reload_both(fs, vr);
+        engine.set_status(format!("Wrote {} ({} B)", file_name(&target), content.len()), StatusKind::Success);
+        engine.sem_log.log_cmd(ts, LogActor::Agent, 0, "cmd.write", &target, &format!("{}B", content.len()));
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "mkdir") {
+        let name = args.trim();
+        if !is_valid_name(name) {
+            return SemanticOutcome::Unsupported;
+        }
+        let cwd = engine.active_pane().cwd.clone();
+        let path = join_path(&cwd, name);
+        if let Err(e) = fs.mkdir(&path) {
+            engine.sem_log.log_error(ts, NID_APP_CTL, "cmd.mkdir", &path, &e.message);
+            engine.set_status(format!("MkDir failed: {}", e.message), StatusKind::Error);
+            return SemanticOutcome::Unsupported;
+        }
+        engine.sem_log.log_file(ts, LogActor::Agent, "file.mkdir", &path, "created");
+        let side = engine.active;
+        engine.reload_pane(fs, side, Some(name), vr);
+        engine.reload_pane(fs, side.other(), None, vr);
+        engine.refresh_preview(fs);
+        engine.set_status(format!("Created directory '{name}'"), StatusKind::Success);
+        engine.sem_log.log_cmd(ts, LogActor::Agent, 0, "cmd.mkdir", &path, "created");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "copy") {
+        let cwd = engine.active_pane().cwd.clone();
+        let other_cwd = engine.other_pane().cwd.clone();
+        let sources: Vec<String> = if let Some(s) = parse_kv_arg(args, "src") {
+            alloc::vec![resolve_entry_path(&cwd, s)]
+        } else {
+            let tgts = engine.active_pane().action_targets();
+            if tgts.is_empty() {
+                return SemanticOutcome::Unsupported;
+            }
+            tgts.iter().map(|e| join_path(&cwd, &e.name)).collect()
+        };
+        let dst_raw = parse_kv_arg(args, "dst").unwrap_or(&other_cwd);
+        let dst_norm = resolve_entry_path(&cwd, dst_raw);
+        let mut total = CopyStats::default();
+        for src in &sources {
+            let final_dst = match fs.stat(&dst_norm) {
+                Ok(st) if st.is_dir => join_path(&dst_norm, file_name(src)),
+                _ if sources.len() == 1 => dst_norm.clone(),
+                _ => return SemanticOutcome::Unsupported,
+            };
+            match fs.copy_entry(src, &final_dst) {
+                Ok(s) => {
+                    engine.sem_log.log_file(ts, LogActor::Agent, "file.copy", &final_dst, &format!("{}B", s.bytes));
+                    total.files += s.files;
+                    total.dirs += s.dirs;
+                    total.bytes += s.bytes;
+                }
+                Err(e) => {
+                    engine.sem_log.log_error(ts, NID_APP_CTL, "cmd.copy", src, &e.message);
+                    engine.set_status(format!("Copy failed: {}", e.message), StatusKind::Error);
+                    return SemanticOutcome::Unsupported;
+                }
+            }
+        }
+        engine.active_pane_mut().marked.clear();
+        engine.reload_both(fs, vr);
+        engine.set_status(
+            format!(
+                "Copied {} {}, {} {} ({})",
+                total.files,
+                plural(total.files, "file", "files"),
+                total.dirs,
+                plural(total.dirs, "dir", "dirs"),
+                format_size(total.bytes)
+            ),
+            StatusKind::Success,
+        );
+        engine.sem_log.log_cmd(ts, LogActor::Agent, 0, "cmd.copy", &dst_norm, &format!("{}B", total.bytes));
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "move") {
+        let cwd = engine.active_pane().cwd.clone();
+        let other_cwd = engine.other_pane().cwd.clone();
+        let sources: Vec<String> = if let Some(s) = parse_kv_arg(args, "src") {
+            alloc::vec![resolve_entry_path(&cwd, s)]
+        } else {
+            let tgts = engine.active_pane().action_targets();
+            if tgts.is_empty() {
+                return SemanticOutcome::Unsupported;
+            }
+            tgts.iter().map(|e| join_path(&cwd, &e.name)).collect()
+        };
+        if sources.iter().any(|p| is_protected_path(p)) {
+            engine.sem_log.log_error(ts, NID_APP_CTL, "cmd.move", "protected", "refused");
+            return SemanticOutcome::Unsupported;
+        }
+        let dst_raw = parse_kv_arg(args, "dst").unwrap_or(&other_cwd);
+        let dst_norm = resolve_entry_path(&cwd, dst_raw);
+        let mut moved = 0usize;
+        for src in &sources {
+            let final_dst = match fs.stat(&dst_norm) {
+                Ok(st) if st.is_dir => join_path(&dst_norm, file_name(src)),
+                _ if sources.len() == 1 => dst_norm.clone(),
+                _ => return SemanticOutcome::Unsupported,
+            };
+            if let Err(e) = fs.rename(src, &final_dst) {
+                engine.sem_log.log_error(ts, NID_APP_CTL, "cmd.move", src, &e.message);
+                engine.set_status(format!("Move failed: {}", e.message), StatusKind::Error);
+                return SemanticOutcome::Unsupported;
+            }
+            engine.sem_log.log_file(ts, LogActor::Agent, "file.move", &final_dst, &format!("from {}", file_name(src)));
+            moved += 1;
+        }
+        engine.active_pane_mut().marked.clear();
+        engine.reload_both(fs, vr);
+        engine.set_status(format!("Moved {moved} {}", plural(moved, "item", "items")), StatusKind::Success);
+        engine.sem_log.log_cmd(ts, LogActor::Agent, 0, "cmd.move", &dst_norm, &format!("{moved} items"));
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "rename") {
+        let cwd = engine.active_pane().cwd.clone();
+        let (new_name, _) = parse_command_line(args);
+        if !is_valid_name(new_name) {
+            return SemanticOutcome::Unsupported;
+        }
+        let src = if let Some(s) = parse_kv_arg(args, "src") {
+            resolve_entry_path(&cwd, s)
+        } else {
+            let Some(entry) = engine.active_pane().selected_entry() else {
+                return SemanticOutcome::Unsupported;
+            };
+            if entry.is_parent {
+                return SemanticOutcome::Unsupported;
+            }
+            join_path(&cwd, &entry.name)
+        };
+        if is_protected_path(&src) {
+            engine.sem_log.log_error(ts, NID_APP_CTL, "cmd.rename", &src, "protected");
+            return SemanticOutcome::Unsupported;
+        }
+        let dst = join_path(&parent_path(&src), new_name);
+        if let Err(e) = fs.rename(&src, &dst) {
+            engine.sem_log.log_error(ts, NID_APP_CTL, "cmd.rename", &src, &e.message);
+            engine.set_status(format!("Rename failed: {}", e.message), StatusKind::Error);
+            return SemanticOutcome::Unsupported;
+        }
+        engine.sem_log.log_file(ts, LogActor::Agent, "file.rename", &dst, &format!("from {}", file_name(&src)));
+        let side = engine.active;
+        engine.reload_pane(fs, side, Some(new_name), vr);
+        engine.reload_pane(fs, side.other(), None, vr);
+        engine.refresh_preview(fs);
+        engine.set_status(format!("Renamed '{}' -> '{new_name}'", file_name(&src)), StatusKind::Success);
+        engine.sem_log.log_cmd(ts, LogActor::Agent, 0, "cmd.rename", &dst, "renamed");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "delete") {
+        let cwd = engine.active_pane().cwd.clone();
+        let targets: Vec<String> = if !args.trim().is_empty() {
+            alloc::vec![resolve_entry_path(&cwd, args)]
+        } else {
+            let tgts = engine.active_pane().action_targets();
+            if tgts.is_empty() {
+                return SemanticOutcome::Unsupported;
+            }
+            tgts.iter().map(|e| join_path(&cwd, &e.name)).collect()
+        };
+        let mut deleted = 0usize;
+        for p in &targets {
+            if is_protected_path(p) {
+                engine.sem_log.log_error(ts, NID_APP_CTL, "cmd.delete", p, "protected path");
+                engine.set_status(format!("Blocked protected path: {p}"), StatusKind::Error);
+                return SemanticOutcome::Unsupported;
+            }
+            match fs.delete_entry(p) {
+                Ok(n) => {
+                    deleted += n.max(1);
+                    engine.sem_log.log_file(ts, LogActor::Agent, "file.delete", p, &format!("{} entries", n.max(1)));
+                }
+                Err(e) => {
+                    engine.sem_log.log_error(ts, NID_APP_CTL, "cmd.delete", p, &e.message);
+                    engine.set_status(format!("Delete failed: {}", e.message), StatusKind::Error);
+                    return SemanticOutcome::Unsupported;
+                }
+            }
+        }
+        engine.active_pane_mut().marked.clear();
+        engine.reload_both(fs, vr);
+        engine.set_status(
+            format!("Deleted {} {} safely", deleted, plural(deleted, "entry", "entries")),
+            StatusKind::Success,
+        );
+        engine.sem_log.log_cmd(ts, LogActor::Agent, 0, "cmd.delete", "entries", &format!("{deleted} deleted"));
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "copy_path") {
+        let path = engine.preview.path.clone();
+        if path.is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        effects.copy_clipboard = Some((path.clone(), "path"));
+        engine.set_status("Copied path to clipboard", StatusKind::Success);
+        engine.sem_log.log_cmd(ts, LogActor::Agent, 0, "cmd.copy_path", &path, "copied");
+        return SemanticOutcome::Ok;
+    }
+
+    SemanticOutcome::Unsupported
+}
+
 /// Dispatch a direct semantic action (`OP_SEMANTIC_ACT`) against the engine and layout.
+/// Handles all 8 `SemanticAction` variants (`Invoke`, `SetValue`, `Toggle`, `Select`,
+/// `Focus`, `Scroll`, `Adjust`, `Command`).
 pub fn handle_semantic_act<F: FsBackend>(
     engine: &mut CommanderEngine,
     fs: &mut F,
@@ -558,6 +1512,17 @@ pub fn handle_semantic_act<F: FsBackend>(
     action: SemanticAction<'_>,
     effects: &mut SemanticSideEffects,
 ) -> SemanticOutcome {
+    // 0. Root Command Controller is always responsive (even while a modal is open)
+    if node_id == NID_APP_CTL {
+        return match action {
+            SemanticAction::Command(cmd) | SemanticAction::SetValue(cmd) => {
+                execute_command(engine, fs, layout, cmd, effects)
+            }
+            SemanticAction::Focus => SemanticOutcome::Ok,
+            _ => SemanticOutcome::Unsupported,
+        };
+    }
+
     let vr = layout.left.visible_rows;
 
     // Route modal actions exclusively while a modal is active
@@ -864,6 +1829,24 @@ pub fn handle_semantic_act<F: FsBackend>(
                 SemanticOutcome::NotFound
             }
         }
+        NODE_LEFT_LIST => match action {
+            SemanticAction::Scroll(arg) => handle_pane_scroll(engine, PaneSide::Left, vr, arg),
+            SemanticAction::Adjust(arg) => handle_pane_cursor_adjust(engine, fs, PaneSide::Left, vr, arg),
+            SemanticAction::Focus | SemanticAction::Select => {
+                engine.switch_pane(fs, PaneSide::Left);
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        NODE_RIGHT_LIST => match action {
+            SemanticAction::Scroll(arg) => handle_pane_scroll(engine, PaneSide::Right, vr, arg),
+            SemanticAction::Adjust(arg) => handle_pane_cursor_adjust(engine, fs, PaneSide::Right, vr, arg),
+            SemanticAction::Focus | SemanticAction::Select => {
+                engine.switch_pane(fs, PaneSide::Right);
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
         NODE_LEFT_ROW_BASE..=NODE_LEFT_ROW_END => {
             let row_i = (node_id - NODE_LEFT_ROW_BASE) as usize;
             handle_pane_row(engine, fs, layout, PaneSide::Left, row_i, action, effects)
@@ -948,6 +1931,9 @@ fn handle_pane_row<F: FsBackend>(
 ) -> SemanticOutcome {
     let pl = layout.pane(side);
     let vr = pl.visible_rows;
+    if let SemanticAction::Scroll(arg) = action {
+        return handle_pane_scroll(engine, side, vr, arg);
+    }
     let pane = engine.pane(side);
     if row_i >= vr || pane.scroll + row_i >= pane.entries.len() {
         return SemanticOutcome::NotFound;
@@ -1029,6 +2015,9 @@ fn handle_viewer_modal_act(
                 engine.viewer_scroll(vl.visible_lines as isize, vl.visible_lines);
                 SemanticOutcome::Ok
             }
+            SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                handle_viewer_scroll_arg(engine, arg)
+            }
             _ => SemanticOutcome::Unsupported,
         },
         NODE_VIEWER_HEADER | NODE_VIEWER_INFO | NODE_STATUS => SemanticOutcome::Unsupported,
@@ -1049,6 +2038,24 @@ fn handle_editor_modal_act<F: FsBackend>(
             SemanticAction::Focus | SemanticAction::Select => SemanticOutcome::Ok,
             SemanticAction::SetValue(text) => {
                 engine.editor_set_content(text, el.visible_lines);
+                SemanticOutcome::Ok
+            }
+            SemanticAction::Scroll(arg) => {
+                let s = arg.trim();
+                let delta: isize = if verb_eq(s, "up") {
+                    -1
+                } else if verb_eq(s, "down") {
+                    1
+                } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+                    -(el.visible_lines as isize)
+                } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+                    el.visible_lines as isize
+                } else if let Some(d) = parse_adjust_delta(s, 0, 3, -1000, 1000) {
+                    d as isize
+                } else {
+                    return SemanticOutcome::Unsupported;
+                };
+                engine.editor_move(delta, 0, el.visible_lines);
                 SemanticOutcome::Ok
             }
             _ => SemanticOutcome::Unsupported,
@@ -1163,7 +2170,7 @@ fn push_pane_tab(
     selected: bool,
     focused: bool,
 ) {
-    let mut st = ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE;
+    let mut st = ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_SELECT | CAP_INVOKE;
     if selected {
         st |= ST_SELECTED;
     }
@@ -1173,11 +2180,13 @@ fn push_pane_tab(
     tree.push(id, Role::Tab, st, rect, label, cwd);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_pane_rows(
     tree: &mut SemanticTree,
     engine: &CommanderEngine,
     side: PaneSide,
     layout: &AppLayout,
+    parent_list_id: u32,
     base_id: u32,
     end_id: u32,
     side_prefix: &str,
@@ -1197,7 +2206,8 @@ fn push_pane_rows(
         let is_cursor = entry_idx == pane.cursor;
         let is_marked = !entry.is_parent && pane.is_marked(&entry.name);
 
-        let mut st = ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE;
+        let mut st =
+            ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_SELECT | CAP_INVOKE | CAP_TOGGLE;
         if is_cursor {
             st |= ST_SELECTED;
             if is_active && !engine.filter_focused {
@@ -1222,7 +2232,15 @@ fn push_pane_rows(
             val.push_str(" [marked]");
         }
 
-        tree.push(base_id + row_i as u32, Role::ListItem, st, rect, &label, &val);
+        tree.push_child(
+            base_id + row_i as u32,
+            parent_list_id,
+            Role::ListItem,
+            st,
+            rect,
+            &label,
+            &val,
+        );
     }
 }
 
@@ -1258,7 +2276,7 @@ fn compact_lines(lines: &[String], start: usize, max_lines: usize) -> String {
 }
 
 // ============================================================================
-// Host Unit Tests for Semantic Tree Invariants & Direct OP_SEMANTIC_ACT
+// Host Unit Tests for Semantic Control v3, Bounded Log v1 & Schema Sync
 // ============================================================================
 
 #[cfg(test)]
@@ -1267,6 +2285,10 @@ mod tests {
     use crate::{
         engine::MemoryFs,
         layout::{HEIGHT, WIDTH},
+    };
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, SemanticLogger,
+        CAP_COMMAND, CAP_SET_VALUE, SCHEMA_JSON_MAX,
     };
 
     const WIN_W: i32 = WIDTH as i32;
@@ -1281,7 +2303,7 @@ mod tests {
 
         // 1. Default state (preview open, Left pane active, README.md selected)
         let tree = build_semantic_tree(&engine, &layout);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
         assert_eq!(tree.find(NODE_PANE_LEFT).unwrap().value, WORKSPACE_DIR);
         assert_eq!(tree.find(NODE_PANE_RIGHT).unwrap().value, HOME_DIR);
         assert!(tree.find(NODE_PREVIEW_ITEM_META).unwrap().value.contains("README.md"));
@@ -1308,7 +2330,7 @@ mod tests {
         assert!(!engine.preview_open);
         assert!(effects.persist);
         let tree_collapsed = build_semantic_tree(&engine, &layout);
-        tree_collapsed.assert_valid(WIN_W, WIN_H);
+        tree_collapsed.assert_valid_v3(WIN_W, WIN_H);
         assert!(tree_collapsed.find(NODE_PREVIEW_CONTENT).is_none());
 
         // 3. Re-enable preview + switch to Hex mode
@@ -1335,7 +2357,7 @@ mod tests {
             SemanticOutcome::Ok
         );
         let tree_hex = build_semantic_tree(&engine, &layout);
-        tree_hex.assert_valid(WIN_W, WIN_H);
+        tree_hex.assert_valid_v3(WIN_W, WIN_H);
         assert!(tree_hex.find(NODE_PREVIEW_CONTENT).unwrap().value.contains("000000:"));
 
         // 4. Filter active + clear button visible
@@ -1351,7 +2373,7 @@ mod tests {
             SemanticOutcome::Ok
         );
         let tree_filtered = build_semantic_tree(&engine, &layout);
-        tree_filtered.assert_valid(WIN_W, WIN_H);
+        tree_filtered.assert_valid_v3(WIN_W, WIN_H);
         assert_eq!(tree_filtered.find(NODE_FILTER_BOX).unwrap().value, "config");
         assert!(tree_filtered.find(NODE_FILTER_CLEAR).is_some());
     }
@@ -1377,8 +2399,19 @@ mod tests {
             SemanticOutcome::Ok
         );
         let viewer_tree = build_semantic_tree(&engine, &layout);
-        viewer_tree.assert_valid(WIN_W, WIN_H);
+        viewer_tree.assert_valid_v3(WIN_W, WIN_H);
         assert!(viewer_tree.find(NODE_VIEWER_BODY).unwrap().value.contains("DualPane"));
+        assert_eq!(
+            handle_semantic_act(
+                &mut engine,
+                &mut fs,
+                &mut layout,
+                NODE_VIEWER_BODY,
+                SemanticAction::Scroll("down"),
+                &mut effects
+            ),
+            SemanticOutcome::Ok
+        );
         assert_eq!(
             handle_semantic_act(
                 &mut engine,
@@ -1416,7 +2449,7 @@ mod tests {
             SemanticOutcome::Ok
         );
         let editor_tree = build_semantic_tree(&engine, &layout);
-        editor_tree.assert_valid(WIN_W, WIN_H);
+        editor_tree.assert_valid_v3(WIN_W, WIN_H);
         assert_eq!(
             handle_semantic_act(
                 &mut engine,
@@ -1424,6 +2457,17 @@ mod tests {
                 &mut layout,
                 NODE_EDITOR_BODY,
                 SemanticAction::SetValue("# Updated via Semantic UI\nLine 2"),
+                &mut effects
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut engine,
+                &mut fs,
+                &mut layout,
+                NODE_EDITOR_BODY,
+                SemanticAction::Scroll("up"),
                 &mut effects
             ),
             SemanticOutcome::Ok
@@ -1457,7 +2501,7 @@ mod tests {
             SemanticOutcome::Ok
         );
         let input_tree = build_semantic_tree(&engine, &layout);
-        input_tree.assert_valid(WIN_W, WIN_H);
+        input_tree.assert_valid_v3(WIN_W, WIN_H);
         assert_eq!(
             handle_semantic_act(
                 &mut engine,
@@ -1495,7 +2539,7 @@ mod tests {
             SemanticOutcome::Ok
         );
         let del_tree = build_semantic_tree(&engine, &layout);
-        del_tree.assert_valid(WIN_W, WIN_H);
+        del_tree.assert_valid_v3(WIN_W, WIN_H);
         assert_eq!(
             handle_semantic_act(
                 &mut engine,
@@ -1591,6 +2635,30 @@ mod tests {
         );
         assert_eq!(engine.active, PaneSide::Left);
 
+        // Scroll & Adjust on Pane ScrollArea
+        assert_eq!(
+            handle_semantic_act(
+                &mut engine,
+                &mut fs,
+                &mut layout,
+                NODE_LEFT_LIST,
+                SemanticAction::Scroll("down"),
+                &mut effects
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut engine,
+                &mut fs,
+                &mut layout,
+                NODE_LEFT_LIST,
+                SemanticAction::Adjust("+1"),
+                &mut effects
+            ),
+            SemanticOutcome::Ok
+        );
+
         // Toggle on a visible list item marks it
         assert_eq!(
             handle_semantic_act(
@@ -1644,6 +2712,8 @@ mod tests {
         let t2 = build_semantic_tree(&engine, &layout);
         assert_eq!(t1.fingerprint(), t2.fingerprint());
         assert!(t1.len() >= 30 && t1.len() <= app_semantic::MAX_NODES);
+        assert_eq!(t1.find(NODE_LEFT_ROW_BASE).unwrap().parent_id, NODE_LEFT_LIST);
+        assert_eq!(t1.find(NODE_RIGHT_ROW_BASE).unwrap().parent_id, NODE_RIGHT_LIST);
 
         // Copy Path queues clipboard side effect
         assert_eq!(
@@ -1676,7 +2746,7 @@ mod tests {
         );
         assert_eq!(engine.left.cwd, WORKSPACE_DOCS_DIR);
         let t3 = build_semantic_tree(&engine, &layout);
-        t3.assert_valid(WIN_W, WIN_H);
+        t3.assert_valid_v3(WIN_W, WIN_H);
         assert_ne!(t1.fingerprint(), t3.fingerprint());
 
         // Parent button returns to WORKSPACE_DIR
@@ -1707,5 +2777,160 @@ mod tests {
             SemanticOutcome::Ok
         );
         assert_eq!(engine.left.cwd, WORKSPACE_DOCS_DIR);
+    }
+
+    #[test]
+    fn semantic_v3_commands_cover_all_dualpane_features() {
+        let mut fs = MemoryFs::with_starter_tree();
+        let mut engine = CommanderEngine::new();
+        let mut layout = AppLayout::compute(true);
+        engine.init_and_seed(&mut fs, layout.left.visible_rows);
+        let mut effects = SemanticSideEffects::default();
+
+        // SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(
+                &mut engine,
+                &mut fs,
+                &mut layout,
+                NID_APP_CTL,
+                SemanticAction::SetValue("pane right"),
+                &mut effects
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(engine.active, PaneSide::Right);
+
+        for cmd in [
+            "pane left",
+            "cd docs",
+            "cd ..",
+            "select README.md",
+            "mark README.md",
+            "mark clear",
+            "mark all",
+            "mark clear",
+            "filter config",
+            "filter clear",
+            "sort size desc",
+            "sort name asc",
+            "hidden on",
+            "hidden off",
+            "preview hex",
+            "preview text",
+            "preview off",
+            "preview on",
+            "scroll down",
+            "scroll top",
+            "refresh",
+            "copy_path",
+            "mkdir sem_box",
+            "write sem_box/hello.txt content=\"Hello Semantic v3\"",
+            "copy src=sem_box/hello.txt dst=/home/copied_hello.txt",
+            "move src=/home/copied_hello.txt dst=/home/moved_hello.txt",
+            "rename renamed_hello.txt src=/home/moved_hello.txt",
+            "delete /home/renamed_hello.txt",
+            "delete sem_box",
+            "view README.md",
+            "scroll down",
+            "modal close",
+            "edit README.md",
+            "modal cancel",
+            "swap",
+            "sync",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(
+                    &mut engine,
+                    &mut fs,
+                    &mut layout,
+                    NID_APP_CTL,
+                    SemanticAction::Command(cmd),
+                    &mut effects
+                ),
+                SemanticOutcome::Ok,
+                "command failed: {cmd}"
+            );
+        }
+
+        // Protected deletion & malformed commands must return Unsupported cleanly
+        for bad in ["", "unknown_cmd", "delete /home", "mkdir ../evil", "sort color", "pane middle"] {
+            assert_eq!(
+                handle_semantic_act(
+                    &mut engine,
+                    &mut fs,
+                    &mut layout,
+                    NID_APP_CTL,
+                    SemanticAction::Command(bad),
+                    &mut effects
+                ),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {bad:?}"
+            );
+        }
+
+        build_semantic_tree(&engine, &layout).assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_logger_bounded_redacted_and_lifecycle() {
+        let mut fs = MemoryFs::with_starter_tree();
+        let mut engine = CommanderEngine::new();
+        let mut layout = AppLayout::compute(true);
+        engine.init_and_seed(&mut fs, layout.left.visible_rows);
+        assert_eq!(
+            engine.sem_log.entries().first().map(|e| e.verb.as_str()),
+            Some("app.start")
+        );
+
+        let tree = build_semantic_tree(&engine, &layout);
+        let ctl = tree.find(NID_APP_CTL).unwrap();
+        assert_eq!(ctl.role, Role::Command);
+        assert_eq!(ctl.label, "DualPane Control");
+        assert_ne!(ctl.states & (CAP_COMMAND | CAP_SET_VALUE), 0);
+
+        let mut effects = SemanticSideEffects::default();
+        let mut logger = core::mem::replace(&mut engine.sem_log, SemanticLogger::new("dualpane"));
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            19,
+            Some(SemanticAction::SetValue("mkdir log_dir")),
+            &mut logger,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut engine, &mut fs, &mut layout, nid, act, &mut effects),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().target, "DualPane Control");
+
+        assert_logger_bounded_and_redacted(&mut logger);
+        assert_logger_bounded_and_redacted(&mut engine.sem_log);
+    }
+
+    #[test]
+    fn semantic_schema_json_valid_bounded_and_synced() {
+        let mut fs = MemoryFs::with_starter_tree();
+        let mut engine = CommanderEngine::new();
+        let layout = AppLayout::compute(true);
+        engine.init_and_seed(&mut fs, layout.left.visible_rows);
+
+        let json = schema_json(&engine, &layout);
+        assert!(json.len() <= SCHEMA_JSON_MAX);
+        assert!(json.contains("\"app_id\":\"dualpane\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(json.contains(&needle), "missing command verb {}", cmd.verb);
+        }
+
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in dualpane/semantic.schema.json must match schema_json()"
+        );
     }
 }

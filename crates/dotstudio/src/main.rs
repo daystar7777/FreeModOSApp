@@ -20,7 +20,12 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::DotDocument::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -503,8 +508,214 @@ mod tests {
             doc.insert_blank_frame();
         }
         let final_tree = build_semantic_tree(&doc);
-        final_tree.assert_valid(WIN_W, WIN_H);
+        final_tree.assert_valid_v3(WIN_W, WIN_H);
         assert!(final_tree.len() <= app_semantic::MAX_NODES);
+    }
+
+    #[test]
+    fn semantic_v3_tree_capabilities_parents_and_all_8_actions() {
+        use crate::semantic::{
+            NID_APP_CTL, NID_FPS_SLIDER, NID_FRAME_CELL_BASE, NID_LAYERS_LIST, NID_LAYER_LOCK_BASE,
+            NID_LAYER_SEL_BASE, NID_LAYER_VIS_BASE, NID_TIMELINE_AREA, NID_ZOOM_SLIDER,
+        };
+        use app_semantic::{Role, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE};
+
+        let mut doc = DotDocument::new();
+        let mut fs = MemoryFs::new();
+        let tree = build_semantic_tree(&doc);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+
+        let ctl = tree.find(NID_APP_CTL).expect("NID_APP_CTL");
+        assert_eq!(ctl.role, Role::Command);
+        assert_eq!(ctl.label, "DotStudio Control");
+        assert_ne!(ctl.states & (CAP_COMMAND | CAP_SET_VALUE), 0);
+
+        let canvas = tree.find(NID_CANVAS).expect("NID_CANVAS");
+        assert_eq!(canvas.role, Role::Canvas);
+        assert_ne!(canvas.states & CAP_COMMAND, 0);
+        assert_ne!(canvas.states & CAP_SCROLL, 0);
+
+        let z_slider = tree.find(NID_ZOOM_SLIDER).expect("NID_ZOOM_SLIDER");
+        assert_eq!(z_slider.role, Role::Slider);
+        assert_ne!(z_slider.states & CAP_ADJUST, 0);
+
+        let f_slider = tree.find(NID_FPS_SLIDER).expect("NID_FPS_SLIDER");
+        assert_eq!(f_slider.role, Role::Slider);
+        assert_ne!(f_slider.states & CAP_ADJUST, 0);
+
+        let tl = tree.find(NID_TIMELINE_AREA).expect("NID_TIMELINE_AREA");
+        assert_eq!(tl.role, Role::ScrollArea);
+        assert_ne!(tl.states & CAP_SCROLL, 0);
+
+        assert_eq!(tree.find(NID_LAYER_VIS_BASE).unwrap().parent_id, NID_LAYERS_LIST);
+        assert_eq!(tree.find(NID_LAYER_LOCK_BASE).unwrap().parent_id, NID_LAYERS_LIST);
+        assert_eq!(tree.find(NID_LAYER_SEL_BASE).unwrap().parent_id, NID_LAYERS_LIST);
+        assert_eq!(tree.find(NID_FRAME_CELL_BASE).unwrap().parent_id, NID_TIMELINE_AREA);
+
+        // Adjust on Zoom & FPS sliders
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_ZOOM_SLIDER, SemanticAction::Adjust("+3")), SemanticOutcome::Ok);
+        assert_eq!(doc.zoom, 13);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_ZOOM_SLIDER, SemanticAction::SetValue("=8")), SemanticOutcome::Ok);
+        assert_eq!(doc.zoom, 8);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_FPS_SLIDER, SemanticAction::Adjust("+4")), SemanticOutcome::Ok);
+        assert_eq!(doc.fps, 12);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_FPS_SLIDER, SemanticAction::Adjust("min")), SemanticOutcome::Ok);
+        assert_eq!(doc.fps, 1);
+
+        // Scroll on Canvas and Timeline
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_CANVAS, SemanticAction::Scroll("in")), SemanticOutcome::Ok);
+        assert_eq!(doc.zoom, 9);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_CANVAS, SemanticAction::Scroll("right")), SemanticOutcome::Ok);
+        assert_eq!(doc.current_frame, 2);
+
+        for _ in 0..8 {
+            doc.insert_blank_frame();
+        }
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_TIMELINE_AREA, SemanticAction::Scroll("start")), SemanticOutcome::Ok);
+        assert_eq!(doc.timeline_scroll, 0);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_TIMELINE_AREA, SemanticAction::Scroll("down")), SemanticOutcome::Ok);
+        assert_eq!(doc.timeline_scroll, 1);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_TIMELINE_AREA, SemanticAction::Scroll("end")), SemanticOutcome::Ok);
+        assert!(doc.timeline_scroll > 0);
+
+        // Toggle layer lock, Select layer, Focus, SetValue fallback on NID_APP_CTL
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_LAYER_LOCK_BASE + 1, SemanticAction::Toggle), SemanticOutcome::Ok);
+        assert!(doc.layers[1].locked);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_LAYER_LOCK_BASE + 1, SemanticAction::Toggle), SemanticOutcome::Ok);
+        assert!(!doc.layers[1].locked);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_LAYER_SEL_BASE, SemanticAction::Select), SemanticOutcome::Ok);
+        assert_eq!(doc.active_layer, 0);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Focus), SemanticOutcome::Ok);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("tool ellipse")), SemanticOutcome::Ok);
+        assert_eq!(doc.tool, Tool::Ellipse);
+        assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_CANVAS, SemanticAction::Command("px 3 3 #FFAA00")), SemanticOutcome::Ok);
+
+        build_semantic_tree(&doc).assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_v3_commands_cover_all_dotstudio_features() {
+        use crate::semantic::NID_APP_CTL;
+
+        let mut doc = DotDocument::new();
+        let mut fs = MemoryFs::new();
+
+        for cmd in [
+            "tool dither",
+            "tool_mode bay75",
+            "color #12AB34",
+            "swatch 7",
+            "swatch 2 bg",
+            "swap_colors",
+            "palette.cycle",
+            "palette.import 112233\\n445566\\n778899",
+            "canvas.new",
+            "draw px 4 4 #FF0055; line 0 0 6 0",
+            "rect 2 2 8 8 #00CCFF",
+            "zoom +2",
+            "sym xy on",
+            "tile on",
+            "onion off",
+            "grid off",
+            "pixel_perfect off",
+            "fill_shapes on",
+            "layer.select weapon",
+            "layer.visible 0 off",
+            "layer.lock 0 on",
+            "layer.lock 0 off",
+            "layer.flip h",
+            "layer.flip v",
+            "layer.clear",
+            "frame.add blank",
+            "frame.add dup",
+            "frame.select first",
+            "frame.select next",
+            "frame.select last",
+            "frame.delete",
+            "timeline.scroll start",
+            "play on",
+            "play off",
+            "fps 16",
+            "loop off",
+            "undo",
+            "redo",
+            "path /home/cmd_out/test.dot.json",
+            "save",
+            "export gif",
+            "export sheet",
+            "export atlas",
+            "export gpl",
+            "export hex",
+            "export pal",
+            "load",
+            "canvas.size 48",
+            "canvas.demo",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "command failed: {cmd}"
+            );
+        }
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "bogus_cmd", "tool laser", "canvas.size 999", "export bmp", "fps bogus", "layer.select 9"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {bad:?}"
+            );
+        }
+
+        build_semantic_tree(&doc).assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_logger_bounded_redacted_and_lifecycle() {
+        use crate::semantic::NID_APP_CTL;
+        use app_semantic::{assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind};
+
+        let mut doc = DotDocument::new();
+        let mut fs = MemoryFs::new();
+        assert_eq!(doc.sem_log.entries().first().map(|e| e.verb.as_str()), Some("app.start"));
+
+        let tree = build_semantic_tree(&doc);
+        let mut logger = core::mem::replace(&mut doc.sem_log, app_semantic::SemanticLogger::new("dotstudio"));
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            7,
+            Some(SemanticAction::SetValue("export gif")),
+            &mut logger,
+            500,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().target, "DotStudio Control");
+
+        assert_logger_bounded_and_redacted(&mut logger);
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+    }
+
+    #[test]
+    fn semantic_schema_json_valid_bounded_and_synced() {
+        use crate::semantic::{schema_json, COMMANDS};
+
+        let doc = DotDocument::new();
+        let json = schema_json(&doc);
+        assert!(json.len() <= app_semantic::SCHEMA_JSON_MAX);
+        assert!(json.contains("\"app_id\":\"dotstudio\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(json.contains(&needle), "missing command verb {}", cmd.verb);
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= app_semantic::SCHEMA_JSON_MAX);
+        assert_eq!(disk, json, "checked-in dotstudio/semantic.schema.json must match schema_json()");
     }
 
     #[test]

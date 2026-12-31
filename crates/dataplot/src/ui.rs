@@ -4,6 +4,7 @@
 //! and guaranteed zero text overflow/clipping via `uitk::fonts::text_width`.
 
 use alloc::{boxed::Box, format, string::String};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -11,6 +12,7 @@ use uitk::{
     fonts::{self, Weight},
     vk_to_ascii, widgets, GuiClient, ShmWindow, UiEvent,
 };
+use userlib::syscall;
 use winproto::{
     CLIENT_FLAG_NONE, CURSOR_ARROW, CURSOR_HAND, CURSOR_IBEAM, KEY_FLAG_DOWN, MK_LBUTTON,
     MK_RBUTTON, MOD_CTRL, POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP,
@@ -24,8 +26,24 @@ use crate::layout::{
     self, UiTarget, CHART_CARD_RECT, LEFT_RAIL_RECT, MAX_VISIBLE_TABLE_ROWS, STATS_PANEL_RECT,
     STATUS_RECT, TABLE_PANEL_RECT, TOOLBAR_RECT, VIEWPORT_RECT, WIN_H, WIN_W, WIN_X, WIN_Y,
 };
-use crate::model::{ChartKind, ColorPalette, DataPlotDoc, FocusField};
-use crate::semantic;
+use crate::model::{
+    ChartKind, ColorPalette, DataPlotDoc, FocusField, EXPORT_CSV_PATH, EXPORT_PDF_PATH,
+    EXPORT_PNG_PATH, EXPORT_SVG_PATH,
+};
+use crate::semantic::{
+    self, NID_ADD_ROW, NID_APP_CTL, NID_APPLY_ROW, NID_CHART_BASE, NID_CHART_CANVAS,
+    NID_COL_HDR_BASE, NID_COL_X, NID_COL_Y, NID_COL_Y2, NID_DATASET_BASE, NID_DEL_ROW,
+    NID_EXPORT_CSV, NID_EXPORT_PDF, NID_EXPORT_PNG, NID_EXPORT_SVG, NID_GRID, NID_HIST_BINS,
+    NID_LABELS, NID_LOAD, NID_NUDGE_DOWN, NID_NUDGE_UP, NID_PALETTE_BASE, NID_PATH_INPUT,
+    NID_REDO, NID_RESET_PRESET, NID_ROW_BASE, NID_ROW_EDITOR, NID_SAVE, NID_SCROLL_DOWN,
+    NID_SCROLL_UP, NID_SORT_Y, NID_SWAP_XY, NID_TABLE_SCROLL, NID_TRENDLINE, NID_UNDO,
+    NID_Y2_TOGGLE,
+};
+
+#[inline]
+fn now_ms() -> u64 {
+    syscall::clock_ns() / 1_000_000
+}
 
 #[inline]
 fn c(rgb: u32) -> Color {
@@ -132,14 +150,51 @@ pub struct App {
 
 impl App {
     pub fn new() -> Self {
+        let mut doc = DataPlotDoc::new();
+        let ts = now_ms();
+        doc.sem_log.record(
+            ts,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "dataplot",
+            &format!(
+                "chart={} rows={} cols={}",
+                doc.chart_kind.slug(),
+                doc.table.row_count(),
+                doc.table.col_count()
+            ),
+        );
         Self {
-            doc: DataPlotDoc::new(),
+            doc,
             fs: NativeFs::new(),
             font: Font8x16::embedded(),
             hover: None,
             win_drag: None,
             semantic_hash: 0,
         }
+    }
+
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "dataplot",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
     }
 
     fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
@@ -160,101 +215,354 @@ impl App {
         }
     }
 
+    fn save_project_logged(&mut self, actor: LogActor) {
+        let ts = now_ms();
+        match self.doc.save_project_to_fs(&mut self.fs) {
+            Ok(()) => {
+                let p = self.doc.file_path.clone();
+                self.doc.sem_log.log_file(ts, actor, "project.save", &p, "ok");
+            }
+            Err(e) => {
+                self.doc.status = format!("Save failed: {e}");
+                let p = self.doc.file_path.clone();
+                self.doc
+                    .sem_log
+                    .log_error(ts, NID_SAVE, "project.save", &p, &e);
+            }
+        }
+    }
+
+    fn load_file_logged(&mut self, actor: LogActor) {
+        let ts = now_ms();
+        let p = self.doc.file_path.clone();
+        match self.doc.load_from_fs(&self.fs) {
+            Ok(()) => {
+                self.doc.sem_log.log_file(
+                    ts,
+                    actor,
+                    "file.load",
+                    &p,
+                    &format!("{}r x {}c", self.doc.table.row_count(), self.doc.table.col_count()),
+                );
+            }
+            Err(e) => {
+                self.doc.status = format!("Load failed: {e}");
+                self.doc.sem_log.log_error(ts, NID_LOAD, "file.load", &p, &e);
+            }
+        }
+    }
+
     fn handle_click(&mut self, target: UiTarget, secondary: bool, px: i32, py: i32) {
+        let ts = now_ms();
         match target {
-            UiTarget::SaveProj => {
-                if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
-                    self.doc.status = format!("Save failed: {e}");
-                }
-            }
-            UiTarget::LoadFile => {
-                if let Err(e) = self.doc.load_from_fs(&self.fs) {
-                    self.doc.status = format!("Load failed: {e}");
-                }
-            }
+            UiTarget::SaveProj => self.save_project_logged(LogActor::Human),
+            UiTarget::LoadFile => self.load_file_logged(LogActor::Human),
             UiTarget::PathInput => {
                 self.doc.focus = FocusField::FilePath;
                 self.doc.status = String::from("Editing file path — press Enter to Load");
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_PATH_INPUT, "focus", "Data File Path", "editing");
             }
-            UiTarget::ExportSvg => {
-                if let Err(e) = self.doc.export_svg_to_fs(&mut self.fs) {
+            UiTarget::ExportSvg => match self.doc.export_svg_to_fs(&mut self.fs) {
+                Ok(()) => self
+                    .doc
+                    .sem_log
+                    .log_file(ts, LogActor::Human, "export.svg", EXPORT_SVG_PATH, "ok"),
+                Err(e) => {
                     self.doc.status = format!("SVG export failed: {e}");
+                    self.doc
+                        .sem_log
+                        .log_error(ts, NID_EXPORT_SVG, "export.svg", EXPORT_SVG_PATH, &e);
                 }
-            }
-            UiTarget::ExportPng => {
-                if let Err(e) = self.doc.export_png_to_fs(&mut self.fs) {
+            },
+            UiTarget::ExportPng => match self.doc.export_png_to_fs(&mut self.fs) {
+                Ok(()) => self
+                    .doc
+                    .sem_log
+                    .log_file(ts, LogActor::Human, "export.png", EXPORT_PNG_PATH, "ok"),
+                Err(e) => {
                     self.doc.status = format!("PNG export failed: {e}");
+                    self.doc
+                        .sem_log
+                        .log_error(ts, NID_EXPORT_PNG, "export.png", EXPORT_PNG_PATH, &e);
                 }
-            }
-            UiTarget::ExportPdf => {
-                if let Err(e) = self.doc.export_pdf_to_fs(&mut self.fs) {
+            },
+            UiTarget::ExportPdf => match self.doc.export_pdf_to_fs(&mut self.fs) {
+                Ok(()) => self
+                    .doc
+                    .sem_log
+                    .log_file(ts, LogActor::Human, "export.pdf", EXPORT_PDF_PATH, "ok"),
+                Err(e) => {
                     self.doc.status = format!("PDF export failed: {e}");
+                    self.doc
+                        .sem_log
+                        .log_error(ts, NID_EXPORT_PDF, "export.pdf", EXPORT_PDF_PATH, &e);
                 }
-            }
-            UiTarget::ExportCsv => {
-                if let Err(e) = self.doc.export_csv_to_fs(&mut self.fs) {
+            },
+            UiTarget::ExportCsv => match self.doc.export_csv_to_fs(&mut self.fs) {
+                Ok(()) => self
+                    .doc
+                    .sem_log
+                    .log_file(ts, LogActor::Human, "export.csv", EXPORT_CSV_PATH, "ok"),
+                Err(e) => {
                     self.doc.status = format!("CSV export failed: {e}");
+                    self.doc
+                        .sem_log
+                        .log_error(ts, NID_EXPORT_CSV, "export.csv", EXPORT_CSV_PATH, &e);
                 }
-            }
+            },
             UiTarget::Undo => {
-                self.doc.undo();
+                if self.doc.undo() {
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_UNDO, "undo", "Table", &self.doc.status);
+                }
             }
             UiTarget::Redo => {
-                self.doc.redo();
+                if self.doc.redo() {
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_REDO, "redo", "Table", &self.doc.status);
+                }
             }
-            UiTarget::GridToggle => self.doc.toggle_grid(),
-            UiTarget::TrendToggle => self.doc.toggle_trendline(),
-            UiTarget::LabelsToggle => self.doc.toggle_labels(),
-            UiTarget::Y2Toggle => self.doc.toggle_y2(),
-            UiTarget::ResetPreset => self.doc.reset_active_preset(),
-            UiTarget::Dataset(i) => self.doc.select_dataset(i),
-            UiTarget::ChartMode(i) => self.doc.set_chart_kind(ChartKind::from_index(i)),
-            UiTarget::ColX => self.doc.cycle_x_col(if secondary { -1 } else { 1 }),
-            UiTarget::ColY => self.doc.cycle_y_col(if secondary { -1 } else { 1 }),
-            UiTarget::ColY2 => self.doc.cycle_y2_col(if secondary { -1 } else { 1 }),
-            UiTarget::Palette(i) => self.doc.set_palette(ColorPalette::from_index(i)),
-            UiTarget::NudgeDown => self.doc.nudge_selected_y(-10),
-            UiTarget::NudgeUp => self.doc.nudge_selected_y(10),
-            UiTarget::SortY => self.doc.sort_by_y(),
-            UiTarget::SwapXY => self.doc.swap_xy(),
-            UiTarget::HistBins => self.doc.cycle_hist_bins(),
+            UiTarget::GridToggle => {
+                self.doc.toggle_grid();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_GRID,
+                    "toggle",
+                    "Grid",
+                    if self.doc.show_grid { "on" } else { "off" },
+                );
+            }
+            UiTarget::TrendToggle => {
+                self.doc.toggle_trendline();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_TRENDLINE,
+                    "toggle",
+                    "Trendline",
+                    if self.doc.show_trendline { "on" } else { "off" },
+                );
+            }
+            UiTarget::LabelsToggle => {
+                self.doc.toggle_labels();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_LABELS,
+                    "toggle",
+                    "Labels",
+                    if self.doc.show_labels { "on" } else { "off" },
+                );
+            }
+            UiTarget::Y2Toggle => {
+                self.doc.toggle_y2();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_Y2_TOGGLE,
+                    "toggle",
+                    "Y2 Series",
+                    if self.doc.show_y2 { "on" } else { "off" },
+                );
+            }
+            UiTarget::ResetPreset => {
+                self.doc.reset_active_preset();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_RESET_PRESET, "dataset.reset", &self.doc.table.title, "ok");
+            }
+            UiTarget::Dataset(i) => {
+                self.doc.select_dataset(i);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_DATASET_BASE + i as u32,
+                    "dataset",
+                    &self.doc.table.title,
+                    &format!("idx={i}"),
+                );
+            }
+            UiTarget::ChartMode(i) => {
+                let kind = ChartKind::from_index(i);
+                self.doc.set_chart_kind(kind);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_CHART_BASE + i as u32,
+                    "chart",
+                    kind.name(),
+                    kind.slug(),
+                );
+            }
+            UiTarget::ColX => {
+                self.doc.cycle_x_col(if secondary { -1 } else { 1 });
+                let col = String::from(self.doc.col_name(self.doc.x_col));
+                self.doc.sem_log.log_human(ts, NID_COL_X, "col.x", &col, "cycle");
+            }
+            UiTarget::ColY => {
+                self.doc.cycle_y_col(if secondary { -1 } else { 1 });
+                let col = String::from(self.doc.col_name(self.doc.y_col));
+                self.doc.sem_log.log_human(ts, NID_COL_Y, "col.y", &col, "cycle");
+            }
+            UiTarget::ColY2 => {
+                self.doc.cycle_y2_col(if secondary { -1 } else { 1 });
+                let col = String::from(self.doc.col_name(self.doc.y2_col));
+                self.doc.sem_log.log_human(ts, NID_COL_Y2, "col.y2", &col, "cycle");
+            }
+            UiTarget::Palette(i) => {
+                let pal = ColorPalette::from_index(i);
+                self.doc.set_palette(pal);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_PALETTE_BASE + i as u32,
+                    "palette",
+                    pal.name(),
+                    pal.slug(),
+                );
+            }
+            UiTarget::NudgeDown => {
+                self.doc.nudge_selected_y(-10);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_NUDGE_DOWN, "row.nudge", "Y", "-10%");
+            }
+            UiTarget::NudgeUp => {
+                self.doc.nudge_selected_y(10);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_NUDGE_UP, "row.nudge", "Y", "+10%");
+            }
+            UiTarget::SortY => {
+                self.doc.sort_by_y();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_SORT_Y, "sort", "Table", &self.doc.status);
+            }
+            UiTarget::SwapXY => {
+                self.doc.swap_xy();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_SWAP_XY, "swap_xy", "Columns", &self.doc.status);
+            }
+            UiTarget::HistBins => {
+                self.doc.cycle_hist_bins();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_HIST_BINS,
+                    "bins",
+                    "Histogram Bins",
+                    &format!("{}", self.doc.hist_bins),
+                );
+            }
             UiTarget::RowEditor => {
                 self.doc.focus = FocusField::RowEditor;
                 self.doc.status = String::from("Editing row CSV — press Enter or Apply");
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_ROW_EDITOR, "focus", "Row Editor", "editing");
             }
             UiTarget::ApplyRow => {
                 self.doc.focus = FocusField::None;
-                if let Err(e) = self.doc.apply_row_editor() {
-                    self.doc.status = format!("Row error: {e}");
+                match self.doc.apply_row_editor() {
+                    Ok(()) => self.doc.sem_log.log_human(
+                        ts,
+                        NID_APPLY_ROW,
+                        "row.edit",
+                        "Table",
+                        &format!("row={}", self.doc.selected_row + 1),
+                    ),
+                    Err(e) => {
+                        self.doc.status = format!("Row error: {e}");
+                        self.doc
+                            .sem_log
+                            .log_error(ts, NID_APPLY_ROW, "row.edit", "Table", &e);
+                    }
                 }
             }
             UiTarget::AddRow => {
                 self.doc.focus = FocusField::None;
                 self.doc.add_row();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_ADD_ROW,
+                    "row.add",
+                    "Table",
+                    &format!("rows={}", self.doc.table.row_count()),
+                );
             }
             UiTarget::DelRow => {
                 self.doc.focus = FocusField::None;
-                self.doc.delete_selected_row();
+                if self.doc.delete_selected_row() {
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_DEL_ROW,
+                        "row.delete",
+                        "Table",
+                        &format!("rows={}", self.doc.table.row_count()),
+                    );
+                }
             }
-            UiTarget::ScrollUp => self.doc.scroll_table(-1),
-            UiTarget::ScrollDown => self.doc.scroll_table(1),
-            UiTarget::TableColHeader(c) => self.doc.set_y_col(c),
+            UiTarget::ScrollUp => {
+                self.doc.scroll_table(-1);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_SCROLL_UP,
+                    "scroll",
+                    "Data Table",
+                    &format!("offset={}", self.doc.table_scroll),
+                );
+            }
+            UiTarget::ScrollDown => {
+                self.doc.scroll_table(1);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_SCROLL_DOWN,
+                    "scroll",
+                    "Data Table",
+                    &format!("offset={}", self.doc.table_scroll),
+                );
+            }
+            UiTarget::TableColHeader(c) => {
+                self.doc.set_y_col(c);
+                let col = String::from(self.doc.col_name(c));
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_COL_HDR_BASE + c as u32,
+                    "col.select",
+                    &col,
+                    &format!("idx={c}"),
+                );
+            }
             UiTarget::TableRow(slot) => {
                 self.doc.focus = FocusField::None;
                 let ri = self.doc.table_scroll + slot;
                 self.doc.select_row(ri);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_ROW_BASE + slot as u32,
+                    "row.select",
+                    "Data Table",
+                    &format!("row={}", ri + 1),
+                );
             }
             UiTarget::ChartCanvas => {
                 self.doc.focus = FocusField::None;
                 let scene = build_chart_scene(&self.doc, CHART_CARD_RECT);
                 if let Some(ri) = hit_chart_row(&scene, px, py) {
                     self.doc.select_row(ri);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_CHART_CANVAS,
+                        "canvas.select",
+                        "Chart Canvas",
+                        &format!("row={}", ri + 1),
+                    );
                 }
             }
         }
     }
 
     fn handle_key(&mut self, vk: u16, modifiers: u32, input: u32) -> bool {
+        let ts = now_ms();
         let ctrl = (modifiers & MOD_CTRL) != 0;
 
         // Text editing when FilePath or RowEditor is focused
@@ -267,14 +575,28 @@ impl App {
                 match self.doc.focus {
                     FocusField::FilePath => {
                         self.doc.focus = FocusField::None;
-                        if let Err(e) = self.doc.load_from_fs(&self.fs) {
-                            self.doc.status = format!("Load failed: {e}");
-                        }
+                        self.load_file_logged(LogActor::Human);
                     }
                     FocusField::RowEditor => {
                         self.doc.focus = FocusField::None;
-                        if let Err(e) = self.doc.apply_row_editor() {
-                            self.doc.status = format!("Row error: {e}");
+                        match self.doc.apply_row_editor() {
+                            Ok(()) => self.doc.sem_log.log_human(
+                                ts,
+                                NID_ROW_EDITOR,
+                                "key.row_commit",
+                                "Row Editor",
+                                &format!("row={}", self.doc.selected_row + 1),
+                            ),
+                            Err(e) => {
+                                self.doc.status = format!("Row error: {e}");
+                                self.doc.sem_log.log_error(
+                                    ts,
+                                    NID_ROW_EDITOR,
+                                    "key.row_commit",
+                                    "Row Editor",
+                                    &e,
+                                );
+                            }
                         }
                     }
                     FocusField::None => {}
@@ -313,12 +635,26 @@ impl App {
         let ascii = vk_to_ascii(vk, 0).map(|b| b.to_ascii_lowercase());
         if ctrl {
             match ascii {
-                Some(b'z') => return self.doc.undo(),
-                Some(b'y') => return self.doc.redo(),
-                Some(b's') => {
-                    if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
-                        self.doc.status = format!("Save failed: {e}");
+                Some(b'z') => {
+                    let ok = self.doc.undo();
+                    if ok {
+                        self.doc
+                            .sem_log
+                            .log_human(ts, NID_UNDO, "key.undo", "Table", &self.doc.status);
                     }
+                    return ok;
+                }
+                Some(b'y') => {
+                    let ok = self.doc.redo();
+                    if ok {
+                        self.doc
+                            .sem_log
+                            .log_human(ts, NID_REDO, "key.redo", "Table", &self.doc.status);
+                    }
+                    return ok;
+                }
+                Some(b's') => {
+                    self.save_project_logged(LogActor::Human);
                     return true;
                 }
                 _ => return false,
@@ -329,6 +665,13 @@ impl App {
             VK_UP => {
                 if self.doc.selected_row > 0 {
                     self.doc.select_row(self.doc.selected_row - 1);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_TABLE_SCROLL,
+                        "key.row",
+                        "Data Table",
+                        &format!("row={}", self.doc.selected_row + 1),
+                    );
                     return true;
                 }
                 return false;
@@ -336,6 +679,13 @@ impl App {
             VK_DOWN => {
                 if self.doc.selected_row + 1 < self.doc.table.row_count() {
                     self.doc.select_row(self.doc.selected_row + 1);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_TABLE_SCROLL,
+                        "key.row",
+                        "Data Table",
+                        &format!("row={}", self.doc.selected_row + 1),
+                    );
                     return true;
                 }
                 return false;
@@ -344,15 +694,51 @@ impl App {
         }
 
         match ascii {
-            Some(b'1') => { self.doc.set_chart_kind(ChartKind::Bar); true }
-            Some(b'2') => { self.doc.set_chart_kind(ChartKind::Line); true }
-            Some(b'3') => { self.doc.set_chart_kind(ChartKind::Scatter); true }
-            Some(b'4') => { self.doc.set_chart_kind(ChartKind::Histogram); true }
-            Some(b'5') => { self.doc.set_chart_kind(ChartKind::BoxPlot); true }
-            Some(b'6') => { self.doc.set_chart_kind(ChartKind::Heatmap); true }
-            Some(b'g') => { self.doc.toggle_grid(); true }
-            Some(b't') => { self.doc.toggle_trendline(); true }
-            Some(b'l') => { self.doc.toggle_labels(); true }
+            Some(b'1') => {
+                self.doc.set_chart_kind(ChartKind::Bar);
+                self.doc.sem_log.log_human(ts, NID_CHART_BASE, "key.chart", "Bar", "1");
+                true
+            }
+            Some(b'2') => {
+                self.doc.set_chart_kind(ChartKind::Line);
+                self.doc.sem_log.log_human(ts, NID_CHART_BASE + 1, "key.chart", "Line", "2");
+                true
+            }
+            Some(b'3') => {
+                self.doc.set_chart_kind(ChartKind::Scatter);
+                self.doc.sem_log.log_human(ts, NID_CHART_BASE + 2, "key.chart", "Scatter", "3");
+                true
+            }
+            Some(b'4') => {
+                self.doc.set_chart_kind(ChartKind::Histogram);
+                self.doc.sem_log.log_human(ts, NID_CHART_BASE + 3, "key.chart", "Histogram", "4");
+                true
+            }
+            Some(b'5') => {
+                self.doc.set_chart_kind(ChartKind::BoxPlot);
+                self.doc.sem_log.log_human(ts, NID_CHART_BASE + 4, "key.chart", "BoxPlot", "5");
+                true
+            }
+            Some(b'6') => {
+                self.doc.set_chart_kind(ChartKind::Heatmap);
+                self.doc.sem_log.log_human(ts, NID_CHART_BASE + 5, "key.chart", "Heatmap", "6");
+                true
+            }
+            Some(b'g') => {
+                self.doc.toggle_grid();
+                self.doc.sem_log.log_human(ts, NID_GRID, "key.toggle", "Grid", "g");
+                true
+            }
+            Some(b't') => {
+                self.doc.toggle_trendline();
+                self.doc.sem_log.log_human(ts, NID_TRENDLINE, "key.toggle", "Trendline", "t");
+                true
+            }
+            Some(b'l') => {
+                self.doc.toggle_labels();
+                self.doc.sem_log.log_human(ts, NID_LABELS, "key.toggle", "Labels", "l");
+                true
+            }
             _ => false,
         }
     }
@@ -1168,6 +1554,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed state guarantees 64 KiB bare-metal user stack safety
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1182,6 +1569,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1194,6 +1582,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1203,10 +1592,18 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                 }
                 UiEvent::SemanticAct(act) => {
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let mut log = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("dataplot"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log,
+                        now_ms(),
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -1217,6 +1614,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    app.doc.sem_log = log;
                     if mutated {
                         redraw = true;
                         publish_sem = true;
@@ -1228,6 +1626,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         let rbtn = (p.buttons & MK_RBUTTON) != 0;
                         if lbtn || rbtn {
                             if lbtn && win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1284,10 +1683,24 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         if TABLE_PANEL_RECT.contains_point(p.x, p.y) {
                             if p.wheel > 0 {
                                 app.doc.scroll_table(-1);
+                                app.doc.sem_log.log_human(
+                                    now_ms(),
+                                    NID_TABLE_SCROLL,
+                                    "wheel.scroll",
+                                    "Data Table",
+                                    &format!("offset={}", app.doc.table_scroll),
+                                );
                                 redraw = true;
                                 publish_sem = true;
                             } else if p.wheel < 0 {
                                 app.doc.scroll_table(1);
+                                app.doc.sem_log.log_human(
+                                    now_ms(),
+                                    NID_TABLE_SCROLL,
+                                    "wheel.scroll",
+                                    "Data Table",
+                                    &format!("offset={}", app.doc.table_scroll),
+                                );
                                 redraw = true;
                                 publish_sem = true;
                             }
@@ -1307,6 +1720,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             last_win_pos = (win.x, win.y);
         }
 
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {
             return 0;

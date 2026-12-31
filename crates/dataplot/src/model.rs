@@ -2,6 +2,7 @@
 //! 16-level Undo/Redo history, row editing, and FsBackend I/O actions.
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::SemanticLogger;
 use studio_io::FsBackend;
 
 use crate::data::{
@@ -272,6 +273,7 @@ pub struct DataPlotDoc {
     pub row_editor: String,
     pub focus: FocusField,
     pub status: String,
+    pub sem_log: SemanticLogger,
     undo_stack: Vec<Snapshot>,
     redo_stack: Vec<Snapshot>,
 }
@@ -300,6 +302,7 @@ impl DataPlotDoc {
             row_editor,
             focus: FocusField::None,
             status: String::from("Ready — FreeModOS Benchmark & Throughput (10 rows, 5 cols)"),
+            sem_log: SemanticLogger::new("dataplot"),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -560,6 +563,43 @@ impl DataPlotDoc {
             .unwrap_or(1);
         self.hist_bins = HIST_BIN_OPTIONS[(pos + 1) % HIST_BIN_OPTIONS.len()];
         self.status = format!("Histogram bins: {}", self.hist_bins);
+    }
+
+    pub fn set_hist_bins(&mut self, bins: usize) {
+        self.hist_bins = bins.clamp(3, 16);
+        self.status = format!("Histogram bins: {}", self.hist_bins);
+    }
+
+    pub fn find_col_index(&self, token: &str) -> Option<usize> {
+        let t = token.trim();
+        if let Ok(idx) = t.parse::<usize>() {
+            return (idx < self.table.col_count()).then_some(idx);
+        }
+        self.table
+            .headers
+            .iter()
+            .position(|h| h.eq_ignore_ascii_case(t))
+    }
+
+    pub fn set_x_col(&mut self, col: usize) -> bool {
+        if col >= self.table.col_count() {
+            return false;
+        }
+        self.x_col = col;
+        let name = self.table.headers.get(col).map(String::as_str).unwrap_or("X");
+        self.status = format!("X column: {name}");
+        true
+    }
+
+    pub fn set_y2_col(&mut self, col: usize) -> bool {
+        if col >= self.table.col_count() || self.table.kinds.get(col) != Some(&ColKind::Numeric) {
+            return false;
+        }
+        self.y2_col = col;
+        self.show_y2 = true;
+        let name = self.table.headers.get(col).map(String::as_str).unwrap_or("Y2");
+        self.status = format!("Y2 column: {name}");
+        true
     }
 
     pub fn col_name(&self, col: usize) -> &str {

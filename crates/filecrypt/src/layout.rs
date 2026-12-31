@@ -20,6 +20,8 @@ pub const STATUS_RECT: Rect = Rect::from_xywh(0, WIN_H - 26, WIN_W, 26);
 pub const VISIBLE_FILE_ROWS: usize = 8;
 pub const VISIBLE_AUDIT_ROWS: usize = 6;
 
+pub const fn app_control_rect() -> Rect { Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H) }
+
 // ============================================================================
 // Top Bar (y = 37..65)
 // ============================================================================
@@ -55,6 +57,10 @@ pub const fn scope_rect(idx: usize) -> Rect {
 
 pub const fn filter_input_rect() -> Rect { Rect::from_xywh(8, 128, 212, 26) }
 pub const fn filter_clear_rect() -> Rect { Rect::from_xywh(224, 128, 36, 26) }
+
+pub const fn file_list_rect() -> Rect {
+    Rect::from_xywh(8, 160, 252, (VISIBLE_FILE_ROWS as i32) * 33 - 2)
+}
 
 pub const fn file_row_rect(row: usize) -> Rect {
     Rect::from_xywh(8, 160 + (row as i32) * 33, 252, 31)
@@ -177,6 +183,10 @@ pub const fn audit_prev_rect() -> Rect { Rect::from_xywh(546, 306, 60, 26) }
 pub const fn audit_next_rect() -> Rect { Rect::from_xywh(610, 306, 60, 26) }
 pub const fn audit_clear_rect() -> Rect { Rect::from_xywh(674, 306, 74, 26) }
 pub const fn audit_export_top_rect() -> Rect { Rect::from_xywh(752, 306, 108, 26) }
+
+pub const fn audit_list_rect() -> Rect {
+    Rect::from_xywh(288, 338, 572, (VISIBLE_AUDIT_ROWS as i32) * 28 - 2)
+}
 
 pub const fn audit_row_rect(row: usize) -> Rect {
     Rect::from_xywh(288, 338 + (row as i32) * 28, 572, 26)

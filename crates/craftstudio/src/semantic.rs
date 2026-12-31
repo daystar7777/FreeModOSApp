@@ -1,26 +1,33 @@
-//! Cross-target OS-Native Semantic UI builder and `OP_SEMANTIC_ACT` router for CraftStudio Pro.
+//! Cross-target OS-Native Semantic Control v3 tree builder, declarative `COMMANDS` schema,
+//! and `OP_SEMANTIC_ACT` router for CraftStudio Pro.
 //!
 //! CRITICAL SECURITY INVARIANT (ZERO-LEAK):
 //! - NEVER publish ANY raw `ByokProfile::api_key` characters in ANY `SemanticNode.label` or
 //!   `SemanticNode.value` across all 3 tabs!
 //! - `NODE_INPUT_PROV_API_KEY` MUST ALWAYS use `tree.password(...)` (`Role::Password` + `ST_SECRET`,
 //!   empty value `""`).
-//! - Redacted preview documents and status readouts ONLY emit constant masks (`••••`) or boolean
-//!   configuration states.
+//! - Redacted preview documents, `NID_APP_CTL` summaries, and status readouts ONLY emit constant
+//!   masks (`••••`) or boolean configuration states.
 
 use alloc::format;
 use alloc::string::String;
-use app_semantic::{SemanticAction, SemanticOutcome, SemanticTree};
+use alloc::vec::Vec;
+use app_semantic::{
+    format_schema_json, parse_adjust_delta, parse_command_line, verb_eq, CommandSpec,
+    SemanticAction, SemanticOutcome, SemanticTree,
+};
+
+pub use app_semantic::NID_APP_CTL;
 
 use crate::engine::{truncate_ellipsis, AppTab, CraftState, FocusField, Layout};
 use crate::formats::{build_redacted_envelope_preview, sanitize_crate_id};
 use crate::model::{
-    BlueprintSubView, ByokKind, CreativeMedium, PipelineStage, BLUEPRINT_PRESET_NAMES,
-    CURATED_RECIPES,
+    AspectRatio, BlueprintSubView, ByokKind, CreativeMedium, PipelineStage, BLUEPRINT_FORMATS,
+    BLUEPRINT_PRESET_NAMES, CURATED_RECIPES, OUTPUT_PRESETS,
 };
 
 // ---------------------------------------------------------------------------
-// Stable Semantic Node IDs (86 unique interactive controls + readouts)
+// Stable Semantic Node IDs (NID_APP_CTL = 1 reserved by app_semantic)
 // ---------------------------------------------------------------------------
 
 // Toolbar & Global Actions (10..19)
@@ -93,13 +100,17 @@ pub const NODE_BTN_VALIDATE_PROV: u32 = 96;
 pub const NODE_BTN_RESET_PROV: u32 = 97;
 pub const NODE_DOC_AUTH_PREVIEW: u32 = 98;
 
-// Readouts & Status Nodes (100..139)
+// Readouts, Sliders & Scroll Containers (100..139)
 pub const NODE_BRAND_STATUS: u32 = 100;
 pub const NODE_STATUS_BAR: u32 = 101;
+pub const NODE_LIST_RECIPES: u32 = 105;
+pub const NODE_LIST_BP_PRESETS: u32 = 106;
+pub const NODE_LIST_PROVIDERS: u32 = 107;
+
 pub const NODE_LBL_TOKEN_EST: u32 = 110;
-pub const NODE_LBL_SEED_VAL: u32 = 111;
-pub const NODE_LBL_STEPS_VAL: u32 = 112;
-pub const NODE_LBL_CFG_VAL: u32 = 113;
+pub const NODE_LBL_SEED_VAL: u32 = 111; // Role::Slider (CAP_ADJUST | CAP_SET_VALUE)
+pub const NODE_LBL_STEPS_VAL: u32 = 112; // Role::Slider (CAP_ADJUST | CAP_SET_VALUE)
+pub const NODE_LBL_CFG_VAL: u32 = 113; // Role::Slider (CAP_ADJUST | CAP_SET_VALUE)
 pub const NODE_LBL_STAGE_HINT: u32 = 114;
 
 pub const NODE_LBL_SCAN_SUMMARY: u32 = 120;
@@ -109,8 +120,212 @@ pub const NODE_LBL_BP_EXPORTS: u32 = 123;
 
 pub const NODE_LBL_SEC_GUARD: u32 = 130;
 pub const NODE_LBL_KEY_STATUS: u32 = 131;
-pub const NODE_LBL_TIMEOUT_VAL: u32 = 132;
-pub const NODE_LBL_MAXTOK_VAL: u32 = 133;
+pub const NODE_LBL_TIMEOUT_VAL: u32 = 132; // Role::Slider (CAP_ADJUST | CAP_SET_VALUE)
+pub const NODE_LBL_MAXTOK_VAL: u32 = 133; // Role::Slider (CAP_ADJUST | CAP_SET_VALUE)
+
+/// Complete declarative Semantic Control v3 command catalog exposed on `NID_APP_CTL` (`id=1`).
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        verb: "tab",
+        args: "<pipeline|blueprint|providers>",
+        summary: "Switch active studio tab",
+    },
+    CommandSpec {
+        verb: "recipe",
+        args: "<0..5|new|dup|reset>",
+        summary: "Load curated recipe or create/dup/reset",
+    },
+    CommandSpec {
+        verb: "stage",
+        args: "<1..5|spec|style|medium|params|output>",
+        summary: "Select active pipeline stage",
+    },
+    CommandSpec {
+        verb: "title",
+        args: "<TEXT>",
+        summary: "Set creative pipeline title",
+    },
+    CommandSpec {
+        verb: "prompt",
+        args: "<TEXT>",
+        summary: "Set Stage 1 prompt specification",
+    },
+    CommandSpec {
+        verb: "style",
+        args: "<TEXT>",
+        summary: "Set Stage 2 style & lighting modifiers",
+    },
+    CommandSpec {
+        verb: "negative",
+        args: "<TEXT>",
+        summary: "Set Stage 2 negative prompt exclusions",
+    },
+    CommandSpec {
+        verb: "medium",
+        args: "<photo|vector|video|3d|audio|office>",
+        summary: "Select target creative medium",
+    },
+    CommandSpec {
+        verb: "aspect",
+        args: "<next|1:1|16:9|4:3|9:16|21:9|a4>",
+        summary: "Set or cycle aspect ratio",
+    },
+    CommandSpec {
+        verb: "seed",
+        args: "<+N|-N|=N|rand>",
+        summary: "Adjust, set, or randomize seed",
+    },
+    CommandSpec {
+        verb: "steps",
+        args: "<+N|-N|=N|inc|dec>",
+        summary: "Adjust diffusion steps (8..100)",
+    },
+    CommandSpec {
+        verb: "cfg",
+        args: "<+N|-N|=N|X.Y|inc|dec>",
+        summary: "Adjust CFG guidance scale (1.0..15.0)",
+    },
+    CommandSpec {
+        verb: "output",
+        args: "<next|TEXT>",
+        summary: "Cycle or set output asset target",
+    },
+    CommandSpec {
+        verb: "compile",
+        args: "",
+        summary: "Recompile structured prompt & tokens",
+    },
+    CommandSpec {
+        verb: "copy",
+        args: "<prompt|blueprint>",
+        summary: "Copy compiled prompt or blueprint output",
+    },
+    CommandSpec {
+        verb: "bp.preset",
+        args: "<0..3>",
+        summary: "Load built-in software blueprint preset",
+    },
+    CommandSpec {
+        verb: "bp.name",
+        args: "<TEXT>",
+        summary: "Set blueprint app display name",
+    },
+    CommandSpec {
+        verb: "bp.crate",
+        args: "<ID>",
+        summary: "Set blueprint Rust crate identifier",
+    },
+    CommandSpec {
+        verb: "bp.path",
+        args: "<PATH>",
+        summary: "Set local inspection folder path",
+    },
+    CommandSpec {
+        verb: "bp.scan",
+        args: "",
+        summary: "Scan local folder into blueprint",
+    },
+    CommandSpec {
+        verb: "bp.format",
+        args: "<next|0..4>",
+        summary: "Cycle or set primary blueprint format",
+    },
+    CommandSpec {
+        verb: "bp.cap",
+        args: "<home|net|audio|clip> [on|off|toggle]",
+        summary: "Toggle blueprint capability flag",
+    },
+    CommandSpec {
+        verb: "bp.view",
+        args: "<overview|markdown|cargo|semantic>",
+        summary: "Switch blueprint output preview tab",
+    },
+    CommandSpec {
+        verb: "bp.generate",
+        args: "",
+        summary: "Regenerate Markdown/Cargo/semantic scaffold",
+    },
+    CommandSpec {
+        verb: "bp.scroll",
+        args: "<up|down|top|bottom|+N|-N>",
+        summary: "Scroll blueprint output preview",
+    },
+    CommandSpec {
+        verb: "prov.select",
+        args: "<openai|gemini|anthropic|ollama|0..3>",
+        summary: "Select active BYOK provider profile",
+    },
+    CommandSpec {
+        verb: "prov.url",
+        args: "<URL>",
+        summary: "Set active provider endpoint URL",
+    },
+    CommandSpec {
+        verb: "prov.model",
+        args: "<MODEL>",
+        summary: "Set active provider model ID",
+    },
+    CommandSpec {
+        verb: "prov.clear_key",
+        args: "",
+        summary: "Zeroize & clear active provider API key",
+    },
+    CommandSpec {
+        verb: "prov.timeout",
+        args: "<+N|-N|=N|inc|dec>",
+        summary: "Adjust provider timeout seconds (5..180)",
+    },
+    CommandSpec {
+        verb: "prov.max_tokens",
+        args: "<+N|-N|=N|inc|dec>",
+        summary: "Adjust provider max tokens (256..16384)",
+    },
+    CommandSpec {
+        verb: "prov.tls",
+        args: "<on|off|toggle>",
+        summary: "Toggle TLS certificate verification",
+    },
+    CommandSpec {
+        verb: "prov.meta",
+        args: "<on|off|toggle>",
+        summary: "Toggle non-secret pack metadata export",
+    },
+    CommandSpec {
+        verb: "prov.validate",
+        args: "",
+        summary: "Validate active BYOK provider profile",
+    },
+    CommandSpec {
+        verb: "prov.reset",
+        args: "",
+        summary: "Reset active provider profile defaults",
+    },
+    CommandSpec {
+        verb: "save",
+        args: "",
+        summary: "Save workspace & redacted profiles",
+    },
+    CommandSpec {
+        verb: "export",
+        args: "<json|md|rs|pdf>",
+        summary: "Export pack, blueprint, scaffold, or PDF",
+    },
+    CommandSpec {
+        verb: "help",
+        args: "",
+        summary: "List available commands in status bar",
+    },
+    CommandSpec {
+        verb: "schema",
+        args: "",
+        summary: "Report Semantic v3 schema summary",
+    },
+    CommandSpec {
+        verb: "status",
+        args: "",
+        summary: "Refresh active workspace status readout",
+    },
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SemanticSideEffect {
@@ -125,11 +340,38 @@ pub enum SemanticSideEffect {
     CopyBlueprintOutput,
 }
 
+fn tab_slug(tab: AppTab) -> &'static str {
+    match tab {
+        AppTab::Pipeline => "pipeline",
+        AppTab::Blueprint => "blueprint",
+        AppTab::Providers => "providers",
+    }
+}
+
+/// Format compact Semantic Control v3 JSON schema (`<= 8 KiB`) for CraftStudio Pro.
+pub fn schema_json(state: &CraftState, lay: &Layout) -> String {
+    let tree = build_semantic_tree(state, lay);
+    format_schema_json("craftstudio", env!("CARGO_PKG_VERSION"), COMMANDS, &tree)
+}
+
 pub fn build_semantic_tree(state: &CraftState, lay: &Layout) -> SemanticTree {
     let mut tree = SemanticTree::new();
 
-    // 1. Always-visible top toolbar
+    // 0. Reserved Root Command/Action Controller (`NID_APP_CTL = 1`, zero secret chars!)
     let prof = state.active_profile();
+    let ctl_summary = format!(
+        "tab={} | {} | {} {} ~{}tok | bp={} | prov={}",
+        tab_slug(state.tab),
+        truncate_ellipsis(&state.pipeline.title, 20),
+        state.pipeline.medium.label(),
+        state.pipeline.aspect.label(),
+        state.estimated_tokens,
+        sanitize_crate_id(&state.blueprint.crate_id),
+        prof.kind.short_name(),
+    );
+    tree.app_control(lay.app_control, "CraftStudio Control", &ctl_summary);
+
+    // 1. Always-visible top toolbar
     let brand_val = format!("{} | {}", prof.kind.short_name(), prof.model);
     tree.label_val(NODE_BRAND_STATUS, lay.brand_readout, "Active Profile", &brand_val);
 
@@ -199,11 +441,19 @@ pub fn build_semantic_tree(state: &CraftState, lay: &Layout) -> SemanticTree {
 }
 
 fn build_pipeline_nodes(state: &CraftState, lay: &Layout, tree: &mut SemanticTree) {
+    let rec_pos = format!("{}/{}", state.active_recipe + 1, CURATED_RECIPES.len());
+    tree.scrollarea(
+        NODE_LIST_RECIPES,
+        lay.sidebar_list_hdr,
+        "Curated Recipes List",
+        &rec_pos,
+    );
     for (i, rec) in CURATED_RECIPES.iter().enumerate() {
         let label = format!("Recipe: {}", rec.name);
         let val = format!("{} | {}", rec.badge, rec.aspect.label());
-        tree.list_item(
+        tree.list_item_in(
             NODE_RECIPE_BASE + i as u32,
+            NODE_LIST_RECIPES,
             lay.recipe_cards[i],
             &label,
             &val,
@@ -288,11 +538,21 @@ fn build_pipeline_nodes(state: &CraftState, lay: &Layout, tree: &mut SemanticTre
         false,
     );
     let seed_val = format!("{}", state.pipeline.seed);
-    tree.label_val(NODE_LBL_SEED_VAL, lay.lbl_seed_val, "Seed", &seed_val);
+    tree.slider(
+        NODE_LBL_SEED_VAL,
+        lay.lbl_seed_val,
+        "Seed",
+        &seed_val,
+        true,
+        false,
+    );
     tree.button(NODE_BTN_SEED_INC, lay.btn_seed_inc, "Increase Seed", true, false);
     tree.button(NODE_BTN_SEED_RAND, lay.btn_seed_rand, "Randomize Seed", true, false);
 
-    let out_lbl = format!("Output Asset: {}", truncate_ellipsis(&state.pipeline.output_asset, 32));
+    let out_lbl = format!(
+        "Output Asset: {}",
+        truncate_ellipsis(&state.pipeline.output_asset, 32)
+    );
     tree.button(NODE_BTN_OUTPUT_CYCLE, lay.btn_output, &out_lbl, true, false);
 
     tree.button(
@@ -303,7 +563,14 @@ fn build_pipeline_nodes(state: &CraftState, lay: &Layout, tree: &mut SemanticTre
         false,
     );
     let steps_val = format!("{} steps", state.pipeline.steps);
-    tree.label_val(NODE_LBL_STEPS_VAL, lay.lbl_steps_val, "Steps", &steps_val);
+    tree.slider(
+        NODE_LBL_STEPS_VAL,
+        lay.lbl_steps_val,
+        "Steps",
+        &steps_val,
+        true,
+        false,
+    );
     tree.button(
         NODE_BTN_STEPS_INC,
         lay.btn_steps_inc,
@@ -320,7 +587,14 @@ fn build_pipeline_nodes(state: &CraftState, lay: &Layout, tree: &mut SemanticTre
         false,
     );
     let cfg_val = state.pipeline.cfg_display();
-    tree.label_val(NODE_LBL_CFG_VAL, lay.lbl_cfg_val, "CFG Scale", &cfg_val);
+    tree.slider(
+        NODE_LBL_CFG_VAL,
+        lay.lbl_cfg_val,
+        "CFG Scale",
+        &cfg_val,
+        true,
+        false,
+    );
     tree.button(
         NODE_BTN_CFG_INC,
         lay.btn_cfg_inc,
@@ -346,10 +620,18 @@ fn build_pipeline_nodes(state: &CraftState, lay: &Layout, tree: &mut SemanticTre
 fn build_blueprint_nodes(state: &CraftState, lay: &Layout, tree: &mut SemanticTree) {
     let bp = &state.blueprint;
 
+    let bp_pos = format!("{}/{}", bp.preset_idx + 1, BLUEPRINT_PRESET_NAMES.len());
+    tree.scrollarea(
+        NODE_LIST_BP_PRESETS,
+        lay.sidebar_list_hdr,
+        "Blueprint Presets List",
+        &bp_pos,
+    );
     for (i, (name, sub)) in BLUEPRINT_PRESET_NAMES.iter().enumerate() {
         let lbl = format!("Blueprint: {name}");
-        tree.list_item(
+        tree.list_item_in(
             NODE_BP_PRESET_BASE + i as u32,
+            NODE_LIST_BP_PRESETS,
             lay.bp_preset_cards[i],
             &lbl,
             sub,
@@ -431,7 +713,12 @@ fn build_blueprint_nodes(state: &CraftState, lay: &Layout, tree: &mut SemanticTr
     tree.button(NODE_BTN_BP_SCROLL_DOWN, lay.btn_bp_down, "Scroll Blueprint Down", true, false);
 
     let preview = state.blueprint_view_text();
-    let snippet: String = preview.lines().skip(state.bp_scroll).take(4).collect::<alloc::vec::Vec<_>>().join(" | ");
+    let snippet: String = preview
+        .lines()
+        .skip(state.bp_scroll)
+        .take(4)
+        .collect::<Vec<_>>()
+        .join(" | ");
     tree.document(
         NODE_DOC_BP_PREVIEW,
         lay.doc_bp_preview,
@@ -447,13 +734,21 @@ fn build_blueprint_nodes(state: &CraftState, lay: &Layout, tree: &mut SemanticTr
 }
 
 fn build_providers_nodes(state: &CraftState, lay: &Layout, tree: &mut SemanticTree) {
+    let prov_pos = format!("{}/{}", state.active_provider.index() + 1, ByokKind::ALL.len());
+    tree.scrollarea(
+        NODE_LIST_PROVIDERS,
+        lay.sidebar_list_hdr,
+        "BYOK Providers List",
+        &prov_pos,
+    );
     for (i, kind) in ByokKind::ALL.iter().enumerate() {
         let p = &state.profiles[i];
         let lbl = format!("Provider: {}", kind.title());
         // SECURITY: Only emit model + boolean key status (never raw api_key!)
         let val = format!("{} | {}", p.model, p.key_status_label());
-        tree.list_item(
+        tree.list_item_in(
             NODE_PROV_ITEM_BASE + i as u32,
+            NODE_LIST_PROVIDERS,
             lay.prov_cards[i],
             &lbl,
             &val,
@@ -514,7 +809,14 @@ fn build_providers_nodes(state: &CraftState, lay: &Layout, tree: &mut SemanticTr
         false,
     );
     let to_val = format!("{}s", prof.timeout_secs);
-    tree.label_val(NODE_LBL_TIMEOUT_VAL, lay.lbl_timeout_val, "Timeout", &to_val);
+    tree.slider(
+        NODE_LBL_TIMEOUT_VAL,
+        lay.lbl_timeout_val,
+        "Timeout",
+        &to_val,
+        true,
+        false,
+    );
     tree.button(
         NODE_BTN_TIMEOUT_INC,
         lay.btn_timeout_inc,
@@ -531,7 +833,14 @@ fn build_providers_nodes(state: &CraftState, lay: &Layout, tree: &mut SemanticTr
         false,
     );
     let mt_val = format!("{}", prof.max_tokens);
-    tree.label_val(NODE_LBL_MAXTOK_VAL, lay.lbl_maxtok_val, "Max Tokens", &mt_val);
+    tree.slider(
+        NODE_LBL_MAXTOK_VAL,
+        lay.lbl_maxtok_val,
+        "Max Tokens",
+        &mt_val,
+        true,
+        false,
+    );
     tree.button(
         NODE_BTN_MAXTOK_INC,
         lay.btn_maxtok_inc,
@@ -574,7 +883,7 @@ fn build_providers_nodes(state: &CraftState, lay: &Layout, tree: &mut SemanticTr
     let summary: String = auth_preview
         .lines()
         .take(3)
-        .collect::<alloc::vec::Vec<_>>()
+        .collect::<Vec<_>>()
         .join(" | ");
     tree.document(
         NODE_DOC_AUTH_PREVIEW,
@@ -583,6 +892,717 @@ fn build_providers_nodes(state: &CraftState, lay: &Layout, tree: &mut SemanticTr
         &summary,
         false,
     );
+}
+
+// ---------------------------------------------------------------------------
+// Parsing & Adjustment Helpers (zero-float)
+// ---------------------------------------------------------------------------
+
+fn unquote_if_wrapped(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2 {
+        let b = t.as_bytes();
+        if (b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'') {
+            return &t[1..t.len() - 1];
+        }
+    }
+    t
+}
+
+fn parse_bool_toggle(arg: &str, cur: bool) -> Option<bool> {
+    let a = arg.trim();
+    if a.is_empty() || verb_eq(a, "toggle") {
+        Some(!cur)
+    } else if verb_eq(a, "on") || verb_eq(a, "true") || a == "1" {
+        Some(true)
+    } else if verb_eq(a, "off") || verb_eq(a, "false") || a == "0" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Parse decimal tenths like `"7.5"` -> `75` without any float arithmetic.
+fn parse_cfg_decimal_tenths(s: &str) -> Option<i32> {
+    let t = s.trim().strip_prefix('=').unwrap_or(s.trim()).trim();
+    let (whole_s, frac_s) = t.split_once('.')?;
+    if whole_s.is_empty() || frac_s.is_empty() || !whole_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let first_frac = frac_s.bytes().next()?;
+    if !first_frac.is_ascii_digit() || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let whole = whole_s.parse::<i32>().ok()?;
+    let tenths = (first_frac - b'0') as i32;
+    Some((whole * 10 + tenths).clamp(10, 150))
+}
+
+fn adjust_seed(state: &mut CraftState, arg: &str) -> SemanticOutcome {
+    let a = arg.trim();
+    if a.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    if verb_eq(a, "rand") || verb_eq(a, "random") {
+        state.randomize_seed();
+        return SemanticOutcome::Ok;
+    }
+    let Some(next) = parse_adjust_delta(a, state.pipeline.seed as i32, 100, 0, 9_999_999) else {
+        return SemanticOutcome::Unsupported;
+    };
+    state.set_seed(next.max(0) as u64);
+    state.set_status(format!("Seed set to {}", state.pipeline.seed), false);
+    SemanticOutcome::Ok
+}
+
+fn adjust_steps(state: &mut CraftState, arg: &str) -> SemanticOutcome {
+    let a = arg
+        .trim()
+        .strip_suffix("steps")
+        .or_else(|| arg.trim().strip_suffix("stp"))
+        .unwrap_or(arg.trim())
+        .trim();
+    let Some(next) = parse_adjust_delta(a, state.pipeline.steps as i32, 4, 8, 100) else {
+        return SemanticOutcome::Unsupported;
+    };
+    state.set_steps(next as u16);
+    state.set_status(format!("Steps set to {}", state.pipeline.steps), false);
+    SemanticOutcome::Ok
+}
+
+fn adjust_cfg(state: &mut CraftState, arg: &str) -> SemanticOutcome {
+    let a = arg.trim();
+    if a.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    if let Some(tenths) = parse_cfg_decimal_tenths(a) {
+        state.set_cfg_tenths(tenths as u16);
+        state.set_status(format!("CFG scale set to {}", state.pipeline.cfg_display()), false);
+        return SemanticOutcome::Ok;
+    }
+    let Some(next) = parse_adjust_delta(a, state.pipeline.cfg_tenths as i32, 5, 10, 150) else {
+        return SemanticOutcome::Unsupported;
+    };
+    state.set_cfg_tenths(next as u16);
+    state.set_status(format!("CFG scale set to {}", state.pipeline.cfg_display()), false);
+    SemanticOutcome::Ok
+}
+
+fn adjust_timeout(state: &mut CraftState, arg: &str) -> SemanticOutcome {
+    let a = arg.trim().strip_suffix('s').unwrap_or(arg.trim()).trim();
+    let cur = state.active_profile().timeout_secs as i32;
+    let Some(next) = parse_adjust_delta(a, cur, 5, 5, 180) else {
+        return SemanticOutcome::Unsupported;
+    };
+    state.set_timeout(next as u16);
+    state.set_status(
+        format!("Provider timeout set to {}s", state.active_profile().timeout_secs),
+        false,
+    );
+    SemanticOutcome::Ok
+}
+
+fn adjust_max_tokens(state: &mut CraftState, arg: &str) -> SemanticOutcome {
+    let a = arg.trim();
+    if a.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    if verb_eq(a, "inc") {
+        state.step_max_tokens(true);
+        state.set_status(
+            format!("Max tokens set to {}", state.active_profile().max_tokens),
+            false,
+        );
+        return SemanticOutcome::Ok;
+    }
+    if verb_eq(a, "dec") {
+        state.step_max_tokens(false);
+        state.set_status(
+            format!("Max tokens set to {}", state.active_profile().max_tokens),
+            false,
+        );
+        return SemanticOutcome::Ok;
+    }
+    let cur = state.active_profile().max_tokens as i32;
+    let Some(next) = parse_adjust_delta(a, cur, 512, 256, 16384) else {
+        return SemanticOutcome::Unsupported;
+    };
+    state.set_max_tokens(next as u16);
+    state.set_status(
+        format!("Max tokens set to {}", state.active_profile().max_tokens),
+        false,
+    );
+    SemanticOutcome::Ok
+}
+
+fn handle_bp_scroll(state: &mut CraftState, arg: &str) -> SemanticOutcome {
+    let s = arg.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let max_s = state.bp_max_scroll();
+    if verb_eq(s, "up") {
+        state.bp_scroll = state.bp_scroll.saturating_sub(4);
+    } else if verb_eq(s, "down") {
+        state.bp_scroll = state.bp_scroll.saturating_add(4).min(max_s);
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        state.bp_scroll = state.bp_scroll.saturating_sub(12);
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        state.bp_scroll = state.bp_scroll.saturating_add(12).min(max_s);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        state.bp_scroll = 0;
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        state.bp_scroll = max_s;
+    } else if let Some(v) = parse_adjust_delta(s, state.bp_scroll as i32, 4, 0, max_s as i32) {
+        state.bp_scroll = v.max(0) as usize;
+    } else {
+        return SemanticOutcome::Unsupported;
+    }
+    state.set_status(format!("Blueprint scroll line {}", state.bp_scroll + 1), false);
+    SemanticOutcome::Ok
+}
+
+fn handle_sidebar_scroll(state: &mut CraftState, arg: &str) -> SemanticOutcome {
+    let s = arg.trim();
+    let step: isize = if verb_eq(s, "up") || verb_eq(s, "prev") || verb_eq(s, "page_up") {
+        -1
+    } else if verb_eq(s, "down") || verb_eq(s, "next") || verb_eq(s, "page_down") {
+        1
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        -99
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        99
+    } else {
+        return SemanticOutcome::Unsupported;
+    };
+
+    match state.tab {
+        AppTab::Pipeline => {
+            let max_i = CURATED_RECIPES.len() - 1;
+            let next = (state.active_recipe as isize + step).clamp(0, max_i as isize) as usize;
+            state.apply_recipe(next);
+        }
+        AppTab::Blueprint => {
+            let max_i = BLUEPRINT_PRESET_NAMES.len() - 1;
+            let next = (state.blueprint.preset_idx as isize + step).clamp(0, max_i as isize) as usize;
+            state.apply_blueprint_preset(next);
+        }
+        AppTab::Providers => {
+            let max_i = ByokKind::ALL.len() - 1;
+            let next =
+                (state.active_provider.index() as isize + step).clamp(0, max_i as isize) as usize;
+            state.select_provider(ByokKind::ALL[next]);
+        }
+    }
+    SemanticOutcome::Ok
+}
+
+/// Execute a Semantic Control v3 command string against `CraftState`.
+pub fn execute_command(
+    state: &mut CraftState,
+    raw: &str,
+) -> (SemanticOutcome, SemanticSideEffect) {
+    let (verb, args) = parse_command_line(raw);
+    if verb.is_empty() {
+        return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "tab") {
+        let a = args.trim();
+        let target = if verb_eq(a, "pipeline") || a == "0" || a == "1" {
+            AppTab::Pipeline
+        } else if verb_eq(a, "blueprint") || verb_eq(a, "bp") || a == "2" {
+            AppTab::Blueprint
+        } else if verb_eq(a, "providers") || verb_eq(a, "provider") || verb_eq(a, "byok") || a == "3" {
+            AppTab::Providers
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        state.switch_tab(target);
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "recipe") {
+        let a = args.trim();
+        if verb_eq(a, "new") || verb_eq(a, "blank") {
+            state.new_blank_pipeline();
+            return (SemanticOutcome::Ok, SemanticSideEffect::None);
+        }
+        if verb_eq(a, "dup") || verb_eq(a, "duplicate") {
+            state.duplicate_pipeline();
+            return (SemanticOutcome::Ok, SemanticSideEffect::None);
+        }
+        if verb_eq(a, "reset") {
+            state.reset_active_recipe();
+            return (SemanticOutcome::Ok, SemanticSideEffect::None);
+        }
+        if let Ok(idx) = a.parse::<usize>() {
+            if idx < CURATED_RECIPES.len() {
+                state.apply_recipe(idx);
+                return (SemanticOutcome::Ok, SemanticSideEffect::None);
+            }
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        if let Some((idx, _)) = CURATED_RECIPES
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.name.eq_ignore_ascii_case(a) || r.badge.eq_ignore_ascii_case(a))
+        {
+            state.apply_recipe(idx);
+            return (SemanticOutcome::Ok, SemanticSideEffect::None);
+        }
+        return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "stage") {
+        let a = args.trim();
+        let st = if a == "1" || verb_eq(a, "spec") || verb_eq(a, "prompt") {
+            PipelineStage::PromptSpec
+        } else if a == "2" || verb_eq(a, "style") || verb_eq(a, "negative") {
+            PipelineStage::StyleNegative
+        } else if a == "3" || verb_eq(a, "medium") {
+            PipelineStage::TargetMedium
+        } else if a == "4" || verb_eq(a, "params") || verb_eq(a, "parameters") {
+            PipelineStage::Parameters
+        } else if a == "5" || verb_eq(a, "output") {
+            PipelineStage::OutputAsset
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        state.select_stage(st);
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "title") {
+        let txt = unquote_if_wrapped(args);
+        if txt.is_empty() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        state.pipeline.title = String::from(txt);
+        state.recompile();
+        state.set_status(format!("Pipeline title: {}", truncate_ellipsis(txt, 36)), false);
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "prompt") {
+        let txt = unquote_if_wrapped(args);
+        if txt.is_empty() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        state.pipeline.prompt_spec = String::from(txt);
+        state.active_stage = PipelineStage::PromptSpec;
+        state.recompile();
+        state.set_status(format!("Prompt spec updated (~{} tok)", state.estimated_tokens), false);
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "style") {
+        let txt = unquote_if_wrapped(args);
+        state.pipeline.style_modifiers = String::from(txt);
+        state.active_stage = PipelineStage::StyleNegative;
+        state.recompile();
+        state.set_status(String::from("Style modifiers updated"), false);
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "negative") {
+        let txt = unquote_if_wrapped(args);
+        state.pipeline.negative_prompt = String::from(txt);
+        state.active_stage = PipelineStage::StyleNegative;
+        state.recompile();
+        state.set_status(String::from("Negative prompt updated"), false);
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "medium") {
+        let a = args.trim();
+        let m = if verb_eq(a, "photo") || a == "0" {
+            CreativeMedium::Photo
+        } else if verb_eq(a, "vector") || a == "1" {
+            CreativeMedium::Vector
+        } else if verb_eq(a, "video") || a == "2" {
+            CreativeMedium::Video
+        } else if verb_eq(a, "3d") || verb_eq(a, "threed") || a == "3" {
+            CreativeMedium::ThreeD
+        } else if verb_eq(a, "audio") || a == "4" {
+            CreativeMedium::Audio
+        } else if verb_eq(a, "office") || a == "5" {
+            CreativeMedium::Office
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        state.set_medium(m);
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "aspect") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "next") || verb_eq(a, "cycle") {
+            state.cycle_aspect();
+            return (SemanticOutcome::Ok, SemanticSideEffect::None);
+        }
+        let ratio = if a == "1:1" || verb_eq(a, "square") {
+            AspectRatio::Square1x1
+        } else if a == "16:9" || verb_eq(a, "wide") {
+            AspectRatio::Wide16x9
+        } else if a == "4:3" || verb_eq(a, "classic") {
+            AspectRatio::Classic4x3
+        } else if a == "9:16" || verb_eq(a, "portrait") {
+            AspectRatio::Portrait9x16
+        } else if a == "21:9" || verb_eq(a, "cinema") {
+            AspectRatio::Cinema21x9
+        } else if verb_eq(a, "a4") || verb_eq(a, "print") {
+            AspectRatio::PrintA4
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        state.pipeline.aspect = ratio;
+        state.active_stage = PipelineStage::Parameters;
+        state.recompile();
+        state.set_status(
+            format!("Aspect ratio: {} ({})", ratio.label(), ratio.dimensions_hint()),
+            false,
+        );
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "seed") {
+        return (adjust_seed(state, args), SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "steps") {
+        return (adjust_steps(state, args), SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "cfg") {
+        return (adjust_cfg(state, args), SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "output") {
+        let a = unquote_if_wrapped(args);
+        if a.is_empty() || verb_eq(a, "next") || verb_eq(a, "cycle") {
+            state.cycle_output_asset();
+            return (SemanticOutcome::Ok, SemanticSideEffect::None);
+        }
+        if let Ok(idx) = a.parse::<usize>() {
+            if idx < OUTPUT_PRESETS.len() {
+                state.output_preset_idx = idx;
+                state.pipeline.output_asset = String::from(OUTPUT_PRESETS[idx]);
+                state.active_stage = PipelineStage::OutputAsset;
+                state.recompile();
+                state.set_status(format!("Output target: {}", state.pipeline.output_asset), false);
+                return (SemanticOutcome::Ok, SemanticSideEffect::None);
+            }
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        state.pipeline.output_asset = String::from(a);
+        state.active_stage = PipelineStage::OutputAsset;
+        state.recompile();
+        state.set_status(format!("Output target: {}", state.pipeline.output_asset), false);
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "compile") {
+        state.active_stage = PipelineStage::OutputAsset;
+        state.recompile();
+        state.set_status(
+            format!("Compiled structured prompt (~{} tok)", state.estimated_tokens),
+            false,
+        );
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "copy") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "prompt") {
+            return (SemanticOutcome::Ok, SemanticSideEffect::CopyCompiledPrompt);
+        }
+        if verb_eq(a, "blueprint") || verb_eq(a, "bp") {
+            return (SemanticOutcome::Ok, SemanticSideEffect::CopyBlueprintOutput);
+        }
+        return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+    }
+
+    // Tab 2: Blueprint Crafter commands
+    if verb_eq(verb, "bp.preset") {
+        let Ok(idx) = args.trim().parse::<usize>() else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        if idx >= BLUEPRINT_PRESET_NAMES.len() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        state.apply_blueprint_preset(idx);
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "bp.name") {
+        let txt = unquote_if_wrapped(args);
+        if txt.is_empty() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        state.blueprint.app_name = String::from(txt);
+        state.set_status(format!("Blueprint app name: {txt}"), false);
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "bp.crate") {
+        let txt = unquote_if_wrapped(args);
+        if txt.is_empty() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        state.blueprint.crate_id = String::from(txt);
+        state.set_status(
+            format!("Blueprint crate id: {}", sanitize_crate_id(txt)),
+            false,
+        );
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "bp.path") {
+        let txt = unquote_if_wrapped(args);
+        if txt.is_empty() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        state.blueprint.inspect_path = String::from(txt);
+        state.set_status(format!("Inspect path: {txt}"), false);
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "bp.scan") {
+        return (SemanticOutcome::Ok, SemanticSideEffect::ScanHome);
+    }
+
+    if verb_eq(verb, "bp.format") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "next") || verb_eq(a, "cycle") {
+            state.cycle_blueprint_format();
+            return (SemanticOutcome::Ok, SemanticSideEffect::None);
+        }
+        let Ok(idx) = a.parse::<usize>() else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        if idx >= BLUEPRINT_FORMATS.len() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        state.blueprint.primary_format_idx = idx;
+        let fmt_name = state.blueprint.primary_format();
+        if state.blueprint.data_formats.is_empty() {
+            state.blueprint.data_formats.push(String::from(fmt_name));
+        } else {
+            state.blueprint.data_formats[0] = String::from(fmt_name);
+        }
+        state.set_status(format!("Blueprint primary format: {fmt_name}"), false);
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "bp.cap") {
+        let (cap_tok, val_tok) = parse_command_line(args);
+        let cur = if verb_eq(cap_tok, "home") || verb_eq(cap_tok, "home-files") {
+            state.blueprint.caps.home_files
+        } else if verb_eq(cap_tok, "net") || verb_eq(cap_tok, "network") {
+            state.blueprint.caps.network
+        } else if verb_eq(cap_tok, "audio") {
+            state.blueprint.caps.audio
+        } else if verb_eq(cap_tok, "clip") || verb_eq(cap_tok, "clipboard") {
+            state.blueprint.caps.clipboard
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        let Some(next) = parse_bool_toggle(val_tok, cur) else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        if verb_eq(cap_tok, "home") || verb_eq(cap_tok, "home-files") {
+            state.blueprint.caps.home_files = next;
+        } else if verb_eq(cap_tok, "net") || verb_eq(cap_tok, "network") {
+            state.blueprint.caps.network = next;
+        } else if verb_eq(cap_tok, "audio") {
+            state.blueprint.caps.audio = next;
+        } else {
+            state.blueprint.caps.clipboard = next;
+        }
+        let caps = state.blueprint.caps.caps_list().join(", ");
+        state.set_status(format!("Blueprint capabilities: {caps}"), false);
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "bp.view") {
+        let a = args.trim();
+        let sub = if verb_eq(a, "overview") || a == "0" {
+            BlueprintSubView::Overview
+        } else if verb_eq(a, "markdown") || verb_eq(a, "md") || a == "1" {
+            BlueprintSubView::Markdown
+        } else if verb_eq(a, "cargo") || verb_eq(a, "toml") || a == "2" {
+            BlueprintSubView::CargoToml
+        } else if verb_eq(a, "semantic") || verb_eq(a, "rs") || a == "3" {
+            BlueprintSubView::SemanticRs
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        state.bp_sub = sub;
+        state.bp_scroll = 0;
+        state.set_status(format!("Blueprint view: {}", sub.label()), false);
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "bp.generate") {
+        state.regenerate_scaffold();
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "bp.scroll") {
+        return (handle_bp_scroll(state, args), SemanticSideEffect::None);
+    }
+
+    // Tab 3: BYOK Providers (Zero-Leak — raw API keys only accepted on masked Password node #88)
+    if verb_eq(verb, "prov.select") {
+        let a = args.trim();
+        let kind = if verb_eq(a, "openai") || a == "0" {
+            ByokKind::OpenAi
+        } else if verb_eq(a, "gemini") || a == "1" {
+            ByokKind::Gemini
+        } else if verb_eq(a, "anthropic") || verb_eq(a, "claude") || a == "2" {
+            ByokKind::Anthropic
+        } else if verb_eq(a, "ollama") || verb_eq(a, "local") || verb_eq(a, "local_ollama") || a == "3" {
+            ByokKind::LocalOllama
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        state.select_provider(kind);
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "prov.url") {
+        let txt = unquote_if_wrapped(args);
+        if txt.is_empty() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        state.active_profile_mut().endpoint_url = String::from(txt);
+        state.set_status(format!("Provider URL updated ({})", state.active_provider.short_name()), false);
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "prov.model") {
+        let txt = unquote_if_wrapped(args);
+        if txt.is_empty() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        state.active_profile_mut().model = String::from(txt);
+        state.recompile();
+        state.set_status(format!("Provider model: {txt}"), false);
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "prov.clear_key") {
+        state.clear_active_api_key();
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "prov.timeout") {
+        return (adjust_timeout(state, args), SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "prov.max_tokens") {
+        return (adjust_max_tokens(state, args), SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "prov.tls") {
+        let cur = state.active_profile().verify_tls;
+        let Some(next) = parse_bool_toggle(args, cur) else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        state.active_profile_mut().verify_tls = next;
+        state.set_status(
+            format!("TLS certificate verification: {}", if next { "ON" } else { "OFF" }),
+            false,
+        );
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "prov.meta") {
+        let cur = state.active_profile().include_meta_in_pack;
+        let Some(next) = parse_bool_toggle(args, cur) else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        state.active_profile_mut().include_meta_in_pack = next;
+        state.set_status(
+            format!("Include endpoint metadata in pack: {}", if next { "ON" } else { "OFF" }),
+            false,
+        );
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "prov.validate") {
+        state.validate_active_provider();
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "prov.reset") {
+        state.reset_active_provider();
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    // Global persistence & exports
+    if verb_eq(verb, "save") {
+        state.set_status(String::from("Saving workspace & redacted profiles..."), false);
+        return (SemanticOutcome::Ok, SemanticSideEffect::SaveWorkspace);
+    }
+
+    if verb_eq(verb, "export") {
+        let a = args.trim();
+        if verb_eq(a, "json") || verb_eq(a, "craft") || verb_eq(a, "pack") {
+            return (SemanticOutcome::Ok, SemanticSideEffect::ExportJson);
+        }
+        if verb_eq(a, "md") || verb_eq(a, "markdown") {
+            return (SemanticOutcome::Ok, SemanticSideEffect::ExportMd);
+        }
+        if verb_eq(a, "rs") || verb_eq(a, "rust") || verb_eq(a, "scaffold") {
+            return (SemanticOutcome::Ok, SemanticSideEffect::ExportRs);
+        }
+        if verb_eq(a, "pdf") {
+            return (SemanticOutcome::Ok, SemanticSideEffect::ExportPdf);
+        }
+        return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+    }
+
+    // Introspection commands (NEVER emit secrets)
+    if verb_eq(verb, "help") {
+        state.set_status(
+            String::from("Cmds: tab recipe stage title prompt style negative medium aspect seed steps cfg output compile copy bp.* prov.* save export"),
+            false,
+        );
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "schema") {
+        let lay = Layout::compute();
+        let js = schema_json(state, &lay);
+        state.set_status(
+            format!("Schema v3: {} cmds, {} bytes", COMMANDS.len(), js.len()),
+            false,
+        );
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "status") {
+        let p = state.active_profile();
+        state.set_status(
+            format!(
+                "tab={} | {} ({} {} ~{}tok) | bp={} | prov={} ({})",
+                tab_slug(state.tab),
+                truncate_ellipsis(&state.pipeline.title, 22),
+                state.pipeline.medium.label(),
+                state.pipeline.aspect.label(),
+                state.estimated_tokens,
+                sanitize_crate_id(&state.blueprint.crate_id),
+                p.kind.short_name(),
+                p.key_status_label(),
+            ),
+            false,
+        );
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    (SemanticOutcome::Unsupported, SemanticSideEffect::None)
 }
 
 #[allow(dead_code)]
@@ -599,6 +1619,17 @@ pub fn handle_semantic_act_with_effect(
     node_id: u32,
     action: SemanticAction<'_>,
 ) -> (SemanticOutcome, SemanticSideEffect) {
+    // 0. Root Command/Action Controller (`NID_APP_CTL = 1`) — supports Command + SetValue fallback
+    if node_id == NID_APP_CTL {
+        return match action {
+            SemanticAction::Command(cmd) | SemanticAction::SetValue(cmd) => {
+                execute_command(state, cmd)
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticSideEffect::None),
+            _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
+        };
+    }
+
     // Global toolbar controls
     match node_id {
         NODE_TAB_PIPELINE => {
@@ -677,11 +1708,21 @@ fn handle_pipeline_act(
     action: SemanticAction<'_>,
 ) -> (SemanticOutcome, SemanticSideEffect) {
     match node_id {
+        NODE_LIST_RECIPES => match action {
+            SemanticAction::Scroll(arg) => {
+                (handle_sidebar_scroll(state, arg), SemanticSideEffect::None)
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticSideEffect::None),
+            _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
+        },
         id if (NODE_RECIPE_BASE..NODE_RECIPE_BASE + CURATED_RECIPES.len() as u32).contains(&id) => {
             match action {
                 SemanticAction::Invoke | SemanticAction::Select | SemanticAction::Focus => {
                     state.apply_recipe((id - NODE_RECIPE_BASE) as usize);
                     (SemanticOutcome::Ok, SemanticSideEffect::None)
+                }
+                SemanticAction::Scroll(arg) => {
+                    (handle_sidebar_scroll(state, arg), SemanticSideEffect::None)
                 }
                 _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
             }
@@ -793,6 +1834,14 @@ fn handle_pipeline_act(
                 state.step_seed(-100);
                 (SemanticOutcome::Ok, SemanticSideEffect::None)
             }
+            SemanticAction::Adjust(arg) => (adjust_seed(state, arg), SemanticSideEffect::None),
+            _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
+        },
+        NODE_LBL_SEED_VAL => match action {
+            SemanticAction::Adjust(arg) | SemanticAction::SetValue(arg) => {
+                (adjust_seed(state, arg), SemanticSideEffect::None)
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticSideEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
         NODE_BTN_SEED_INC => match action {
@@ -800,6 +1849,7 @@ fn handle_pipeline_act(
                 state.step_seed(100);
                 (SemanticOutcome::Ok, SemanticSideEffect::None)
             }
+            SemanticAction::Adjust(arg) => (adjust_seed(state, arg), SemanticSideEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
         NODE_BTN_SEED_RAND => match action {
@@ -814,6 +1864,14 @@ fn handle_pipeline_act(
                 state.step_steps(-4);
                 (SemanticOutcome::Ok, SemanticSideEffect::None)
             }
+            SemanticAction::Adjust(arg) => (adjust_steps(state, arg), SemanticSideEffect::None),
+            _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
+        },
+        NODE_LBL_STEPS_VAL => match action {
+            SemanticAction::Adjust(arg) | SemanticAction::SetValue(arg) => {
+                (adjust_steps(state, arg), SemanticSideEffect::None)
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticSideEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
         NODE_BTN_STEPS_INC => match action {
@@ -821,6 +1879,7 @@ fn handle_pipeline_act(
                 state.step_steps(4);
                 (SemanticOutcome::Ok, SemanticSideEffect::None)
             }
+            SemanticAction::Adjust(arg) => (adjust_steps(state, arg), SemanticSideEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
         NODE_BTN_CFG_DEC => match action {
@@ -828,6 +1887,14 @@ fn handle_pipeline_act(
                 state.step_cfg(-5);
                 (SemanticOutcome::Ok, SemanticSideEffect::None)
             }
+            SemanticAction::Adjust(arg) => (adjust_cfg(state, arg), SemanticSideEffect::None),
+            _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
+        },
+        NODE_LBL_CFG_VAL => match action {
+            SemanticAction::Adjust(arg) | SemanticAction::SetValue(arg) => {
+                (adjust_cfg(state, arg), SemanticSideEffect::None)
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticSideEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
         NODE_BTN_CFG_INC => match action {
@@ -835,6 +1902,7 @@ fn handle_pipeline_act(
                 state.step_cfg(5);
                 (SemanticOutcome::Ok, SemanticSideEffect::None)
             }
+            SemanticAction::Adjust(arg) => (adjust_cfg(state, arg), SemanticSideEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
         NODE_BTN_OUTPUT_CYCLE => match action {
@@ -861,9 +1929,19 @@ fn handle_pipeline_act(
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
         NODE_DOC_COMPILED_PREVIEW => match action {
-            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticSideEffect::None),
+            SemanticAction::Focus | SemanticAction::Scroll(_) => {
+                (SemanticOutcome::Ok, SemanticSideEffect::None)
+            }
+            SemanticAction::SetValue(val) => {
+                state.pipeline.prompt_spec = String::from(val);
+                state.recompile();
+                (SemanticOutcome::Ok, SemanticSideEffect::None)
+            }
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
+        NODE_LBL_STAGE_HINT | NODE_LBL_TOKEN_EST => {
+            (SemanticOutcome::Unsupported, SemanticSideEffect::None)
+        }
         _ => (SemanticOutcome::NotFound, SemanticSideEffect::None),
     }
 }
@@ -874,6 +1952,13 @@ fn handle_blueprint_act(
     action: SemanticAction<'_>,
 ) -> (SemanticOutcome, SemanticSideEffect) {
     match node_id {
+        NODE_LIST_BP_PRESETS => match action {
+            SemanticAction::Scroll(arg) => {
+                (handle_sidebar_scroll(state, arg), SemanticSideEffect::None)
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticSideEffect::None),
+            _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
+        },
         id if (NODE_BP_PRESET_BASE..NODE_BP_PRESET_BASE + BLUEPRINT_PRESET_NAMES.len() as u32)
             .contains(&id) =>
         {
@@ -881,6 +1966,9 @@ fn handle_blueprint_act(
                 SemanticAction::Invoke | SemanticAction::Select | SemanticAction::Focus => {
                     state.apply_blueprint_preset((id - NODE_BP_PRESET_BASE) as usize);
                     (SemanticOutcome::Ok, SemanticSideEffect::None)
+                }
+                SemanticAction::Scroll(arg) => {
+                    (handle_sidebar_scroll(state, arg), SemanticSideEffect::None)
                 }
                 _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
             }
@@ -984,13 +2072,16 @@ fn handle_blueprint_act(
                 state.bp_scroll = state.bp_scroll.saturating_sub(4);
                 (SemanticOutcome::Ok, SemanticSideEffect::None)
             }
+            SemanticAction::Scroll(arg) => (handle_bp_scroll(state, arg), SemanticSideEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
         NODE_BTN_BP_SCROLL_DOWN => match action {
             SemanticAction::Invoke => {
-                state.bp_scroll = state.bp_scroll.saturating_add(4);
+                let max_s = state.bp_max_scroll();
+                state.bp_scroll = state.bp_scroll.saturating_add(4).min(max_s);
                 (SemanticOutcome::Ok, SemanticSideEffect::None)
             }
+            SemanticAction::Scroll(arg) => (handle_bp_scroll(state, arg), SemanticSideEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
         NODE_BTN_BP_COPY => match action {
@@ -999,8 +2090,12 @@ fn handle_blueprint_act(
         },
         NODE_DOC_BP_PREVIEW => match action {
             SemanticAction::Focus => (SemanticOutcome::Ok, SemanticSideEffect::None),
+            SemanticAction::Scroll(arg) => (handle_bp_scroll(state, arg), SemanticSideEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
+        NODE_LBL_SCAN_SUMMARY | NODE_LBL_BP_MODULES | NODE_LBL_BP_SEMANTIC | NODE_LBL_BP_EXPORTS => {
+            (SemanticOutcome::Unsupported, SemanticSideEffect::None)
+        }
         _ => (SemanticOutcome::NotFound, SemanticSideEffect::None),
     }
 }
@@ -1011,6 +2106,13 @@ fn handle_providers_act(
     action: SemanticAction<'_>,
 ) -> (SemanticOutcome, SemanticSideEffect) {
     match node_id {
+        NODE_LIST_PROVIDERS => match action {
+            SemanticAction::Scroll(arg) => {
+                (handle_sidebar_scroll(state, arg), SemanticSideEffect::None)
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticSideEffect::None),
+            _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
+        },
         id if (NODE_PROV_ITEM_BASE..NODE_PROV_ITEM_BASE + ByokKind::ALL.len() as u32)
             .contains(&id) =>
         {
@@ -1018,6 +2120,9 @@ fn handle_providers_act(
                 SemanticAction::Invoke | SemanticAction::Select | SemanticAction::Focus => {
                     state.select_provider(ByokKind::ALL[(id - NODE_PROV_ITEM_BASE) as usize]);
                     (SemanticOutcome::Ok, SemanticSideEffect::None)
+                }
+                SemanticAction::Scroll(arg) => {
+                    (handle_sidebar_scroll(state, arg), SemanticSideEffect::None)
                 }
                 _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
             }
@@ -1071,6 +2176,14 @@ fn handle_providers_act(
                 state.step_timeout(-5);
                 (SemanticOutcome::Ok, SemanticSideEffect::None)
             }
+            SemanticAction::Adjust(arg) => (adjust_timeout(state, arg), SemanticSideEffect::None),
+            _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
+        },
+        NODE_LBL_TIMEOUT_VAL => match action {
+            SemanticAction::Adjust(arg) | SemanticAction::SetValue(arg) => {
+                (adjust_timeout(state, arg), SemanticSideEffect::None)
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticSideEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
         NODE_BTN_TIMEOUT_INC => match action {
@@ -1078,6 +2191,7 @@ fn handle_providers_act(
                 state.step_timeout(5);
                 (SemanticOutcome::Ok, SemanticSideEffect::None)
             }
+            SemanticAction::Adjust(arg) => (adjust_timeout(state, arg), SemanticSideEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
         NODE_BTN_MAXTOK_DEC => match action {
@@ -1085,12 +2199,25 @@ fn handle_providers_act(
                 state.step_max_tokens(false);
                 (SemanticOutcome::Ok, SemanticSideEffect::None)
             }
+            SemanticAction::Adjust(arg) => {
+                (adjust_max_tokens(state, arg), SemanticSideEffect::None)
+            }
+            _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
+        },
+        NODE_LBL_MAXTOK_VAL => match action {
+            SemanticAction::Adjust(arg) | SemanticAction::SetValue(arg) => {
+                (adjust_max_tokens(state, arg), SemanticSideEffect::None)
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticSideEffect::None),
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
         NODE_BTN_MAXTOK_INC => match action {
             SemanticAction::Invoke => {
                 state.step_max_tokens(true);
                 (SemanticOutcome::Ok, SemanticSideEffect::None)
+            }
+            SemanticAction::Adjust(arg) => {
+                (adjust_max_tokens(state, arg), SemanticSideEffect::None)
             }
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
@@ -1138,9 +2265,14 @@ fn handle_providers_act(
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
         NODE_DOC_AUTH_PREVIEW => match action {
-            SemanticAction::Focus => (SemanticOutcome::Ok, SemanticSideEffect::None),
+            SemanticAction::Focus | SemanticAction::Scroll(_) => {
+                (SemanticOutcome::Ok, SemanticSideEffect::None)
+            }
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
+        NODE_LBL_SEC_GUARD | NODE_LBL_KEY_STATUS => {
+            (SemanticOutcome::Unsupported, SemanticSideEffect::None)
+        }
         _ => (SemanticOutcome::NotFound, SemanticSideEffect::None),
     }
 }

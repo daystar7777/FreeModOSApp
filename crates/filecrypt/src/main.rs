@@ -21,12 +21,21 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::FileCryptDoc::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use alloc::{string::String, vec::Vec};
-    use app_semantic::{Role, SemanticAction, SemanticOutcome, ST_INTERACTIVE, ST_SECRET};
+    use alloc::{format, string::String, vec::Vec};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE, SCHEMA_JSON_MAX,
+        ST_INTERACTIVE, ST_SECRET,
+    };
     use gui_core::Rect;
     use studio_io::{crc32, DiskFile, FsBackend, MemoryFs};
 
@@ -44,9 +53,10 @@ mod tests {
         DEFAULT_SHRED_STAGE_PATH, DEMO_SHOWCASE_KEY,
     };
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_COMPARE_HASH, NID_CONFIRM_PASS,
-        NID_DECRYPT_BTN, NID_DEMO_KEY, NID_ENCRYPT_BTN, NID_EXEC_SHRED, NID_EXPECTED_HASH,
-        NID_EXPORT_MANIFEST, NID_FILE_ROW_BASE, NID_HMAC_DEMO_KEY, NID_HMAC_KEY, NID_PASSPHRASE,
+        build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_APP_CTL,
+        NID_AUDIT_LIST, NID_COMPARE_HASH, NID_CONFIRM_PASS, NID_DECRYPT_BTN, NID_DEMO_KEY,
+        NID_ENCRYPT_BTN, NID_EXEC_SHRED, NID_EXPECTED_HASH, NID_EXPORT_MANIFEST, NID_FILE_LIST,
+        NID_FILE_ROW_BASE, NID_HMAC_DEMO_KEY, NID_HMAC_KEY, NID_KDF_FAST, NID_PASSPHRASE,
         NID_SHRED_CONFIRM_CB, NID_SHRED_UNLINK_CB, NID_SIGN_MAC, NID_STAGE_SHRED, NID_TAB_ENC,
         NID_TAB_HASH, NID_TAB_SHRED, NID_VERIFY_MAC, NID_VERIFY_MANIFEST, NID_WRITE_AUDIT,
     };
@@ -544,13 +554,19 @@ mod tests {
             }
         }
 
-        // Audit status bar, activity log, and exported markdown report
+        // Audit status bar, activity log, semantic log, and exported markdown report
         assert!(!doc.status.contains(sentinel_pass));
         assert!(!doc.status.contains(sentinel_hmac));
         for entry in &doc.audit_log {
             assert!(!entry.detail.contains(sentinel_pass));
             assert!(!entry.detail.contains(sentinel_hmac));
             assert!(!entry.target.contains(sentinel_pass));
+        }
+        for e in doc.sem_log.entries() {
+            assert!(!e.detail.contains(sentinel_pass), "PASS LEAK in sem_log: {:?}", e);
+            assert!(!e.detail.contains(sentinel_hmac), "HMAC LEAK in sem_log: {:?}", e);
+            assert!(!e.target.contains(sentinel_pass), "PASS LEAK in sem_log target: {:?}", e);
+            assert!(!e.target.contains(sentinel_hmac), "HMAC LEAK in sem_log target: {:?}", e);
         }
         let audit_bytes = fs.read_file(DEFAULT_AUDIT_PATH, 65_536).unwrap();
         let audit_md = core::str::from_utf8(&audit_bytes).unwrap();
@@ -569,7 +585,7 @@ mod tests {
         for tab in Tab::ALL {
             doc.active_tab = tab;
             let tree = build_semantic_tree(&doc);
-            tree.assert_valid(WIN_W, WIN_H);
+            tree.assert_valid_v3(WIN_W, WIN_H);
             assert!(
                 tree.len() <= 96,
                 "Tab {:?} exceeds 96 nodes: {}",
@@ -589,18 +605,23 @@ mod tests {
                 interactive_cnt
             );
 
-            // Every node must be strictly below titlebar and pairwise non-overlapping!
+            // Every non-controller node must be strictly below titlebar and sibling nodes pairwise non-overlapping!
             let nodes = tree.nodes();
             for (i, a) in nodes.iter().enumerate() {
-                assert!(
-                    a.rect.top >= TITLEBAR_H,
-                    "Tab {:?} node {} ('{}') overlaps titlebar: {:?}",
-                    tab,
-                    a.id,
-                    a.label,
-                    a.rect
-                );
+                if a.id != NID_APP_CTL {
+                    assert!(
+                        a.rect.top >= TITLEBAR_H,
+                        "Tab {:?} node {} ('{}') overlaps titlebar: {:?}",
+                        tab,
+                        a.id,
+                        a.label,
+                        a.rect
+                    );
+                }
                 for b in &nodes[i + 1..] {
+                    if a.parent_id == b.id || b.parent_id == a.id {
+                        continue;
+                    }
                     assert!(
                         !rects_overlap(a.rect, b.rect),
                         "Tab {:?} OVERLAPPING rects: node {} ('{}') {:?} vs node {} ('{}') {:?}",
@@ -741,7 +762,10 @@ mod tests {
             let vis_files = doc.visible_file_count();
             let vis_audit = doc.visible_audit_count();
             for node in tree.nodes() {
-                if (node.states & ST_INTERACTIVE) == 0 {
+                if (node.states & ST_INTERACTIVE) == 0
+                    || node.id == NID_APP_CTL
+                    || node.role == Role::ScrollArea
+                {
                     continue;
                 }
                 let cx = (node.rect.left + node.rect.right) / 2;
@@ -863,5 +887,244 @@ mod tests {
             assert!(tree.len() <= 96);
             assert!((35..=80).contains(&interactive));
         }
+    }
+
+    // ========================================================================
+    // 13. Semantic Control v3 Commands, SetValue Fallback, Scroll & Adjust
+    // ========================================================================
+
+    #[test]
+    fn semantic_v3_commands_set_value_fallback_scroll_and_adjust() {
+        let mut doc = FileCryptDoc::new();
+        let mut fs = MemoryFs::new();
+
+        let t0 = build_semantic_tree(&doc);
+        t0.assert_valid_v3(WIN_W, WIN_H);
+        let ctl = t0.find(NID_APP_CTL).expect("NID_APP_CTL missing");
+        assert_eq!(ctl.role, Role::Command);
+        assert_ne!(ctl.states & (CAP_COMMAND | CAP_SET_VALUE), 0);
+        let fl = t0.find(NID_FILE_LIST).expect("NID_FILE_LIST missing");
+        assert_eq!(fl.role, Role::ScrollArea);
+        assert_ne!(fl.states & CAP_SCROLL, 0);
+
+        // Adjust KDF preset via SemanticAction::Adjust
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_KDF_FAST, SemanticAction::Adjust("4096")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.kdf_preset, crate::model::KdfPreset::High4096);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_KDF_FAST, SemanticAction::Adjust("min")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.kdf_preset, crate::model::KdfPreset::Fast1024);
+
+        // Scroll file list & audit list
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_FILE_LIST, SemanticAction::Scroll("bottom")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_FILE_LIST, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+
+        // Execute comprehensive NID_APP_CTL command suite
+        for cmd in [
+            "kdf fast",
+            "new.note",
+            "sync",
+            "refresh",
+            "scope all",
+            "filter clear",
+            "file.select vault_demo.fmcrypt",
+            "pass.demo",
+            "verify_tag",
+            "decrypt",
+            "inspect",
+            "inspect output",
+            "file.select quarterly_budget.csv",
+            "pass.generate",
+            "opt confirm on",
+            "opt aad on",
+            "encrypt",
+            "tamper_test",
+            "roundtrip",
+            "tab hash",
+            "hash sha512",
+            "hash sha256",
+            "hash recompute",
+            "expected fill",
+            "hash compare",
+            "manifest export",
+            "manifest verify",
+            "hmac.demo",
+            "mac sign",
+            "mac verify",
+            "mac load",
+            "tab shred",
+            "shred stage",
+            "shred arm",
+            "shred unlink on",
+            "shred verify_p3 on",
+            "shred exec",
+            "shred verify",
+            "audit filter aead",
+            "audit filter all",
+            "audit scroll down",
+            "audit scroll top",
+            "audit export /home/cmd_audit.md",
+            "zeroize",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "filecrypt command failed: {cmd}"
+            );
+        }
+
+        // Scroll audit list directly via NID_AUDIT_LIST
+        let t_shred = build_semantic_tree(&doc);
+        t_shred.assert_valid_v3(WIN_W, WIN_H);
+        assert_eq!(t_shred.find(NID_AUDIT_LIST).unwrap().role, Role::ScrollArea);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_AUDIT_LIST, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+
+        // SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::SetValue("tab encrypt")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.active_tab, Tab::EncryptDecrypt);
+
+        // Reject malformed or unlabelled secret commands cleanly
+        for bad in ["", "unknown_verb", "tab invalid", "kdf 999", "pass.set raw_unlabelled", "hmac.set raw_unlabelled", "shred bogus"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {bad:?}"
+            );
+        }
+
+        assert!(fs.read_file("/home/cmd_audit.md", 65_536).is_ok());
+    }
+
+    // ========================================================================
+    // 14. Bounded Semantic Log v1 + Strict Passphrase/Key Redaction Verification
+    // ========================================================================
+
+    #[test]
+    fn semantic_logger_bounded_and_passphrase_redaction_strict() {
+        let secret_pw = "Vault-Ultra-Secret-Pass#9091!";
+        let secret_hmac = "Hmac-Ultra-Secret-Key#7721!";
+
+        let mut doc = FileCryptDoc::new();
+        let mut fs = MemoryFs::new();
+        let mut logger = SemanticLogger::new("filecrypt");
+
+        // 1. SetValue on Role::Password nodes MUST redact automatically in dispatch_action_logged
+        let t_enc = build_semantic_tree(&doc);
+        assert_eq!(
+            dispatch_action_logged(
+                NID_PASSPHRASE,
+                1,
+                Some(SemanticAction::SetValue(secret_pw)),
+                &mut logger,
+                1000,
+                Some(&t_enc),
+                |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(logger.last().unwrap().sensitive);
+        assert_eq!(logger.last().unwrap().detail, "[REDACTED]");
+
+        // 2. Command pass.set password=<SECRET> & hmac.set secret=<SECRET> MUST also redact!
+        let cmd_pw = format!("pass.set password={secret_pw}");
+        assert_eq!(
+            dispatch_action_logged(
+                NID_APP_CTL,
+                2,
+                Some(SemanticAction::SetValue(&cmd_pw)),
+                &mut logger,
+                1100,
+                Some(&t_enc),
+                |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert!(logger.last().unwrap().sensitive);
+        assert_eq!(logger.last().unwrap().detail, "[REDACTED]");
+
+        let cmd_hmac = format!("hmac.set secret={secret_hmac}");
+        assert_eq!(
+            dispatch_action_logged(
+                NID_APP_CTL,
+                3,
+                Some(SemanticAction::Command(&cmd_hmac)),
+                &mut logger,
+                1200,
+                Some(&t_enc),
+                |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(logger.last().unwrap().sensitive);
+        assert_eq!(logger.last().unwrap().detail, "[REDACTED]");
+
+        // 3. Verify ZERO occurrences of either secret across both logger & doc.sem_log & doc.status!
+        for e in logger.entries().iter().chain(doc.sem_log.entries().iter()) {
+            assert!(!e.detail.contains(secret_pw), "secret_pw leaked in log: {:?}", e);
+            assert!(!e.detail.contains(secret_hmac), "secret_hmac leaked in log: {:?}", e);
+            assert!(!e.target.contains(secret_pw), "secret_pw leaked in target: {:?}", e);
+            assert!(!e.target.contains(secret_hmac), "secret_hmac leaked in target: {:?}", e);
+        }
+        assert!(!doc.status.contains(secret_pw));
+        assert!(!doc.status.contains(secret_hmac));
+
+        // 4. Standard bounded + redaction contract check
+        assert_logger_bounded_and_redacted(&mut logger);
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+    }
+
+    // ========================================================================
+    // 15. Compact Semantic Control v3 JSON Schema (<= 8 KiB & Checked-In Sync)
+    // ========================================================================
+
+    #[test]
+    fn semantic_schema_json_valid_bounded_and_synced() {
+        let doc = FileCryptDoc::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "filecrypt schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"filecrypt\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                json.contains(&needle),
+                "filecrypt schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in filecrypt/semantic.schema.json must match schema_json(&FileCryptDoc::new())"
+        );
     }
 }

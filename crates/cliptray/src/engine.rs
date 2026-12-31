@@ -6,6 +6,7 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use app_semantic::SemanticLogger;
 
 pub const MAX_HISTORY_ITEMS: usize = 200;
 pub const MAX_CLIP_BYTES: usize = 64 * 1024;
@@ -267,6 +268,7 @@ pub struct ClipTrayEngine {
     pub status_msg: String,
     pub status_tone: StatusTone,
     pub compose: Option<ComposeState>,
+    pub sem_log: SemanticLogger,
 }
 
 impl Default for ClipTrayEngine {
@@ -297,6 +299,7 @@ impl ClipTrayEngine {
             status_msg: String::from("Ready — monitoring FreeModOS clipboard"),
             status_tone: StatusTone::Neutral,
             compose: None,
+            sem_log: SemanticLogger::new("cliptray"),
         }
     }
 
@@ -660,6 +663,13 @@ impl ClipTrayEngine {
 
     pub fn cycle_sort(&mut self, visible_rows: usize) {
         self.sort = self.sort.next();
+        self.confirm_clear = false;
+        self.ensure_valid_selection(visible_rows);
+        self.set_status(format!("Order changed — {}", self.sort.label()), StatusTone::Neutral);
+    }
+
+    pub fn set_sort(&mut self, mode: SortMode, visible_rows: usize) {
+        self.sort = mode;
         self.confirm_clear = false;
         self.ensure_valid_selection(visible_rows);
         self.set_status(format!("Order changed — {}", self.sort.label()), StatusTone::Neutral);
@@ -1082,6 +1092,9 @@ pub fn looks_like_secret(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return false;
+    }
+    if app_semantic::contains_secret_pattern(trimmed) {
+        return true;
     }
     if trimmed.contains("-----BEGIN ") && trimmed.contains("PRIVATE KEY-----") {
         return true;

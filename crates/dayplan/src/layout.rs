@@ -14,6 +14,9 @@ pub const TASK_VISIBLE_ROWS: usize = 6;
 pub const FOCUS_PICKER_ROWS: usize = 4;
 pub const ICS_PREVIEW_LINES: usize = 21;
 
+// Reserved titlebar App Controller (y: 4..28)
+pub const APP_CTL_RECT: Rect = Rect::from_xywh(8, 4, 220, 24);
+
 // Top header bar (y: 32..76)
 pub const HEADER_BAR: Rect = Rect::new(1, 32, 819, 76);
 pub const BTN_TODAY_TOP: Rect = Rect::from_xywh(686, 41, 56, 26);

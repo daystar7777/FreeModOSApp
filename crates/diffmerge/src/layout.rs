@@ -75,6 +75,10 @@ pub enum HitTarget {
 
 // ---- Structural Bars ----
 
+pub const fn app_control_rect() -> Rect {
+    Rect::from_xywh(1, 1, WIDTH as i32 - 2, TITLEBAR_H - 2)
+}
+
 pub const fn toolbar_rect() -> Rect {
     Rect::from_xywh(1, TOOLBAR_Y, WIDTH as i32 - 2, TOOLBAR_H)
 }

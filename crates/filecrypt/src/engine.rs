@@ -9,6 +9,22 @@ use alloc::{
     vec,
     vec::Vec,
 };
+use app_semantic::{LogActor, SemanticLogger};
+
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 
 use crate::crypto::{
     chacha20_block, chacha20_fill_prng, ct_eq, decrypt_fmcrypt, encrypt_fmcrypt,
@@ -87,6 +103,9 @@ pub struct FileCryptDoc {
     // Clipboard staging (non-secret hashes/tags only!) & status bar
     pub pending_clipboard: Option<String>,
     pub status: String,
+
+    // Bounded Semantic Log v1 (strictly zero-leak: passphrases & keys NEVER logged)
+    pub sem_log: SemanticLogger,
 }
 
 impl Drop for FileCryptDoc {
@@ -172,6 +191,7 @@ impl FileCryptDoc {
             status: String::from(
                 "Ready — 4 showcase files loaded (ChaCha20-Poly1305 AEAD, SHA-256, PBKDF2-1024)",
             ),
+            sem_log: SemanticLogger::new("filecrypt"),
         };
 
         doc.push_audit(
@@ -244,6 +264,13 @@ impl FileCryptDoc {
             "Passphrase updated (masked, strength: {}, ~{} bits)",
             s.label, s.entropy_bits
         );
+        self.sem_log.log_secret(
+            now_ms(),
+            LogActor::App,
+            crate::semantic::NID_PASSPHRASE,
+            "pass.set",
+            "Encryption Passphrase",
+        );
     }
 
     pub fn set_confirm_passphrase(&mut self, value: &str) {
@@ -258,6 +285,13 @@ impl FileCryptDoc {
             "Confirm passphrase updated (masked, match: {})",
             if matched { "YES" } else { "NO" }
         );
+        self.sem_log.log_secret(
+            now_ms(),
+            LogActor::App,
+            crate::semantic::NID_CONFIRM_PASS,
+            "confirm.set",
+            "Confirm Passphrase",
+        );
     }
 
     pub fn set_hmac_key(&mut self, value: &str) {
@@ -270,6 +304,13 @@ impl FileCryptDoc {
         self.status = format!(
             "HMAC signing key updated (masked, {} chars)",
             self.hmac_key_len()
+        );
+        self.sem_log.log_secret(
+            now_ms(),
+            LogActor::App,
+            crate::semantic::NID_HMAC_KEY,
+            "hmac.set",
+            "HMAC Signing Key",
         );
     }
 
@@ -314,6 +355,13 @@ impl FileCryptDoc {
         zeroize_string(&mut self.passphrase);
         zeroize_string(&mut self.confirm_passphrase);
         self.status = String::from("Passphrase buffers volatile-zeroized");
+        self.sem_log.log_secret(
+            now_ms(),
+            LogActor::App,
+            crate::semantic::NID_CLEAR_PASS,
+            "pass.clear",
+            "Passphrase Buffers",
+        );
         self.push_audit(
             AuditCategory::Security,
             true,
@@ -325,6 +373,13 @@ impl FileCryptDoc {
     pub fn clear_hmac_key(&mut self) {
         zeroize_string(&mut self.hmac_key);
         self.status = String::from("HMAC signing key volatile-zeroized");
+        self.sem_log.log_secret(
+            now_ms(),
+            LogActor::App,
+            crate::semantic::NID_HMAC_CLEAR_KEY,
+            "hmac.clear",
+            "HMAC Signing Key",
+        );
         self.push_audit(
             AuditCategory::Security,
             true,
@@ -339,6 +394,13 @@ impl FileCryptDoc {
         zeroize_string(&mut self.hmac_key);
         self.reseed_entropy();
         self.status = String::from("All secret keys & passphrase buffers volatile-zeroized");
+        self.sem_log.log_secret(
+            now_ms(),
+            LogActor::App,
+            crate::semantic::NID_CLEAR_KEYS,
+            "keys.zeroize",
+            "All Secret Keys",
+        );
         self.push_audit(
             AuditCategory::Security,
             true,
@@ -361,6 +423,13 @@ impl FileCryptDoc {
             "Generated CSPRNG passphrase into masked fields ({}, ~{} bits)",
             st.label, st.entropy_bits
         );
+        self.sem_log.log_secret(
+            now_ms(),
+            LogActor::App,
+            crate::semantic::NID_GEN_PASS,
+            "pass.generate",
+            "CSPRNG Passphrase",
+        );
         self.push_audit(
             AuditCategory::Security,
             true,
@@ -379,6 +448,13 @@ impl FileCryptDoc {
             "Loaded showcase demo vault key (masked, ~{} bits — ready to decrypt vault_demo.fmcrypt)",
             st.entropy_bits
         );
+        self.sem_log.log_secret(
+            now_ms(),
+            LogActor::App,
+            crate::semantic::NID_DEMO_KEY,
+            "pass.demo",
+            "Demo Vault Key",
+        );
         self.push_audit(
             AuditCategory::Security,
             true,
@@ -391,6 +467,13 @@ impl FileCryptDoc {
         zeroize_string(&mut self.hmac_key);
         self.hmac_key.push_str(DEMO_HMAC_KEY);
         self.status = String::from("Loaded showcase demo HMAC key into masked field");
+        self.sem_log.log_secret(
+            now_ms(),
+            LogActor::App,
+            crate::semantic::NID_HMAC_DEMO_KEY,
+            "hmac.demo",
+            "Demo HMAC Key",
+        );
         self.push_audit(
             AuditCategory::Security,
             true,
@@ -1617,6 +1700,20 @@ Ready for 3-pass overwrite (0x00 -> 0xFF -> ChaCha20 PRNG).\n";
         });
         self.selected_audit_seq = seq;
         self.clamp_audit_scroll();
+        let ts = now_ms();
+        let verb = match category {
+            AuditCategory::Aead => "aead",
+            AuditCategory::HashMac => "hash_mac",
+            AuditCategory::Shred => "shred",
+            AuditCategory::Security => "security",
+        };
+        if !ok {
+            self.sem_log.log_error(ts, 0, verb, target, detail);
+        } else if target.starts_with('/') {
+            self.sem_log.log_file(ts, LogActor::App, verb, target, detail);
+        } else {
+            self.sem_log.log_state(ts, verb, target, detail);
+        }
     }
 
     pub fn filtered_audit_indices(&self) -> Vec<usize> {

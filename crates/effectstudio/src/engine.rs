@@ -7,12 +7,27 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::Rect;
 use studio_io::{encode_animated_gif, encode_png, FsBackend, RgbaImage};
 
 use crate::comp::{Composition, LayerKind};
 use crate::ecomp::{read_ecomp, write_ecomp};
 use crate::vfx::{VfxKind, VfxStack};
+
+#[inline]
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
+
+pub const TITLEBAR_H: i32 = 32;
 
 pub const WIN_X: i32 = 62;
 pub const WIN_Y: i32 = 48;
@@ -173,6 +188,7 @@ pub enum Hit {
 
 #[derive(Debug, Clone)]
 pub struct Layout {
+    pub app_control: Rect,
     // Row 1 Toolbar
     pub toolbar: Rect,
     pub btn_new: Rect,
@@ -246,6 +262,7 @@ pub struct Layout {
 }
 
 pub fn layout() -> Layout {
+    let app_control = Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H);
     let toolbar = Rect::from_xywh(8, 36, 884, 32);
     let btn_new = Rect::from_xywh(14, 40, 42, 24);
     let btn_save = Rect::from_xywh(60, 40, 48, 24);
@@ -362,6 +379,7 @@ pub fn layout() -> Layout {
     let status_bar = Rect::from_xywh(8, 572, 884, 22);
 
     Layout {
+        app_control,
         toolbar,
         btn_new,
         btn_save,
@@ -521,12 +539,27 @@ pub struct AppState {
     pub filename: String,
     pub home_files: Vec<HomeFileEntry>,
     pub status: String,
+    pub sem_log: SemanticLogger,
 }
 
 impl AppState {
     pub fn new() -> Self {
         let comp = Composition::new_showcase();
         let preview = comp.render_frame(comp.playhead);
+        let mut sem_log = SemanticLogger::new("effectstudio");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "effectstudio",
+            &format!("{}x{} {}f @ {}fps", comp.width, comp.height, comp.frames, comp.fps),
+        );
         Self {
             comp,
             preview,
@@ -538,6 +571,7 @@ impl AppState {
             filename: String::from("motion_comp.ecomp"),
             home_files: Vec::new(),
             status: String::from("Ready — 4-layer Cosmic Showcase (240x135 @ 12 FPS, 48 frames)"),
+            sem_log,
         }
     }
 
@@ -820,16 +854,49 @@ impl AppState {
     pub fn save_ecomp(&mut self, fs: &mut impl FsBackend) -> Result<String, String> {
         let path = format!("/home/{}.ecomp", self.file_stem());
         let json = write_ecomp(&self.comp);
-        fs.write_file(&path, json.as_bytes())?;
-        self.refresh_home_files(fs);
-        self.status = format!("Saved {} ({} B)", path, json.len());
-        Ok(path)
+        match fs.write_file(&path, json.as_bytes()) {
+            Ok(()) => {
+                self.refresh_home_files(fs);
+                self.status = format!("Saved {} ({} B)", path, json.len());
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "ecomp.save",
+                    &path,
+                    &format!("{}B {} layers", json.len(), self.comp.layers.len()),
+                );
+                Ok(path)
+            }
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "ecomp.save", &path, &e);
+                Err(e)
+            }
+        }
     }
 
     pub fn load_ecomp_path(&mut self, path: &str, fs: &impl FsBackend) -> Result<(), String> {
-        let raw = fs.read_file(path, 2 * 1024 * 1024)?;
-        let text = core::str::from_utf8(&raw).map_err(|_| String::from("Invalid UTF-8 .ecomp"))?;
-        let loaded = read_ecomp(text)?;
+        let raw = match fs.read_file(path, 2 * 1024 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "ecomp.load", path, &e);
+                return Err(e);
+            }
+        };
+        let text = match core::str::from_utf8(&raw) {
+            Ok(t) => t,
+            Err(_) => {
+                let err = String::from("Invalid UTF-8 .ecomp");
+                self.sem_log.log_error(now_ms(), 0, "ecomp.load", path, &err);
+                return Err(err);
+            }
+        };
+        let loaded = match read_ecomp(text) {
+            Ok(c) => c,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "ecomp.load", path, &e);
+                return Err(e);
+            }
+        };
         self.playing = false;
         self.comp = loaded;
         self.ensure_active_layer_visible();
@@ -844,6 +911,13 @@ impl AppState {
             self.comp.frames,
             self.comp.fps
         );
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "ecomp.load",
+            path,
+            &format!("{} layers {}f", self.comp.layers.len(), self.comp.frames),
+        );
         Ok(())
     }
 
@@ -856,43 +930,85 @@ impl AppState {
     pub fn export_gif(&mut self, fs: &mut impl FsBackend) -> Result<String, String> {
         let path = format!("/home/{}.gif", self.file_stem());
         let bytes = self.build_animated_gif_bytes();
-        fs.write_file(&path, &bytes)?;
-        self.refresh_home_files(fs);
-        self.status = format!(
-            "Exported GIF89a {} ({}f, {} KiB)",
-            path,
-            self.comp.frames,
-            (bytes.len() + 512) / 1024
-        );
-        Ok(path)
+        match fs.write_file(&path, &bytes) {
+            Ok(()) => {
+                self.refresh_home_files(fs);
+                self.status = format!(
+                    "Exported GIF89a {} ({}f, {} KiB)",
+                    path,
+                    self.comp.frames,
+                    (bytes.len() + 512) / 1024
+                );
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "export.gif",
+                    &path,
+                    &format!("{}B {}f", bytes.len(), self.comp.frames),
+                );
+                Ok(path)
+            }
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "export.gif", &path, &e);
+                Err(e)
+            }
+        }
     }
 
     pub fn export_png(&mut self, fs: &mut impl FsBackend) -> Result<String, String> {
         let path = format!("/home/{}.png", self.file_stem());
         let bytes = self.build_frame_png_bytes();
-        fs.write_file(&path, &bytes)?;
-        self.refresh_home_files(fs);
-        self.status = format!(
-            "Exported PNG {} (F{:02}, {} KiB)",
-            path,
-            self.comp.playhead + 1,
-            (bytes.len() + 512) / 1024
-        );
-        Ok(path)
+        match fs.write_file(&path, &bytes) {
+            Ok(()) => {
+                self.refresh_home_files(fs);
+                self.status = format!(
+                    "Exported PNG {} (F{:02}, {} KiB)",
+                    path,
+                    self.comp.playhead + 1,
+                    (bytes.len() + 512) / 1024
+                );
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "export.png",
+                    &path,
+                    &format!("{}B F{:02}", bytes.len(), self.comp.playhead + 1),
+                );
+                Ok(path)
+            }
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "export.png", &path, &e);
+                Err(e)
+            }
+        }
     }
 
     pub fn export_strip(&mut self, fs: &mut impl FsBackend) -> Result<String, String> {
         let path = format!("/home/{}_strip.png", self.file_stem());
         let bytes = self.build_strip_png_bytes();
-        fs.write_file(&path, &bytes)?;
-        self.refresh_home_files(fs);
-        self.status = format!(
-            "Exported PNG Strip {} ({}f, {} KiB)",
-            path,
-            STRIP_FRAMES,
-            (bytes.len() + 512) / 1024
-        );
-        Ok(path)
+        match fs.write_file(&path, &bytes) {
+            Ok(()) => {
+                self.refresh_home_files(fs);
+                self.status = format!(
+                    "Exported PNG Strip {} ({}f, {} KiB)",
+                    path,
+                    STRIP_FRAMES,
+                    (bytes.len() + 512) / 1024
+                );
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "export.strip",
+                    &path,
+                    &format!("{}B {}f", bytes.len(), STRIP_FRAMES),
+                );
+                Ok(path)
+            }
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "export.strip", &path, &e);
+                Err(e)
+            }
+        }
     }
 
     pub fn refresh_home_files(&mut self, fs: &impl FsBackend) {

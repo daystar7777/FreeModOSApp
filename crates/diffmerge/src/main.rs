@@ -21,6 +21,7 @@ mod app {
     use alloc::string::String;
     use alloc::vec::Vec;
 
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
     use gui_core::Font8x16;
     use uitk::{clipboard, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use userlib::syscall;
@@ -30,9 +31,9 @@ mod app {
         VK_NEXT, VK_PRIOR, VK_RIGHT, VK_TAB, VK_UP, WS_VISIBLE,
     };
 
-    use crate::engine::{DiffMergeApp, FocusArea, Preset};
+    use crate::engine::{now_ms, DiffMergeApp, FocusArea, Preset};
     use crate::layout::{HitTarget, HEIGHT, WIDTH, WIN_X, WIN_Y};
-    use crate::semantic;
+    use crate::semantic::{self, node_id};
     use crate::ui;
 
     const SAMPLE_LEFT_PATH: &str = "/home/sample.txt";
@@ -123,24 +124,66 @@ mod app {
         }
     }
 
-    fn perform_load_home(app: &mut DiffMergeApp) {
+    fn perform_load_home(app: &mut DiffMergeApp, actor: LogActor) {
+        let ts = now_ms();
         if let Some((ln, ltxt, rn, rtxt)) = try_load_any_two_home_files() {
             let note = format!("Loaded {} vs {}", ln, rn);
             app.load_external_pair(&ln, &ltxt, &rn, &rtxt, Preset::HomeSamples, &note);
+            app.sem_log.log_file(
+                ts,
+                actor,
+                "file.load",
+                &ln,
+                &format!("vs {} ({} hunks)", rn, app.diff.hunks.len()),
+            );
         } else {
             app.load_builtin_preset(Preset::HomeSamples);
             app.status_msg = String::from(
                 "Loaded built-in /home samples (/home/sample.txt & sample2.txt absent)",
             );
+            app.sem_log.log_file(
+                ts,
+                actor,
+                "file.load_fallback",
+                "/home",
+                "built-in samples",
+            );
         }
     }
 
-    fn perform_save_merged(app: &mut DiffMergeApp) {
+    fn perform_load_paths(app: &mut DiffMergeApp, left_path: &str, right_path: &str, actor: LogActor) {
+        let ts = now_ms();
+        let Some(ltxt) = read_utf8_file(left_path) else {
+            app.status_msg = format!("Load failed: cannot read {}", left_path);
+            app.sem_log
+                .log_error(ts, node_id::BTN_LOAD_HOME, "file.load", left_path, "read failed");
+            return;
+        };
+        let Some(rtxt) = read_utf8_file(right_path) else {
+            app.status_msg = format!("Load failed: cannot read {}", right_path);
+            app.sem_log
+                .log_error(ts, node_id::BTN_LOAD_HOME, "file.load", right_path, "read failed");
+            return;
+        };
+        let note = format!("Loaded {} vs {}", left_path, right_path);
+        app.load_external_pair(left_path, &ltxt, right_path, &rtxt, Preset::HomeSamples, &note);
+        app.sem_log.log_file(
+            ts,
+            actor,
+            "file.load",
+            left_path,
+            &format!("vs {} ({} hunks)", right_path, app.diff.hunks.len()),
+        );
+    }
+
+    fn perform_save_merged(app: &mut DiffMergeApp, custom_path: Option<&str>, actor: LogActor) {
+        let ts = now_ms();
         let _ = syscall::mkdir(APPDATA_ROOT.as_bytes());
         let _ = syscall::mkdir(APPDATA_DIR.as_bytes());
+        let out_path = custom_path.unwrap_or(MERGED_OUT_PATH);
         let content = app.merged_right_text();
         let flags = abi::O_CREAT | abi::O_WRONLY | abi::O_TRUNC;
-        let ok = match syscall::open(MERGED_OUT_PATH.as_bytes(), flags) {
+        let ok = match syscall::open(out_path.as_bytes(), flags) {
             Ok(fd) => {
                 let wr = userlib::io::write_all(fd, content.as_bytes()).is_ok();
                 let _ = syscall::close(fd);
@@ -148,7 +191,90 @@ mod app {
             }
             Err(_) => false,
         };
-        app.mark_save_outcome(ok, content.len(), MERGED_OUT_PATH);
+        app.mark_save_outcome(ok, content.len(), out_path);
+        if ok {
+            app.sem_log.log_file(
+                ts,
+                actor,
+                "file.save",
+                out_path,
+                &format!("{}B {} lines", content.len(), app.right_lines.len()),
+            );
+        } else {
+            app.sem_log
+                .log_error(ts, node_id::BTN_SAVE_RIGHT, "file.save", out_path, "write failed");
+        }
+    }
+
+    fn perform_copy_patch(app: &mut DiffMergeApp, actor: LogActor) {
+        let ts = now_ms();
+        let patch = app.unified_patch_text();
+        if patch.is_empty() {
+            app.status_msg = String::from("No diff patch to copy (files identical)");
+        } else {
+            let _ = clipboard::fs_set_text(&patch);
+            app.status_msg = format!(
+                "Copied unified patch ({} bytes) to clipboard",
+                patch.len()
+            );
+        }
+        app.sem_log.log_file(
+            ts,
+            actor,
+            "patch.copy",
+            "clipboard",
+            &format!("{}B", patch.len()),
+        );
+    }
+
+    fn log_exit(app: &mut DiffMergeApp, client: &mut GuiClient, wid: u32, reason: &str) {
+        app.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "diffmerge",
+            reason,
+        );
+        let _ = app.sem_log.flush_to_os(client, wid);
+    }
+
+    fn log_click_human(app: &mut DiffMergeApp, target: HitTarget) {
+        let ts = now_ms();
+        let (nid, verb, tgt) = match target {
+            HitTarget::TabSideBySide => (node_id::TAB_SIDE_BY_SIDE, "view", "Side-by-Side"),
+            HitTarget::TabUnified => (node_id::TAB_UNIFIED, "view", "Unified Patch"),
+            HitTarget::PrevHunk => (node_id::BTN_PREV_HUNK, "hunk.prev", "Prev Hunk"),
+            HitTarget::NextHunk => (node_id::BTN_NEXT_HUNK, "hunk.next", "Next Hunk"),
+            HitTarget::CopyLeftToRight => (node_id::BTN_COPY_L2R, "merge.l2r", "Copy L->R"),
+            HitTarget::CopyRightToLeft => (node_id::BTN_COPY_R2L, "merge.r2l", "Copy R->L"),
+            HitTarget::SwapSides => (node_id::BTN_SWAP, "swap", "Swap Sides"),
+            HitTarget::ToggleIgnoreSpace => {
+                (node_id::CHK_IGNORE_WS, "ignore_ws", "Ignore Whitespace")
+            }
+            HitTarget::LoadHome => (node_id::BTN_LOAD_HOME, "load", "Load /home"),
+            HitTarget::SaveRight => (node_id::BTN_SAVE_RIGHT, "save", "Save Right"),
+            HitTarget::PresetRust => (node_id::PRESET_RUST, "preset", "Rust Refactor"),
+            HitTarget::PresetConfig => (node_id::PRESET_CONFIG, "preset", "Config Diff"),
+            HitTarget::PresetHome => (node_id::PRESET_HOME, "preset", "/home Samples"),
+            HitTarget::UndoMerge => (node_id::BTN_UNDO, "undo", "Undo"),
+            HitTarget::CenterMergeL2R(_) => (node_id::DIFF_VIEWPORT, "merge.l2r", "Gutter Merge"),
+            HitTarget::SideRow(_) => (node_id::DOC_LEFT, "row.select", "Side Row"),
+            HitTarget::UnifiedRow(_) => (node_id::DOC_UNIFIED, "row.select", "Unified Row"),
+            HitTarget::Minimap => (node_id::MINIMAP_SLIDER, "scroll", "Minimap"),
+            HitTarget::HunkCard(slot) => (
+                node_id::HUNK_ITEM_BASE + slot as u32,
+                "hunk.select",
+                "Hunk Card",
+            ),
+        };
+        let detail = app.status_msg.clone();
+        app.sem_log.log_human(ts, nid, verb, tgt, &detail);
     }
 
     fn draw_frame(
@@ -197,6 +323,13 @@ mod app {
                 Preset::HomeSamples,
                 "Loaded /home/sample.txt vs /home/sample2.txt",
             );
+            app.sem_log.log_file(
+                now_ms(),
+                LogActor::App,
+                "file.load",
+                &ln,
+                &format!("vs {} ({} hunks)", rn, app.diff.hunks.len()),
+            );
         }
 
         let mut hover: Option<HitTarget> = None;
@@ -207,6 +340,7 @@ mod app {
 
         draw_frame(&mut client, &mut win, &font, &app, hover);
         semantic::build_semantic_tree(&app).commit_if_changed(&mut client, &win, &mut semantic_hash);
+        let _ = app.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -218,6 +352,7 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
+                        log_exit(&mut app, &mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -231,78 +366,172 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::SemanticAct(act) => {
+                        let pre_tree = semantic::build_semantic_tree(&app);
                         let mut do_load = false;
+                        let mut load_paths: Option<(String, String)> = None;
                         let mut do_save = false;
-                        let mutated = app_semantic::dispatch_semantic_act(
+                        let mut save_path: Option<String> = None;
+                        let mut do_copy_patch = false;
+                        let mut log =
+                            core::mem::replace(&mut app.sem_log, SemanticLogger::new("diffmerge"));
+                        let mutated = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut log,
+                            now_ms(),
+                            Some(&pre_tree),
                             |nid, a| {
                                 let eff = semantic::handle_semantic_act(&mut app, nid, a);
                                 do_load |= eff.load_home;
+                                if eff.load_paths.is_some() {
+                                    load_paths = eff.load_paths;
+                                }
                                 do_save |= eff.save_merged;
+                                if eff.save_path.is_some() {
+                                    save_path = eff.save_path;
+                                }
+                                do_copy_patch |= eff.copy_patch;
                                 eff.outcome
                             },
                         );
+                        let domain_log = core::mem::replace(&mut app.sem_log, log);
+                        semantic::merge_semantic_log(&mut app.sem_log, &domain_log);
                         if mutated {
                             if do_load {
-                                perform_load_home(&mut app);
+                                perform_load_home(&mut app, LogActor::Agent);
+                            }
+                            if let Some((lp, rp)) = load_paths {
+                                perform_load_paths(&mut app, &lp, &rp, LogActor::Agent);
                             }
                             if do_save {
-                                perform_save_merged(&mut app);
+                                perform_save_merged(
+                                    &mut app,
+                                    save_path.as_deref(),
+                                    LogActor::Agent,
+                                );
+                            }
+                            if do_copy_patch {
+                                perform_copy_patch(&mut app, LogActor::Agent);
                             }
                             redraw = true;
                         }
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            log_exit(&mut app, &mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
                         let ctrl = (k.modifiers & MOD_CTRL) != 0;
+                        let ts = now_ms();
                         match k.vk {
                             VK_UP => {
                                 if app.scroll_by(-1) {
+                                    app.sem_log.log_human(
+                                        ts,
+                                        node_id::DIFF_VIEWPORT,
+                                        "scroll",
+                                        "viewport",
+                                        &format!("row={}", app.scroll_row),
+                                    );
                                     redraw = true;
                                 }
                             }
                             VK_DOWN => {
                                 if app.scroll_by(1) {
+                                    app.sem_log.log_human(
+                                        ts,
+                                        node_id::DIFF_VIEWPORT,
+                                        "scroll",
+                                        "viewport",
+                                        &format!("row={}", app.scroll_row),
+                                    );
                                     redraw = true;
                                 }
                             }
                             VK_PRIOR => {
                                 if app.scroll_by(-12) {
+                                    app.sem_log.log_human(
+                                        ts,
+                                        node_id::DIFF_VIEWPORT,
+                                        "scroll",
+                                        "viewport",
+                                        &format!("row={}", app.scroll_row),
+                                    );
                                     redraw = true;
                                 }
                             }
                             VK_NEXT => {
                                 if app.scroll_by(12) {
+                                    app.sem_log.log_human(
+                                        ts,
+                                        node_id::DIFF_VIEWPORT,
+                                        "scroll",
+                                        "viewport",
+                                        &format!("row={}", app.scroll_row),
+                                    );
                                     redraw = true;
                                 }
                             }
                             VK_HOME => {
                                 if app.scroll_home() {
+                                    app.sem_log.log_human(
+                                        ts,
+                                        node_id::DIFF_VIEWPORT,
+                                        "scroll",
+                                        "viewport",
+                                        "top",
+                                    );
                                     redraw = true;
                                 }
                             }
                             VK_END => {
                                 if app.scroll_end() {
+                                    app.sem_log.log_human(
+                                        ts,
+                                        node_id::DIFF_VIEWPORT,
+                                        "scroll",
+                                        "viewport",
+                                        "bottom",
+                                    );
                                     redraw = true;
                                 }
                             }
                             VK_LEFT => {
                                 if app.hscroll_by(-4) {
+                                    app.sem_log.log_human(
+                                        ts,
+                                        node_id::DIFF_VIEWPORT,
+                                        "hscroll",
+                                        "viewport",
+                                        &format!("col={}", app.hscroll_chars),
+                                    );
                                     redraw = true;
                                 }
                             }
                             VK_RIGHT => {
                                 if app.hscroll_by(4) {
+                                    app.sem_log.log_human(
+                                        ts,
+                                        node_id::DIFF_VIEWPORT,
+                                        "hscroll",
+                                        "viewport",
+                                        &format!("col={}", app.hscroll_chars),
+                                    );
                                     redraw = true;
                                 }
                             }
                             VK_TAB => {
                                 if app.toggle_view_mode() {
+                                    let detail = app.status_msg.clone();
+                                    app.sem_log.log_human(
+                                        ts,
+                                        node_id::TAB_SIDE_BY_SIDE,
+                                        "key.view",
+                                        "View Mode",
+                                        &detail,
+                                    );
                                     redraw = true;
                                 }
                             }
@@ -310,24 +539,25 @@ mod app {
                                 if let Some(ch) = vk_to_ascii(k.vk, k.modifiers) {
                                     let eff = app.handle_ascii(ch, ctrl);
                                     if eff.load_home {
-                                        perform_load_home(&mut app);
+                                        perform_load_home(&mut app, LogActor::Human);
                                     }
                                     if eff.save_merged {
-                                        perform_save_merged(&mut app);
+                                        perform_save_merged(&mut app, None, LogActor::Human);
                                     }
                                     if eff.copy_patch {
-                                        let patch = app.unified_patch_text();
-                                        if patch.is_empty() {
-                                            app.status_msg = String::from("No diff patch to copy (files identical)");
-                                        } else {
-                                            let _ = clipboard::fs_set_text(&patch);
-                                            app.status_msg = format!(
-                                                "Copied unified patch ({} bytes) to clipboard",
-                                                patch.len()
-                                            );
-                                        }
+                                        perform_copy_patch(&mut app, LogActor::Human);
                                     }
-                                    redraw |= eff.changed;
+                                    if eff.changed {
+                                        let detail = app.status_msg.clone();
+                                        app.sem_log.log_human(
+                                            ts,
+                                            NID_APP_CTL,
+                                            "key.shortcut",
+                                            "DiffMerge",
+                                            &detail,
+                                        );
+                                        redraw = true;
+                                    }
                                 }
                             }
                         }
@@ -335,6 +565,7 @@ mod app {
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                log_exit(&mut app, &mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -348,7 +579,10 @@ mod app {
                                 if target.is_none() {
                                     app.focus = FocusArea::None;
                                 } else if target == Some(HitTarget::Minimap) {
-                                    let _ = app.handle_click(HitTarget::Minimap, p.y);
+                                    let eff = app.handle_click(HitTarget::Minimap, p.y);
+                                    if eff.changed {
+                                        log_click_human(&mut app, HitTarget::Minimap);
+                                    }
                                 }
                             }
                             redraw = true;
@@ -364,7 +598,10 @@ mod app {
                                 && (p.buttons & MK_LBUTTON) != 0
                             {
                                 let eff = app.handle_click(HitTarget::Minimap, p.y);
-                                redraw |= eff.changed;
+                                if eff.changed {
+                                    log_click_human(&mut app, HitTarget::Minimap);
+                                    redraw = true;
+                                }
                             } else {
                                 let h = app.hit_test(p.x, p.y);
                                 if h != hover {
@@ -381,12 +618,15 @@ mod app {
                                     if released == Some(target) {
                                         let eff = app.handle_click(target, p.y);
                                         if eff.load_home {
-                                            perform_load_home(&mut app);
+                                            perform_load_home(&mut app, LogActor::Human);
                                         }
                                         if eff.save_merged {
-                                            perform_save_merged(&mut app);
+                                            perform_save_merged(&mut app, None, LogActor::Human);
                                         }
-                                        redraw |= eff.changed;
+                                        if eff.changed {
+                                            log_click_human(&mut app, target);
+                                            redraw = true;
+                                        }
                                     } else {
                                         redraw = true;
                                     }
@@ -397,6 +637,13 @@ mod app {
                         POINTER_KIND_WHEEL => {
                             let step = if p.wheel > 0 { -3 } else { 3 };
                             if app.scroll_by(step) {
+                                app.sem_log.log_human(
+                                    now_ms(),
+                                    node_id::DIFF_VIEWPORT,
+                                    "wheel.scroll",
+                                    "viewport",
+                                    &format!("row={}", app.scroll_row),
+                                );
                                 redraw = true;
                             }
                         }
@@ -422,6 +669,7 @@ mod app {
                 );
                 last_win_pos = (win.x, win.y);
             }
+            let _ = app.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -433,4 +681,9 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let app = engine::DiffMergeApp::new();
+        println!("{}", semantic::schema_json(&app));
+    }
+}

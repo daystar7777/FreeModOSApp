@@ -8,12 +8,14 @@ use alloc::{
     vec,
     vec::Vec,
 };
+use app_semantic::{LogActor, SemanticLogger};
 use gui_core::Rect;
 use studio_io::FsBackend;
 
 use crate::{
     model::{
-        Deck, ElementKind, LayoutKind, ShapeKind, Slide, SlideElement, TextRole, SLIDE_H, SLIDE_W,
+        Deck, ElementKind, LayoutKind, ShapeKind, Slide, SlideElement, TextRole, ThemeKind,
+        SLIDE_H, SLIDE_W,
     },
     pptx::{export_pdf, parse_pptx, write_pptx},
 };
@@ -280,6 +282,26 @@ impl Layout {
         Rect::from_xywh(676, 232 + (vis as i32) * 36, 216, 32)
     }
 
+    /// Reserved non-overlapping Semantic Control v3 `NID_APP_CTL` rect inside titlebar.
+    pub const fn app_control_rect(&self) -> Rect {
+        Rect::from_xywh(8, 4, WIN_W - 88, 24)
+    }
+
+    /// Filmstrip `Role::ScrollArea` bounding rect containing visible slide thumbnails.
+    pub const fn filmstrip_list_rect(&self) -> Rect {
+        Rect::from_xywh(8, 96, 132, 436)
+    }
+
+    /// Inspector elements `Role::ScrollArea` bounding rect containing visible element rows.
+    pub const fn elem_list_rect(&self) -> Rect {
+        Rect::from_xywh(676, 106, 216, 102)
+    }
+
+    /// Inspector files `Role::List` bounding rect containing visible `.pptx` file rows.
+    pub const fn file_list_rect(&self) -> Rect {
+        Rect::from_xywh(676, 228, 216, 294)
+    }
+
     /// Map a logical `(960 x 540)` rectangle onto a destination canvas `Rect` using exact integer math.
     pub fn map_logical_rect(dst: Rect, lx: i32, ly: i32, lw: i32, lh: i32) -> Rect {
         let x0 = dst.left + ((lx as i64 * dst.width() as i64 + (SLIDE_W as i64) / 2) / SLIDE_W as i64) as i32;
@@ -474,6 +496,8 @@ pub struct DeckEngine {
     pub status_msg: String,
     pub dirty: bool,
     pub drag_elem: Option<(i32, i32, i32, i32)>, // (start_lx, start_ly, orig_x, orig_y)
+    pub sem_log: SemanticLogger,
+    pub clock_ms: u64,
     undo_stack: Vec<Snapshot>,
     redo_stack: Vec<Snapshot>,
     typing_snapshotted: bool,
@@ -504,10 +528,16 @@ impl DeckEngine {
             status_msg: String::from("Ready — 4 slides (16:9 OOXML .pptx) · Press F5 to present"),
             dirty: false,
             drag_elem: None,
+            sem_log: SemanticLogger::new("deckstudio"),
+            clock_ms: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             typing_snapshotted: false,
         }
+    }
+
+    pub fn set_clock_ms(&mut self, ts_ms: u64) {
+        self.clock_ms = ts_ms;
     }
 
     pub const fn layout(&self) -> Layout {
@@ -783,16 +813,23 @@ impl DeckEngine {
     }
 
     pub fn cycle_theme(&mut self) {
-        self.push_undo();
         let next = self.deck.theme.next();
-        self.deck.apply_theme(next);
-        self.set_status(StatusKind::Success, format!("Theme: {}", next.name()));
+        self.set_theme(next);
+    }
+
+    pub fn set_theme(&mut self, theme: ThemeKind) {
+        self.push_undo();
+        self.deck.apply_theme(theme);
+        self.set_status(StatusKind::Success, format!("Theme: {}", theme.name()));
     }
 
     pub fn cycle_layout(&mut self) {
+        let next = self.active_slide().layout.next();
+        self.set_layout(next);
+    }
+
+    pub fn set_layout(&mut self, next: LayoutKind) {
         self.push_undo();
-        let cur_layout = self.active_slide().layout;
-        let next = cur_layout.next();
         let keep_title = self.active_slide().title_text();
         let keep_notes = self.active_slide().notes.clone();
         let num = self.current_slide + 1;
@@ -815,6 +852,24 @@ impl DeckEngine {
         self.deck.slides[self.current_slide] = rebuilt;
         self.auto_select_first_element();
         self.set_status(StatusKind::Success, format!("Layout: {}", next.name()));
+    }
+
+    pub fn scroll_filmstrip(&mut self, delta: i32) {
+        let max_s = self.slide_count().saturating_sub(THUMB_VISIBLE);
+        if delta < 0 {
+            self.film_scroll = self.film_scroll.saturating_sub((-delta) as usize);
+        } else {
+            self.film_scroll = (self.film_scroll + delta as usize).min(max_s);
+        }
+    }
+
+    pub fn scroll_elements(&mut self, delta: i32) {
+        let max_s = self.active_slide().elements.len().saturating_sub(ELEM_VISIBLE);
+        if delta < 0 {
+            self.elem_scroll = self.elem_scroll.saturating_sub((-delta) as usize);
+        } else {
+            self.elem_scroll = (self.elem_scroll + delta as usize).min(max_s);
+        }
     }
 
     // --- Element Operations ---
@@ -1015,6 +1070,83 @@ impl DeckEngine {
         self.push_undo();
         if let Some(el) = self.active_element_mut() {
             el.adjust_font_size(delta);
+            return true;
+        }
+        false
+    }
+
+    pub fn set_selected_font_size(&mut self, pt: u16) -> bool {
+        if self.selected_elem.is_none() {
+            return false;
+        }
+        let clamped = pt.clamp(10, 48);
+        self.push_undo();
+        if let Some(el) = self.active_element_mut() {
+            match &mut el.kind {
+                ElementKind::TextBox { font_size, .. } | ElementKind::Shape { font_size, .. } => {
+                    *font_size = clamped;
+                }
+                ElementKind::Table { .. } => {}
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn set_selected_bold(&mut self, value: bool) -> bool {
+        if self.selected_elem.is_none() {
+            return false;
+        }
+        self.push_undo();
+        if let Some(el) = self.active_element_mut() {
+            match &mut el.kind {
+                ElementKind::TextBox { bold, .. } | ElementKind::Shape { bold, .. } => {
+                    *bold = value;
+                }
+                ElementKind::Table { .. } => {}
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn set_selected_bounds(
+        &mut self,
+        x: Option<i32>,
+        y: Option<i32>,
+        w: Option<i32>,
+        h: Option<i32>,
+    ) -> bool {
+        if self.selected_elem.is_none() {
+            return false;
+        }
+        self.push_undo();
+        if let Some(el) = self.active_element_mut() {
+            if let Some(nx) = x {
+                el.x = nx;
+            }
+            if let Some(ny) = y {
+                el.y = ny;
+            }
+            if let Some(nw) = w {
+                el.w = nw;
+            }
+            if let Some(nh) = h {
+                el.h = nh;
+            }
+            el.clamp_to_slide();
+            return true;
+        }
+        false
+    }
+
+    pub fn set_selected_color(&mut self, color: u32) -> bool {
+        if self.selected_elem.is_none() {
+            return false;
+        }
+        self.push_undo();
+        if let Some(el) = self.active_element_mut() {
+            el.apply_color(color);
             return true;
         }
         false
@@ -1441,7 +1573,18 @@ impl DeckEngine {
 
     // --- Filesystem I/O via studio_io::FsBackend ---
 
+    #[cfg(not(target_os = "none"))]
     pub fn execute_io<F: FsBackend>(&mut self, fs: &mut F, op: PendingIo) {
+        self.execute_io_with_actor(fs, op, LogActor::App);
+    }
+
+    pub fn execute_io_with_actor<F: FsBackend>(
+        &mut self,
+        fs: &mut F,
+        op: PendingIo,
+        actor: LogActor,
+    ) {
+        let ts = self.clock_ms;
         match op {
             PendingIo::RefreshFiles => {
                 let mut found: Vec<HomePptxFile> = Vec::new();
@@ -1471,10 +1614,19 @@ impl DeckEngine {
                     StatusKind::Info,
                     format!("Scanned /home — found {n} .pptx presentation(s)"),
                 );
+                self.sem_log.log_file(
+                    ts,
+                    actor,
+                    "files.refresh",
+                    "/home",
+                    &format!("{n} pptx"),
+                );
             }
             PendingIo::LoadFile(path) => {
                 if !path.starts_with('/') || path.contains("..") {
                     self.set_status(StatusKind::Warning, format!("Invalid path: {path}"));
+                    self.sem_log
+                        .log_error(ts, 0, "pptx.load", &path, "invalid path");
                     return;
                 }
                 match fs.read_file(&path, MAX_FILE_READ_BYTES) {
@@ -1492,22 +1644,35 @@ impl DeckEngine {
                                 StatusKind::Success,
                                 format!("Opened {path} ({n} slides)"),
                             );
+                            self.sem_log.log_file(
+                                ts,
+                                actor,
+                                "pptx.load",
+                                &path,
+                                &format!("{n} slides {}B", bytes.len()),
+                            );
                         }
                         Err(e) => {
                             self.set_status(
                                 StatusKind::Warning,
                                 format!("Failed to parse {path}: {e}"),
                             );
+                            self.sem_log
+                                .log_error(ts, 0, "pptx.load", &path, &format!("parse: {e}"));
                         }
                     },
                     Err(e) => {
                         self.set_status(StatusKind::Warning, format!("Read failed ({path}): {e}"));
+                        self.sem_log
+                            .log_error(ts, 0, "pptx.load", &path, &format!("read: {e}"));
                     }
                 }
             }
             PendingIo::SavePptx(path) => {
                 if !path.starts_with('/') || path.contains("..") {
                     self.set_status(StatusKind::Warning, format!("Invalid path: {path}"));
+                    self.sem_log
+                        .log_error(ts, 0, "pptx.save", &path, "invalid path");
                     return;
                 }
                 let bytes = write_pptx(&self.deck);
@@ -1522,6 +1687,13 @@ impl DeckEngine {
                                 self.slide_count(),
                                 bytes.len()
                             ),
+                        );
+                        self.sem_log.log_file(
+                            ts,
+                            actor,
+                            "pptx.save",
+                            &path,
+                            &format!("{} slides {}B", self.slide_count(), bytes.len()),
                         );
                         // Refresh file listing quietly
                         let mut found = self.home_files.clone();
@@ -1540,12 +1712,16 @@ impl DeckEngine {
                     }
                     Err(e) => {
                         self.set_status(StatusKind::Warning, format!("Save failed ({path}): {e}"));
+                        self.sem_log
+                            .log_error(ts, 0, "pptx.save", &path, &format!("write: {e}"));
                     }
                 }
             }
             PendingIo::ExportPdf(path) => {
                 if !path.starts_with('/') || path.contains("..") {
                     self.set_status(StatusKind::Warning, format!("Invalid path: {path}"));
+                    self.sem_log
+                        .log_error(ts, 0, "pdf.export", &path, "invalid path");
                     return;
                 }
                 let pdf = export_pdf(&self.deck);
@@ -1559,12 +1735,21 @@ impl DeckEngine {
                                 pdf.len()
                             ),
                         );
+                        self.sem_log.log_file(
+                            ts,
+                            actor,
+                            "pdf.export",
+                            &path,
+                            &format!("{} pages {}B", self.slide_count(), pdf.len()),
+                        );
                     }
                     Err(e) => {
                         self.set_status(
                             StatusKind::Warning,
                             format!("PDF export failed ({path}): {e}"),
                         );
+                        self.sem_log
+                            .log_error(ts, 0, "pdf.export", &path, &format!("write: {e}"));
                     }
                 }
             }

@@ -5,6 +5,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use app_semantic::SemanticLogger;
 use gui_core::Rect;
 
 use crate::crypto::{
@@ -496,6 +497,11 @@ impl TextBox {
 pub struct Layout;
 
 impl Layout {
+    /// Reserved non-overlapping Semantic Control v3 `NID_APP_CTL` rect inside titlebar.
+    pub fn app_control_rect() -> Rect {
+        Rect::from_xywh(8, 4, WIN_W as i32 - 88, 24)
+    }
+
     pub fn sidebar_rect() -> Rect {
         Rect::new(1, TITLEBAR_H, SIDEBAR_W, WIN_H as i32 - STATUSBAR_H)
     }
@@ -522,6 +528,8 @@ impl Layout {
     // Tool-specific content areas (x = 184..807, y = 122..526)
     pub fn json_input_rect() -> Rect { Rect::new(184, 122, 807, 282) }
     pub fn json_stats_rect() -> Rect { Rect::new(184, 288, 807, 312) }
+    pub fn json_stats_left_rect() -> Rect { Rect::new(184, 288, 686, 312) }
+    pub fn json_indent_slider_rect() -> Rect { Rect::new(690, 288, 807, 312) }
     pub fn json_output_rect() -> Rect { Rect::new(184, 318, 807, 526) }
 
     pub fn b64_input_rect() -> Rect { Rect::new(184, 122, 807, 294) }
@@ -536,12 +544,14 @@ impl Layout {
     pub fn hash_input_rect() -> Rect { Rect::new(184, 122, 807, 234) }
     pub fn hash_verify_input_rect() -> Rect { Rect::new(244, 240, 678, 272) }
     pub fn hash_verify_badge_rect() -> Rect { Rect::new(684, 240, 807, 272) }
+    pub fn hash_list_rect() -> Rect { Rect::new(184, 278, 807, 526) }
     pub fn hash_row_rect(i: usize) -> Rect {
         Rect::from_xywh(184, 280 + (i as i32) * 41, 623, 37)
     }
 
     pub fn uuid_spotlight_rect() -> Rect { Rect::new(184, 122, 807, 198) }
     pub fn uuid_list_rect() -> Rect { Rect::new(184, 206, 807, 526) }
+    pub fn uuid_count_slider_rect() -> Rect { Rect::from_xywh(680, 208, 120, 20) }
     pub fn uuid_row_rect(i: usize) -> Rect {
         Rect::from_xywh(192, 232 + (i as i32) * 29, 607, 26)
     }
@@ -560,6 +570,8 @@ impl Layout {
 
     pub fn time_input_rect() -> Rect { Rect::new(184, 122, 642, 160) }
     pub fn time_detected_rect() -> Rect { Rect::new(650, 122, 807, 160) }
+    pub fn time_offset_slider_rect() -> Rect { Rect::new(184, 161, 807, 171) }
+    pub fn time_list_rect() -> Rect { Rect::new(184, 172, 807, 526) }
     pub fn time_card_rect(i: usize) -> Rect {
         let row = (i / 2) as i32;
         let col = (i % 2) as i32;
@@ -678,6 +690,10 @@ pub struct DevKitState {
     pub time_input: TextBox,
     pub time_ref_epoch: i64,
     pub time_report: Result<TimeReport, String>,
+
+    // Bounded Semantic Log v1
+    pub sem_log: SemanticLogger,
+    pub clock_ms: u64,
 }
 
 impl DevKitState {
@@ -756,9 +772,82 @@ impl DevKitState {
             time_input: TextBox::new(&initial_time, false),
             time_ref_epoch: ref_epoch,
             time_report: Err(String::new()),
+
+            sem_log: SemanticLogger::new("devkit"),
+            clock_ms: 0,
         };
         st.recompute_all();
         st
+    }
+
+    pub fn set_clock_ms(&mut self, ts_ms: u64) {
+        self.clock_ms = ts_ms;
+    }
+
+    pub fn scroll_output(&mut self, delta_lines: i32) -> bool {
+        let (scroll_ref, max_lines) = match self.tool {
+            Tool::Json => (
+                &mut self.json_out_scroll,
+                self.json_output.lines().count().saturating_sub(8),
+            ),
+            Tool::Base64 => (
+                &mut self.b64_out_scroll,
+                (self.b64_output.len() / 68).saturating_sub(4),
+            ),
+            Tool::UrlHex => (
+                &mut self.url_out_scroll,
+                self.hex_dump.lines().count().saturating_sub(3),
+            ),
+            Tool::Regex => (
+                &mut self.regex_out_scroll,
+                self.regex_matches.len().saturating_sub(REGEX_VISIBLE_MATCH_ROWS),
+            ),
+            Tool::Jwt => (
+                &mut self.jwt_out_scroll,
+                self.jwt_decoded
+                    .as_ref()
+                    .map(|j| j.payload_pretty.lines().count().saturating_sub(10))
+                    .unwrap_or(0),
+            ),
+            _ => return false,
+        };
+        if delta_lines < 0 {
+            *scroll_ref = scroll_ref.saturating_sub((-delta_lines) as usize);
+        } else {
+            *scroll_ref = (*scroll_ref + delta_lines as usize).min(max_lines);
+        }
+        true
+    }
+
+    pub fn set_output_scroll(&mut self, pos: usize) -> bool {
+        let (scroll_ref, max_lines) = match self.tool {
+            Tool::Json => (
+                &mut self.json_out_scroll,
+                self.json_output.lines().count().saturating_sub(8),
+            ),
+            Tool::Base64 => (
+                &mut self.b64_out_scroll,
+                (self.b64_output.len() / 68).saturating_sub(4),
+            ),
+            Tool::UrlHex => (
+                &mut self.url_out_scroll,
+                self.hex_dump.lines().count().saturating_sub(3),
+            ),
+            Tool::Regex => (
+                &mut self.regex_out_scroll,
+                self.regex_matches.len().saturating_sub(REGEX_VISIBLE_MATCH_ROWS),
+            ),
+            Tool::Jwt => (
+                &mut self.jwt_out_scroll,
+                self.jwt_decoded
+                    .as_ref()
+                    .map(|j| j.payload_pretty.lines().count().saturating_sub(10))
+                    .unwrap_or(0),
+            ),
+            _ => return false,
+        };
+        *scroll_ref = pos.min(max_lines);
+        true
     }
 
     pub fn recompute_all(&mut self) {

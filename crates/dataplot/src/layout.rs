@@ -71,6 +71,12 @@ pub enum UiTarget {
 }
 
 // ============================================================================
+// Titlebar App Controller (`y = 4..28`, strictly inside `0..32` titlebar)
+// ============================================================================
+
+pub fn app_control_rect() -> Rect { Rect::from_xywh(8, 4, 240, 24) }
+
+// ============================================================================
 // Top Toolbar (`y = 37..63`, `h = 26`, strictly inside `0..880`)
 // ============================================================================
 
@@ -137,6 +143,7 @@ pub fn hist_bins_rect() -> Rect { Rect::from_xywh(788, 388, 84, 22) }
 // Bottom Compact Data-Table Preview & Row Editor (`x = 0..880`, `y = 414..554`)
 // ============================================================================
 
+pub fn table_scroll_rect() -> Rect { Rect::from_xywh(8, 419, 154, 22) }
 pub fn row_editor_rect() -> Rect { Rect::from_xywh(166, 419, 386, 22) }
 pub fn apply_row_rect() -> Rect { Rect::from_xywh(556, 419, 52, 22) }
 pub fn add_row_rect() -> Rect { Rect::from_xywh(612, 419, 56, 22) }

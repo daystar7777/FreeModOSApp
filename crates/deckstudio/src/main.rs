@@ -16,10 +16,12 @@ mod ui;
 
 #[cfg(target_os = "none")]
 mod app {
-    use alloc::string::String;
+    use alloc::{format, string::String};
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
     use gui_core::Font8x16;
     use studio_io::NativeFs;
     use uitk::{key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
+    use userlib::syscall;
     use winproto::{
         CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_ALT, MOD_CTRL, POINTER_KIND_DOWN,
         POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN,
@@ -31,10 +33,70 @@ mod app {
         engine::{
             DeckEngine, FocusField, HitTarget, PendingIo, WIN_H, WIN_W, WIN_X, WIN_Y,
         },
-        semantic, ui,
+        semantic::{self, ids, NID_APP_CTL},
+        ui,
     };
 
     const VK_F5: u16 = 0x74;
+
+    #[inline]
+    fn now_ms() -> u64 {
+        syscall::clock_ns() / 1_000_000
+    }
+
+    fn hit_node_meta(target: HitTarget) -> (u32, &'static str) {
+        match target {
+            HitTarget::BtnNew => (ids::BTN_NEW, "deck.new"),
+            HitTarget::BtnOpen => (ids::BTN_OPEN, "tab.files"),
+            HitTarget::BtnSave => (ids::BTN_SAVE, "file.save"),
+            HitTarget::BtnPdf => (ids::BTN_PDF, "export.pdf"),
+            HitTarget::BtnPresent => (ids::BTN_PRESENT, "present.on"),
+            HitTarget::BtnAddSlide => (ids::BTN_ADD_SLIDE, "slide.add"),
+            HitTarget::BtnDupSlide => (ids::BTN_DUP_SLIDE, "slide.dup"),
+            HitTarget::BtnDelSlide => (ids::BTN_DEL_SLIDE, "slide.delete"),
+            HitTarget::BtnTheme => (ids::BTN_THEME, "theme.next"),
+            HitTarget::BtnLayout => (ids::BTN_LAYOUT, "slide.layout"),
+            HitTarget::BtnAddText => (ids::BTN_ADD_TEXT, "elem.add_text"),
+            HitTarget::BtnAddShape => (ids::BTN_ADD_SHAPE, "elem.add_shape"),
+            HitTarget::BtnAddTable => (ids::BTN_ADD_TABLE, "elem.add_table"),
+            HitTarget::BtnUndo => (ids::BTN_UNDO, "undo"),
+            HitTarget::BtnRedo => (ids::BTN_REDO, "redo"),
+            HitTarget::BtnSlideUp => (ids::BTN_SLIDE_UP, "slide.move_up"),
+            HitTarget::BtnSlideDown => (ids::BTN_SLIDE_DOWN, "slide.move_down"),
+            HitTarget::Thumb(v) => (ids::SLIDE_ITEM_BASE + v as u32, "slide.select"),
+            HitTarget::BtnFilmPrev => (ids::BTN_FILM_PREV, "filmstrip.up"),
+            HitTarget::BtnFilmNext => (ids::BTN_FILM_NEXT, "filmstrip.down"),
+            HitTarget::Canvas => (ids::DOC_ACTIVE_SLIDE, "canvas.click"),
+            HitTarget::NotesInput => (ids::INPUT_SPEAKER_NOTES, "notes.focus"),
+            HitTarget::TabElement => (ids::TAB_ELEMENT, "tab.element"),
+            HitTarget::TabFiles => (ids::TAB_FILES, "tab.files"),
+            HitTarget::ElemRow(v) => (ids::ELEM_ITEM_BASE + v as u32, "elem.select"),
+            HitTarget::ElemTextInput => (ids::INPUT_ELEM_TEXT, "elem_text.focus"),
+            HitTarget::BtnFontDec => (ids::BTN_FONT_DEC, "elem.font_dec"),
+            HitTarget::BtnFontInc => (ids::BTN_FONT_INC, "elem.font_inc"),
+            HitTarget::BtnBold => (ids::CHK_BOLD, "elem.bold"),
+            HitTarget::BtnCycleStyle => (ids::BTN_CYCLE_STYLE, "elem.style"),
+            HitTarget::Swatch(i) => (ids::SWATCH_BASE + i as u32, "elem.color"),
+            HitTarget::BtnMoveL => (ids::BTN_MOVE_L, "elem.move_l"),
+            HitTarget::BtnMoveU => (ids::BTN_MOVE_U, "elem.move_u"),
+            HitTarget::BtnMoveD => (ids::BTN_MOVE_D, "elem.move_d"),
+            HitTarget::BtnMoveR => (ids::BTN_MOVE_R, "elem.move_r"),
+            HitTarget::BtnWDec => (ids::BTN_W_DEC, "elem.w_dec"),
+            HitTarget::BtnWInc => (ids::BTN_W_INC, "elem.w_inc"),
+            HitTarget::BtnHDec => (ids::BTN_H_DEC, "elem.h_dec"),
+            HitTarget::BtnHInc => (ids::BTN_H_INC, "elem.h_inc"),
+            HitTarget::BtnRemoveElem => (ids::BTN_REMOVE_ELEM, "elem.delete"),
+            HitTarget::FilePathInput => (ids::INPUT_FILE_PATH, "file_path.focus"),
+            HitTarget::BtnFilesSave => (ids::BTN_FILES_SAVE, "file.save"),
+            HitTarget::BtnFilesPdf => (ids::BTN_FILES_PDF, "export.pdf"),
+            HitTarget::BtnFilesRefresh => (ids::BTN_FILES_REFRESH, "file.refresh"),
+            HitTarget::FileRow(v) => (ids::FILE_ITEM_BASE + v as u32, "file.open"),
+            HitTarget::PresPrev => (ids::BTN_PRES_PREV, "present.prev"),
+            HitTarget::PresNext => (ids::BTN_PRES_NEXT, "present.next"),
+            HitTarget::PresExit => (ids::BTN_PRES_EXIT, "present.exit"),
+            HitTarget::PresCanvas => (ids::DOC_ACTIVE_SLIDE, "present.advance"),
+        }
+    }
 
     struct App {
         eng: DeckEngine,
@@ -45,23 +107,66 @@ mod app {
     impl App {
         fn new(args: &[u8]) -> Self {
             let mut eng = DeckEngine::new();
+            let ts = now_ms();
+            eng.set_clock_ms(ts);
             let mut fs = NativeFs::new();
-            eng.execute_io(&mut fs, PendingIo::RefreshFiles);
+            eng.execute_io_with_actor(&mut fs, PendingIo::RefreshFiles, LogActor::App);
 
             if let Ok(arg_str) = core::str::from_utf8(args) {
                 for tok in arg_str.split(|c: char| c.is_ascii_whitespace() || c == '\0') {
                     if tok.starts_with('/') && tok.to_ascii_lowercase().ends_with(".pptx") {
-                        eng.execute_io(&mut fs, PendingIo::LoadFile(String::from(tok)));
+                        eng.execute_io_with_actor(
+                            &mut fs,
+                            PendingIo::LoadFile(String::from(tok)),
+                            LogActor::Cli,
+                        );
                         break;
                     }
                 }
             }
+
+            eng.sem_log.record(
+                ts,
+                NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::App,
+                false,
+                true,
+                "app.start",
+                "deckstudio",
+                &format!(
+                    "slides={} theme={}",
+                    eng.slide_count(),
+                    eng.deck.theme.name()
+                ),
+            );
 
             Self {
                 eng,
                 fs,
                 win_drag: None,
             }
+        }
+
+        fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+            let ts = now_ms();
+            self.eng.set_clock_ms(ts);
+            self.eng.sem_log.record(
+                ts,
+                NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::Human,
+                false,
+                true,
+                "app.exit",
+                "deckstudio",
+                reason,
+            );
+            let _ = self.eng.sem_log.flush_to_os(client, wid);
         }
 
         fn hit(&self, x: i32, y: i32) -> Option<HitTarget> {
@@ -86,6 +191,8 @@ mod app {
         }
 
         fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
+            let ts = now_ms();
+            self.eng.set_clock_ms(ts);
             let ctrl = (mods & MOD_CTRL) != 0;
             let alt = (mods & MOD_ALT) != 0;
             if alt {
@@ -94,11 +201,18 @@ mod app {
 
             if vk == VK_F5 {
                 self.eng.toggle_presenter();
+                self.eng.sem_log.log_human(
+                    ts,
+                    ids::BTN_PRESENT,
+                    "shortcut.f5",
+                    "Presenter",
+                    if self.eng.presenting { "on" } else { "off" },
+                );
                 return true;
             }
 
             if self.eng.presenting {
-                return match vk {
+                let changed = match vk {
                     VK_ESCAPE => {
                         self.eng.exit_presenter();
                         true
@@ -117,6 +231,16 @@ mod app {
                     }
                     _ => false,
                 };
+                if changed {
+                    self.eng.sem_log.log_human(
+                        ts,
+                        ids::DOC_ACTIVE_SLIDE,
+                        "present.key",
+                        "Presenter",
+                        &format!("slide={}", self.eng.current_slide + 1),
+                    );
+                }
+                return changed;
             }
 
             // Global Ctrl shortcuts
@@ -125,22 +249,60 @@ mod app {
                     match ch.to_ascii_lowercase() {
                         b's' => {
                             let path = self.eng.pptx_save_path();
-                            self.eng.execute_io(&mut self.fs, PendingIo::SavePptx(path));
+                            self.eng.execute_io_with_actor(
+                                &mut self.fs,
+                                PendingIo::SavePptx(path),
+                                LogActor::Human,
+                            );
                             return true;
                         }
                         b'e' => {
                             let path = self.eng.pdf_export_path();
-                            self.eng.execute_io(&mut self.fs, PendingIo::ExportPdf(path));
+                            self.eng.execute_io_with_actor(
+                                &mut self.fs,
+                                PendingIo::ExportPdf(path),
+                                LogActor::Human,
+                            );
                             return true;
                         }
-                        b'z' => return self.eng.undo(),
-                        b'y' => return self.eng.redo(),
+                        b'z' => {
+                            if self.eng.undo() {
+                                self.eng
+                                    .sem_log
+                                    .log_human(ts, ids::BTN_UNDO, "shortcut.undo", "Deck", "undo");
+                                return true;
+                            }
+                            return false;
+                        }
+                        b'y' => {
+                            if self.eng.redo() {
+                                self.eng
+                                    .sem_log
+                                    .log_human(ts, ids::BTN_REDO, "shortcut.redo", "Deck", "redo");
+                                return true;
+                            }
+                            return false;
+                        }
                         b'd' => {
                             self.eng.duplicate_slide();
+                            self.eng.sem_log.log_human(
+                                ts,
+                                ids::BTN_DUP_SLIDE,
+                                "shortcut.dup",
+                                "Slide",
+                                &format!("slide={}", self.eng.current_slide + 1),
+                            );
                             return true;
                         }
                         b'n' => {
                             self.eng.new_deck();
+                            self.eng.sem_log.log_human(
+                                ts,
+                                ids::BTN_NEW,
+                                "shortcut.new",
+                                "Deck",
+                                "blank",
+                            );
                             return true;
                         }
                         _ => {}
@@ -151,51 +313,100 @@ mod app {
 
             // Focused text fields
             if self.eng.focus != FocusField::None {
+                let focus_nid = match self.eng.focus {
+                    FocusField::ElementText => ids::INPUT_ELEM_TEXT,
+                    FocusField::SpeakerNotes => ids::INPUT_SPEAKER_NOTES,
+                    FocusField::FilePath => ids::INPUT_FILE_PATH,
+                    FocusField::None => NID_APP_CTL,
+                };
                 match vk {
                     VK_ESCAPE | VK_TAB => {
                         self.eng.focus = FocusField::None;
+                        self.eng
+                            .sem_log
+                            .log_human(ts, focus_nid, "edit.blur", "Input", "blur");
                         return true;
                     }
-                    VK_BACK => return self.eng.handle_text_char('\x7F'),
+                    VK_BACK => {
+                        if self.eng.handle_text_char('\x7F') {
+                            self.eng.sem_log.log_human(
+                                ts,
+                                focus_nid,
+                                "edit.type",
+                                "Input",
+                                "backspace",
+                            );
+                            return true;
+                        }
+                        return false;
+                    }
                     VK_RETURN => {
                         if self.eng.focus == FocusField::FilePath {
                             let path = self.eng.pptx_save_path();
-                            self.eng.execute_io(&mut self.fs, PendingIo::SavePptx(path));
+                            self.eng.execute_io_with_actor(
+                                &mut self.fs,
+                                PendingIo::SavePptx(path),
+                                LogActor::Human,
+                            );
                             self.eng.focus = FocusField::None;
                             return true;
                         }
-                        return self.eng.handle_text_char('\n');
-                    }
-                    _ => {
-                        if let Some(c) = key_char(vk, mods, input) {
-                            return self.eng.handle_text_char(c);
-                        }
-                        if let Some(b) = vk_to_ascii(vk, mods) {
-                            if b >= 0x20 && b <= 0x7E {
-                                return self.eng.handle_text_char(b as char);
-                            }
+                        if self.eng.handle_text_char('\n') {
+                            self.eng.sem_log.log_human(
+                                ts,
+                                focus_nid,
+                                "edit.type",
+                                "Input",
+                                "newline",
+                            );
+                            return true;
                         }
                         return false;
+                    }
+                    _ => {
+                        let typed = if let Some(c) = key_char(vk, mods, input) {
+                            self.eng.handle_text_char(c)
+                        } else if let Some(b) = vk_to_ascii(vk, mods) {
+                            (0x20..=0x7E).contains(&b) && self.eng.handle_text_char(b as char)
+                        } else {
+                            false
+                        };
+                        if typed {
+                            self.eng
+                                .sem_log
+                                .log_human(ts, focus_nid, "edit.type", "Input", "char");
+                        }
+                        return typed;
                     }
                 }
             }
 
             // Unfocused navigation / element shortcuts
-            match vk {
-                VK_PRIOR => self.eng.prev_slide(),
-                VK_NEXT => self.eng.next_slide(),
-                VK_HOME => self.eng.select_slide(0),
+            let (changed, nid, verb) = match vk {
+                VK_PRIOR => (self.eng.prev_slide(), ids::DOC_ACTIVE_SLIDE, "slide.prev"),
+                VK_NEXT => (self.eng.next_slide(), ids::DOC_ACTIVE_SLIDE, "slide.next"),
+                VK_HOME => (self.eng.select_slide(0), ids::DOC_ACTIVE_SLIDE, "slide.first"),
                 VK_END => {
                     let last = self.eng.slide_count().saturating_sub(1);
-                    self.eng.select_slide(last)
+                    (self.eng.select_slide(last), ids::DOC_ACTIVE_SLIDE, "slide.last")
                 }
-                VK_DELETE => self.eng.remove_selected_element(),
-                VK_LEFT => self.eng.nudge_selected(-16, 0),
-                VK_RIGHT => self.eng.nudge_selected(16, 0),
-                VK_UP => self.eng.nudge_selected(0, -16),
-                VK_DOWN => self.eng.nudge_selected(0, 16),
-                _ => false,
+                VK_DELETE => (
+                    self.eng.remove_selected_element(),
+                    ids::BTN_REMOVE_ELEM,
+                    "elem.delete",
+                ),
+                VK_LEFT => (self.eng.nudge_selected(-16, 0), ids::BTN_MOVE_L, "elem.nudge"),
+                VK_RIGHT => (self.eng.nudge_selected(16, 0), ids::BTN_MOVE_R, "elem.nudge"),
+                VK_UP => (self.eng.nudge_selected(0, -16), ids::BTN_MOVE_U, "elem.nudge"),
+                VK_DOWN => (self.eng.nudge_selected(0, 16), ids::BTN_MOVE_D, "elem.nudge"),
+                _ => (false, 0, ""),
+            };
+            if changed {
+                self.eng
+                    .sem_log
+                    .log_human(ts, nid, verb, "Deck", &self.eng.status_msg);
             }
+            changed
         }
 
         fn draw(&self, client: &mut GuiClient, win: &mut ShmWindow, font: &Font8x16<'_>) {
@@ -240,6 +451,7 @@ mod app {
 
         app.draw(&mut client, &mut win, &font);
         app.publish_semantic(&mut client, &win, &mut semantic_hash);
+        let _ = app.eng.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -251,24 +463,40 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
+                        app.log_exit(&mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
                     UiEvent::ThemeChanged(_) => redraw = true,
                     UiEvent::SemanticAct(act) => {
-                        if app_semantic::dispatch_semantic_act(
+                        let ts = now_ms();
+                        app.eng.set_clock_ms(ts);
+                        let pre_tree = semantic::build_semantic_tree(&app.eng);
+                        let act_id = act.act_id;
+                        let mut log_for_dispatch = core::mem::replace(
+                            &mut app.eng.sem_log,
+                            SemanticLogger::new("deckstudio"),
+                        );
+                        let mutated = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut log_for_dispatch,
+                            ts,
+                            Some(&pre_tree),
                             |nid, action| {
                                 let (outcome, op) =
                                     semantic::handle_semantic_act(&mut app.eng, nid, action);
                                 if let Some(io) = op {
-                                    app.eng.execute_io(&mut app.fs, io);
+                                    app.eng.execute_io_with_actor(&mut app.fs, io, LogActor::Agent);
                                 }
                                 outcome
                             },
-                        ) {
+                        );
+                        let inner = core::mem::replace(&mut app.eng.sem_log, log_for_dispatch);
+                        semantic::merge_semantic_log(&mut app.eng.sem_log, &inner, act_id);
+                        let _ = app.eng.sem_log.flush_to_os(&mut client, win.wid);
+                        if mutated {
                             redraw = true;
                         }
                     }
@@ -283,6 +511,7 @@ mod app {
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                            app.log_exit(&mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -291,6 +520,7 @@ mod app {
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -302,7 +532,17 @@ mod app {
                             app.eng.hover = target;
                             app.eng.pressed = target;
                             if target == Some(HitTarget::Canvas) {
-                                app.eng.canvas_mouse_down(p.x, p.y);
+                                let ts = now_ms();
+                                app.eng.set_clock_ms(ts);
+                                if app.eng.canvas_mouse_down(p.x, p.y) {
+                                    app.eng.sem_log.log_human(
+                                        ts,
+                                        ids::DOC_ACTIVE_SLIDE,
+                                        "canvas.select",
+                                        "Slide Canvas",
+                                        &app.eng.status_msg,
+                                    );
+                                }
                             }
                             redraw = true;
                         }
@@ -325,23 +565,65 @@ mod app {
                         }
                         POINTER_KIND_UP => {
                             app.win_drag = None;
+                            let was_drag = app.eng.drag_elem.is_some();
                             app.eng.canvas_mouse_up();
+                            if was_drag {
+                                let ts = now_ms();
+                                app.eng.set_clock_ms(ts);
+                                if let Some(el) = app.eng.active_element() {
+                                    app.eng.sem_log.log_human(
+                                        ts,
+                                        ids::DOC_ACTIVE_SLIDE,
+                                        "canvas.drag",
+                                        &el.short_label(),
+                                        &format!("({},{})", el.x, el.y),
+                                    );
+                                }
+                            }
                             if let Some(target) = app.eng.pressed.take() {
                                 let release = app.hit(p.x, p.y);
                                 app.eng.hover = release;
                                 if release == Some(target) {
+                                    let ts = now_ms();
+                                    app.eng.set_clock_ms(ts);
                                     if let Some(io) = app.eng.handle_click(target) {
-                                        app.eng.execute_io(&mut app.fs, io);
+                                        app.eng.execute_io_with_actor(
+                                            &mut app.fs,
+                                            io,
+                                            LogActor::Human,
+                                        );
                                     }
+                                    let (nid, verb) = hit_node_meta(target);
+                                    app.eng.sem_log.log_human(
+                                        ts,
+                                        nid,
+                                        verb,
+                                        "DeckStudio",
+                                        &app.eng.status_msg,
+                                    );
                                 }
                                 redraw = true;
                             }
                         }
                         POINTER_KIND_WHEEL => {
-                            if p.wheel > 0 {
-                                redraw |= app.eng.prev_slide();
+                            let ts = now_ms();
+                            app.eng.set_clock_ms(ts);
+                            let scrolled = if p.wheel > 0 {
+                                app.eng.prev_slide()
                             } else if p.wheel < 0 {
-                                redraw |= app.eng.next_slide();
+                                app.eng.next_slide()
+                            } else {
+                                false
+                            };
+                            if scrolled {
+                                app.eng.sem_log.log_human(
+                                    ts,
+                                    ids::DOC_ACTIVE_SLIDE,
+                                    "wheel.slide",
+                                    "Slide Canvas",
+                                    &format!("slide={}", app.eng.current_slide + 1),
+                                );
+                                redraw = true;
                             }
                         }
                         _ => {}
@@ -358,6 +640,7 @@ mod app {
                 last_win_pos = (win.x, win.y);
                 app.publish_semantic(&mut client, &win, &mut semantic_hash);
             }
+            let _ = app.eng.sem_log.flush_to_os(&mut client, win.wid);
 
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
@@ -370,7 +653,12 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let eng = engine::DeckEngine::new();
+        println!("{}", semantic::schema_json(&eng));
+    }
+}
 
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
@@ -584,10 +872,15 @@ mod tests {
         let mut eng = DeckEngine::new();
         let mut fs = MemoryFs::new();
 
-        // 1. Validate Element tab semantic tree
+        // 1. Validate Element tab semantic tree v3 (NID_APP_CTL, CAP_*, parent_id)
         let t_elem = build_semantic_tree(&eng);
-        t_elem.assert_valid(WIN_W, WIN_H);
+        t_elem.assert_valid_v3(WIN_W, WIN_H);
         assert!(t_elem.len() <= app_semantic::MAX_NODES);
+        assert_eq!(t_elem.find(semantic::NID_APP_CTL).unwrap().label, "DeckStudio Control");
+        assert_eq!(t_elem.find(ids::SLIDE_ITEM_BASE).unwrap().parent_id, ids::LIST_SLIDES);
+        assert_eq!(t_elem.find(ids::ELEM_ITEM_BASE).unwrap().parent_id, ids::LIST_ELEMENTS);
+        assert_eq!(t_elem.find(ids::SLIDER_FONT_SIZE).unwrap().role, app_semantic::Role::Slider);
+        assert_eq!(t_elem.find(ids::DOC_ACTIVE_SLIDE).unwrap().role, app_semantic::Role::Canvas);
 
         // 2. Edit element text and speaker notes via SetValue
         let (out, op) = handle_semantic_act(
@@ -619,12 +912,12 @@ mod tests {
         let (out, _) = handle_semantic_act(&mut eng, ids::CHK_BOLD, SemanticAction::Toggle);
         assert_eq!(out, SemanticOutcome::Ok);
 
-        // 4. Enter & validate Presenter Mode semantic tree
+        // 4. Enter & validate Presenter Mode semantic tree v3
         let (out, _) = handle_semantic_act(&mut eng, ids::BTN_PRESENT, SemanticAction::Invoke);
         assert_eq!(out, SemanticOutcome::Ok);
         assert!(eng.presenting);
         let t_pres = build_semantic_tree(&eng);
-        t_pres.assert_valid(WIN_W, WIN_H);
+        t_pres.assert_valid_v3(WIN_W, WIN_H);
 
         let (out, _) = handle_semantic_act(&mut eng, ids::BTN_PRES_NEXT, SemanticAction::Invoke);
         assert_eq!(out, SemanticOutcome::Ok);
@@ -641,7 +934,7 @@ mod tests {
         }
 
         let t_files = build_semantic_tree(&eng);
-        t_files.assert_valid(WIN_W, WIN_H);
+        t_files.assert_valid_v3(WIN_W, WIN_H);
 
         let (out, _) = handle_semantic_act(
             &mut eng,
@@ -661,16 +954,303 @@ mod tests {
         eng.execute_io(&mut fs, op.unwrap());
 
         let t_files_after = build_semantic_tree(&eng);
-        t_files_after.assert_valid(WIN_W, WIN_H);
+        t_files_after.assert_valid_v3(WIN_W, WIN_H);
+        assert_eq!(t_files_after.find(ids::FILE_ITEM_BASE).unwrap().parent_id, ids::LIST_FILES);
+    }
+
+    #[test]
+    fn semantic_v3_commands_scroll_adjust_setvalue_fallback_and_logger() {
+        let mut eng = DeckEngine::new();
+        let mut fs = MemoryFs::new();
+
+        // SetValue fallback on NID_APP_CTL routes directly to command execution
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            semantic::NID_APP_CTL,
+            SemanticAction::SetValue("theme emerald"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(eng.deck.theme, ThemeKind::EmeraldTech);
+
+        // Focus on NID_APP_CTL
+        let (out, _) = handle_semantic_act(&mut eng, semantic::NID_APP_CTL, SemanticAction::Focus);
+        assert_eq!(out, SemanticOutcome::Ok);
+
+        // Deck, slide, theme, layout, notes commands
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            semantic::NID_APP_CTL,
+            SemanticAction::Command("deck.title \"Q4 Platform Review\""),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(eng.deck.title, "Q4 Platform Review");
+
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            semantic::NID_APP_CTL,
+            SemanticAction::Command("slide.add kpi"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(eng.slide_count(), 5);
+        assert_eq!(eng.active_slide().layout, LayoutKind::KpiMetrics);
+
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            semantic::NID_APP_CTL,
+            SemanticAction::Command("slide.dup"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(eng.slide_count(), 6);
+
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            semantic::NID_APP_CTL,
+            SemanticAction::Command("slide.move up"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            semantic::NID_APP_CTL,
+            SemanticAction::Command("slide.layout two_col"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(eng.active_slide().layout, LayoutKind::TwoColumn);
+
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            semantic::NID_APP_CTL,
+            SemanticAction::Command("slide.notes \"Key architecture takeaways\""),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(eng.active_slide().notes, "Key architecture takeaways");
+
+        // Element CRUD, font adjust, bold, style, color, move, resize, delete
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            semantic::NID_APP_CTL,
+            SemanticAction::Command("elem.add text"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            semantic::NID_APP_CTL,
+            SemanticAction::Command("elem.add shape"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            semantic::NID_APP_CTL,
+            SemanticAction::Command("elem.add table"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            semantic::NID_APP_CTL,
+            SemanticAction::Command("elem.select 0"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(eng.selected_elem, Some(0));
+
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            semantic::NID_APP_CTL,
+            SemanticAction::Command("elem.text \"Semantic Control v3\""),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(eng.active_element().unwrap().text_value(), "Semantic Control v3");
+
+        // Adjust on SLIDER_FONT_SIZE + SetValue on SLIDER_FONT_SIZE + command elem.font
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            ids::SLIDER_FONT_SIZE,
+            SemanticAction::Adjust("=24"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(eng.active_element().unwrap().font_size(), 24);
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            ids::SLIDER_FONT_SIZE,
+            SemanticAction::Adjust("+4"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(eng.active_element().unwrap().font_size(), 28);
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            semantic::NID_APP_CTL,
+            SemanticAction::Command("elem.font dec"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(eng.active_element().unwrap().font_size(), 26);
+
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            semantic::NID_APP_CTL,
+            SemanticAction::Command("elem.bold on"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert!(eng.active_element().unwrap().is_bold());
+
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            semantic::NID_APP_CTL,
+            SemanticAction::Command("elem.style"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            semantic::NID_APP_CTL,
+            SemanticAction::Command("elem.color #38BDF8"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            semantic::NID_APP_CTL,
+            SemanticAction::Command("elem.move x=100 y=120"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!((eng.active_element().unwrap().x, eng.active_element().unwrap().y), (100, 120));
+
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            semantic::NID_APP_CTL,
+            SemanticAction::Command("elem.resize w=500 h=140"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!((eng.active_element().unwrap().w, eng.active_element().unwrap().h), (500, 140));
+
+        // Scroll actions on LIST_SLIDES, LIST_ELEMENTS, DOC_ACTIVE_SLIDE
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            ids::LIST_SLIDES,
+            SemanticAction::Scroll("down"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert!(eng.film_scroll > 0);
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            ids::LIST_SLIDES,
+            SemanticAction::Scroll("top"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(eng.film_scroll, 0);
+
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            ids::LIST_ELEMENTS,
+            SemanticAction::Scroll("down"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            ids::DOC_ACTIVE_SLIDE,
+            SemanticAction::Scroll("next"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            ids::DOC_ACTIVE_SLIDE,
+            SemanticAction::Command("present on"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert!(eng.presenting);
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            ids::DOC_ACTIVE_SLIDE,
+            SemanticAction::Scroll("prev"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        let (out, _) = handle_semantic_act(
+            &mut eng,
+            semantic::NID_APP_CTL,
+            SemanticAction::Command("present off"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert!(!eng.presenting);
+
+        // File I/O + help/schema/status commands
+        let (out, op) = handle_semantic_act(
+            &mut eng,
+            semantic::NID_APP_CTL,
+            SemanticAction::Command("file.save /home/cmd_deck.pptx"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        eng.execute_io(&mut fs, op.unwrap());
+
+        let (out, op) = handle_semantic_act(
+            &mut eng,
+            semantic::NID_APP_CTL,
+            SemanticAction::Command("export.pdf /home/cmd_deck.pdf"),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        eng.execute_io(&mut fs, op.unwrap());
+
+        for cmd in ["help", "schema", "status", "undo", "redo", "elem.delete", "slide.delete", "deck.new"] {
+            let (out, _) = handle_semantic_act(
+                &mut eng,
+                semantic::NID_APP_CTL,
+                SemanticAction::Command(cmd),
+            );
+            assert_eq!(out, SemanticOutcome::Ok, "command failed: {cmd}");
+        }
+
+        // Dispatch via dispatch_action_logged & verify bounded/redacted logger contract
+        let pre_tree = build_semantic_tree(&eng);
+        let mut log_tmp = core::mem::replace(
+            &mut eng.sem_log,
+            app_semantic::SemanticLogger::new("deckstudio"),
+        );
+        let res = app_semantic::dispatch_action_logged(
+            semantic::NID_APP_CTL,
+            7,
+            Some(SemanticAction::SetValue("status")),
+            &mut log_tmp,
+            1000,
+            Some(&pre_tree),
+            |nid, act| handle_semantic_act(&mut eng, nid, act).0,
+        );
+        assert_eq!(res, SemanticOutcome::Ok);
+        let inner = core::mem::replace(&mut eng.sem_log, log_tmp);
+        semantic::merge_semantic_log(&mut eng.sem_log, &inner, 7);
+        app_semantic::assert_logger_bounded_and_redacted(&mut eng.sem_log);
+    }
+
+    #[test]
+    fn semantic_schema_json_valid_bounded_and_synced() {
+        let eng = DeckEngine::new();
+        let generated = semantic::schema_json(&eng);
+        assert!(
+            generated.len() <= app_semantic::SCHEMA_JSON_MAX,
+            "schema_json exceeds 8 KiB: {} bytes",
+            generated.len()
+        );
+        assert!(generated.contains("\"app_id\":\"deckstudio\""));
+        for spec in semantic::COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", spec.verb);
+            assert!(
+                generated.contains(&needle),
+                "schema_json missing verb {}",
+                spec.verb
+            );
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= app_semantic::SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, generated,
+            "deckstudio/semantic.schema.json must match semantic::schema_json(&DeckEngine::new())"
+        );
     }
 
     #[test]
     fn all_themes_all_layouts_and_canvas_hit_drag() {
         let mut eng = DeckEngine::new();
-        // Cycle through all 5 themes and ensure each builds a valid semantic tree
+        // Cycle through all 5 themes and ensure each builds a valid semantic v3 tree
         for _ in 0..ThemeKind::ALL.len() {
             eng.cycle_theme();
-            build_semantic_tree(&eng).assert_valid(WIN_W, WIN_H);
+            build_semantic_tree(&eng).assert_valid_v3(WIN_W, WIN_H);
         }
         assert_eq!(eng.deck.theme, ThemeKind::MidnightPro);
 

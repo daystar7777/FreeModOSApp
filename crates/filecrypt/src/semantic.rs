@@ -1,13 +1,19 @@
-//! FileCrypt — OS-Native Semantic UI tree builder & `OP_SEMANTIC_ACT` router.
+//! FileCrypt — OS-Native Semantic Control v3 tree builder, declarative command schema,
+//! bounded zero-leak semantic log integration, and `OP_SEMANTIC_ACT` router.
 //! Exposes 35-80 labeled interactive controls per tab (`<= 96` total nodes),
 //! enforces ZERO-LEAK `Role::Password` + `ST_SECRET` on all passphrase/key fields,
-//! and guarantees strictly in-bounds, pairwise non-overlapping `Rect`s.
+//! and guarantees strictly in-bounds, pairwise non-overlapping sibling `Rect`s.
 
 use alloc::{format, string::String};
-use app_semantic::{SemanticAction, SemanticOutcome, SemanticTree};
+use app_semantic::{
+    parse_adjust_delta, parse_command_line, parse_kv_arg, verb_eq, CommandSpec, LogActor,
+    SemanticAction, SemanticLogger, SemanticOutcome, SemanticTree,
+};
+
+pub use app_semantic::NID_APP_CTL;
 
 use crate::crypto::to_hex;
-use crate::engine::FileCryptDoc;
+use crate::engine::{now_ms, FileCryptDoc};
 use crate::fs_ops::FileOps;
 use crate::layout::{self, STATUS_RECT, VISIBLE_AUDIT_ROWS, VISIBLE_FILE_ROWS};
 use crate::model::{
@@ -15,7 +21,7 @@ use crate::model::{
 };
 
 // ============================================================================
-// Stable Unique Non-Zero Semantic Node IDs
+// Stable Unique Non-Zero Semantic Node IDs (`NID_APP_CTL = 1` is reserved)
 // ============================================================================
 
 // Top bar (10..=17)
@@ -28,7 +34,8 @@ pub const NID_REFRESH_HOME: u32 = 15;
 pub const NID_CLEAR_KEYS: u32 = 16;
 pub const NID_RESET_DEMO: u32 = 17;
 
-// Sidebar (20..=45)
+// Sidebar (19..=45)
+pub const NID_FILE_LIST: u32 = 19;
 pub const NID_SIDEBAR_HEADING: u32 = 20;
 pub const NID_SCOPE_BASE: u32 = 21; // 21..=24
 pub const NID_FILTER_INPUT: u32 = 25;
@@ -116,13 +123,235 @@ pub const NID_AUDIT_ROW_BASE: u32 = 137; // 137..=142 (6 rows)
 pub const NID_AUDIT_PATH: u32 = 143;
 pub const NID_WRITE_AUDIT: u32 = 144;
 pub const NID_AUDIT_GOTO_ENC: u32 = 145;
+pub const NID_AUDIT_LIST: u32 = 146;
 
 // Status Bar
 pub const NID_STATUS: u32 = 200;
 
-/// Build the bounded (`<= 96` nodes, `35-80` interactive controls) zero-leak OS-Native Semantic Tree.
+/// Complete zero-leak declarative Semantic Control v3 command surface for FileCrypt.
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        verb: "tab",
+        args: "<encrypt|hash|shred>",
+        summary: "Switch active studio tab",
+    },
+    CommandSpec {
+        verb: "kdf",
+        args: "<fast|high|1024|4096>",
+        summary: "Set PBKDF2 iterations preset",
+    },
+    CommandSpec {
+        verb: "scope",
+        args: "<all|demo|home|encrypted>",
+        summary: "Filter sidebar file scope",
+    },
+    CommandSpec {
+        verb: "filter",
+        args: "<query|clear>",
+        summary: "Filter workspace files",
+    },
+    CommandSpec {
+        verb: "file.select",
+        args: "<id|row|name>",
+        summary: "Select workspace file",
+    },
+    CommandSpec {
+        verb: "file.scroll",
+        args: "<up|down|top|bottom|+N|-N>",
+        summary: "Scroll workspace file list",
+    },
+    CommandSpec {
+        verb: "open",
+        args: "<path>",
+        summary: "Open /home file into workspace",
+    },
+    CommandSpec {
+        verb: "sync",
+        args: "",
+        summary: "Sync selected file to /home",
+    },
+    CommandSpec {
+        verb: "refresh",
+        args: "",
+        summary: "Refresh /home directory listing",
+    },
+    CommandSpec {
+        verb: "new.note",
+        args: "",
+        summary: "Create /home/secret_note.txt",
+    },
+    CommandSpec {
+        verb: "reset_demo",
+        args: "",
+        summary: "Reset 4-item showcase workspace",
+    },
+    CommandSpec {
+        verb: "pass.set",
+        args: "password=<SECRET>",
+        summary: "Set masked passphrase (redacted)",
+    },
+    CommandSpec {
+        verb: "confirm.set",
+        args: "password=<SECRET>",
+        summary: "Set masked confirm key (redacted)",
+    },
+    CommandSpec {
+        verb: "pass.generate",
+        args: "",
+        summary: "Generate CSPRNG passphrase",
+    },
+    CommandSpec {
+        verb: "pass.demo",
+        args: "",
+        summary: "Load demo vault passphrase",
+    },
+    CommandSpec {
+        verb: "pass.clear",
+        args: "",
+        summary: "Zeroize passphrase buffers",
+    },
+    CommandSpec {
+        verb: "hmac.set",
+        args: "secret=<SECRET>",
+        summary: "Set masked HMAC key (redacted)",
+    },
+    CommandSpec {
+        verb: "hmac.demo",
+        args: "",
+        summary: "Load demo HMAC signing key",
+    },
+    CommandSpec {
+        verb: "zeroize",
+        args: "",
+        summary: "Zeroize all secret buffers",
+    },
+    CommandSpec {
+        verb: "opt",
+        args: "<confirm|aad|save_home|auto_verify|hmac_fallback> <on|off|toggle>",
+        summary: "Toggle encryption/HMAC option",
+    },
+    CommandSpec {
+        verb: "encrypt",
+        args: "",
+        summary: "ChaCha20-Poly1305 AEAD encrypt",
+    },
+    CommandSpec {
+        verb: "decrypt",
+        args: "",
+        summary: "Decrypt .fmcrypt container",
+    },
+    CommandSpec {
+        verb: "verify_tag",
+        args: "",
+        summary: "Verify Poly1305 AEAD tag",
+    },
+    CommandSpec {
+        verb: "tamper_test",
+        args: "",
+        summary: "Run 1-bit ciphertext tamper test",
+    },
+    CommandSpec {
+        verb: "roundtrip",
+        args: "",
+        summary: "Run AEAD round-trip self-test",
+    },
+    CommandSpec {
+        verb: "inspect",
+        args: "[output]",
+        summary: "Inspect container or select output",
+    },
+    CommandSpec {
+        verb: "hash",
+        args: "<sha256|sha512|crc32|hmac|recompute|compare>",
+        summary: "Set algo, recompute, or compare",
+    },
+    CommandSpec {
+        verb: "expected",
+        args: "<hex|fill|clear|flip>",
+        summary: "Set, fill, clear, or flip digest",
+    },
+    CommandSpec {
+        verb: "manifest",
+        args: "<export|verify>",
+        summary: "Export or verify SHA-256 manifest",
+    },
+    CommandSpec {
+        verb: "mac",
+        args: "<sign|verify|load>",
+        summary: "Sign, verify, or load .mac file",
+    },
+    CommandSpec {
+        verb: "shred",
+        args: "<stage|arm|disarm|exec|verify|unlink|verify_p3>",
+        summary: "Control 3-pass secure shredder",
+    },
+    CommandSpec {
+        verb: "audit",
+        args: "<filter|scroll|clear|export> [arg]",
+        summary: "Filter, scroll, clear, or export audit",
+    },
+    CommandSpec {
+        verb: "help",
+        args: "",
+        summary: "List commands in status bar",
+    },
+    CommandSpec {
+        verb: "schema",
+        args: "",
+        summary: "Report Semantic v3 schema summary",
+    },
+    CommandSpec {
+        verb: "status",
+        args: "",
+        summary: "Refresh non-secret status summary",
+    },
+];
+
+/// Format compact Semantic Control v3 JSON schema (`<= 8 KiB`) for FileCrypt.
+pub fn schema_json(doc: &FileCryptDoc) -> String {
+    let tree = build_semantic_tree(doc);
+    app_semantic::format_schema_json("filecrypt", env!("CARGO_PKG_VERSION"), COMMANDS, &tree)
+}
+
+/// Merge domain log entries produced during a semantic action closure into the live logger.
+#[allow(dead_code)]
+pub fn merge_semantic_log(dst: &mut SemanticLogger, src: &SemanticLogger) {
+    for e in src.entries() {
+        for _ in 0..e.repeat_count.max(1) {
+            dst.record(
+                e.ts_ms,
+                e.node_id,
+                e.act_id,
+                e.kind,
+                e.level,
+                e.actor,
+                e.sensitive,
+                e.no_coalesce,
+                &e.verb,
+                &e.target,
+                &e.detail,
+            );
+        }
+    }
+}
+
+/// Build the bounded (`<= 96` nodes, `35-80` interactive controls) zero-leak OS-Native Semantic UI v3 Tree.
 pub fn build_semantic_tree(doc: &FileCryptDoc) -> SemanticTree {
     let mut tree = SemanticTree::new();
+
+    // 0. Root Command/Action Controller (`NID_APP_CTL = 1`) — strictly non-secret summary!
+    let sel_name = doc
+        .selected_item()
+        .map(|it| it.name.as_str())
+        .unwrap_or("None");
+    let ctl_summary = format!(
+        "{} | {} | {} | {} files | KEYS MASKED",
+        doc.active_tab.short_name(),
+        sel_name,
+        doc.kdf_preset.short_badge(),
+        doc.items.len()
+    );
+    tree.app_control(layout::app_control_rect(), "FileCrypt Control", &ctl_summary);
 
     // 1. Top Bar (8 interactive controls)
     for (i, tab) in Tab::ALL.iter().copied().enumerate() {
@@ -170,7 +399,7 @@ pub fn build_semantic_tree(doc: &FileCryptDoc) -> SemanticTree {
         false,
     );
 
-    // 2. Left Sidebar — Workspace & /home File Browser (12 fixed + up to 8 file rows)
+    // 2. Left Sidebar — Workspace & /home File Browser
     tree.heading(
         NID_SIDEBAR_HEADING,
         layout::sidebar_heading_rect(),
@@ -206,6 +435,18 @@ pub fn build_semantic_tree(doc: &FileCryptDoc) -> SemanticTree {
         .len()
         .saturating_sub(doc.file_scroll)
         .min(VISIBLE_FILE_ROWS);
+    let page_txt = format!(
+        "{}-{} / {}",
+        if filtered.is_empty() { 0 } else { doc.file_scroll + 1 },
+        doc.file_scroll + vis_files,
+        filtered.len()
+    );
+    tree.scrollarea(
+        NID_FILE_LIST,
+        layout::file_list_rect(),
+        "Workspace File List",
+        &page_txt,
+    );
     for row in 0..vis_files {
         let item = &doc.items[filtered[doc.file_scroll + row]];
         let sha_short = &item.sha256_hex[..item.sha256_hex.len().min(12)];
@@ -215,8 +456,9 @@ pub fn build_semantic_tree(doc: &FileCryptDoc) -> SemanticTree {
             item.data.len(),
             sha_short
         );
-        tree.list_item(
+        tree.list_item_in(
             NID_FILE_ROW_BASE + row as u32,
+            NID_FILE_LIST,
             layout::file_row_rect(row),
             &item.name,
             &val,
@@ -230,12 +472,6 @@ pub fn build_semantic_tree(doc: &FileCryptDoc) -> SemanticTree {
         "Previous File Page",
         doc.file_scroll > 0,
         false,
-    );
-    let page_txt = format!(
-        "{}-{} / {}",
-        if filtered.is_empty() { 0 } else { doc.file_scroll + 1 },
-        doc.file_scroll + vis_files,
-        filtered.len()
     );
     tree.label_val(
         NID_FILE_PAGE_LBL,
@@ -848,6 +1084,13 @@ fn build_tab_shred(doc: &FileCryptDoc, tree: &mut SemanticTree) {
         .len()
         .saturating_sub(doc.audit_scroll)
         .min(VISIBLE_AUDIT_ROWS);
+    let audit_val = format!("{} events (offset {})", audit_idx.len(), doc.audit_scroll);
+    tree.scrollarea(
+        NID_AUDIT_LIST,
+        layout::audit_list_rect(),
+        "Cryptographic Audit Log",
+        &audit_val,
+    );
     for row in 0..vis_audit {
         let entry = &doc.audit_log[audit_idx[doc.audit_scroll + row]];
         let lbl = format!(
@@ -856,8 +1099,9 @@ fn build_tab_shred(doc: &FileCryptDoc, tree: &mut SemanticTree) {
             entry.category.tag(),
             entry.target
         );
-        tree.list_item(
+        tree.list_item_in(
             NID_AUDIT_ROW_BASE + row as u32,
+            NID_AUDIT_LIST,
             layout::audit_row_rect(row),
             &lbl,
             &entry.detail,
@@ -888,15 +1132,581 @@ fn build_tab_shred(doc: &FileCryptDoc, tree: &mut SemanticTree) {
     );
 }
 
-/// Dispatch an incoming `OP_SEMANTIC_ACT` directly against `FileCryptDoc` and `FileOps`.
+fn parse_bool_toggle(arg: &str, cur: bool) -> Option<bool> {
+    let s = arg.trim();
+    if s.is_empty() || verb_eq(s, "toggle") {
+        Some(!cur)
+    } else if verb_eq(s, "on") || verb_eq(s, "true") || s == "1" {
+        Some(true)
+    } else if verb_eq(s, "off") || verb_eq(s, "false") || s == "0" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn unquote_if_wrapped(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2 {
+        let b = t.as_bytes();
+        if (b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'') {
+            return &t[1..t.len() - 1];
+        }
+    }
+    t
+}
+
+fn handle_file_scroll(doc: &mut FileCryptDoc, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let total = doc.filtered_item_indices().len();
+    let max_scroll = total.saturating_sub(VISIBLE_FILE_ROWS);
+    if verb_eq(s, "up") {
+        doc.file_scroll = doc.file_scroll.saturating_sub(1);
+    } else if verb_eq(s, "down") {
+        doc.file_scroll = (doc.file_scroll + 1).min(max_scroll);
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        doc.file_scroll = doc.file_scroll.saturating_sub(VISIBLE_FILE_ROWS);
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        doc.file_scroll = (doc.file_scroll + VISIBLE_FILE_ROWS).min(max_scroll);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        doc.file_scroll = 0;
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        doc.file_scroll = max_scroll;
+    } else if let Some(next) =
+        parse_adjust_delta(s, doc.file_scroll as i32, 1, 0, max_scroll as i32)
+    {
+        doc.file_scroll = next.max(0) as usize;
+    } else {
+        return SemanticOutcome::Unsupported;
+    }
+    doc.status = format!("File list scroll {}/{}", doc.file_scroll, max_scroll);
+    SemanticOutcome::Ok
+}
+
+fn handle_audit_scroll(doc: &mut FileCryptDoc, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let total = doc.filtered_audit_indices().len();
+    let max_scroll = total.saturating_sub(VISIBLE_AUDIT_ROWS);
+    if verb_eq(s, "up") {
+        doc.audit_scroll = doc.audit_scroll.saturating_sub(1);
+    } else if verb_eq(s, "down") {
+        doc.audit_scroll = (doc.audit_scroll + 1).min(max_scroll);
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        doc.audit_scroll = doc.audit_scroll.saturating_sub(VISIBLE_AUDIT_ROWS);
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        doc.audit_scroll = (doc.audit_scroll + VISIBLE_AUDIT_ROWS).min(max_scroll);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        doc.audit_scroll = 0;
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        doc.audit_scroll = max_scroll;
+    } else if let Some(next) =
+        parse_adjust_delta(s, doc.audit_scroll as i32, 1, 0, max_scroll as i32)
+    {
+        doc.audit_scroll = next.max(0) as usize;
+    } else {
+        return SemanticOutcome::Unsupported;
+    }
+    doc.status = format!("Audit scroll {}/{}", doc.audit_scroll, max_scroll);
+    SemanticOutcome::Ok
+}
+
+/// Execute a Semantic Control v3 command against `FileCryptDoc` and `FileOps`.
+/// Strictly zero-leak: passphrases and HMAC keys MUST use `password=<SECRET>` / `secret=<SECRET>`
+/// and are NEVER written to `status`, `audit_log`, or `sem_log`.
+pub fn execute_command<F: FileOps>(
+    doc: &mut FileCryptDoc,
+    fs: &mut F,
+    raw: &str,
+) -> SemanticOutcome {
+    let ts = now_ms();
+    let (verb, args) = parse_command_line(raw);
+    if verb.is_empty() {
+        doc.sem_log.log_error(ts, NID_APP_CTL, "cmd.empty", "filecrypt", "empty command");
+        return SemanticOutcome::Unsupported;
+    }
+
+    if verb_eq(verb, "tab") {
+        let t = args.trim();
+        let tab = if verb_eq(t, "encrypt") || verb_eq(t, "decrypt") || verb_eq(t, "enc") || t == "0" {
+            Tab::EncryptDecrypt
+        } else if verb_eq(t, "hash") || verb_eq(t, "sign") || t == "1" {
+            Tab::HashSign
+        } else if verb_eq(t, "shred") || verb_eq(t, "audit") || t == "2" {
+            Tab::ShredAudit
+        } else {
+            return SemanticOutcome::Unsupported;
+        };
+        doc.active_tab = tab;
+        doc.focus = FocusField::None;
+        doc.status = format!("Switched to {}", tab.label());
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "tab", tab.short_name(), "ok");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "kdf") {
+        let t = args.trim();
+        if verb_eq(t, "fast") || t == "1024" {
+            doc.kdf_preset = KdfPreset::Fast1024;
+        } else if verb_eq(t, "high") || t == "4096" {
+            doc.kdf_preset = KdfPreset::High4096;
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.status = format!("KDF set to {}", doc.kdf_preset.short_badge());
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "kdf", doc.kdf_preset.short_badge(), "ok");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "scope") {
+        let t = args.trim();
+        let sc = if verb_eq(t, "all") {
+            FileScope::All
+        } else if verb_eq(t, "demo") {
+            FileScope::Demo
+        } else if verb_eq(t, "home") || verb_eq(t, "/home") {
+            FileScope::HomeDisk
+        } else if verb_eq(t, "encrypted") || verb_eq(t, "aead") {
+            FileScope::Encrypted
+        } else {
+            return SemanticOutcome::Unsupported;
+        };
+        doc.scope = sc;
+        doc.file_scroll = 0;
+        doc.status = format!("File scope: {}", sc.label());
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "scope", sc.label(), "ok");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "filter") {
+        let q = unquote_if_wrapped(args);
+        if q.is_empty() || verb_eq(q, "clear") {
+            doc.file_filter.clear();
+            doc.file_scroll = 0;
+            doc.status = String::from("Cleared file filter");
+        } else {
+            doc.file_filter = String::from(q);
+            doc.file_scroll = 0;
+            doc.status = format!("Filtered files ({} match)", doc.filtered_item_indices().len());
+        }
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "filter", "files", &doc.status);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "file.select") || verb_eq(verb, "select") {
+        let q = unquote_if_wrapped(args);
+        if q.is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        if let Ok(num) = q.parse::<u32>() {
+            if doc.select_item_by_id(num) {
+                doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "file.select", &format!("#{num}"), "ok");
+                return SemanticOutcome::Ok;
+            }
+            if doc.select_visible_row(num as usize) {
+                doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "file.select", &format!("row={num}"), "ok");
+                return SemanticOutcome::Ok;
+            }
+            return SemanticOutcome::NotFound;
+        }
+        if let Some(id) = doc
+            .items
+            .iter()
+            .find(|it| it.name.eq_ignore_ascii_case(q) || it.path.eq_ignore_ascii_case(q))
+            .map(|it| it.id)
+        {
+            doc.select_item_by_id(id);
+            doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "file.select", q, &format!("#{id}"));
+            return SemanticOutcome::Ok;
+        }
+        return SemanticOutcome::NotFound;
+    }
+
+    if verb_eq(verb, "file.scroll") {
+        let out = handle_file_scroll(doc, args);
+        if out == SemanticOutcome::Ok {
+            doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "file.scroll", "Workspace File List", args);
+        }
+        return out;
+    }
+
+    if verb_eq(verb, "open") {
+        let p = parse_kv_arg(args, "path").unwrap_or_else(|| unquote_if_wrapped(args));
+        if !p.is_empty() {
+            doc.target_path_input = String::from(p);
+        }
+        let _ = doc.open_target_path(fs);
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "open", &doc.target_path_input.clone(), "ran");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "sync") {
+        let _ = doc.sync_selected_to_home(fs);
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "sync", "home", "ran");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "refresh") {
+        doc.refresh_home_dir(fs);
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "refresh", "/home", "ok");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "new.note") {
+        let _ = doc.create_sample_home_note(fs);
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "new.note", "/home/secret_note.txt", "ok");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "reset_demo") {
+        doc.reset_showcase();
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "reset_demo", "workspace", "ok");
+        return SemanticOutcome::Ok;
+    }
+
+    // ZERO-LEAK SECRET COMMANDS: require `password=` or `secret=` so `app_semantic` redacts
+    // the raw command line automatically, and NEVER echo secret args anywhere!
+    if verb_eq(verb, "pass.set") {
+        let Some(pw) = parse_kv_arg(args, "password") else {
+            doc.status = String::from("Usage: pass.set password=<SECRET> (or SetValue on Password node)");
+            return SemanticOutcome::Unsupported;
+        };
+        doc.set_passphrase(pw);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "confirm.set") {
+        let Some(pw) = parse_kv_arg(args, "password") else {
+            doc.status = String::from("Usage: confirm.set password=<SECRET>");
+            return SemanticOutcome::Unsupported;
+        };
+        doc.set_confirm_passphrase(pw);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "pass.generate") || verb_eq(verb, "keygen") {
+        doc.generate_strong_passphrase();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "pass.demo") {
+        doc.load_demo_passphrase();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "pass.clear") {
+        doc.clear_passphrases();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "hmac.set") {
+        let Some(k) = parse_kv_arg(args, "secret").or_else(|| parse_kv_arg(args, "password")) else {
+            doc.status = String::from("Usage: hmac.set secret=<SECRET> (or SetValue on HMAC Key node)");
+            return SemanticOutcome::Unsupported;
+        };
+        doc.set_hmac_key(k);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "hmac.demo") {
+        doc.load_demo_hmac_key();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "hmac.clear") {
+        doc.clear_hmac_key();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "zeroize") {
+        doc.zeroize_all_secrets();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "opt") {
+        let (name, val) = parse_command_line(args);
+        if verb_eq(name, "confirm") || verb_eq(name, "require_confirm") {
+            let Some(v) = parse_bool_toggle(val, doc.require_confirm) else {
+                return SemanticOutcome::Unsupported;
+            };
+            doc.require_confirm = v;
+        } else if verb_eq(name, "aad") || verb_eq(name, "bind_aad") {
+            let Some(v) = parse_bool_toggle(val, doc.bind_header_aad) else {
+                return SemanticOutcome::Unsupported;
+            };
+            doc.bind_header_aad = v;
+        } else if verb_eq(name, "save_home") {
+            let Some(v) = parse_bool_toggle(val, doc.save_output_to_home) else {
+                return SemanticOutcome::Unsupported;
+            };
+            doc.save_output_to_home = v;
+        } else if verb_eq(name, "auto_verify") {
+            let Some(v) = parse_bool_toggle(val, doc.auto_verify_roundtrip) else {
+                return SemanticOutcome::Unsupported;
+            };
+            doc.auto_verify_roundtrip = v;
+        } else if verb_eq(name, "hmac_fallback") {
+            let Some(v) = parse_bool_toggle(val, doc.hmac_fallback_passphrase) else {
+                return SemanticOutcome::Unsupported;
+            };
+            doc.hmac_fallback_passphrase = v;
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.status = format!("Updated option {name}");
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "opt", name, if val.is_empty() { "toggle" } else { val });
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "encrypt") {
+        let _ = doc.encrypt_selected(fs);
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "encrypt", "aead", "ran");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "decrypt") {
+        let _ = doc.decrypt_selected(fs);
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "decrypt", "aead", "ran");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "verify_tag") {
+        let _ = doc.verify_selected_aead_tag();
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "verify_tag", "aead", "ran");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "tamper_test") {
+        doc.run_tamper_test();
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "tamper_test", "aead", "ran");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "roundtrip") {
+        doc.run_roundtrip_selftest(fs);
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "roundtrip", "aead", "ran");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "inspect") {
+        if verb_eq(args.trim(), "output") {
+            doc.select_last_output();
+        } else {
+            doc.inspect_selected_container();
+        }
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "inspect", "container", "ok");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "hash") {
+        let t = args.trim();
+        if verb_eq(t, "sha256") || verb_eq(t, "sha-256") {
+            doc.hash_algo = HashAlgo::Sha256;
+            doc.status = String::from("Active digest algorithm: SHA-256");
+        } else if verb_eq(t, "sha512") || verb_eq(t, "sha512_256") || verb_eq(t, "sha-512/256") {
+            doc.hash_algo = HashAlgo::Sha512_256;
+            doc.status = String::from("Active digest algorithm: SHA-512/256");
+        } else if verb_eq(t, "crc32") || verb_eq(t, "crc-32") {
+            doc.hash_algo = HashAlgo::Crc32;
+            doc.status = String::from("Active digest algorithm: CRC-32");
+        } else if verb_eq(t, "hmac") || verb_eq(t, "hmac-sha256") {
+            doc.hash_algo = HashAlgo::HmacSha256;
+            doc.status = String::from("Active digest algorithm: HMAC-SHA256");
+        } else if verb_eq(t, "recompute") {
+            doc.recompute_selected_hashes();
+        } else if verb_eq(t, "compare") {
+            doc.compare_expected_hash();
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "hash", t, "ok");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "expected") {
+        let t = args.trim();
+        if t.is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        if verb_eq(t, "fill") {
+            doc.fill_expected_with_current();
+        } else if verb_eq(t, "clear") {
+            doc.clear_expected_hash();
+        } else if verb_eq(t, "flip") || verb_eq(t, "mutate") {
+            doc.mutate_expected_hash();
+        } else {
+            doc.expected_hash_input = String::from(unquote_if_wrapped(t));
+            doc.compare_expected_hash();
+        }
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "expected", doc.compare_status.badge(), "ok");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "manifest") {
+        let t = args.trim();
+        if verb_eq(t, "export") {
+            let _ = doc.export_sha256_manifest(fs);
+        } else if verb_eq(t, "verify") {
+            let _ = doc.verify_sha256_manifest(fs);
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "manifest", t, "ran");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "mac") {
+        let t = args.trim();
+        if verb_eq(t, "sign") {
+            let _ = doc.sign_selected_hmac(fs);
+        } else if verb_eq(t, "verify") {
+            let _ = doc.verify_selected_hmac(fs);
+        } else if verb_eq(t, "load") {
+            doc.load_mac_for_selected(fs);
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "mac", t, doc.mac_status.badge());
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "shred") {
+        let (sub, sub_arg) = parse_command_line(args);
+        if verb_eq(sub, "stage") {
+            let _ = doc.stage_shred_test_file(fs);
+        } else if verb_eq(sub, "arm") {
+            doc.shred_confirmed = true;
+            doc.status = String::from("3-pass shredder ARMED — ready for explicit execution");
+        } else if verb_eq(sub, "disarm") {
+            doc.shred_confirmed = false;
+            doc.status = String::from("Shredder safety guard disarmed");
+        } else if verb_eq(sub, "exec") {
+            let _ = doc.execute_secure_shred(fs);
+        } else if verb_eq(sub, "verify") {
+            doc.verify_shredded_bytes(fs);
+        } else if verb_eq(sub, "unlink") {
+            let Some(v) = parse_bool_toggle(sub_arg, doc.shred_unlink_after) else {
+                return SemanticOutcome::Unsupported;
+            };
+            doc.shred_unlink_after = v;
+            doc.status = format!("Unlink after 3-pass wipe: {}", if v { "ON" } else { "OFF" });
+        } else if verb_eq(sub, "verify_p3") {
+            let Some(v) = parse_bool_toggle(sub_arg, doc.shred_verify_pass3) else {
+                return SemanticOutcome::Unsupported;
+            };
+            doc.shred_verify_pass3 = v;
+            doc.status = format!("Verify Pass-3 hash: {}", if v { "ON" } else { "OFF" });
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "shred", sub, "ok");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "audit") {
+        let (sub, sub_arg) = parse_command_line(args);
+        if verb_eq(sub, "filter") {
+            let f = if verb_eq(sub_arg, "all") {
+                AuditFilter::All
+            } else if verb_eq(sub_arg, "aead") {
+                AuditFilter::Aead
+            } else if verb_eq(sub_arg, "hash") || verb_eq(sub_arg, "hash_mac") {
+                AuditFilter::HashMac
+            } else if verb_eq(sub_arg, "shred") {
+                AuditFilter::Shred
+            } else {
+                return SemanticOutcome::Unsupported;
+            };
+            doc.audit_filter = f;
+            doc.audit_scroll = 0;
+            doc.status = format!("Audit filter: {}", f.label());
+        } else if verb_eq(sub, "scroll") {
+            let out = handle_audit_scroll(doc, sub_arg);
+            if out != SemanticOutcome::Ok {
+                return out;
+            }
+        } else if verb_eq(sub, "clear") {
+            doc.clear_audit_log();
+        } else if verb_eq(sub, "export") {
+            let p = unquote_if_wrapped(sub_arg);
+            if !p.is_empty() && p.starts_with('/') {
+                doc.audit_path_input = String::from(p);
+            }
+            let _ = doc.export_audit_report(fs);
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "audit", sub, "ok");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "help") {
+        doc.status = format!(
+            "Commands ({}): tab kdf file.select pass.generate pass.demo encrypt decrypt verify_tag tamper_test hash manifest mac shred audit zeroize",
+            COMMANDS.len()
+        );
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "help", "filecrypt", "listed");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "schema") {
+        let j = schema_json(doc);
+        doc.status = format!(
+            "Schema v3: {} commands, {} bytes JSON (zero-leak)",
+            COMMANDS.len(),
+            j.len()
+        );
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "schema", "filecrypt", &format!("{}B", j.len()));
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "status") {
+        let name = doc
+            .selected_item()
+            .map(|it| it.name.as_str())
+            .unwrap_or("None");
+        doc.status = format!(
+            "{} | {} | {} | {} items | {} audit | KEYS MASKED",
+            doc.active_tab.short_name(),
+            name,
+            doc.kdf_preset.short_badge(),
+            doc.items.len(),
+            doc.audit_log.len()
+        );
+        doc.sem_log.log_cmd(ts, LogActor::Agent, 0, "status", "filecrypt", "refreshed");
+        return SemanticOutcome::Ok;
+    }
+
+    doc.sem_log.log_error(ts, NID_APP_CTL, "cmd.unknown", verb, "unsupported");
+    SemanticOutcome::Unsupported
+}
+
+/// Dispatch an incoming `OP_SEMANTIC_ACT` (all 8 `SemanticAction` variants) directly
+/// against `FileCryptDoc` and `FileOps`.
 pub fn handle_semantic_act<F: FileOps>(
     doc: &mut FileCryptDoc,
     fs: &mut F,
     node_id: u32,
     action: SemanticAction<'_>,
 ) -> SemanticOutcome {
-    // Top bar
+    // Root Command Controller (`NID_APP_CTL = 1`) + Top bar
     match node_id {
+        NID_APP_CTL => match action {
+            SemanticAction::Command(cmd) | SemanticAction::SetValue(cmd) => {
+                return execute_command(doc, fs, cmd);
+            }
+            SemanticAction::Invoke => return execute_command(doc, fs, "status"),
+            SemanticAction::Focus => {
+                doc.focus = FocusField::None;
+                return SemanticOutcome::Ok;
+            }
+            _ => return SemanticOutcome::Unsupported,
+        },
         NID_TAB_ENC | NID_TAB_HASH | NID_TAB_SHRED => {
             if matches!(
                 action,
@@ -909,22 +1719,48 @@ pub fn handle_semantic_act<F: FileOps>(
             }
             return SemanticOutcome::Unsupported;
         }
-        NID_KDF_FAST => {
-            if matches!(action, SemanticAction::Invoke | SemanticAction::Select) {
+        NID_KDF_FAST => match action {
+            SemanticAction::Invoke | SemanticAction::Select => {
                 doc.kdf_preset = KdfPreset::Fast1024;
                 doc.status = String::from("KDF set to PBKDF2-HMAC-SHA256 (1024 iterations, fast)");
                 return SemanticOutcome::Ok;
             }
-            return SemanticOutcome::Unsupported;
-        }
-        NID_KDF_HIGH => {
-            if matches!(action, SemanticAction::Invoke | SemanticAction::Select) {
+            SemanticAction::Adjust(arg) => {
+                let cur = doc.kdf_preset.iterations() as i32;
+                let Some(v) = parse_adjust_delta(arg, cur, 3072, 1024, 4096) else {
+                    return SemanticOutcome::Unsupported;
+                };
+                doc.kdf_preset = if v >= 2560 {
+                    KdfPreset::High4096
+                } else {
+                    KdfPreset::Fast1024
+                };
+                doc.status = format!("KDF adjusted to {}", doc.kdf_preset.short_badge());
+                return SemanticOutcome::Ok;
+            }
+            _ => return SemanticOutcome::Unsupported,
+        },
+        NID_KDF_HIGH => match action {
+            SemanticAction::Invoke | SemanticAction::Select => {
                 doc.kdf_preset = KdfPreset::High4096;
                 doc.status = String::from("KDF set to PBKDF2-HMAC-SHA256 (4096 iterations, high)");
                 return SemanticOutcome::Ok;
             }
-            return SemanticOutcome::Unsupported;
-        }
+            SemanticAction::Adjust(arg) => {
+                let cur = doc.kdf_preset.iterations() as i32;
+                let Some(v) = parse_adjust_delta(arg, cur, 3072, 1024, 4096) else {
+                    return SemanticOutcome::Unsupported;
+                };
+                doc.kdf_preset = if v >= 2560 {
+                    KdfPreset::High4096
+                } else {
+                    KdfPreset::Fast1024
+                };
+                doc.status = format!("KDF adjusted to {}", doc.kdf_preset.short_badge());
+                return SemanticOutcome::Ok;
+            }
+            _ => return SemanticOutcome::Unsupported,
+        },
         NID_REFRESH_HOME => {
             if matches!(action, SemanticAction::Invoke) {
                 doc.refresh_home_dir(fs);
@@ -946,6 +1782,16 @@ pub fn handle_semantic_act<F: FileOps>(
             }
             return SemanticOutcome::Unsupported;
         }
+        NID_FILE_LIST => match action {
+            SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                return handle_file_scroll(doc, arg);
+            }
+            SemanticAction::Focus => {
+                doc.focus = FocusField::None;
+                return SemanticOutcome::Ok;
+            }
+            _ => return SemanticOutcome::Unsupported,
+        },
         _ => {}
     }
 
@@ -1482,6 +2328,19 @@ fn handle_tab_shred<F: FileOps>(
     node_id: u32,
     action: SemanticAction<'_>,
 ) -> SemanticOutcome {
+    if node_id == NID_AUDIT_LIST {
+        return match action {
+            SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                handle_audit_scroll(doc, arg)
+            }
+            SemanticAction::Focus => {
+                doc.focus = FocusField::None;
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        };
+    }
+
     if (NID_AUDIT_FILTER_BASE..NID_AUDIT_FILTER_BASE + 4).contains(&node_id) {
         if matches!(action, SemanticAction::Invoke | SemanticAction::Select) {
             doc.audit_filter = AuditFilter::from_index((node_id - NID_AUDIT_FILTER_BASE) as usize);

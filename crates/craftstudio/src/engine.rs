@@ -4,6 +4,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use app_semantic::SemanticLogger;
 use gui_core::Rect;
 use studio_io::FsBackend;
 
@@ -113,6 +114,8 @@ pub enum Hit {
 }
 
 pub struct Layout {
+    pub app_control: Rect,
+    pub sidebar_list_hdr: Rect,
     pub toolbar: Rect,
     pub brand_badge: Rect,
     pub brand_readout: Rect,
@@ -229,6 +232,8 @@ impl Layout {
         }
 
         Self {
+            app_control: Rect::from_xywh(8, 3, 240, 24),
+            sidebar_list_hdr: Rect::from_xywh(10, 74, 204, 20),
             toolbar: Rect::from_xywh(1, TITLEBAR_H, WIN_W as i32 - 2, TOOLBAR_H),
             brand_badge: Rect::from_xywh(10, 36, 26, 26),
             brand_readout: Rect::from_xywh(42, 36, 124, 26),
@@ -541,6 +546,7 @@ pub struct CraftState {
     pub prng: u64,
     pub status_text: String,
     pub status_err: bool,
+    pub sem_log: SemanticLogger,
 }
 
 impl CraftState {
@@ -574,6 +580,7 @@ impl CraftState {
                 "Ready — 6 offline recipes, Blueprint Crafter & Zero-Leak BYOK active",
             ),
             status_err: false,
+            sem_log: SemanticLogger::new("craftstudio"),
         }
     }
 
@@ -723,9 +730,27 @@ impl CraftState {
         self.recompile();
     }
 
+    pub fn set_seed(&mut self, seed: u64) {
+        self.pipeline.seed = seed.min(9_999_999);
+        self.active_stage = PipelineStage::Parameters;
+        self.recompile();
+    }
+
+    pub fn set_steps(&mut self, steps: u16) {
+        self.pipeline.steps = steps.clamp(8, 100);
+        self.active_stage = PipelineStage::Parameters;
+        self.recompile();
+    }
+
     pub fn step_cfg(&mut self, delta: i16) {
         let next = (self.pipeline.cfg_tenths as i32 + delta as i32).clamp(10, 150) as u16;
         self.pipeline.cfg_tenths = next;
+        self.active_stage = PipelineStage::Parameters;
+        self.recompile();
+    }
+
+    pub fn set_cfg_tenths(&mut self, cfg_tenths: u16) {
+        self.pipeline.cfg_tenths = cfg_tenths.clamp(10, 150);
         self.active_stage = PipelineStage::Parameters;
         self.recompile();
     }
@@ -785,6 +810,13 @@ impl CraftState {
             BlueprintSubView::CargoToml => generate_cargo_toml(&self.blueprint),
             BlueprintSubView::SemanticRs => generate_semantic_rs(&self.blueprint),
         }
+    }
+
+    pub fn bp_max_scroll(&self) -> usize {
+        self.blueprint_view_text()
+            .lines()
+            .count()
+            .saturating_sub(14)
     }
 
     pub fn regenerate_scaffold(&mut self) {
@@ -864,6 +896,14 @@ impl CraftState {
     pub fn step_timeout(&mut self, delta: i16) {
         let p = self.active_profile_mut();
         p.timeout_secs = (p.timeout_secs as i32 + delta as i32).clamp(5, 180) as u16;
+    }
+
+    pub fn set_timeout(&mut self, secs: u16) {
+        self.active_profile_mut().timeout_secs = secs.clamp(5, 180);
+    }
+
+    pub fn set_max_tokens(&mut self, tokens: u16) {
+        self.active_profile_mut().max_tokens = tokens.clamp(256, 16384);
     }
 
     pub fn step_max_tokens(&mut self, up: bool) {

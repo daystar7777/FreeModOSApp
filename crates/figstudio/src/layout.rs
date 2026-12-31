@@ -93,6 +93,8 @@ pub enum UiTarget {
     Viewport,
 }
 
+pub fn app_control_rect() -> Rect { Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H) }
+
 // ============================================================================
 // Top Toolbar (`y = 37..63`, `h = 26`, strictly inside `0..900`)
 // ============================================================================
@@ -163,6 +165,10 @@ pub fn tab_proto_rect() -> Rect { Rect::from_xywh(739, 74, 76, 26) }
 pub fn tab_inspect_rect() -> Rect { Rect::from_xywh(818, 74, 76, 26) }
 
 // ---- Tab 0: Design ----
+pub fn layers_list_rect() -> Rect {
+    Rect::from_xywh(662, 122, 232, (MAX_VISIBLE_LAYERS as i32) * 23)
+}
+
 pub fn layer_row_rect(row: usize) -> Rect {
     Rect::from_xywh(662, 122 + (row as i32) * 23, 232, 21)
 }
@@ -174,11 +180,14 @@ pub fn auto_vert_rect() -> Rect { Rect::from_xywh(740, 298, 76, 22) }
 pub fn auto_horiz_rect() -> Rect { Rect::from_xywh(820, 298, 74, 22) }
 
 pub fn gap_down_rect() -> Rect { Rect::from_xywh(662, 324, 34, 22) }
+pub fn gap_value_rect() -> Rect { Rect::from_xywh(697, 324, 42, 22) }
 pub fn gap_up_rect() -> Rect { Rect::from_xywh(740, 324, 34, 22) }
 pub fn pad_down_rect() -> Rect { Rect::from_xywh(782, 324, 34, 22) }
+pub fn pad_value_rect() -> Rect { Rect::from_xywh(817, 324, 42, 22) }
 pub fn pad_up_rect() -> Rect { Rect::from_xywh(860, 324, 34, 22) }
 
 pub fn rad_down_rect() -> Rect { Rect::from_xywh(662, 350, 34, 22) }
+pub fn rad_value_rect() -> Rect { Rect::from_xywh(697, 350, 42, 22) }
 pub fn rad_up_rect() -> Rect { Rect::from_xywh(740, 350, 34, 22) }
 pub fn shadow_toggle_rect() -> Rect { Rect::from_xywh(782, 350, 54, 22) }
 pub fn bold_toggle_rect() -> Rect { Rect::from_xywh(840, 350, 54, 22) }
@@ -213,6 +222,10 @@ pub fn inspect_export_png_rect() -> Rect { Rect::from_xywh(780, 434, 114, 24) }
 pub fn inspect_save_json_rect() -> Rect { Rect::from_xywh(662, 462, 74, 24) }
 pub fn inspect_load_json_rect() -> Rect { Rect::from_xywh(740, 462, 74, 24) }
 pub fn inspect_refresh_rect() -> Rect { Rect::from_xywh(818, 462, 76, 24) }
+
+pub fn files_list_rect() -> Rect {
+    Rect::from_xywh(662, 512, 232, (MAX_VISIBLE_FILES as i32) * 26)
+}
 
 pub fn inspect_file_row_rect(row: usize) -> Rect {
     Rect::from_xywh(662, 512 + (row as i32) * 26, 232, 23)

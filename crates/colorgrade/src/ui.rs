@@ -5,6 +5,7 @@
 //! cached 3-Way Color Wheels, 5-Point Tone Curve, and zero-overflow `text_width` truncation.
 
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{Color, Font8x16, PixelFormat, Rect, Surface, SurfaceMut, FONT_H};
 use studio_io::{NativeFs, RgbaImage};
 use uitk::{
@@ -12,6 +13,7 @@ use uitk::{
     fonts::{self, Weight},
     theme, vk_to_ascii, widgets, GuiClient, ShmWindow, UiEvent,
 };
+use userlib::syscall;
 use winproto::{
     CLIENT_FLAG_NONE, CURSOR_ARROW, CURSOR_CROSS, CURSOR_HAND, CURSOR_IBEAM, KEY_FLAG_DOWN,
     MK_LBUTTON, MOD_CTRL, POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP, VK_BACK,
@@ -37,6 +39,11 @@ use crate::semantic;
 #[inline]
 fn c(rgb: u32) -> Color {
     Color::from_xrgb_u32(rgb)
+}
+
+#[inline]
+fn now_ms() -> u64 {
+    syscall::clock_ns() / 1_000_000
 }
 
 /// Truncate text cleanly with `".."` so it NEVER overflows `max_w` pixels.
@@ -151,8 +158,26 @@ pub struct App {
 
 impl App {
     pub fn new() -> Self {
+        let mut doc = ColorGradeDoc::new();
+        doc.sem_log.record(
+            now_ms(),
+            semantic::NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "colorgrade",
+            &format!(
+                "preset={} scope={}",
+                doc.grade.preset_label(),
+                doc.scope_mode.label()
+            ),
+        );
         Self {
-            doc: ColorGradeDoc::new(),
+            doc,
             fs: NativeFs::new(),
             font: Font8x16::embedded(),
             wheel_face: build_wheel_face_pixels(WHEEL_RADIUS),
@@ -160,6 +185,23 @@ impl App {
             win_drag: None,
             semantic_hash: 0,
         }
+    }
+
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            semantic::NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "colorgrade",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
     }
 
     fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
@@ -179,6 +221,7 @@ impl App {
     }
 
     fn handle_pointer_down(&mut self, px: i32, py: i32) -> bool {
+        let ts = now_ms();
         let Some(target) = layout::hit_ui(px, py) else {
             if self.doc.focus != FocusField::None {
                 self.doc.focus = FocusField::None;
@@ -193,50 +236,182 @@ impl App {
 
         match target {
             UiTarget::OpenImg => {
-                if let Err(e) = self.doc.open_image_from_fs(&self.fs) {
-                    self.doc.status = format!("Open image failed: {e}");
+                let target_p = self.doc.file_path.clone();
+                match self.doc.open_image_from_fs(&self.fs) {
+                    Ok(()) => self.doc.sem_log.log_file(
+                        ts,
+                        LogActor::Human,
+                        "image.open",
+                        &target_p,
+                        &self.doc.source_name,
+                    ),
+                    Err(e) => {
+                        self.doc.status = format!("Open image failed: {e}");
+                        self.doc.sem_log.log_error(
+                            ts,
+                            semantic::NID_OPEN_IMG,
+                            "image.open",
+                            &target_p,
+                            &e,
+                        );
+                    }
                 }
             }
-            UiTarget::ExportPng => {
-                if let Err(e) = self.doc.export_png_to_fs(&mut self.fs) {
+            UiTarget::ExportPng => match self.doc.export_png_to_fs(&mut self.fs) {
+                Ok(out_p) => self
+                    .doc
+                    .sem_log
+                    .log_file(ts, LogActor::Human, "png.export", &out_p, "ok"),
+                Err(e) => {
                     self.doc.status = format!("PNG export failed: {e}");
+                    self.doc.sem_log.log_error(
+                        ts,
+                        semantic::NID_EXPORT_PNG,
+                        "png.export",
+                        &self.doc.file_path,
+                        &e,
+                    );
                 }
-            }
-            UiTarget::ExportCube => {
-                if let Err(e) = self.doc.export_cube_to_fs(&mut self.fs) {
+            },
+            UiTarget::ExportCube => match self.doc.export_cube_to_fs(&mut self.fs) {
+                Ok(out_p) => self
+                    .doc
+                    .sem_log
+                    .log_file(ts, LogActor::Human, "cube.export", &out_p, "17^3"),
+                Err(e) => {
                     self.doc.status = format!(".cube export failed: {e}");
+                    self.doc.sem_log.log_error(
+                        ts,
+                        semantic::NID_EXPORT_CUBE,
+                        "cube.export",
+                        &self.doc.file_path,
+                        &e,
+                    );
                 }
-            }
+            },
             UiTarget::ImportCube => {
-                if let Err(e) = self.doc.import_cube_from_fs(&self.fs) {
-                    self.doc.status = format!(".cube import failed: {e}");
+                let target_p = self.doc.file_path.clone();
+                match self.doc.import_cube_from_fs(&self.fs) {
+                    Ok(()) => self
+                        .doc
+                        .sem_log
+                        .log_file(ts, LogActor::Human, "cube.import", &target_p, "ok"),
+                    Err(e) => {
+                        self.doc.status = format!(".cube import failed: {e}");
+                        self.doc.sem_log.log_error(
+                            ts,
+                            semantic::NID_IMPORT_CUBE,
+                            "cube.import",
+                            &target_p,
+                            &e,
+                        );
+                    }
                 }
             }
-            UiTarget::SaveProj => {
-                if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
+            UiTarget::SaveProj => match self.doc.save_project_to_fs(&mut self.fs) {
+                Ok(out_p) => self
+                    .doc
+                    .sem_log
+                    .log_file(ts, LogActor::Human, "proj.save", &out_p, "ok"),
+                Err(e) => {
                     self.doc.status = format!("Save failed: {e}");
+                    self.doc.sem_log.log_error(
+                        ts,
+                        semantic::NID_SAVE_PROJ,
+                        "proj.save",
+                        &self.doc.file_path,
+                        &e,
+                    );
                 }
-            }
+            },
             UiTarget::LoadProj => {
-                if let Err(e) = self.doc.load_project_from_fs(&self.fs) {
-                    self.doc.status = format!("Load failed: {e}");
+                let target_p = self.doc.file_path.clone();
+                match self.doc.load_project_from_fs(&self.fs) {
+                    Ok(()) => self
+                        .doc
+                        .sem_log
+                        .log_file(ts, LogActor::Human, "proj.load", &target_p, "ok"),
+                    Err(e) => {
+                        self.doc.status = format!("Load failed: {e}");
+                        self.doc.sem_log.log_error(
+                            ts,
+                            semantic::NID_LOAD_PROJ,
+                            "proj.load",
+                            &target_p,
+                            &e,
+                        );
+                    }
                 }
             }
             UiTarget::Undo => {
                 self.doc.undo();
+                self.doc
+                    .sem_log
+                    .log_human(ts, semantic::NID_UNDO, "undo", "Grade", &self.doc.status);
             }
             UiTarget::Redo => {
                 self.doc.redo();
+                self.doc
+                    .sem_log
+                    .log_human(ts, semantic::NID_REDO, "redo", "Grade", &self.doc.status);
             }
-            UiTarget::ResetAll => self.doc.reset_grade(),
-            UiTarget::WipeToggle => self.doc.toggle_wipe(),
-            UiTarget::LutToggle => self.doc.toggle_lut(),
-            UiTarget::BypassToggle => self.doc.toggle_bypass(),
-            UiTarget::ReloadDemo => self.doc.reload_showcase(),
+            UiTarget::ResetAll => {
+                self.doc.reset_grade();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_RESET_ALL,
+                    "reset",
+                    "Grade",
+                    "neutral",
+                );
+            }
+            UiTarget::WipeToggle => {
+                self.doc.toggle_wipe();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_WIPE_TOGGLE,
+                    "wipe",
+                    "Viewport",
+                    if self.doc.wipe_enabled { "on" } else { "off" },
+                );
+            }
+            UiTarget::LutToggle => {
+                self.doc.toggle_lut();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_LUT_TOGGLE,
+                    "lut",
+                    "3D LUT",
+                    if self.doc.lut_enabled { "on" } else { "off" },
+                );
+            }
+            UiTarget::BypassToggle => {
+                self.doc.toggle_bypass();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_BYPASS_TOGGLE,
+                    "bypass",
+                    "Grade",
+                    if self.doc.bypass { "on" } else { "off" },
+                );
+            }
+            UiTarget::ReloadDemo => {
+                self.doc.reload_showcase();
+                self.doc
+                    .sem_log
+                    .log_human(ts, semantic::NID_RELOAD_DEMO, "demo", "Viewport", "reloaded");
+            }
 
             UiTarget::Preset(i) => {
                 if let Some(pid) = PresetId::from_index(i) {
                     self.doc.apply_preset(pid);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_PRESET_BASE + i as u32,
+                        "preset",
+                        pid.name(),
+                        pid.slug(),
+                    );
                 }
             }
             UiTarget::CurveGraph => {
@@ -244,16 +419,68 @@ impl App {
                 self.doc.begin_drag(ActiveDrag::CurvePoint(pt));
                 self.doc.set_curve_point(pt, off, false);
             }
-            UiTarget::CurvePtSelect(i) => self.doc.select_curve_point(i),
-            UiTarget::CurveDec => self.doc.nudge_selected_curve(-8),
-            UiTarget::CurveInc => self.doc.nudge_selected_curve(8),
-            UiTarget::CurveReset => self.doc.reset_curve(),
+            UiTarget::CurvePtSelect(i) => {
+                self.doc.select_curve_point(i);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_CURVE_PT_BASE + i as u32,
+                    "curve.select",
+                    CURVE_LABELS[i],
+                    &format!("{:+}", self.doc.grade.curve[i]),
+                );
+            }
+            UiTarget::CurveDec => {
+                self.doc.nudge_selected_curve(-8);
+                let sel = self.doc.selected_curve_pt.min(CURVE_POINTS - 1);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_CURVE_DEC,
+                    "curve",
+                    CURVE_LABELS[sel],
+                    &format!("{:+}", self.doc.grade.curve[sel]),
+                );
+            }
+            UiTarget::CurveInc => {
+                self.doc.nudge_selected_curve(8);
+                let sel = self.doc.selected_curve_pt.min(CURVE_POINTS - 1);
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_CURVE_INC,
+                    "curve",
+                    CURVE_LABELS[sel],
+                    &format!("{:+}", self.doc.grade.curve[sel]),
+                );
+            }
+            UiTarget::CurveReset => {
+                self.doc.reset_curve();
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_CURVE_RESET,
+                    "curve.reset",
+                    "Tone Curve",
+                    "flat",
+                );
+            }
             UiTarget::PathInput => {
                 self.doc.focus = FocusField::FilePath;
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_PATH_INPUT,
+                    "focus",
+                    "File Path",
+                    "editing",
+                );
             }
             UiTarget::ScopeTab(i) => {
                 if let Some(&mode) = ScopeMode::ALL.get(i) {
                     self.doc.set_scope_mode(mode);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_SCOPE_BASE + i as u32,
+                        "scope",
+                        "Video Scopes",
+                        mode.label(),
+                    );
                 }
             }
             UiTarget::ViewportImage => {
@@ -275,31 +502,78 @@ impl App {
             UiTarget::WheelReset(i) => {
                 if let Some(wid) = WheelId::from_index(i) {
                     self.doc.reset_wheel(wid);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::wheel_nid(i, semantic::WHEEL_OFF_RESET),
+                        "wheel.reset",
+                        wid.title(),
+                        "0,0,0",
+                    );
                 }
             }
             UiTarget::WheelXm(i) => {
                 if let Some(wid) = WheelId::from_index(i) {
                     self.doc.nudge_wheel(wid, -8, 0, 0);
+                    let w = self.doc.grade.wheel(wid);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::wheel_nid(i, semantic::WHEEL_OFF_XM),
+                        "wheel",
+                        wid.title(),
+                        &format!("{:+},{:+}", w.x, w.y),
+                    );
                 }
             }
             UiTarget::WheelXp(i) => {
                 if let Some(wid) = WheelId::from_index(i) {
                     self.doc.nudge_wheel(wid, 8, 0, 0);
+                    let w = self.doc.grade.wheel(wid);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::wheel_nid(i, semantic::WHEEL_OFF_XP),
+                        "wheel",
+                        wid.title(),
+                        &format!("{:+},{:+}", w.x, w.y),
+                    );
                 }
             }
             UiTarget::WheelYm(i) => {
                 if let Some(wid) = WheelId::from_index(i) {
                     self.doc.nudge_wheel(wid, 0, -8, 0);
+                    let w = self.doc.grade.wheel(wid);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::wheel_nid(i, semantic::WHEEL_OFF_YM),
+                        "wheel",
+                        wid.title(),
+                        &format!("{:+},{:+}", w.x, w.y),
+                    );
                 }
             }
             UiTarget::WheelYp(i) => {
                 if let Some(wid) = WheelId::from_index(i) {
                     self.doc.nudge_wheel(wid, 0, 8, 0);
+                    let w = self.doc.grade.wheel(wid);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::wheel_nid(i, semantic::WHEEL_OFF_YP),
+                        "wheel",
+                        wid.title(),
+                        &format!("{:+},{:+}", w.x, w.y),
+                    );
                 }
             }
             UiTarget::WheelLm(i) => {
                 if let Some(wid) = WheelId::from_index(i) {
                     self.doc.nudge_wheel(wid, 0, 0, -4);
+                    let w = self.doc.grade.wheel(wid);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::wheel_nid(i, semantic::WHEEL_OFF_LM),
+                        "wheel.luma",
+                        wid.title(),
+                        &format!("{:+}", w.luma),
+                    );
                 }
             }
             UiTarget::WheelLumaTrack(i) => {
@@ -312,12 +586,27 @@ impl App {
             UiTarget::WheelLp(i) => {
                 if let Some(wid) = WheelId::from_index(i) {
                     self.doc.nudge_wheel(wid, 0, 0, 4);
+                    let w = self.doc.grade.wheel(wid);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::wheel_nid(i, semantic::WHEEL_OFF_LP),
+                        "wheel.luma",
+                        wid.title(),
+                        &format!("{:+}", w.luma),
+                    );
                 }
             }
 
             UiTarget::PrimaryDec(i) => {
                 if let Some(p) = PrimaryParam::from_index(i) {
                     self.doc.nudge_primary(p, -10);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::primary_nid(i, semantic::PRIM_OFF_DEC),
+                        "primary",
+                        p.label(),
+                        &format!("{:+}", self.doc.grade.primary(p)),
+                    );
                 }
             }
             UiTarget::PrimarySlider(i) => {
@@ -330,6 +619,13 @@ impl App {
             UiTarget::PrimaryInc(i) => {
                 if let Some(p) = PrimaryParam::from_index(i) {
                     self.doc.nudge_primary(p, 10);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::primary_nid(i, semantic::PRIM_OFF_INC),
+                        "primary",
+                        p.label(),
+                        &format!("{:+}", self.doc.grade.primary(p)),
+                    );
                 }
             }
         }
@@ -430,19 +726,76 @@ impl App {
         }
 
         if ctrl {
+            let ts = now_ms();
             if let Some(ch) = vk_to_ascii(vk, 0) {
                 match ch.to_ascii_lowercase() {
-                    b'z' => return self.doc.undo(),
-                    b'y' => return self.doc.redo(),
+                    b'z' => {
+                        let ok = self.doc.undo();
+                        if ok {
+                            self.doc.sem_log.log_human(
+                                ts,
+                                semantic::NID_UNDO,
+                                "key.undo",
+                                "Grade",
+                                &self.doc.status,
+                            );
+                        }
+                        return ok;
+                    }
+                    b'y' => {
+                        let ok = self.doc.redo();
+                        if ok {
+                            self.doc.sem_log.log_human(
+                                ts,
+                                semantic::NID_REDO,
+                                "key.redo",
+                                "Grade",
+                                &self.doc.status,
+                            );
+                        }
+                        return ok;
+                    }
                     b's' => {
-                        if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
-                            self.doc.status = format!("Save failed: {e}");
+                        match self.doc.save_project_to_fs(&mut self.fs) {
+                            Ok(out_p) => self.doc.sem_log.log_file(
+                                ts,
+                                LogActor::Human,
+                                "proj.save",
+                                &out_p,
+                                "ok",
+                            ),
+                            Err(e) => {
+                                self.doc.status = format!("Save failed: {e}");
+                                self.doc.sem_log.log_error(
+                                    ts,
+                                    semantic::NID_SAVE_PROJ,
+                                    "proj.save",
+                                    &self.doc.file_path,
+                                    &e,
+                                );
+                            }
                         }
                         return true;
                     }
                     b'e' => {
-                        if let Err(e) = self.doc.export_cube_to_fs(&mut self.fs) {
-                            self.doc.status = format!(".cube export failed: {e}");
+                        match self.doc.export_cube_to_fs(&mut self.fs) {
+                            Ok(out_p) => self.doc.sem_log.log_file(
+                                ts,
+                                LogActor::Human,
+                                "cube.export",
+                                &out_p,
+                                "17^3",
+                            ),
+                            Err(e) => {
+                                self.doc.status = format!(".cube export failed: {e}");
+                                self.doc.sem_log.log_error(
+                                    ts,
+                                    semantic::NID_EXPORT_CUBE,
+                                    "cube.export",
+                                    &self.doc.file_path,
+                                    &e,
+                                );
+                            }
                         }
                         return true;
                     }
@@ -452,20 +805,51 @@ impl App {
             return false;
         }
 
+        let ts = now_ms();
         match vk {
             VK_LEFT => {
                 if self.doc.wipe_enabled {
                     self.doc.set_wipe_pct(self.doc.wipe_pct - 5);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_VIEWPORT,
+                        "key.wipe",
+                        "Viewport",
+                        &format!("{}%", self.doc.wipe_pct),
+                    );
                 } else {
                     self.doc.nudge_selected_curve(-5);
+                    let sel = self.doc.selected_curve_pt.min(CURVE_POINTS - 1);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_CURVE_GRAPH,
+                        "key.curve",
+                        CURVE_LABELS[sel],
+                        &format!("{:+}", self.doc.grade.curve[sel]),
+                    );
                 }
                 return true;
             }
             VK_RIGHT => {
                 if self.doc.wipe_enabled {
                     self.doc.set_wipe_pct(self.doc.wipe_pct + 5);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_VIEWPORT,
+                        "key.wipe",
+                        "Viewport",
+                        &format!("{}%", self.doc.wipe_pct),
+                    );
                 } else {
                     self.doc.nudge_selected_curve(5);
+                    let sel = self.doc.selected_curve_pt.min(CURVE_POINTS - 1);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_CURVE_GRAPH,
+                        "key.curve",
+                        CURVE_LABELS[sel],
+                        &format!("{:+}", self.doc.grade.curve[sel]),
+                    );
                 }
                 return true;
             }
@@ -476,23 +860,59 @@ impl App {
             match ch.to_ascii_lowercase() {
                 b'w' => {
                     self.doc.toggle_wipe();
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_WIPE_TOGGLE,
+                        "key.wipe",
+                        "Viewport",
+                        if self.doc.wipe_enabled { "on" } else { "off" },
+                    );
                     return true;
                 }
                 b'b' => {
                     self.doc.toggle_bypass();
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_BYPASS_TOGGLE,
+                        "key.bypass",
+                        "Grade",
+                        if self.doc.bypass { "on" } else { "off" },
+                    );
                     return true;
                 }
                 b'r' => {
                     self.doc.reset_grade();
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_RESET_ALL,
+                        "key.reset",
+                        "Grade",
+                        "neutral",
+                    );
                     return true;
                 }
                 b'l' => {
                     self.doc.toggle_lut();
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_LUT_TOGGLE,
+                        "key.lut",
+                        "3D LUT",
+                        if self.doc.lut_enabled { "on" } else { "off" },
+                    );
                     return true;
                 }
                 b'1'..=b'6' => {
-                    if let Some(pid) = PresetId::from_index((ch - b'1') as usize) {
+                    let idx = (ch - b'1') as usize;
+                    if let Some(pid) = PresetId::from_index(idx) {
                         self.doc.apply_preset(pid);
+                        self.doc.sem_log.log_human(
+                            ts,
+                            semantic::NID_PRESET_BASE + idx as u32,
+                            "key.preset",
+                            pid.name(),
+                            pid.slug(),
+                        );
                         return true;
                     }
                 }
@@ -504,6 +924,13 @@ impl App {
                         ScopeMode::Vector => ScopeMode::Dual,
                     };
                     self.doc.set_scope_mode(next);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_SCOPES_VIEW,
+                        "key.scope",
+                        "Video Scopes",
+                        next.label(),
+                    );
                     return true;
                 }
                 _ => {}
@@ -1629,6 +2056,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed `App` ensures minimal bare-metal 64 KiB user stack usage
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1643,6 +2071,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1656,6 +2085,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1665,10 +2095,19 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                 }
                 UiEvent::SemanticAct(act) => {
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let ts = now_ms();
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let mut logger = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("colorgrade"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut logger,
+                        ts,
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -1679,6 +2118,23 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let inner = core::mem::replace(&mut app.doc.sem_log, logger);
+                    for e in inner.entries() {
+                        let entry_ts = if e.ts_ms == 0 { ts } else { e.ts_ms };
+                        app.doc.sem_log.record(
+                            entry_ts,
+                            e.node_id,
+                            e.act_id,
+                            e.kind,
+                            e.level,
+                            e.actor,
+                            e.sensitive,
+                            e.no_coalesce,
+                            &e.verb,
+                            &e.target,
+                            &e.detail,
+                        );
+                    }
                     if mutated {
                         redraw = true;
                         user_interaction = true;
@@ -1688,6 +2144,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1726,7 +2183,61 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                     POINTER_KIND_UP => {
                         app.win_drag = None;
+                        let finished = app.doc.drag;
                         if app.doc.finish_drag() {
+                            let ts = now_ms();
+                            if let Some(drag_kind) = finished {
+                                match drag_kind {
+                                    ActiveDrag::Wheel(wid) => {
+                                        let w = app.doc.grade.wheel(wid);
+                                        app.doc.sem_log.log_human(
+                                            ts,
+                                            semantic::wheel_nid(wid as usize, semantic::WHEEL_OFF_DISC),
+                                            "wheel.drag",
+                                            wid.title(),
+                                            &format!("{:+},{:+}", w.x, w.y),
+                                        );
+                                    }
+                                    ActiveDrag::WheelLuma(wid) => {
+                                        let w = app.doc.grade.wheel(wid);
+                                        app.doc.sem_log.log_human(
+                                            ts,
+                                            semantic::wheel_nid(wid as usize, semantic::WHEEL_OFF_LUMA),
+                                            "wheel.luma",
+                                            wid.title(),
+                                            &format!("{:+}", w.luma),
+                                        );
+                                    }
+                                    ActiveDrag::Primary(param) => {
+                                        app.doc.sem_log.log_human(
+                                            ts,
+                                            semantic::primary_nid(param as usize, semantic::PRIM_OFF_SLIDER),
+                                            "slider.drag",
+                                            param.label(),
+                                            &format!("{:+}", app.doc.grade.primary(param)),
+                                        );
+                                    }
+                                    ActiveDrag::CurvePoint(pt) => {
+                                        let idx = pt.min(CURVE_POINTS - 1);
+                                        app.doc.sem_log.log_human(
+                                            ts,
+                                            semantic::NID_CURVE_PT_BASE + idx as u32,
+                                            "curve.drag",
+                                            CURVE_LABELS[idx],
+                                            &format!("{:+}", app.doc.grade.curve[idx]),
+                                        );
+                                    }
+                                    ActiveDrag::Wipe => {
+                                        app.doc.sem_log.log_human(
+                                            ts,
+                                            semantic::NID_VIEWPORT,
+                                            "wipe.drag",
+                                            "Viewport",
+                                            &format!("{}%", app.doc.wipe_pct),
+                                        );
+                                    }
+                                }
+                            }
                             redraw = true;
                             user_interaction = true;
                         }
@@ -1745,6 +2256,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             app.publish_semantic(&mut client, &win);
             last_win_pos = (win.x, win.y);
         }
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
 
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {

@@ -51,6 +51,31 @@ impl Tool {
         Self::ALL.get(idx).copied().unwrap_or(Tool::Pencil)
     }
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        let s = name.trim();
+        if s.eq_ignore_ascii_case("pencil") || s.eq_ignore_ascii_case("pen") || s.eq_ignore_ascii_case("b") {
+            Some(Tool::Pencil)
+        } else if s.eq_ignore_ascii_case("eraser") || s.eq_ignore_ascii_case("era") || s.eq_ignore_ascii_case("e") {
+            Some(Tool::Eraser)
+        } else if s.eq_ignore_ascii_case("fill") || s.eq_ignore_ascii_case("floodfill") || s.eq_ignore_ascii_case("bucket") || s.eq_ignore_ascii_case("g") {
+            Some(Tool::FloodFill)
+        } else if s.eq_ignore_ascii_case("picker") || s.eq_ignore_ascii_case("eyedropper") || s.eq_ignore_ascii_case("pick") || s.eq_ignore_ascii_case("i") {
+            Some(Tool::Eyedropper)
+        } else if s.eq_ignore_ascii_case("line") || s.eq_ignore_ascii_case("l") {
+            Some(Tool::Line)
+        } else if s.eq_ignore_ascii_case("rect") || s.eq_ignore_ascii_case("rectangle") || s.eq_ignore_ascii_case("r") {
+            Some(Tool::Rect)
+        } else if s.eq_ignore_ascii_case("ellipse") || s.eq_ignore_ascii_case("oval") || s.eq_ignore_ascii_case("circle") || s.eq_ignore_ascii_case("o") {
+            Some(Tool::Ellipse)
+        } else if s.eq_ignore_ascii_case("dither") || s.eq_ignore_ascii_case("dith") || s.eq_ignore_ascii_case("d") {
+            Some(Tool::Dither)
+        } else if s.eq_ignore_ascii_case("shade") || s.eq_ignore_ascii_case("shading") || s.eq_ignore_ascii_case("shad") || s.eq_ignore_ascii_case("s") {
+            Some(Tool::Shading)
+        } else {
+            None
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Tool::Pencil => "Pencil",

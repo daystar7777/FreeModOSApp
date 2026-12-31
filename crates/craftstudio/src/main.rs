@@ -21,9 +21,11 @@ mod app {
     use alloc::boxed::Box;
     use alloc::format;
     use alloc::string::String;
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
     use gui_core::Font8x16;
     use studio_io::NativeFs;
     use uitk::{clipboard, key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
+    use userlib::syscall;
     use winproto::{
         CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_CTRL, MOD_SHIFT, POINTER_KIND_DOWN,
         POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN,
@@ -31,9 +33,49 @@ mod app {
         VK_UP, WS_VISIBLE,
     };
 
-    use crate::engine::{AppTab, CraftState, Hit, Layout, WIN_H, WIN_W, WIN_X, WIN_Y};
-    use crate::semantic::{self, SemanticSideEffect};
+    use crate::engine::{AppTab, CraftState, FocusField, Hit, Layout, WIN_H, WIN_W, WIN_X, WIN_Y};
+    use crate::formats::{
+        EXPORT_MD_PATH, EXPORT_PACK_PATH, EXPORT_PDF_PATH, EXPORT_RS_PATH, WORKSPACE_PACK_PATH,
+    };
+    use crate::semantic::{
+        self, SemanticSideEffect, NID_APP_CTL, NODE_BP_PRESET_BASE, NODE_BP_SUB_BASE,
+        NODE_BTN_ASPECT_CYCLE, NODE_BTN_BP_COPY, NODE_BTN_BP_FORMAT_CYCLE, NODE_BTN_BP_SCROLL_DOWN,
+        NODE_BTN_BP_SCROLL_UP, NODE_BTN_CFG_DEC, NODE_BTN_CFG_INC, NODE_BTN_CLEAR_KEY,
+        NODE_BTN_COMPILE_PROMPT, NODE_BTN_COPY_PROMPT, NODE_BTN_DUP_PIPELINE, NODE_BTN_EXPORT_JSON,
+        NODE_BTN_EXPORT_MD, NODE_BTN_EXPORT_PDF, NODE_BTN_EXPORT_RS, NODE_BTN_GEN_SCAFFOLD,
+        NODE_BTN_MAXTOK_DEC, NODE_BTN_MAXTOK_INC, NODE_BTN_NEW_PIPELINE, NODE_BTN_OUTPUT_CYCLE,
+        NODE_BTN_RESET_PROV, NODE_BTN_RESET_RECIPE, NODE_BTN_SAVE_ALL, NODE_BTN_SCAN_HOME,
+        NODE_BTN_SEED_DEC, NODE_BTN_SEED_INC, NODE_BTN_SEED_RAND, NODE_BTN_STEPS_DEC,
+        NODE_BTN_STEPS_INC, NODE_BTN_TIMEOUT_DEC, NODE_BTN_TIMEOUT_INC, NODE_BTN_VALIDATE_PROV,
+        NODE_CHK_CAP_AUDIO, NODE_CHK_CAP_CLIP, NODE_CHK_CAP_HOME, NODE_CHK_CAP_NET,
+        NODE_CHK_PACK_META, NODE_CHK_VERIFY_TLS, NODE_DOC_BP_PREVIEW, NODE_INPUT_BP_CRATE,
+        NODE_INPUT_BP_NAME, NODE_INPUT_BP_PATH, NODE_INPUT_NEGATIVE, NODE_INPUT_PIPE_TITLE,
+        NODE_INPUT_PROMPT_SPEC, NODE_INPUT_PROV_API_KEY, NODE_INPUT_PROV_MODEL,
+        NODE_INPUT_PROV_URL, NODE_INPUT_STYLE_MOD, NODE_MEDIUM_BASE, NODE_PROV_ITEM_BASE,
+        NODE_RECIPE_BASE, NODE_STAGE_BASE, NODE_TAB_BLUEPRINT, NODE_TAB_PIPELINE,
+        NODE_TAB_PROVIDERS,
+    };
     use crate::ui::{self, PointerUi};
+
+    #[inline]
+    fn now_ms() -> u64 {
+        syscall::clock_ns() / 1_000_000
+    }
+
+    fn field_node_id(f: FocusField) -> u32 {
+        match f {
+            FocusField::PipeTitle => NODE_INPUT_PIPE_TITLE,
+            FocusField::PromptSpec => NODE_INPUT_PROMPT_SPEC,
+            FocusField::StyleModifiers => NODE_INPUT_STYLE_MOD,
+            FocusField::NegativePrompt => NODE_INPUT_NEGATIVE,
+            FocusField::BpAppName => NODE_INPUT_BP_NAME,
+            FocusField::BpCrateId => NODE_INPUT_BP_CRATE,
+            FocusField::BpInspectPath => NODE_INPUT_BP_PATH,
+            FocusField::ProvUrl => NODE_INPUT_PROV_URL,
+            FocusField::ProvModel => NODE_INPUT_PROV_MODEL,
+            FocusField::ProvApiKey => NODE_INPUT_PROV_API_KEY,
+        }
+    }
 
     struct CraftApp {
         state: CraftState,
@@ -49,7 +91,32 @@ mod app {
         fn new_boxed() -> Box<Self> {
             let fs = NativeFs::new();
             let mut state = CraftState::new();
+            let ts = now_ms();
             state.load_from_fs(&fs);
+            state.sem_log.log_file(
+                ts,
+                LogActor::App,
+                "workspace.load",
+                WORKSPACE_PACK_PATH,
+                &format!("recipe={} tok={}", state.active_recipe, state.estimated_tokens),
+            );
+            state.sem_log.record(
+                ts,
+                NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::App,
+                false,
+                true,
+                "app.start",
+                "craftstudio",
+                &format!(
+                    "medium={} prov={}",
+                    state.pipeline.medium.id_str(),
+                    state.active_provider.id_str()
+                ),
+            );
             Box::new(Self {
                 state,
                 lay: Layout::compute(),
@@ -59,6 +126,42 @@ mod app {
                 font: Font8x16::embedded(),
                 semantic_hash: 0,
             })
+        }
+
+        fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+            let ts = now_ms();
+            let saved = self.state.save_workspace_fs(&mut self.fs);
+            if saved {
+                self.state.sem_log.log_file(
+                    ts,
+                    LogActor::App,
+                    "workspace.save",
+                    WORKSPACE_PACK_PATH,
+                    reason,
+                );
+            } else {
+                self.state.sem_log.log_error(
+                    ts,
+                    NODE_BTN_SAVE_ALL,
+                    "workspace.save",
+                    WORKSPACE_PACK_PATH,
+                    "write failed on exit",
+                );
+            }
+            self.state.sem_log.record(
+                ts,
+                NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::Human,
+                false,
+                true,
+                "app.exit",
+                "craftstudio",
+                reason,
+            );
+            let _ = self.state.sem_log.flush_to_os(client, wid);
         }
 
         fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
@@ -74,14 +177,36 @@ mod app {
             self.publish_semantic(client, win);
         }
 
-        fn copy_text(&mut self, client: &mut GuiClient, text: &str, label: &str) {
+        fn copy_text(&mut self, client: &mut GuiClient, text: &str, label: &str, actor: LogActor) {
+            let ts = now_ms();
             let ok = client.clipboard_set_text(text).is_ok() || clipboard::fs_set_text(text).is_ok();
             if ok {
+                let n = text.chars().count();
                 self.state
-                    .set_status(format!("Copied {label} ({} chars)", text.chars().count()), false);
+                    .set_status(format!("Copied {label} ({n} chars)"), false);
+                self.state.sem_log.record(
+                    ts,
+                    NODE_BTN_COPY_PROMPT,
+                    0,
+                    LogKind::UiAct,
+                    LogLevel::Action,
+                    actor,
+                    false,
+                    false,
+                    "clipboard.copy",
+                    label,
+                    &format!("{n} chars"),
+                );
             } else {
                 self.state
                     .set_status(String::from("Clipboard unavailable"), true);
+                self.state.sem_log.log_error(
+                    ts,
+                    NODE_BTN_COPY_PROMPT,
+                    "clipboard.copy",
+                    label,
+                    "clipboard unavailable",
+                );
             }
         }
 
@@ -91,143 +216,578 @@ mod app {
                 .or_else(clipboard::fs_get_text)
         }
 
+        fn save_workspace_logged(&mut self, actor: LogActor) {
+            let ts = now_ms();
+            if self.state.save_workspace_fs(&mut self.fs) {
+                self.state.sem_log.log_file(
+                    ts,
+                    actor,
+                    "workspace.save",
+                    WORKSPACE_PACK_PATH,
+                    "ok",
+                );
+            } else {
+                self.state.sem_log.log_error(
+                    ts,
+                    NODE_BTN_SAVE_ALL,
+                    "workspace.save",
+                    WORKSPACE_PACK_PATH,
+                    "write failed",
+                );
+            }
+        }
+
+        fn export_json_logged(&mut self, actor: LogActor) {
+            let ts = now_ms();
+            match self.state.export_pack_fs(&mut self.fs) {
+                Ok(_) => self
+                    .state
+                    .sem_log
+                    .log_file(ts, actor, "export.json", EXPORT_PACK_PATH, "ok"),
+                Err(e) => {
+                    self.state
+                        .set_status(format!("Export .craft.json failed: {e}"), true);
+                    self.state.sem_log.log_error(
+                        ts,
+                        NODE_BTN_EXPORT_JSON,
+                        "export.json",
+                        EXPORT_PACK_PATH,
+                        &e,
+                    );
+                }
+            }
+        }
+
+        fn export_md_logged(&mut self, actor: LogActor) {
+            let ts = now_ms();
+            match self.state.export_blueprint_md_fs(&mut self.fs) {
+                Ok(_) => self
+                    .state
+                    .sem_log
+                    .log_file(ts, actor, "export.md", EXPORT_MD_PATH, "ok"),
+                Err(e) => {
+                    self.state
+                        .set_status(format!("Export .md failed: {e}"), true);
+                    self.state.sem_log.log_error(
+                        ts,
+                        NODE_BTN_EXPORT_MD,
+                        "export.md",
+                        EXPORT_MD_PATH,
+                        &e,
+                    );
+                }
+            }
+        }
+
+        fn export_rs_logged(&mut self, actor: LogActor) {
+            let ts = now_ms();
+            match self.state.export_scaffold_rs_fs(&mut self.fs) {
+                Ok(_) => self
+                    .state
+                    .sem_log
+                    .log_file(ts, actor, "export.rs", EXPORT_RS_PATH, "ok"),
+                Err(e) => {
+                    self.state
+                        .set_status(format!("Export .rs failed: {e}"), true);
+                    self.state.sem_log.log_error(
+                        ts,
+                        NODE_BTN_EXPORT_RS,
+                        "export.rs",
+                        EXPORT_RS_PATH,
+                        &e,
+                    );
+                }
+            }
+        }
+
+        fn export_pdf_logged(&mut self, actor: LogActor) {
+            let ts = now_ms();
+            match self.state.export_spec_pdf_fs(&mut self.fs) {
+                Ok(_) => self
+                    .state
+                    .sem_log
+                    .log_file(ts, actor, "export.pdf", EXPORT_PDF_PATH, "ok"),
+                Err(e) => {
+                    self.state
+                        .set_status(format!("Export PDF failed: {e}"), true);
+                    self.state.sem_log.log_error(
+                        ts,
+                        NODE_BTN_EXPORT_PDF,
+                        "export.pdf",
+                        EXPORT_PDF_PATH,
+                        &e,
+                    );
+                }
+            }
+        }
+
+        fn scan_home_logged(&mut self, actor: LogActor) {
+            let ts = now_ms();
+            let path = self.state.blueprint.inspect_path.clone();
+            match self.state.scan_home_fs(&self.fs) {
+                Ok(n) => self.state.sem_log.log_file(
+                    ts,
+                    actor,
+                    "bp.scan",
+                    &path,
+                    &format!("{n} items"),
+                ),
+                Err(e) => {
+                    self.state
+                        .sem_log
+                        .log_error(ts, NODE_BTN_SCAN_HOME, "bp.scan", &path, &e);
+                }
+            }
+        }
+
         fn apply_side_effect(&mut self, fx: SemanticSideEffect, client: &mut GuiClient) {
             match fx {
                 SemanticSideEffect::None => {}
-                SemanticSideEffect::SaveWorkspace => {
-                    let _ = self.state.save_workspace_fs(&mut self.fs);
-                }
-                SemanticSideEffect::ExportJson => {
-                    if let Err(e) = self.state.export_pack_fs(&mut self.fs) {
-                        self.state.set_status(format!("Export .craft.json failed: {e}"), true);
-                    }
-                }
-                SemanticSideEffect::ExportMd => {
-                    if let Err(e) = self.state.export_blueprint_md_fs(&mut self.fs) {
-                        self.state.set_status(format!("Export .md failed: {e}"), true);
-                    }
-                }
-                SemanticSideEffect::ExportRs => {
-                    if let Err(e) = self.state.export_scaffold_rs_fs(&mut self.fs) {
-                        self.state.set_status(format!("Export .rs failed: {e}"), true);
-                    }
-                }
-                SemanticSideEffect::ExportPdf => {
-                    if let Err(e) = self.state.export_spec_pdf_fs(&mut self.fs) {
-                        self.state.set_status(format!("Export PDF failed: {e}"), true);
-                    }
-                }
-                SemanticSideEffect::ScanHome => {
-                    let _ = self.state.scan_home_fs(&self.fs);
-                }
+                SemanticSideEffect::SaveWorkspace => self.save_workspace_logged(LogActor::Agent),
+                SemanticSideEffect::ExportJson => self.export_json_logged(LogActor::Agent),
+                SemanticSideEffect::ExportMd => self.export_md_logged(LogActor::Agent),
+                SemanticSideEffect::ExportRs => self.export_rs_logged(LogActor::Agent),
+                SemanticSideEffect::ExportPdf => self.export_pdf_logged(LogActor::Agent),
+                SemanticSideEffect::ScanHome => self.scan_home_logged(LogActor::Agent),
                 SemanticSideEffect::CopyCompiledPrompt => {
                     let txt = self.state.compiled_prompt.clone();
-                    self.copy_text(client, &txt, "compiled prompt");
+                    self.copy_text(client, &txt, "compiled prompt", LogActor::Agent);
                 }
                 SemanticSideEffect::CopyBlueprintOutput => {
                     let txt = self.state.blueprint_view_text();
-                    self.copy_text(client, &txt, "blueprint output");
+                    self.copy_text(client, &txt, "blueprint output", LogActor::Agent);
                 }
             }
         }
 
         fn handle_click(&mut self, hit: Hit, client: &mut GuiClient) {
+            let ts = now_ms();
             match hit {
-                Hit::Tab(t) => self.state.switch_tab(t),
-                Hit::SaveAll => {
-                    let _ = self.state.save_workspace_fs(&mut self.fs);
+                Hit::Tab(t) => {
+                    self.state.switch_tab(t);
+                    let nid = match t {
+                        AppTab::Pipeline => NODE_TAB_PIPELINE,
+                        AppTab::Blueprint => NODE_TAB_BLUEPRINT,
+                        AppTab::Providers => NODE_TAB_PROVIDERS,
+                    };
+                    self.state
+                        .sem_log
+                        .log_human(ts, nid, "tab", &self.state.status_text, "select");
                 }
-                Hit::ExportJson => {
-                    if let Err(e) = self.state.export_pack_fs(&mut self.fs) {
-                        self.state.set_status(format!("Export .craft.json failed: {e}"), true);
+                Hit::SaveAll => self.save_workspace_logged(LogActor::Human),
+                Hit::ExportJson => self.export_json_logged(LogActor::Human),
+                Hit::ExportMd => self.export_md_logged(LogActor::Human),
+                Hit::ExportRs => self.export_rs_logged(LogActor::Human),
+                Hit::ExportPdf => self.export_pdf_logged(LogActor::Human),
+                Hit::Recipe(i) => {
+                    self.state.apply_recipe(i);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_RECIPE_BASE + i as u32,
+                        "recipe",
+                        &self.state.pipeline.title,
+                        &format!("idx={i}"),
+                    );
+                }
+                Hit::NewBlankPipe => {
+                    self.state.new_blank_pipeline();
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_BTN_NEW_PIPELINE, "recipe.new", "Pipeline", "blank");
+                }
+                Hit::DupPipe => {
+                    self.state.duplicate_pipeline();
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_DUP_PIPELINE,
+                        "recipe.dup",
+                        "Pipeline",
+                        &format!("seed={}", self.state.pipeline.seed),
+                    );
+                }
+                Hit::ResetRecipe => {
+                    self.state.reset_active_recipe();
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_RESET_RECIPE,
+                        "recipe.reset",
+                        "Pipeline",
+                        &format!("idx={}", self.state.active_recipe),
+                    );
+                }
+                Hit::Stage(st) => {
+                    self.state.select_stage(st);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_STAGE_BASE,
+                        "stage",
+                        st.short_label(),
+                        "select",
+                    );
+                }
+                Hit::Input(f) => {
+                    self.state.focus_field(f);
+                    if f == FocusField::ProvApiKey {
+                        self.state.sem_log.log_secret(
+                            ts,
+                            LogActor::Human,
+                            NODE_INPUT_PROV_API_KEY,
+                            "focus",
+                            "API Key",
+                        );
+                    } else {
+                        self.state.sem_log.log_human(
+                            ts,
+                            field_node_id(f),
+                            "focus",
+                            "Input",
+                            "clicked",
+                        );
                     }
                 }
-                Hit::ExportMd => {
-                    if let Err(e) = self.state.export_blueprint_md_fs(&mut self.fs) {
-                        self.state.set_status(format!("Export .md failed: {e}"), true);
-                    }
+                Hit::Medium(m) => {
+                    self.state.set_medium(m);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_MEDIUM_BASE,
+                        "medium",
+                        m.label(),
+                        m.id_str(),
+                    );
                 }
-                Hit::ExportRs => {
-                    if let Err(e) = self.state.export_scaffold_rs_fs(&mut self.fs) {
-                        self.state.set_status(format!("Export .rs failed: {e}"), true);
-                    }
+                Hit::AspectCycle => {
+                    self.state.cycle_aspect();
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_ASPECT_CYCLE,
+                        "aspect",
+                        "Aspect Ratio",
+                        self.state.pipeline.aspect.label(),
+                    );
                 }
-                Hit::ExportPdf => {
-                    if let Err(e) = self.state.export_spec_pdf_fs(&mut self.fs) {
-                        self.state.set_status(format!("Export PDF failed: {e}"), true);
-                    }
+                Hit::SeedDec => {
+                    self.state.step_seed(-100);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_SEED_DEC,
+                        "seed",
+                        "Seed",
+                        &format!("{}", self.state.pipeline.seed),
+                    );
                 }
-                Hit::Recipe(i) => self.state.apply_recipe(i),
-                Hit::NewBlankPipe => self.state.new_blank_pipeline(),
-                Hit::DupPipe => self.state.duplicate_pipeline(),
-                Hit::ResetRecipe => self.state.reset_active_recipe(),
-                Hit::Stage(st) => self.state.select_stage(st),
-                Hit::Input(f) => self.state.focus_field(f),
-                Hit::Medium(m) => self.state.set_medium(m),
-                Hit::AspectCycle => self.state.cycle_aspect(),
-                Hit::SeedDec => self.state.step_seed(-100),
-                Hit::SeedInc => self.state.step_seed(100),
-                Hit::SeedRand => self.state.randomize_seed(),
-                Hit::StepsDec => self.state.step_steps(-4),
-                Hit::StepsInc => self.state.step_steps(4),
-                Hit::CfgDec => self.state.step_cfg(-5),
-                Hit::CfgInc => self.state.step_cfg(5),
-                Hit::OutputCycle => self.state.cycle_output_asset(),
+                Hit::SeedInc => {
+                    self.state.step_seed(100);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_SEED_INC,
+                        "seed",
+                        "Seed",
+                        &format!("{}", self.state.pipeline.seed),
+                    );
+                }
+                Hit::SeedRand => {
+                    self.state.randomize_seed();
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_SEED_RAND,
+                        "seed.rand",
+                        "Seed",
+                        &format!("{}", self.state.pipeline.seed),
+                    );
+                }
+                Hit::StepsDec => {
+                    self.state.step_steps(-4);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_STEPS_DEC,
+                        "steps",
+                        "Steps",
+                        &format!("{}", self.state.pipeline.steps),
+                    );
+                }
+                Hit::StepsInc => {
+                    self.state.step_steps(4);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_STEPS_INC,
+                        "steps",
+                        "Steps",
+                        &format!("{}", self.state.pipeline.steps),
+                    );
+                }
+                Hit::CfgDec => {
+                    self.state.step_cfg(-5);
+                    let d = self.state.pipeline.cfg_display();
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_BTN_CFG_DEC, "cfg", "CFG Scale", &d);
+                }
+                Hit::CfgInc => {
+                    self.state.step_cfg(5);
+                    let d = self.state.pipeline.cfg_display();
+                    self.state
+                        .sem_log
+                        .log_human(ts, NODE_BTN_CFG_INC, "cfg", "CFG Scale", &d);
+                }
+                Hit::OutputCycle => {
+                    self.state.cycle_output_asset();
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_OUTPUT_CYCLE,
+                        "output",
+                        "Output Asset",
+                        &self.state.pipeline.output_asset,
+                    );
+                }
                 Hit::CompilePrompt => {
                     self.state.recompile();
                     self.state.set_status(
                         format!("Compiled prompt (~{} tok)", self.state.estimated_tokens),
                         false,
                     );
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_COMPILE_PROMPT,
+                        "compile",
+                        "Pipeline",
+                        &format!("~{} tok", self.state.estimated_tokens),
+                    );
                 }
                 Hit::CopyPrompt => {
                     let txt = self.state.compiled_prompt.clone();
-                    self.copy_text(client, &txt, "compiled prompt");
+                    self.copy_text(client, &txt, "compiled prompt", LogActor::Human);
                 }
-                Hit::BpPreset(i) => self.state.apply_blueprint_preset(i),
-                Hit::ScanHome => {
-                    let _ = self.state.scan_home_fs(&self.fs);
+                Hit::BpPreset(i) => {
+                    self.state.apply_blueprint_preset(i);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BP_PRESET_BASE + i as u32,
+                        "bp.preset",
+                        &self.state.blueprint.app_name,
+                        &format!("idx={i}"),
+                    );
                 }
-                Hit::GenScaffold => self.state.regenerate_scaffold(),
-                Hit::CapHome => self.state.toggle_bp_cap(0),
-                Hit::CapNet => self.state.toggle_bp_cap(1),
-                Hit::CapAudio => self.state.toggle_bp_cap(2),
-                Hit::CapClip => self.state.toggle_bp_cap(3),
-                Hit::BpFormatCycle => self.state.cycle_blueprint_format(),
+                Hit::ScanHome => self.scan_home_logged(LogActor::Human),
+                Hit::GenScaffold => {
+                    self.state.regenerate_scaffold();
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_GEN_SCAFFOLD,
+                        "bp.generate",
+                        &self.state.blueprint.crate_id,
+                        "ok",
+                    );
+                }
+                Hit::CapHome => {
+                    self.state.toggle_bp_cap(0);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_CHK_CAP_HOME,
+                        "bp.cap",
+                        "home-files",
+                        if self.state.blueprint.caps.home_files { "on" } else { "off" },
+                    );
+                }
+                Hit::CapNet => {
+                    self.state.toggle_bp_cap(1);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_CHK_CAP_NET,
+                        "bp.cap",
+                        "network",
+                        if self.state.blueprint.caps.network { "on" } else { "off" },
+                    );
+                }
+                Hit::CapAudio => {
+                    self.state.toggle_bp_cap(2);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_CHK_CAP_AUDIO,
+                        "bp.cap",
+                        "audio",
+                        if self.state.blueprint.caps.audio { "on" } else { "off" },
+                    );
+                }
+                Hit::CapClip => {
+                    self.state.toggle_bp_cap(3);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_CHK_CAP_CLIP,
+                        "bp.cap",
+                        "clipboard",
+                        if self.state.blueprint.caps.clipboard { "on" } else { "off" },
+                    );
+                }
+                Hit::BpFormatCycle => {
+                    self.state.cycle_blueprint_format();
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_BP_FORMAT_CYCLE,
+                        "bp.format",
+                        "Format",
+                        self.state.blueprint.primary_format(),
+                    );
+                }
                 Hit::BpSub(sub) => {
                     self.state.bp_sub = sub;
                     self.state.bp_scroll = 0;
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BP_SUB_BASE,
+                        "bp.view",
+                        sub.label(),
+                        "select",
+                    );
                 }
                 Hit::BpCopy => {
                     let txt = self.state.blueprint_view_text();
-                    self.copy_text(client, &txt, "blueprint output");
+                    self.copy_text(client, &txt, "blueprint output", LogActor::Human);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_BP_COPY,
+                        "bp.copy",
+                        self.state.bp_sub.label(),
+                        "copied",
+                    );
                 }
                 Hit::BpScrollUp => {
                     self.state.bp_scroll = self.state.bp_scroll.saturating_sub(4);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_BP_SCROLL_UP,
+                        "bp.scroll",
+                        "Blueprint Preview",
+                        &format!("line={}", self.state.bp_scroll + 1),
+                    );
                 }
                 Hit::BpScrollDown => {
-                    self.state.bp_scroll = self.state.bp_scroll.saturating_add(4);
+                    let max_s = self.state.bp_max_scroll();
+                    self.state.bp_scroll = self.state.bp_scroll.saturating_add(4).min(max_s);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_BP_SCROLL_DOWN,
+                        "bp.scroll",
+                        "Blueprint Preview",
+                        &format!("line={}", self.state.bp_scroll + 1),
+                    );
                 }
-                Hit::Provider(k) => self.state.select_provider(k),
-                Hit::ClearApiKey => self.state.clear_active_api_key(),
-                Hit::TimeoutDec => self.state.step_timeout(-5),
-                Hit::TimeoutInc => self.state.step_timeout(5),
-                Hit::MaxTokDec => self.state.step_max_tokens(false),
-                Hit::MaxTokInc => self.state.step_max_tokens(true),
+                Hit::Provider(k) => {
+                    self.state.select_provider(k);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_PROV_ITEM_BASE + k.index() as u32,
+                        "prov.select",
+                        k.short_name(),
+                        k.id_str(),
+                    );
+                }
+                Hit::ClearApiKey => {
+                    self.state.clear_active_api_key();
+                    self.state.sem_log.log_secret(
+                        ts,
+                        LogActor::Human,
+                        NODE_BTN_CLEAR_KEY,
+                        "prov.clear_key",
+                        self.state.active_provider.short_name(),
+                    );
+                }
+                Hit::TimeoutDec => {
+                    self.state.step_timeout(-5);
+                    let t = self.state.active_profile().timeout_secs;
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_TIMEOUT_DEC,
+                        "prov.timeout",
+                        "Timeout",
+                        &format!("{t}s"),
+                    );
+                }
+                Hit::TimeoutInc => {
+                    self.state.step_timeout(5);
+                    let t = self.state.active_profile().timeout_secs;
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_TIMEOUT_INC,
+                        "prov.timeout",
+                        "Timeout",
+                        &format!("{t}s"),
+                    );
+                }
+                Hit::MaxTokDec => {
+                    self.state.step_max_tokens(false);
+                    let m = self.state.active_profile().max_tokens;
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_MAXTOK_DEC,
+                        "prov.max_tokens",
+                        "Max Tokens",
+                        &format!("{m}"),
+                    );
+                }
+                Hit::MaxTokInc => {
+                    self.state.step_max_tokens(true);
+                    let m = self.state.active_profile().max_tokens;
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_MAXTOK_INC,
+                        "prov.max_tokens",
+                        "Max Tokens",
+                        &format!("{m}"),
+                    );
+                }
                 Hit::ToggleVerifyTls => {
-                    let p = self.state.active_profile_mut();
-                    p.verify_tls = !p.verify_tls;
+                    let on = {
+                        let p = self.state.active_profile_mut();
+                        p.verify_tls = !p.verify_tls;
+                        p.verify_tls
+                    };
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_CHK_VERIFY_TLS,
+                        "prov.tls",
+                        "Verify TLS",
+                        if on { "on" } else { "off" },
+                    );
                 }
                 Hit::TogglePackMeta => {
-                    let p = self.state.active_profile_mut();
-                    p.include_meta_in_pack = !p.include_meta_in_pack;
+                    let on = {
+                        let p = self.state.active_profile_mut();
+                        p.include_meta_in_pack = !p.include_meta_in_pack;
+                        p.include_meta_in_pack
+                    };
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_CHK_PACK_META,
+                        "prov.meta",
+                        "Pack Meta",
+                        if on { "on" } else { "off" },
+                    );
                 }
-                Hit::ValidateProv => self.state.validate_active_provider(),
-                Hit::ResetProv => self.state.reset_active_provider(),
+                Hit::ValidateProv => {
+                    self.state.validate_active_provider();
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_VALIDATE_PROV,
+                        "prov.validate",
+                        self.state.active_provider.short_name(),
+                        &self.state.status_text,
+                    );
+                }
+                Hit::ResetProv => {
+                    self.state.reset_active_provider();
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_BTN_RESET_PROV,
+                        "prov.reset",
+                        self.state.active_provider.short_name(),
+                        "defaults",
+                    );
+                }
             }
         }
 
         fn handle_key(&mut self, vk: u16, mods: u32, input: u32, client: &mut GuiClient) -> bool {
+            let ts = now_ms();
             let ctrl = (mods & MOD_CTRL) != 0;
             let shift = (mods & MOD_SHIFT) != 0;
 
@@ -235,31 +795,73 @@ mod app {
                 match vk {
                     0x31 => {
                         self.state.switch_tab(AppTab::Pipeline);
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_TAB_PIPELINE,
+                            "key.tab",
+                            "Pipeline",
+                            "ctrl+1",
+                        );
                         return true;
                     }
                     0x32 => {
                         self.state.switch_tab(AppTab::Blueprint);
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_TAB_BLUEPRINT,
+                            "key.tab",
+                            "Blueprint",
+                            "ctrl+2",
+                        );
                         return true;
                     }
                     0x33 => {
                         self.state.switch_tab(AppTab::Providers);
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_TAB_PROVIDERS,
+                            "key.tab",
+                            "Providers",
+                            "ctrl+3",
+                        );
                         return true;
                     }
                     0x53 => {
-                        let _ = self.state.save_workspace_fs(&mut self.fs);
+                        self.save_workspace_logged(LogActor::Human);
                         return true;
                     }
                     0x45 => {
-                        let _ = self.state.export_pack_fs(&mut self.fs);
+                        self.export_json_logged(LogActor::Human);
                         return true;
                     }
                     0x50 => {
-                        let _ = self.state.export_spec_pdf_fs(&mut self.fs);
+                        self.export_pdf_logged(LogActor::Human);
                         return true;
                     }
                     0x56 => {
                         if let Some(clip) = self.paste_text(client) {
-                            return self.state.paste_active(&clip);
+                            let changed = self.state.paste_active(&clip);
+                            if changed {
+                                if self.state.focus == Some(FocusField::ProvApiKey) {
+                                    // ZERO-LEAK: never log pasted API key characters!
+                                    self.state.sem_log.log_secret(
+                                        ts,
+                                        LogActor::Human,
+                                        NODE_INPUT_PROV_API_KEY,
+                                        "key.paste",
+                                        "API Key",
+                                    );
+                                } else if let Some(f) = self.state.focus {
+                                    self.state.sem_log.log_human(
+                                        ts,
+                                        field_node_id(f),
+                                        "key.paste",
+                                        "Input",
+                                        &format!("{} chars", clip.chars().count()),
+                                    );
+                                }
+                            }
+                            return changed;
                         }
                         return false;
                     }
@@ -267,11 +869,11 @@ mod app {
                         match self.state.tab {
                             AppTab::Pipeline => {
                                 let txt = self.state.compiled_prompt.clone();
-                                self.copy_text(client, &txt, "compiled prompt");
+                                self.copy_text(client, &txt, "compiled prompt", LogActor::Human);
                             }
                             AppTab::Blueprint => {
                                 let txt = self.state.blueprint_view_text();
-                                self.copy_text(client, &txt, "blueprint output");
+                                self.copy_text(client, &txt, "blueprint output", LogActor::Human);
                             }
                             AppTab::Providers => {
                                 // SECURITY: never copy raw API key on Ctrl+C; copy redacted envelope
@@ -279,7 +881,7 @@ mod app {
                                     &self.state.pipeline,
                                     self.state.active_profile(),
                                 );
-                                self.copy_text(client, &txt, "redacted envelope");
+                                self.copy_text(client, &txt, "redacted envelope", LogActor::Human);
                             }
                         }
                         return true;
@@ -304,15 +906,60 @@ mod app {
                             format!("Compiled pipeline (~{} tok)", self.state.estimated_tokens),
                             false,
                         );
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_BTN_COMPILE_PROMPT,
+                            "key.compile",
+                            "Pipeline",
+                            &format!("~{} tok", self.state.estimated_tokens),
+                        );
                     } else if self.state.tab == AppTab::Blueprint {
                         self.state.regenerate_scaffold();
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_BTN_GEN_SCAFFOLD,
+                            "key.generate",
+                            &self.state.blueprint.crate_id,
+                            "ok",
+                        );
                     } else {
                         self.state.validate_active_provider();
+                        self.state.sem_log.log_human(
+                            ts,
+                            NODE_BTN_VALIDATE_PROV,
+                            "key.validate",
+                            self.state.active_provider.short_name(),
+                            &self.state.status_text,
+                        );
                     }
                     return true;
                 }
-                VK_BACK => return self.state.backspace_active(),
-                VK_DELETE => return self.state.delete_active(),
+                VK_BACK => {
+                    let changed = self.state.backspace_active();
+                    if changed && self.state.focus == Some(FocusField::ProvApiKey) {
+                        self.state.sem_log.log_secret(
+                            ts,
+                            LogActor::Human,
+                            NODE_INPUT_PROV_API_KEY,
+                            "key.edit",
+                            "API Key",
+                        );
+                    }
+                    return changed;
+                }
+                VK_DELETE => {
+                    let changed = self.state.delete_active();
+                    if changed && self.state.focus == Some(FocusField::ProvApiKey) {
+                        self.state.sem_log.log_secret(
+                            ts,
+                            LogActor::Human,
+                            NODE_INPUT_PROV_API_KEY,
+                            "key.edit",
+                            "API Key",
+                        );
+                    }
+                    return changed;
+                }
                 VK_LEFT => return self.state.move_cursor_active(-1),
                 VK_RIGHT => return self.state.move_cursor_active(1),
                 VK_HOME => return self.state.home_end_active(false),
@@ -320,11 +967,26 @@ mod app {
                 VK_UP | VK_PRIOR if self.state.tab == AppTab::Blueprint => {
                     let step = if vk == VK_PRIOR { 10 } else { 3 };
                     self.state.bp_scroll = self.state.bp_scroll.saturating_sub(step);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_DOC_BP_PREVIEW,
+                        "key.scroll",
+                        "Blueprint Preview",
+                        &format!("line={}", self.state.bp_scroll + 1),
+                    );
                     return true;
                 }
                 VK_DOWN | VK_NEXT if self.state.tab == AppTab::Blueprint => {
                     let step = if vk == VK_NEXT { 10 } else { 3 };
-                    self.state.bp_scroll = self.state.bp_scroll.saturating_add(step);
+                    let max_s = self.state.bp_max_scroll();
+                    self.state.bp_scroll = self.state.bp_scroll.saturating_add(step).min(max_s);
+                    self.state.sem_log.log_human(
+                        ts,
+                        NODE_DOC_BP_PREVIEW,
+                        "key.scroll",
+                        "Blueprint Preview",
+                        &format!("line={}", self.state.bp_scroll + 1),
+                    );
                     return true;
                 }
                 _ => {}
@@ -338,7 +1000,28 @@ mod app {
                         .map(|b| b as char)
                 });
             if let Some(c) = ch {
-                return self.state.insert_char_active(c);
+                let changed = self.state.insert_char_active(c);
+                if changed {
+                    if self.state.focus == Some(FocusField::ProvApiKey) {
+                        // ZERO-LEAK: NEVER log key characters!
+                        self.state.sem_log.log_secret(
+                            ts,
+                            LogActor::Human,
+                            NODE_INPUT_PROV_API_KEY,
+                            "key.edit",
+                            "API Key",
+                        );
+                    } else if let Some(f) = self.state.focus {
+                        self.state.sem_log.log_human(
+                            ts,
+                            field_node_id(f),
+                            "key.edit",
+                            "Input",
+                            "typing",
+                        );
+                    }
+                }
+                return changed;
             }
             false
         }
@@ -364,6 +1047,7 @@ mod app {
         };
 
         app.draw(&mut client, &mut win);
+        let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -376,7 +1060,7 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
-                        let _ = app.state.save_workspace_fs(&mut app.fs);
+                        app.log_exit(&mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -389,11 +1073,19 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::SemanticAct(act) => {
+                        let pre_tree = semantic::build_semantic_tree(&app.state, &app.lay);
+                        let mut log = core::mem::replace(
+                            &mut app.state.sem_log,
+                            SemanticLogger::new("craftstudio"),
+                        );
                         let mut fx = SemanticSideEffect::None;
-                        let handled = app_semantic::dispatch_semantic_act(
+                        let handled = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut log,
+                            now_ms(),
+                            Some(&pre_tree),
                             |nid, action| {
                                 let (out, side) = semantic::handle_semantic_act_with_effect(
                                     &mut app.state,
@@ -404,6 +1096,7 @@ mod app {
                                 out
                             },
                         );
+                        app.state.sem_log = log;
                         if handled {
                             app.apply_side_effect(fx, &mut client);
                             redraw = true;
@@ -411,7 +1104,7 @@ mod app {
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
-                            let _ = app.state.save_workspace_fs(&mut app.fs);
+                            app.log_exit(&mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -420,7 +1113,7 @@ mod app {
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
-                                let _ = app.state.save_workspace_fs(&mut app.fs);
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -461,11 +1154,20 @@ mod app {
                         }
                         POINTER_KIND_WHEEL => {
                             if p.wheel != 0 && app.state.tab == AppTab::Blueprint {
+                                let max_s = app.state.bp_max_scroll();
                                 if p.wheel > 0 {
                                     app.state.bp_scroll = app.state.bp_scroll.saturating_sub(3);
                                 } else {
-                                    app.state.bp_scroll = app.state.bp_scroll.saturating_add(3);
+                                    app.state.bp_scroll =
+                                        app.state.bp_scroll.saturating_add(3).min(max_s);
                                 }
+                                app.state.sem_log.log_human(
+                                    now_ms(),
+                                    NODE_DOC_BP_PREVIEW,
+                                    "wheel.scroll",
+                                    "Blueprint Preview",
+                                    &format!("line={}", app.state.bp_scroll + 1),
+                                );
                                 redraw = true;
                             }
                         }
@@ -479,6 +1181,7 @@ mod app {
             } else if (win.x, win.y) != prev_pos {
                 app.publish_semantic(&mut client, &win);
             }
+            let _ = app.state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -490,7 +1193,13 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let st = engine::CraftState::new();
+        let lay = engine::Layout::compute();
+        println!("{}", semantic::schema_json(&st, &lay));
+    }
+}
 
 #[cfg(all(test, not(target_os = "none")))]
 mod tests {
@@ -951,5 +1660,268 @@ mod tests {
         let long_tok = "abcdefghijklmnopqrstuvwxyz";
         let broken = super::engine::wrap_lines(long_tok, 10);
         assert_eq!(broken, vec!["abcdefghij", "klmnopqrst", "uvwxyz"]);
+    }
+
+    #[test]
+    fn semantic_v3_invariants_sliders_scroll_and_all_commands() {
+        use super::semantic::{
+            COMMANDS, NID_APP_CTL, NODE_DOC_BP_PREVIEW, NODE_LBL_CFG_VAL, NODE_LBL_MAXTOK_VAL,
+            NODE_LBL_SEED_VAL, NODE_LBL_STEPS_VAL, NODE_LBL_TIMEOUT_VAL, NODE_LIST_BP_PRESETS,
+            NODE_LIST_PROVIDERS, NODE_LIST_RECIPES,
+        };
+        use app_semantic::{CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE};
+
+        let mut st = CraftState::new();
+        let lay = Layout::compute();
+
+        // 1. assert_valid_v3 across all 3 tabs + verify ScrollArea parents & Slider caps
+        for tab in AppTab::ALL {
+            st.tab = tab;
+            let tree = semantic::build_semantic_tree(&st, &lay);
+            tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+
+            let ctl = tree.find(NID_APP_CTL).expect("NID_APP_CTL missing");
+            assert_eq!(ctl.role, Role::Command);
+            assert_eq!(ctl.label, "CraftStudio Control");
+            assert_ne!(ctl.states & (CAP_COMMAND | CAP_SET_VALUE), 0);
+
+            match tab {
+                AppTab::Pipeline => {
+                    assert_eq!(tree.find(NODE_LIST_RECIPES).unwrap().role, Role::ScrollArea);
+                    assert_ne!(tree.find(NODE_LIST_RECIPES).unwrap().states & CAP_SCROLL, 0);
+                    assert_eq!(tree.find(NODE_RECIPE_BASE).unwrap().parent_id, NODE_LIST_RECIPES);
+                    for sid in [NODE_LBL_SEED_VAL, NODE_LBL_STEPS_VAL, NODE_LBL_CFG_VAL] {
+                        let sn = tree.find(sid).unwrap();
+                        assert_eq!(sn.role, Role::Slider);
+                        assert_ne!(sn.states & CAP_ADJUST, 0);
+                    }
+                }
+                AppTab::Blueprint => {
+                    assert_eq!(tree.find(NODE_LIST_BP_PRESETS).unwrap().role, Role::ScrollArea);
+                    assert_eq!(
+                        tree.find(super::semantic::NODE_BP_PRESET_BASE).unwrap().parent_id,
+                        NODE_LIST_BP_PRESETS
+                    );
+                }
+                AppTab::Providers => {
+                    assert_eq!(tree.find(NODE_LIST_PROVIDERS).unwrap().role, Role::ScrollArea);
+                    assert_eq!(tree.find(NODE_PROV_ITEM_BASE).unwrap().parent_id, NODE_LIST_PROVIDERS);
+                    for sid in [NODE_LBL_TIMEOUT_VAL, NODE_LBL_MAXTOK_VAL] {
+                        let sn = tree.find(sid).unwrap();
+                        assert_eq!(sn.role, Role::Slider);
+                        assert_ne!(sn.states & CAP_ADJUST, 0);
+                    }
+                }
+            }
+        }
+
+        // 2. Test Adjust on Pipeline sliders & Scroll on Recipes list
+        st.switch_tab(AppTab::Pipeline);
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NODE_LBL_SEED_VAL, SemanticAction::Adjust("=555000")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.pipeline.seed, 555_000);
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NODE_LBL_SEED_VAL, SemanticAction::Adjust("+250")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.pipeline.seed, 555_250);
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NODE_LBL_STEPS_VAL, SemanticAction::Adjust("=40")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.pipeline.steps, 40);
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NODE_LBL_CFG_VAL, SemanticAction::Adjust("9.5")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.pipeline.cfg_tenths, 95);
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NODE_LIST_RECIPES, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.active_recipe, 1);
+
+        // 3. Test Scroll on Blueprint preview & Adjust on Provider sliders
+        st.switch_tab(AppTab::Blueprint);
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NODE_LIST_BP_PRESETS, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NODE_DOC_BP_PREVIEW, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert!(st.bp_scroll > 0);
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NODE_DOC_BP_PREVIEW, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.bp_scroll, 0);
+
+        st.switch_tab(AppTab::Providers);
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NODE_LBL_TIMEOUT_VAL, SemanticAction::Adjust("=90")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.active_profile().timeout_secs, 90);
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NODE_LBL_MAXTOK_VAL, SemanticAction::Adjust("inc")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.active_profile().max_tokens, 4096);
+
+        // 4. Exercise EVERY command verb on NID_APP_CTL + SetValue fallback
+        assert_eq!(COMMANDS.len(), 40);
+        let cmds_and_fx: &[(&str, SemanticSideEffect)] = &[
+            ("tab pipeline", SemanticSideEffect::None),
+            ("recipe 2", SemanticSideEffect::None),
+            ("recipe dup", SemanticSideEffect::None),
+            ("recipe new", SemanticSideEffect::None),
+            ("recipe reset", SemanticSideEffect::None),
+            ("stage params", SemanticSideEffect::None),
+            ("title \"Studio V3 Shot\"", SemanticSideEffect::None),
+            ("prompt \"Brushed titanium modular synth\"", SemanticSideEffect::None),
+            ("style \"soft rim light\"", SemanticSideEffect::None),
+            ("negative \"blurry, noisy\"", SemanticSideEffect::None),
+            ("medium vector", SemanticSideEffect::None),
+            ("aspect 4:3", SemanticSideEffect::None),
+            ("seed =777777", SemanticSideEffect::None),
+            ("steps +8", SemanticSideEffect::None),
+            ("cfg 8.5", SemanticSideEffect::None),
+            ("output next", SemanticSideEffect::None),
+            ("compile", SemanticSideEffect::None),
+            ("copy prompt", SemanticSideEffect::CopyCompiledPrompt),
+            ("tab blueprint", SemanticSideEffect::None),
+            ("bp.preset 0", SemanticSideEffect::None),
+            ("bp.name \"ForgeKit\"", SemanticSideEffect::None),
+            ("bp.crate forgekit", SemanticSideEffect::None),
+            ("bp.path /home/work", SemanticSideEffect::None),
+            ("bp.scan", SemanticSideEffect::ScanHome),
+            ("bp.format 2", SemanticSideEffect::None),
+            ("bp.cap net on", SemanticSideEffect::None),
+            ("bp.view markdown", SemanticSideEffect::None),
+            ("bp.generate", SemanticSideEffect::None),
+            ("bp.scroll down", SemanticSideEffect::None),
+            ("copy blueprint", SemanticSideEffect::CopyBlueprintOutput),
+            ("tab providers", SemanticSideEffect::None),
+            ("prov.select gemini", SemanticSideEffect::None),
+            ("prov.url https://generativelanguage.googleapis.com/v1beta/models", SemanticSideEffect::None),
+            ("prov.model gemini-2.5-pro", SemanticSideEffect::None),
+            ("prov.clear_key", SemanticSideEffect::None),
+            ("prov.timeout +15", SemanticSideEffect::None),
+            ("prov.max_tokens =8192", SemanticSideEffect::None),
+            ("prov.tls off", SemanticSideEffect::None),
+            ("prov.meta toggle", SemanticSideEffect::None),
+            ("prov.validate", SemanticSideEffect::None),
+            ("prov.reset", SemanticSideEffect::None),
+            ("save", SemanticSideEffect::SaveWorkspace),
+            ("export json", SemanticSideEffect::ExportJson),
+            ("export md", SemanticSideEffect::ExportMd),
+            ("export rs", SemanticSideEffect::ExportRs),
+            ("export pdf", SemanticSideEffect::ExportPdf),
+            ("help", SemanticSideEffect::None),
+            ("schema", SemanticSideEffect::None),
+            ("status", SemanticSideEffect::None),
+        ];
+        for &(cmd, expected_fx) in cmds_and_fx {
+            let (out, fx) = semantic::handle_semantic_act_with_effect(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command(cmd),
+            );
+            assert_eq!(out, SemanticOutcome::Ok, "command failed: {cmd}");
+            assert_eq!(fx, expected_fx, "wrong side effect for command: {cmd}");
+        }
+
+        // SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::SetValue("tab pipeline")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.tab, AppTab::Pipeline);
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "bogus_cmd", "tab unknown", "recipe 99", "medium hologram", "export exe"] {
+            assert_eq!(
+                semantic::handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn semantic_logger_bounded_and_redacted_including_byok_password() {
+        use super::semantic::NID_APP_CTL;
+        use app_semantic::{
+            assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, SemanticLogger,
+        };
+
+        let mut st = CraftState::new();
+        let lay = Layout::compute();
+
+        // 1. SetValue fallback on NID_APP_CTL logs as LogKind::Cmd
+        let tree1 = semantic::build_semantic_tree(&st, &lay);
+        let mut logger = core::mem::replace(&mut st.sem_log, SemanticLogger::new("craftstudio"));
+        let out1 = dispatch_action_logged(
+            NID_APP_CTL,
+            10,
+            Some(SemanticAction::SetValue("tab providers")),
+            &mut logger,
+            1000,
+            Some(&tree1),
+            |nid, act| semantic::handle_semantic_act(&mut st, nid, act),
+        );
+        assert_eq!(out1, SemanticOutcome::Ok);
+        assert_eq!(st.tab, AppTab::Providers);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().target, "CraftStudio Control");
+
+        // 2. SetValue on API Key password node automatically redacts plaintext secret!
+        let tree2 = semantic::build_semantic_tree(&st, &lay);
+        let out2 = dispatch_action_logged(
+            NODE_INPUT_PROV_API_KEY,
+            11,
+            Some(SemanticAction::SetValue("sk-live-SUPER-SECRET-999")),
+            &mut logger,
+            1100,
+            Some(&tree2),
+            |nid, act| semantic::handle_semantic_act(&mut st, nid, act),
+        );
+        assert_eq!(out2, SemanticOutcome::Ok);
+        assert_eq!(logger.last().unwrap().detail, "[REDACTED]");
+        assert!(logger.last().unwrap().sensitive);
+        for e in logger.entries() {
+            assert!(!e.detail.contains("SUPER-SECRET-999"));
+            assert!(!e.target.contains("SUPER-SECRET-999"));
+        }
+
+        // 3. Standard contract check: 100 burst coalesce, 80 distinct ring cap, secret redaction
+        assert_logger_bounded_and_redacted(&mut logger);
+        st.sem_log = logger;
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_synced_with_disk() {
+        use super::semantic::COMMANDS;
+        use app_semantic::SCHEMA_JSON_MAX;
+
+        let st = CraftState::new();
+        let lay = Layout::compute();
+        let js = semantic::schema_json(&st, &lay);
+        assert!(js.len() <= SCHEMA_JSON_MAX, "schema exceeds 8 KiB: {}", js.len());
+        assert!(super::json::parse_json(&js).is_ok(), "schema_json must be valid JSON");
+        assert!(js.contains("\"app_id\":\"craftstudio\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(js.contains(&needle), "schema missing verb {}", cmd.verb);
+        }
+
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(super::json::parse_json(disk).is_ok(), "disk semantic.schema.json invalid JSON");
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(disk, js, "semantic.schema.json out of sync with schema_json()");
     }
 }

@@ -2,7 +2,23 @@
 //! interactive Prototype Preview engine, drag/alignment tools, and `FsBackend` I/O.
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{LogActor, SemanticLogger};
 use studio_io::FsBackend;
+
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 
 use crate::export::{export_html, export_project_json, export_svg, import_project_json};
 use crate::model::{
@@ -189,8 +205,11 @@ pub struct Document {
 
     pub file_path: String,
     pub home_files: Vec<String>,
+    pub layer_scroll: usize,
     pub dirty: bool,
     pub status: String,
+
+    pub sem_log: SemanticLogger,
 
     pub drag: Option<DragState>,
     pub cursor_canvas: (i32, i32),
@@ -223,8 +242,10 @@ impl Document {
             preview_history: Vec::new(),
             file_path: String::from("/home/app_proto.fig.json"),
             home_files: Vec::new(),
+            layer_scroll: 0,
             dirty: false,
             status: String::from("3-Screen Prototype ready — press P to preview live flows"),
+            sem_log: SemanticLogger::new("figstudio"),
             drag: None,
             cursor_canvas: (0, 0),
             undo_stack: Vec::new(),
@@ -984,11 +1005,23 @@ impl Document {
         let Some(fid) = self.active_layout_frame_id() else {
             return false;
         };
+        let cur = self
+            .nodes
+            .iter()
+            .find(|n| n.id == fid)
+            .map(|f| f.gap)
+            .unwrap_or(0);
+        self.set_gap(cur + delta)
+    }
+
+    pub fn set_gap(&mut self, value: i32) -> bool {
+        let Some(fid) = self.active_layout_frame_id() else {
+            return false;
+        };
         self.push_undo();
-        let mut new_gap = 0;
+        let new_gap = value.clamp(0, 64);
         if let Some(f) = self.nodes.iter_mut().find(|n| n.id == fid) {
-            f.gap = (f.gap + delta).clamp(0, 64);
-            new_gap = f.gap;
+            f.gap = new_gap;
         }
         recompute_auto_layout(&mut self.nodes);
         self.dirty = true;
@@ -1013,19 +1046,90 @@ impl Document {
         true
     }
 
+    pub fn set_padding(&mut self, value: i32) -> bool {
+        let Some(fid) = self.active_layout_frame_id() else {
+            return false;
+        };
+        self.push_undo();
+        let new_pad = value.clamp(0, 64);
+        if let Some(f) = self.nodes.iter_mut().find(|n| n.id == fid) {
+            f.pad_x = new_pad;
+            f.pad_y = new_pad;
+        }
+        recompute_auto_layout(&mut self.nodes);
+        self.dirty = true;
+        self.status = format!("Auto-Layout Padding: {}px", new_pad);
+        true
+    }
+
     pub fn adjust_radius(&mut self, delta: i32) -> bool {
         let Some(id) = self.selected_id else {
             return false;
         };
+        let cur = self
+            .nodes
+            .iter()
+            .find(|x| x.id == id)
+            .map(|n| n.radius as i32)
+            .unwrap_or(0);
+        self.set_radius(cur + delta)
+    }
+
+    pub fn set_radius(&mut self, value: i32) -> bool {
+        let Some(id) = self.selected_id else {
+            return false;
+        };
         self.push_undo();
-        let mut nr = 0u16;
+        let nr = value.clamp(0, 48) as u16;
         if let Some(n) = self.nodes.iter_mut().find(|x| x.id == id) {
-            n.radius = ((n.radius as i32) + delta).clamp(0, 48) as u16;
-            nr = n.radius;
+            n.radius = nr;
         }
         self.dirty = true;
         self.status = format!("Corner Radius: {}px", nr);
         true
+    }
+
+    pub fn resize_selected(&mut self, new_w: Option<i32>, new_h: Option<i32>) -> bool {
+        let Some(id) = self.selected_id else {
+            return false;
+        };
+        self.push_undo();
+        let mut out_dims = (0, 0);
+        if let Some(n) = self.nodes.iter_mut().find(|x| x.id == id) {
+            if let Some(w) = new_w {
+                n.w = w.clamp(16, 2400);
+            }
+            if let Some(h) = new_h {
+                n.h = h.clamp(16, 2400);
+            }
+            out_dims = (n.w, n.h);
+        }
+        recompute_auto_layout(&mut self.nodes);
+        self.dirty = true;
+        self.status = format!("Resized #{} to {}x{}", id, out_dims.0, out_dims.1);
+        true
+    }
+
+    pub fn set_zoom_pct(&mut self, pct: i32) {
+        let clamped = pct.clamp(20, 200);
+        self.fit_mode = false;
+        self.zoom = (clamped as f32) / 100.0;
+        self.status = format!("Zoom: {}%", clamped);
+    }
+
+    pub fn pan_by(&mut self, dx: i32, dy: i32) {
+        self.fit_mode = false;
+        self.pan_x = (self.pan_x + dx as f32).clamp(-1200.0, 1200.0);
+        self.pan_y = (self.pan_y + dy as f32).clamp(-1200.0, 1200.0);
+        self.status = format!("Pan: ({}, {})", self.pan_x as i32, self.pan_y as i32);
+    }
+
+    pub fn clamp_layer_scroll(&mut self) {
+        let total = self.inspector_layer_ids().len();
+        let max_scroll = total.saturating_sub(crate::layout::MAX_VISIBLE_LAYERS);
+        if self.layer_scroll > max_scroll {
+            self.layer_scroll = max_scroll;
+        }
     }
 
     pub fn toggle_shadow(&mut self) -> bool {
@@ -1482,42 +1586,117 @@ impl Document {
     pub fn save_json_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<String, String> {
         let path = self.normalized_json_path();
         let json = self.serialize_json();
-        fs.write_file(&path, json.as_bytes())?;
+        if let Err(e) = fs.write_file(&path, json.as_bytes()) {
+            self.sem_log.log_error(now_ms(), 0, "json.save", &path, &e);
+            return Err(e);
+        }
         self.file_path = path.clone();
         self.dirty = false;
         self.refresh_home_files(fs);
         self.status = format!("Saved {} ({} B)", path, json.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "json.save",
+            &path,
+            &format!("{}B {} nodes", json.len(), self.nodes.len()),
+        );
         Ok(path)
     }
 
     pub fn load_json_from_fs(&mut self, fs: &dyn FsBackend, path: &str) -> Result<(), String> {
-        let bytes = fs.read_file(path, 2 * 1024 * 1024)?;
-        let txt = core::str::from_utf8(&bytes).map_err(|_| String::from("Invalid UTF-8 in project"))?;
+        let bytes = match fs.read_file(path, 2 * 1024 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "json.load", path, &e);
+                return Err(e);
+            }
+        };
+        let txt = match core::str::from_utf8(&bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                let msg = String::from("Invalid UTF-8 in project");
+                self.sem_log.log_error(now_ms(), 0, "json.load", path, &msg);
+                return Err(msg);
+            }
+        };
         self.file_path = String::from(path);
-        self.load_json_str(txt, path)
+        match self.load_json_str(txt, path) {
+            Ok(()) => {
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "json.load",
+                    path,
+                    &format!("{}B {} nodes", bytes.len(), self.nodes.len()),
+                );
+                Ok(())
+            }
+            Err(e) => {
+                self.sem_log.log_error(now_ms(), 0, "json.load", path, &e);
+                Err(e)
+            }
+        }
     }
 
     pub fn export_html_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<String, String> {
         let path = self.export_path_with_ext("html");
         let html = self.serialize_html();
-        fs.write_file(&path, html.as_bytes())?;
+        if let Err(e) = fs.write_file(&path, html.as_bytes()) {
+            self.sem_log.log_error(now_ms(), 0, "export.html", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Exported HTML+CSS -> {} ({} B)", path, html.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.html",
+            &path,
+            &format!("{}B", html.len()),
+        );
         Ok(path)
     }
 
     pub fn export_svg_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<String, String> {
         let path = self.export_path_with_ext("svg");
         let svg = self.serialize_svg();
-        fs.write_file(&path, svg.as_bytes())?;
+        if let Err(e) = fs.write_file(&path, svg.as_bytes()) {
+            self.sem_log.log_error(now_ms(), 0, "export.svg", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Exported SVG 1.1 -> {} ({} B)", path, svg.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.svg",
+            &path,
+            &format!("{}B", svg.len()),
+        );
         Ok(path)
     }
 
     pub fn export_png_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<String, String> {
         let path = self.export_path_with_ext("png");
-        let png = self.render_png().ok_or_else(|| String::from("PNG render failed"))?;
-        fs.write_file(&path, &png)?;
+        let png = match self.render_png() {
+            Some(p) => p,
+            None => {
+                let msg = String::from("PNG render failed");
+                self.sem_log.log_error(now_ms(), 0, "export.png", &path, &msg);
+                return Err(msg);
+            }
+        };
+        if let Err(e) = fs.write_file(&path, &png) {
+            self.sem_log.log_error(now_ms(), 0, "export.png", &path, &e);
+            return Err(e);
+        }
         self.status = format!("Exported PNG -> {} ({} B)", path, png.len());
+        self.sem_log.log_file(
+            now_ms(),
+            LogActor::App,
+            "export.png",
+            &path,
+            &format!("{}B", png.len()),
+        );
         Ok(path)
     }
 

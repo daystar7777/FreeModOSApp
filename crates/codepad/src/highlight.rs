@@ -77,6 +77,46 @@ impl Language {
         }
     }
 
+    pub fn prev(self) -> Self {
+        match self {
+            Language::Rust => Language::Plain,
+            Language::C => Language::Rust,
+            Language::Python => Language::C,
+            Language::Json => Language::Python,
+            Language::Markdown => Language::Json,
+            Language::Toml => Language::Markdown,
+            Language::Plain => Language::Toml,
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("rust") || t.eq_ignore_ascii_case("rs") {
+            Some(Language::Rust)
+        } else if t.eq_ignore_ascii_case("c")
+            || t.eq_ignore_ascii_case("cpp")
+            || t.eq_ignore_ascii_case("c++")
+            || t.eq_ignore_ascii_case("c/c++")
+        {
+            Some(Language::C)
+        } else if t.eq_ignore_ascii_case("python") || t.eq_ignore_ascii_case("py") {
+            Some(Language::Python)
+        } else if t.eq_ignore_ascii_case("json") {
+            Some(Language::Json)
+        } else if t.eq_ignore_ascii_case("markdown") || t.eq_ignore_ascii_case("md") {
+            Some(Language::Markdown)
+        } else if t.eq_ignore_ascii_case("toml") || t.eq_ignore_ascii_case("ini") {
+            Some(Language::Toml)
+        } else if t.eq_ignore_ascii_case("plain")
+            || t.eq_ignore_ascii_case("text")
+            || t.eq_ignore_ascii_case("txt")
+        {
+            Some(Language::Plain)
+        } else {
+            None
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Language::Rust => "Rust",

@@ -5,11 +5,29 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
+
 use crate::diff::{
     apply_hunk_left_to_right, apply_hunk_right_to_left, compute_diff, format_unified_patch,
     join_lines, split_lines, DiffResult,
 };
 use crate::layout::{self, HitTarget, DIFF_VISIBLE_ROWS, MAX_VISIBLE_HUNK_CARDS};
+
+/// Cross-target monotonic/wall timestamp in milliseconds (pure integer, zero float).
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
 
 const MAX_UNDO_HISTORY: usize = 24;
 
@@ -78,6 +96,7 @@ pub struct DiffMergeApp {
     pub status_msg: String,
     pub right_dirty: bool,
     pub loaded_from_disk: bool,
+    pub sem_log: SemanticLogger,
     undo_stack: Vec<Snapshot>,
 }
 
@@ -97,6 +116,27 @@ impl DiffMergeApp {
             diff.stats.removed,
             diff.stats.changed,
         );
+        let mut sem_log = SemanticLogger::new("diffmerge");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "diffmerge",
+            &format!(
+                "preset={} hunks={} +{} -{} ~{}",
+                Preset::RustRefactor.title(),
+                diff.hunks.len(),
+                diff.stats.added,
+                diff.stats.removed,
+                diff.stats.changed
+            ),
+        );
         Self {
             view_mode: ViewMode::SideBySide,
             active_preset: Preset::RustRefactor,
@@ -113,6 +153,7 @@ impl DiffMergeApp {
             status_msg,
             right_dirty: false,
             loaded_from_disk: false,
+            sem_log,
             undo_stack: Vec::new(),
         }
     }
@@ -276,21 +317,118 @@ impl DiffMergeApp {
     }
 
     pub fn toggle_ignore_whitespace(&mut self) -> bool {
-        self.ignore_whitespace = !self.ignore_whitespace;
+        self.set_ignore_whitespace(!self.ignore_whitespace)
+    }
+
+    pub fn set_ignore_whitespace(&mut self, enabled: bool) -> bool {
+        if self.ignore_whitespace == enabled {
+            return false;
+        }
+        self.ignore_whitespace = enabled;
         self.recompute();
         self.scroll_to_active_hunk();
         self.status_msg = if self.ignore_whitespace {
-            format!(
-                "Ignore Whitespace ON ({} hunks)",
-                self.diff.hunks.len()
-            )
+            format!("Ignore Whitespace ON ({} hunks)", self.diff.hunks.len())
         } else {
-            format!(
-                "Ignore Whitespace OFF ({} hunks)",
-                self.diff.hunks.len()
-            )
+            format!("Ignore Whitespace OFF ({} hunks)", self.diff.hunks.len())
         };
         true
+    }
+
+    pub fn scroll_to_row(&mut self, row: usize) -> bool {
+        let clamped = row.min(self.max_scroll());
+        if self.scroll_row == clamped {
+            return false;
+        }
+        self.scroll_row = clamped;
+        true
+    }
+
+    pub fn set_hscroll(&mut self, col: usize) -> bool {
+        let clamped = col.min(120);
+        if self.hscroll_chars == clamped {
+            return false;
+        }
+        self.hscroll_chars = clamped;
+        true
+    }
+
+    pub fn merge_all_left_to_right(&mut self) -> bool {
+        if self.diff.hunks.is_empty() {
+            self.status_msg = String::from("Files are already identical");
+            return false;
+        }
+        let count = self.diff.hunks.len();
+        self.push_undo();
+        self.right_lines = self.left_lines.clone();
+        self.right_dirty = true;
+        self.recompute();
+        self.scroll_row = 0;
+        self.status_msg = format!("Merged all {} hunks Left -> Right (0 hunks left)", count);
+        true
+    }
+
+    pub fn merge_all_right_to_left(&mut self) -> bool {
+        if self.diff.hunks.is_empty() {
+            self.status_msg = String::from("Files are already identical");
+            return false;
+        }
+        let count = self.diff.hunks.len();
+        self.push_undo();
+        self.left_lines = self.right_lines.clone();
+        self.recompute();
+        self.scroll_row = 0;
+        self.status_msg = format!("Merged all {} hunks Right -> Left (0 hunks left)", count);
+        true
+    }
+
+    pub fn set_side_text(&mut self, is_left: bool, name: Option<&str>, text: &str) {
+        self.push_undo();
+        let lines = split_lines(text);
+        if is_left {
+            if let Some(n) = name {
+                if !n.trim().is_empty() {
+                    self.left_name = String::from(n.trim());
+                }
+            }
+            self.left_lines = lines;
+        } else {
+            if let Some(n) = name {
+                if !n.trim().is_empty() {
+                    self.right_name = String::from(n.trim());
+                }
+            }
+            self.right_lines = lines;
+            self.right_dirty = true;
+        }
+        self.recompute();
+        self.scroll_to_active_hunk();
+        self.status_msg = format!(
+            "Updated {} ({} lines, {} hunks)",
+            if is_left { &self.left_name } else { &self.right_name },
+            if is_left { self.left_lines.len() } else { self.right_lines.len() },
+            self.diff.hunks.len()
+        );
+    }
+
+    pub fn status_summary(&self) -> String {
+        let mode = match self.view_mode {
+            ViewMode::SideBySide => "side",
+            ViewMode::UnifiedPatch => "unified",
+        };
+        format!(
+            "{} vs {} | mode={} ws={} | +{} -{} ~{} | {} | row {}/{}",
+            self.left_name,
+            self.right_name,
+            mode,
+            if self.ignore_whitespace { "ignore" } else { "exact" },
+            self.diff.stats.added,
+            self.diff.stats.removed,
+            self.diff.stats.changed,
+            self.active_hunk_badge_text(),
+            self.scroll_row,
+            self.max_scroll(),
+        )
     }
 
     pub fn swap_sides(&mut self) -> bool {

@@ -20,6 +20,7 @@ mod ui;
 #[cfg(target_os = "none")]
 mod app {
     use alloc::{format, string::String};
+    use app_semantic::{LogActor, LogKind, LogLevel};
     use gui_core::Font8x16;
     use uitk::{clipboard, key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use userlib::syscall;
@@ -31,7 +32,8 @@ mod app {
     };
 
     use crate::engine::{
-        apply_transform, plural_s, wrap_lines, ClipTrayEngine, StatusTone, TransformKind,
+        apply_transform, looks_like_secret, plural_s, wrap_lines, ClipTrayEngine, StatusTone,
+        TransformKind,
     };
     use crate::layout::{
         self, HitTarget, PREVIEW_MAX_COLS, PREVIEW_VISIBLE_LINES, VISIBLE_ROWS, WIN_H, WIN_W,
@@ -44,6 +46,12 @@ mod app {
     const POLL_INTERVAL_NS: u64 = 500_000_000;
     const DOUBLE_CLICK_NS: u64 = 420_000_000;
     const STARTUP_WARMUP_NS: u64 = 1_800_000_000;
+    const HISTORY_PATH_STR: &str = "/home/.appdata/cliptray/history.dat";
+
+    #[inline]
+    fn now_ms() -> u64 {
+        syscall::clock_ns() / 1_000_000
+    }
 
     struct ClipTrayApp {
         eng: ClipTrayEngine,
@@ -59,7 +67,33 @@ mod app {
 
     impl ClipTrayApp {
         fn new(client: &mut GuiClient) -> Self {
-            let eng = storage::load_history().unwrap_or_else(ClipTrayEngine::new_with_samples);
+            let ts = now_ms();
+            let (mut eng, loaded_disk) = match storage::load_history() {
+                Some(loaded) => (loaded, true),
+                None => (ClipTrayEngine::new_with_samples(), false),
+            };
+            if loaded_disk {
+                eng.sem_log.log_file(
+                    ts,
+                    LogActor::App,
+                    "history.load",
+                    HISTORY_PATH_STR,
+                    &format!("{} clips", eng.items.len()),
+                );
+            }
+            eng.sem_log.record(
+                ts,
+                semantic::NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::App,
+                false,
+                true,
+                "app.start",
+                "cliptray",
+                &format!("clips={} pinned={}", eng.items.len(), eng.pinned_count()),
+            );
             let mut app = Self {
                 eng,
                 ptr: PointerState::default(),
@@ -78,27 +112,81 @@ mod app {
             app.last_fs_seq = clipboard::fs_sequence();
             if gui_seq > 0 && !fmts.is_empty() {
                 if let Some(txt) = read_live_clipboard_payload(client, &fmts) {
-                    app.eng.capture_clipboard(&txt);
-                    app.eng.ensure_valid_selection(VISIBLE_ROWS);
+                    if let Some(id) = app.eng.capture_clipboard(&txt) {
+                        app.eng.ensure_valid_selection(VISIBLE_ROWS);
+                        if looks_like_secret(&txt) {
+                            app.eng.sem_log.log_secret(
+                                now_ms(),
+                                LogActor::Os,
+                                semantic::NODE_LIST_CLIPS,
+                                "clip.capture",
+                                &format!("clip #{id}"),
+                            );
+                        } else {
+                            app.eng.sem_log.log_state(
+                                now_ms(),
+                                "clip.capture",
+                                &format!("clip #{id}"),
+                                &format!("{}B", txt.len()),
+                            );
+                        }
+                    }
                 }
             }
-            app.persist_if_dirty();
+            app.persist_if_dirty(LogActor::App);
             app
         }
 
-        fn persist_if_dirty(&mut self) {
+        fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+            self.persist_if_dirty(LogActor::Human);
+            self.eng.sem_log.record(
+                now_ms(),
+                semantic::NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::Human,
+                false,
+                true,
+                "app.exit",
+                "cliptray",
+                reason,
+            );
+            let _ = self.eng.sem_log.flush_to_os(client, wid);
+        }
+
+        fn persist_if_dirty(&mut self, actor: LogActor) {
             if self.eng.dirty {
+                let ts = now_ms();
                 self.eng.saved_ok = storage::save_history(&self.eng);
                 self.eng.dirty = false;
+                if self.eng.saved_ok {
+                    self.eng.sem_log.log_file(
+                        ts,
+                        actor,
+                        "history.save",
+                        HISTORY_PATH_STR,
+                        &format!("{} clips", self.eng.items.len()),
+                    );
+                } else {
+                    self.eng.sem_log.log_error(
+                        ts,
+                        semantic::NID_APP_CTL,
+                        "history.save",
+                        HISTORY_PATH_STR,
+                        "write failed",
+                    );
+                }
             }
         }
 
-        fn poll_clipboard(&mut self, client: &mut GuiClient, force: bool) -> bool {
+        fn poll_clipboard(&mut self, client: &mut GuiClient, force: bool, actor: LogActor) -> bool {
             let now = syscall::clock_ns();
             if !force && (!self.eng.poll_enabled || now.saturating_sub(self.last_poll_ns) < POLL_INTERVAL_NS) {
                 return false;
             }
             self.last_poll_ns = now;
+            let ts = now / 1_000_000;
             let mut changed = false;
 
             let (gui_seq, fmts) = client.clipboard_formats();
@@ -107,8 +195,24 @@ mod app {
                 self.last_gui_seq = gui_seq;
                 self.eng.clipboard_seq = gui_seq;
                 if let Some(txt) = read_live_clipboard_payload(client, &fmts) {
-                    if self.eng.capture_clipboard(&txt).is_some() {
+                    if let Some(id) = self.eng.capture_clipboard(&txt) {
                         self.eng.ensure_valid_selection(VISIBLE_ROWS);
+                        if looks_like_secret(&txt) {
+                            self.eng.sem_log.log_secret(
+                                ts,
+                                actor,
+                                semantic::NODE_BTN_CAPTURE,
+                                "clip.capture",
+                                &format!("clip #{id}"),
+                            );
+                        } else {
+                            self.eng.sem_log.log_state(
+                                ts,
+                                "clip.capture",
+                                &format!("clip #{id}"),
+                                &format!("{}B", txt.len()),
+                            );
+                        }
                         changed = true;
                     }
                 } else if force {
@@ -126,15 +230,33 @@ mod app {
             if fs_seq != self.last_fs_seq {
                 self.last_fs_seq = fs_seq;
                 if let Some(txt) = clipboard::fs_get_text() {
-                    if !txt.is_empty() && self.eng.capture_clipboard(&txt).is_some() {
-                        self.eng.ensure_valid_selection(VISIBLE_ROWS);
-                        changed = true;
+                    if !txt.is_empty() {
+                        if let Some(id) = self.eng.capture_clipboard(&txt) {
+                            self.eng.ensure_valid_selection(VISIBLE_ROWS);
+                            if looks_like_secret(&txt) {
+                                self.eng.sem_log.log_secret(
+                                    ts,
+                                    LogActor::Os,
+                                    semantic::NODE_LIST_CLIPS,
+                                    "clip.capture_fs",
+                                    &format!("clip #{id}"),
+                                );
+                            } else {
+                                self.eng.sem_log.log_state(
+                                    ts,
+                                    "clip.capture_fs",
+                                    &format!("clip #{id}"),
+                                    &format!("{}B", txt.len()),
+                                );
+                            }
+                            changed = true;
+                        }
                     }
                 }
             }
 
             if changed {
-                self.persist_if_dirty();
+                self.persist_if_dirty(actor);
             }
             changed
         }
@@ -145,7 +267,9 @@ mod app {
             id: u64,
             payload: &str,
             note: Option<&str>,
+            actor: LogActor,
         ) {
+            let ts = now_ms();
             let gui_ok = client.clipboard_set_text(payload).is_ok();
             let _ = clipboard::fs_set_text(payload);
             let (seq, _) = client.clipboard_formats();
@@ -155,20 +279,57 @@ mod app {
 
             if gui_ok {
                 self.eng.mark_restored(id, payload, note);
+                if looks_like_secret(payload) {
+                    self.eng.sem_log.log_secret(
+                        ts,
+                        actor,
+                        semantic::NODE_BTN_COPY,
+                        "clip.restore",
+                        &format!("clip #{id}"),
+                    );
+                } else {
+                    let detail = match note {
+                        Some(t) => format!("{t} {}B", payload.len()),
+                        None => format!("{}B", payload.len()),
+                    };
+                    if actor == LogActor::Human {
+                        self.eng.sem_log.log_human(
+                            ts,
+                            semantic::NODE_BTN_COPY,
+                            "clip.restore",
+                            &format!("clip #{id}"),
+                            &detail,
+                        );
+                    } else {
+                        self.eng.sem_log.log_state(
+                            ts,
+                            "clip.restore",
+                            &format!("clip #{id}"),
+                            &detail,
+                        );
+                    }
+                }
             } else {
                 self.eng.set_status(
                     format!("Clip #{id} saved to session store (compositor busy)"),
                     StatusTone::Warning,
                 );
+                self.eng.sem_log.log_error(
+                    ts,
+                    semantic::NODE_BTN_COPY,
+                    "clip.restore",
+                    &format!("clip #{id}"),
+                    "compositor busy",
+                );
             }
-            self.persist_if_dirty();
+            self.persist_if_dirty(actor);
         }
 
         fn copy_selected(&mut self, client: &mut GuiClient) -> bool {
             let Some(item) = self.eng.selected_item().cloned() else {
                 return false;
             };
-            self.restore_payload(client, item.id, &item.text, None);
+            self.restore_payload(client, item.id, &item.text, None, LogActor::Human);
             true
         }
 
@@ -182,7 +343,13 @@ mod app {
                     .set_status("Transform produced empty text", StatusTone::Warning);
                 return true;
             }
-            self.restore_payload(client, item.id, &transformed, Some(kind.label()));
+            self.restore_payload(
+                client,
+                item.id,
+                &transformed,
+                Some(kind.label()),
+                LogActor::Human,
+            );
             true
         }
 
@@ -234,6 +401,7 @@ mod app {
         }
 
         fn handle_click(&mut self, client: &mut GuiClient, target: HitTarget, click_y: i32) -> bool {
+            let ts = now_ms();
             if target != HitTarget::ClearHistory {
                 self.eng.confirm_clear = false;
             }
@@ -242,10 +410,24 @@ mod app {
                     self.eng.set_query(String::new(), VISIBLE_ROWS);
                     self.eng.search_focused = true;
                     self.eng.set_status("Search cleared", StatusTone::Neutral);
+                    self.eng.sem_log.log_human(
+                        ts,
+                        semantic::NODE_BTN_SEARCH_CLEAR,
+                        "search.clear",
+                        "Search",
+                        "cleared",
+                    );
                 }
                 HitTarget::SearchBox => {
                     self.eng.compose = None;
                     self.eng.search_focused = true;
+                    self.eng.sem_log.log_human(
+                        ts,
+                        semantic::NODE_INPUT_SEARCH,
+                        "focus",
+                        "Search",
+                        "focused",
+                    );
                 }
                 HitTarget::TogglePoll => {
                     self.eng.poll_enabled = !self.eng.poll_enabled;
@@ -258,42 +440,105 @@ mod app {
                         },
                         StatusTone::Neutral,
                     );
-                    self.persist_if_dirty();
+                    self.eng.sem_log.log_human(
+                        ts,
+                        semantic::NODE_CHK_LIVE_POLL,
+                        "toggle",
+                        "Live Poll",
+                        if self.eng.poll_enabled { "on" } else { "paused" },
+                    );
+                    self.persist_if_dirty(LogActor::Human);
                 }
                 HitTarget::CaptureNow => {
-                    self.poll_clipboard(client, true);
+                    self.eng.sem_log.log_human(
+                        ts,
+                        semantic::NODE_BTN_CAPTURE,
+                        "capture",
+                        "Clipboard",
+                        "manual",
+                    );
+                    self.poll_clipboard(client, true, LogActor::Human);
                 }
                 HitTarget::NewClip => {
                     if self.eng.compose.is_some() {
                         self.eng.compose = None;
                         self.eng.set_status("Returned to clip inspector", StatusTone::Neutral);
+                        self.eng.sem_log.log_human(
+                            ts,
+                            semantic::NODE_BTN_NEW_CLIP,
+                            "compose.close",
+                            "Inspector",
+                            "returned",
+                        );
                     } else {
                         self.eng.open_compose_new();
+                        self.eng.sem_log.log_human(
+                            ts,
+                            semantic::NODE_BTN_NEW_CLIP,
+                            "compose.new",
+                            "Composer",
+                            "opened",
+                        );
                     }
                 }
                 HitTarget::ClearHistory => {
                     let removed = self.eng.press_clear_history(VISIBLE_ROWS);
+                    self.eng.sem_log.log_human(
+                        ts,
+                        semantic::NODE_BTN_CLEAR,
+                        "clear",
+                        "History",
+                        &format!("removed={removed}"),
+                    );
                     if removed > 0 {
-                        self.persist_if_dirty();
+                        self.persist_if_dirty(LogActor::Human);
                     }
                 }
                 HitTarget::FilterTab(tab) => {
                     self.eng.search_focused = false;
                     self.eng.set_filter(tab, VISIBLE_ROWS);
+                    self.eng.sem_log.log_human(
+                        ts,
+                        semantic::tab_node_id(tab),
+                        "tab",
+                        tab.label(),
+                        "selected",
+                    );
                 }
                 HitTarget::CycleSort => {
                     self.eng.cycle_sort(VISIBLE_ROWS);
+                    self.eng.sem_log.log_human(
+                        ts,
+                        semantic::NODE_BTN_SORT,
+                        "sort",
+                        "History",
+                        self.eng.sort.label(),
+                    );
                 }
                 HitTarget::ListScrollbar => {
                     let mid = (layout::LIST_SCROLLBAR.top + layout::LIST_SCROLLBAR.bottom) / 2;
                     let delta = if click_y < mid { -(VISIBLE_ROWS as i32) } else { VISIBLE_ROWS as i32 };
                     self.eng.scroll_list(delta, VISIBLE_ROWS);
+                    self.eng.sem_log.log_human(
+                        ts,
+                        semantic::NODE_LIST_CLIPS,
+                        "scroll",
+                        "Clipboard History",
+                        &format!("offset={}", self.eng.list_scroll),
+                    );
                 }
                 HitTarget::RowPin(slot) => {
                     let ids = self.eng.filtered_ids();
                     if let Some(&id) = ids.get(self.eng.list_scroll + slot) {
-                        self.eng.toggle_pin(id, VISIBLE_ROWS);
-                        self.persist_if_dirty();
+                        let pinned = self.eng.toggle_pin(id, VISIBLE_ROWS).unwrap_or(false);
+                        self.eng.sem_log.log_human(
+                            ts,
+                            semantic::NODE_ROW_PIN_BASE + slot as u32,
+                            "pin",
+                            &format!("clip #{id}"),
+                            if pinned { "pinned" } else { "unpinned" },
+                        );
+                        self.persist_if_dirty(LogActor::Human);
                     }
                 }
                 HitTarget::Row(slot) => {
@@ -308,6 +553,13 @@ mod app {
                             .unwrap_or(false);
                         self.last_row_click = Some((id, now));
                         self.eng.select_by_id(id, VISIBLE_ROWS);
+                        self.eng.sem_log.log_human(
+                            ts,
+                            semantic::NODE_ROW_BASE + slot as u32,
+                            "select",
+                            &format!("clip #{id}"),
+                            if is_double { "double_click" } else { "click" },
+                        );
                         if is_double {
                             self.copy_selected(client);
                         }
@@ -315,35 +567,78 @@ mod app {
                 }
                 HitTarget::PreviewUp => {
                     self.scroll_preview(-3);
+                    self.eng.sem_log.log_human(
+                        ts,
+                        semantic::NODE_BTN_PREVIEW_UP,
+                        "preview.scroll",
+                        "Preview",
+                        &format!("line={}", self.eng.preview_scroll + 1),
+                    );
                 }
                 HitTarget::PreviewDown => {
                     self.scroll_preview(3);
+                    self.eng.sem_log.log_human(
+                        ts,
+                        semantic::NODE_BTN_PREVIEW_DOWN,
+                        "preview.scroll",
+                        "Preview",
+                        &format!("line={}", self.eng.preview_scroll + 1),
+                    );
                 }
                 HitTarget::Transform(kind) => {
                     self.copy_transformed(client, kind);
                 }
                 HitTarget::EditSelected => {
                     self.eng.open_compose_edit_selected();
+                    self.eng.sem_log.log_human(
+                        ts,
+                        semantic::NODE_BTN_EDIT,
+                        "compose.edit",
+                        "Selected Clip",
+                        "editing",
+                    );
                 }
                 HitTarget::CopySelected => {
                     self.copy_selected(client);
                 }
                 HitTarget::PinSelected => {
                     if let Some(id) = self.eng.selected_id {
-                        self.eng.toggle_pin(id, VISIBLE_ROWS);
-                        self.persist_if_dirty();
+                        let pinned = self.eng.toggle_pin(id, VISIBLE_ROWS).unwrap_or(false);
+                        self.eng.sem_log.log_human(
+                            ts,
+                            semantic::NODE_BTN_PIN,
+                            "pin",
+                            &format!("clip #{id}"),
+                            if pinned { "pinned" } else { "unpinned" },
+                        );
+                        self.persist_if_dirty(LogActor::Human);
                     }
                 }
                 HitTarget::DeleteSelected => {
                     if let Some(id) = self.eng.selected_id {
                         self.eng.delete_item(id, VISIBLE_ROWS);
-                        self.persist_if_dirty();
+                        self.eng.sem_log.log_human(
+                            ts,
+                            semantic::NODE_BTN_DELETE,
+                            "delete",
+                            &format!("clip #{id}"),
+                            "deleted",
+                        );
+                        self.persist_if_dirty(LogActor::Human);
                     }
                 }
                 HitTarget::ComposeBox => {}
                 HitTarget::ComposePinToggle => {
                     if let Some(comp) = self.eng.compose.as_mut() {
                         comp.pin_on_save = !comp.pin_on_save;
+                        let pinned = comp.pin_on_save;
+                        self.eng.sem_log.log_human(
+                            ts,
+                            semantic::NODE_CHK_COMPOSE_PIN,
+                            "compose.pin",
+                            "Composer",
+                            if pinned { "on" } else { "off" },
+                        );
                     }
                 }
                 HitTarget::ComposeSaveCopy => {
@@ -355,19 +650,45 @@ mod app {
                 HitTarget::ComposeCancel => {
                     self.eng.compose = None;
                     self.eng.set_status("Cancelled snippet composer", StatusTone::Neutral);
+                    self.eng.sem_log.log_human(
+                        ts,
+                        semantic::NODE_BTN_COMPOSE_CANCEL,
+                        "compose.cancel",
+                        "Composer",
+                        "cancelled",
+                    );
                 }
             }
             true
         }
 
         fn commit_compose(&mut self, client: &mut GuiClient, also_copy: bool) {
+            let ts = now_ms();
             let Some(comp) = self.eng.compose.clone() else { return };
+            let secret = looks_like_secret(&comp.buffer);
             if let Some(id) = self.eng.save_composed(&comp.buffer, comp.pin_on_save, comp.editing_id) {
                 self.eng.ensure_valid_selection(VISIBLE_ROWS);
-                if also_copy {
-                    self.restore_payload(client, id, &comp.buffer, None);
+                if secret {
+                    self.eng.sem_log.log_secret(
+                        ts,
+                        LogActor::Human,
+                        semantic::NODE_BTN_COMPOSE_SAVE,
+                        "compose.save",
+                        &format!("clip #{id}"),
+                    );
                 } else {
-                    self.persist_if_dirty();
+                    self.eng.sem_log.log_human(
+                        ts,
+                        semantic::NODE_BTN_COMPOSE_SAVE,
+                        "compose.save",
+                        &format!("clip #{id}"),
+                        &format!("{}B copy={also_copy}", comp.buffer.len()),
+                    );
+                }
+                if also_copy {
+                    self.restore_payload(client, id, &comp.buffer, None, LogActor::Human);
+                } else {
+                    self.persist_if_dirty(LogActor::Human);
                 }
             }
         }
@@ -376,9 +697,10 @@ mod app {
             match effect {
                 SemanticEffect::None => {}
                 SemanticEffect::CaptureClipboard => {
-                    self.poll_clipboard(client, true);
+                    self.poll_clipboard(client, true, LogActor::Agent);
                 }
                 SemanticEffect::RestoreClipboard { id, payload } => {
+                    let ts = now_ms();
                     let gui_ok = client.clipboard_set_text(&payload).is_ok();
                     let _ = clipboard::fs_set_text(&payload);
                     let (seq, _) = client.clipboard_formats();
@@ -390,12 +712,23 @@ mod app {
                             format!("Clip #{id} saved to session store (compositor busy)"),
                             StatusTone::Warning,
                         );
+                        self.eng.sem_log.log_error(
+                            ts,
+                            semantic::NODE_BTN_COPY,
+                            "clip.restore",
+                            &format!("clip #{id}"),
+                            "compositor busy",
+                        );
                     }
+                }
+                SemanticEffect::SaveHistory => {
+                    self.save_now(LogActor::Agent);
                 }
             }
         }
 
-        fn save_now(&mut self) {
+        fn save_now(&mut self, actor: LogActor) {
+            let ts = now_ms();
             self.eng.saved_ok = storage::save_history(&self.eng);
             self.eng.dirty = false;
             if self.eng.saved_ok {
@@ -407,10 +740,24 @@ mod app {
                     ),
                     StatusTone::Success,
                 );
+                self.eng.sem_log.log_file(
+                    ts,
+                    actor,
+                    "history.save",
+                    HISTORY_PATH_STR,
+                    &format!("{count} clips"),
+                );
             } else {
                 self.eng.set_status(
                     "Unable to persist history to /home/.appdata/cliptray",
                     StatusTone::Warning,
+                );
+                self.eng.sem_log.log_error(
+                    ts,
+                    semantic::NID_APP_CTL,
+                    "history.save",
+                    HISTORY_PATH_STR,
+                    "write failed",
                 );
             }
         }
@@ -496,6 +843,13 @@ mod app {
                     0x45 => {
                         // Ctrl+E: edit selected clip
                         self.eng.open_compose_edit_selected();
+                        self.eng.sem_log.log_human(
+                            now_ms(),
+                            semantic::NODE_BTN_EDIT,
+                            "key.edit",
+                            "Selected Clip",
+                            "compose",
+                        );
                         return true;
                     }
                     0x46 => {
@@ -505,37 +859,65 @@ mod app {
                             "Search focused — type to filter, Esc to clear",
                             StatusTone::Neutral,
                         );
+                        self.eng.sem_log.log_human(
+                            now_ms(),
+                            semantic::NODE_INPUT_SEARCH,
+                            "key.search",
+                            "Search",
+                            "focused",
+                        );
                         return true;
                     }
                     0x4E => {
                         // Ctrl+N: compose new clip
                         self.eng.open_compose_new();
+                        self.eng.sem_log.log_human(
+                            now_ms(),
+                            semantic::NODE_BTN_NEW_CLIP,
+                            "key.new",
+                            "Composer",
+                            "opened",
+                        );
                         return true;
                     }
                     0x50 => {
                         // Ctrl+P: pin/unpin selected clip
                         if let Some(id) = self.eng.selected_id {
-                            self.eng.toggle_pin(id, VISIBLE_ROWS);
-                            self.persist_if_dirty();
+                            let pinned = self.eng.toggle_pin(id, VISIBLE_ROWS).unwrap_or(false);
+                            self.eng.sem_log.log_human(
+                                now_ms(),
+                                semantic::NODE_BTN_PIN,
+                                "key.pin",
+                                &format!("clip #{id}"),
+                                if pinned { "pinned" } else { "unpinned" },
+                            );
+                            self.persist_if_dirty(LogActor::Human);
                             return true;
                         }
                     }
                     0x53 => {
                         // Ctrl+S: persist history immediately
-                        self.save_now();
+                        self.save_now(LogActor::Human);
                         return true;
                     }
                     0x44 => {
                         // Ctrl+D: delete selected clip
                         if let Some(id) = self.eng.selected_id {
                             self.eng.delete_item(id, VISIBLE_ROWS);
-                            self.persist_if_dirty();
+                            self.eng.sem_log.log_human(
+                                now_ms(),
+                                semantic::NODE_BTN_DELETE,
+                                "key.delete",
+                                &format!("clip #{id}"),
+                                "deleted",
+                            );
+                            self.persist_if_dirty(LogActor::Human);
                             return true;
                         }
                     }
                     0x52 => {
                         // Ctrl+R: capture system clipboard now
-                        self.poll_clipboard(client, true);
+                        self.poll_clipboard(client, true, LogActor::Human);
                         return true;
                     }
                     0x31..=0x39 => {
@@ -549,8 +931,15 @@ mod app {
                 match vk {
                     0x50 => {
                         if let Some(id) = self.eng.selected_id {
-                            self.eng.toggle_pin(id, VISIBLE_ROWS);
-                            self.persist_if_dirty();
+                            let pinned = self.eng.toggle_pin(id, VISIBLE_ROWS).unwrap_or(false);
+                            self.eng.sem_log.log_human(
+                                now_ms(),
+                                semantic::NODE_BTN_PIN,
+                                "key.pin",
+                                &format!("clip #{id}"),
+                                if pinned { "pinned" } else { "unpinned" },
+                            );
+                            self.persist_if_dirty(LogActor::Human);
                             return true;
                         }
                     }
@@ -606,6 +995,13 @@ mod app {
                         self.eng.filter.next()
                     };
                     self.eng.set_filter(next, VISIBLE_ROWS);
+                    self.eng.sem_log.log_human(
+                        now_ms(),
+                        semantic::tab_node_id(next),
+                        "key.tab",
+                        next.label(),
+                        "selected",
+                    );
                     return true;
                 }
                 VK_ESCAPE => {
@@ -629,7 +1025,14 @@ mod app {
                 VK_DELETE if self.eng.query.is_empty() => {
                     if let Some(id) = self.eng.selected_id {
                         self.eng.delete_item(id, VISIBLE_ROWS);
-                        self.persist_if_dirty();
+                        self.eng.sem_log.log_human(
+                            now_ms(),
+                            semantic::NODE_BTN_DELETE,
+                            "key.delete",
+                            &format!("clip #{id}"),
+                            "deleted",
+                        );
+                        self.persist_if_dirty(LogActor::Human);
                         return true;
                     }
                     return false;
@@ -736,6 +1139,7 @@ mod app {
             return 2;
         };
         app.draw(&mut client, &mut win, &font);
+        let _ = app.eng.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -747,7 +1151,7 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
-                        app.persist_if_dirty();
+                        app.log_exit(&mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -761,18 +1165,33 @@ mod app {
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
-                            app.persist_if_dirty();
+                            app.log_exit(&mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
                         redraw |= app.handle_key(&mut client, k.vk, k.modifiers, k.input);
                     }
                     UiEvent::SemanticAct(act) => {
+                        let ts = now_ms();
+                        let arg_len = (act.arg_len as usize).min(act.arg.len());
+                        let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
+                        let pre_tree = semantic::build_semantic_tree_for_dispatch(
+                            &app.eng,
+                            act.node_id,
+                            arg_str,
+                        );
                         let mut pending_effect = SemanticEffect::None;
-                        let handled = app_semantic::dispatch_semantic_act(
+                        let mut logger = core::mem::replace(
+                            &mut app.eng.sem_log,
+                            app_semantic::SemanticLogger::new("cliptray"),
+                        );
+                        let handled = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut logger,
+                            ts,
+                            Some(&pre_tree),
                             |nid, action| {
                                 let (outcome, effect) =
                                     semantic::handle_semantic_act(&mut app.eng, nid, action);
@@ -782,16 +1201,33 @@ mod app {
                                 outcome
                             },
                         );
+                        let inner = core::mem::replace(&mut app.eng.sem_log, logger);
+                        for e in inner.entries() {
+                            let entry_ts = if e.ts_ms == 0 { ts } else { e.ts_ms };
+                            app.eng.sem_log.record(
+                                entry_ts,
+                                e.node_id,
+                                e.act_id,
+                                e.kind,
+                                e.level,
+                                e.actor,
+                                e.sensitive,
+                                e.no_coalesce,
+                                &e.verb,
+                                &e.target,
+                                &e.detail,
+                            );
+                        }
                         if handled {
                             app.apply_semantic_effect(&mut client, pending_effect);
-                            app.persist_if_dirty();
+                            app.persist_if_dirty(LogActor::Agent);
                             redraw = true;
                         }
                     }
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
-                                app.persist_if_dirty();
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -829,12 +1265,29 @@ mod app {
                             app.drag = None;
                         }
                         POINTER_KIND_WHEEL => {
+                            let ts = now_ms();
                             let step = if p.wheel > 0 { -1 } else if p.wheel < 0 { 1 } else { 0 };
                             if step != 0 {
                                 if layout::PREVIEW_BOX.contains_point(p.x, p.y) {
-                                    redraw |= app.scroll_preview(step * 2);
+                                    if app.scroll_preview(step * 2) {
+                                        app.eng.sem_log.log_human(
+                                            ts,
+                                            semantic::NODE_DOC_PREVIEW,
+                                            "wheel.preview",
+                                            "Preview",
+                                            &format!("line={}", app.eng.preview_scroll + 1),
+                                        );
+                                        redraw = true;
+                                    }
                                 } else if layout::LIST_PANEL.contains_point(p.x, p.y) {
                                     app.eng.scroll_list(step, VISIBLE_ROWS);
+                                    app.eng.sem_log.log_human(
+                                        ts,
+                                        semantic::NODE_LIST_CLIPS,
+                                        "wheel.scroll",
+                                        "Clipboard History",
+                                        &format!("offset={}", app.eng.list_scroll),
+                                    );
                                     redraw = true;
                                 }
                             }
@@ -845,7 +1298,7 @@ mod app {
                 }
             }
 
-            if app.poll_clipboard(&mut client, false) {
+            if app.poll_clipboard(&mut client, false, LogActor::Os) {
                 redraw = true;
             }
             if redraw {
@@ -853,9 +1306,10 @@ mod app {
             } else {
                 app.sync_semantic_if_moved(&mut client, &win);
             }
+            let _ = app.eng.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_next(&[], POLL_INTERVAL_NS).is_err() {
-                app.persist_if_dirty();
+                app.persist_if_dirty(LogActor::App);
                 return 0;
             }
         }
@@ -865,4 +1319,9 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let eng = engine::ClipTrayEngine::new_with_samples();
+        println!("{}", semantic::schema_json(&eng));
+    }
+}

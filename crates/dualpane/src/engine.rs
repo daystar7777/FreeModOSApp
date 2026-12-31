@@ -9,10 +9,23 @@ use alloc::{
     vec,
     vec::Vec,
 };
-#[cfg(test)]
+#[cfg(not(target_os = "none"))]
 use alloc::collections::BTreeMap;
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 
 use crate::layout::{PaneSide, SortColumn};
+
+#[inline]
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
 
 pub const APPDATA_DIR: &str = "/home/.appdata/dualpane";
 pub const STATE_FILE: &str = "/home/.appdata/dualpane/state.ini";
@@ -99,7 +112,7 @@ pub struct FileEntry {
 }
 
 impl FileEntry {
-    #[cfg(test)]
+    #[cfg(not(target_os = "none"))]
     pub fn file(name: &str, size: u64) -> Self {
         Self {
             name: String::from(name),
@@ -112,7 +125,7 @@ impl FileEntry {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(not(target_os = "none"))]
     pub fn dir(name: &str) -> Self {
         Self {
             name: String::from(name),
@@ -655,20 +668,20 @@ pub const STARTER_FILES: &[(&str, &str)] = &[
 // In-Memory Filesystem (for Host Unit Tests & Graceful Fallback)
 // ============================================================================
 
-#[cfg(test)]
+#[cfg(not(target_os = "none"))]
 #[derive(Debug, Clone)]
 enum MemNode {
     Dir,
     File(Vec<u8>),
 }
 
-#[cfg(test)]
+#[cfg(not(target_os = "none"))]
 #[derive(Debug, Clone)]
 pub struct MemoryFs {
     nodes: BTreeMap<String, MemNode>,
 }
 
-#[cfg(test)]
+#[cfg(not(target_os = "none"))]
 impl MemoryFs {
     pub fn new() -> Self {
         let mut fs = Self {
@@ -698,14 +711,14 @@ impl MemoryFs {
     }
 }
 
-#[cfg(test)]
+#[cfg(not(target_os = "none"))]
 impl Default for MemoryFs {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(test)]
+#[cfg(not(target_os = "none"))]
 impl FsBackend for MemoryFs {
     fn list_dir(&self, path: &str) -> Result<Vec<FileEntry>, FsError> {
         let norm = normalize_path(path);
@@ -1187,10 +1200,25 @@ pub struct CommanderEngine {
     pub status: String,
     pub status_kind: StatusKind,
     pub last_click: Option<(PaneSide, usize, u64)>,
+    pub sem_log: SemanticLogger,
 }
 
 impl CommanderEngine {
     pub fn new() -> Self {
+        let mut sem_log = SemanticLogger::new("dualpane");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "dualpane",
+            "dual-pane commander initialized",
+        );
         Self {
             left: PaneState::new(WORKSPACE_DIR),
             right: PaneState::new(HOME_DIR),
@@ -1204,6 +1232,7 @@ impl CommanderEngine {
             status: String::from("Ready — F3 View • F4 Edit • F5 Copy • F6 Move • F7 MkDir • F8 Delete"),
             status_kind: StatusKind::Info,
             last_click: None,
+            sem_log,
         }
     }
 
@@ -1377,11 +1406,25 @@ impl CommanderEngine {
         }
     }
 
-    pub fn save_state<F: FsBackend>(&self, fs: &mut F) {
+    pub fn save_state<F: FsBackend>(&mut self, fs: &mut F) {
         let _ = fs.mkdir("/home/.appdata");
         let _ = fs.mkdir(APPDATA_DIR);
         let data = self.serialize_state();
-        let _ = fs.write_file(STATE_FILE, data.as_bytes());
+        match fs.write_file(STATE_FILE, data.as_bytes()) {
+            Ok(()) => {
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "state.save",
+                    STATE_FILE,
+                    &format!("{}B", data.len()),
+                );
+            }
+            Err(e) => {
+                self.sem_log
+                    .log_error(now_ms(), 0, "state.save", STATE_FILE, &e.message);
+            }
+        }
     }
 
     pub fn reload_pane<F: FsBackend>(
@@ -1454,6 +1497,8 @@ impl CommanderEngine {
                 true
             }
             Err(e) => {
+                self.sem_log
+                    .log_error(now_ms(), 0, "fs.open_dir", &norm, &e.message);
                 self.set_status(format!("Cannot open {norm}: {}", e.message), StatusKind::Error);
                 false
             }
@@ -2012,6 +2057,13 @@ impl CommanderEngine {
                 let fname = String::from(file_name(&path));
                 self.modal = ModalState::None;
                 self.reload_both(fs, visible_rows);
+                self.sem_log.log_file(
+                    now_ms(),
+                    LogActor::App,
+                    "file.save",
+                    &path,
+                    &format!("{}B", content.len()),
+                );
                 self.set_status(
                     format!("Saved '{}' ({})", fname, format_size(content.len() as u64)),
                     StatusKind::Success,
@@ -2019,6 +2071,8 @@ impl CommanderEngine {
                 true
             }
             Err(e) => {
+                self.sem_log
+                    .log_error(now_ms(), 0, "file.save", &path, &e.message);
                 self.set_status(format!("Save failed: {}", e.message), StatusKind::Error);
                 false
             }
@@ -2208,12 +2262,24 @@ impl CommanderEngine {
                 let mut deleted = 0usize;
                 for p in &targets {
                     if is_protected_path(p) {
+                        self.sem_log.log_error(now_ms(), 0, "file.delete", p, "protected path");
                         self.set_status(format!("Blocked protected path: {p}"), StatusKind::Error);
                         return false;
                     }
                     match fs.delete_entry(p) {
-                        Ok(n) => deleted += n.max(1),
+                        Ok(n) => {
+                            deleted += n.max(1);
+                            self.sem_log.log_file(
+                                now_ms(),
+                                LogActor::App,
+                                "file.delete",
+                                p,
+                                &format!("{} entries", n.max(1)),
+                            );
+                        }
                         Err(e) => {
+                            self.sem_log
+                                .log_error(now_ms(), 0, "file.delete", p, &e.message);
                             self.reload_both(fs, visible_rows);
                             self.set_status(
                                 format!("Delete failed on {}: {}", file_name(p), e.message),
@@ -2258,7 +2324,11 @@ impl CommanderEngine {
                     return Err(String::from("Invalid folder name"));
                 }
                 let path = join_path(&active_cwd, trimmed);
-                fs.mkdir(&path).map_err(|e| e.message)?;
+                if let Err(e) = fs.mkdir(&path) {
+                    self.sem_log.log_error(now_ms(), 0, "file.mkdir", &path, &e.message);
+                    return Err(e.message);
+                }
+                self.sem_log.log_file(now_ms(), LogActor::App, "file.mkdir", &path, "created");
                 let side = self.active;
                 self.reload_pane(fs, side, Some(trimmed), visible_rows);
                 self.reload_pane(fs, side.other(), None, visible_rows);
@@ -2273,7 +2343,11 @@ impl CommanderEngine {
                 if fs.exists(&path) {
                     return Err(String::from("File already exists"));
                 }
-                fs.write_file(&path, b"").map_err(|e| e.message)?;
+                if let Err(e) = fs.write_file(&path, b"") {
+                    self.sem_log.log_error(now_ms(), 0, "file.create", &path, &e.message);
+                    return Err(e.message);
+                }
+                self.sem_log.log_file(now_ms(), LogActor::App, "file.create", &path, "0B");
                 let side = self.active;
                 self.reload_pane(fs, side, Some(trimmed), visible_rows);
                 self.reload_pane(fs, side.other(), None, visible_rows);
@@ -2299,7 +2373,11 @@ impl CommanderEngine {
                 if dst == *src {
                     return Ok(String::from("Name unchanged"));
                 }
-                fs.rename(src, &dst).map_err(|e| e.message)?;
+                if let Err(e) = fs.rename(src, &dst) {
+                    self.sem_log.log_error(now_ms(), 0, "file.rename", src, &e.message);
+                    return Err(e.message);
+                }
+                self.sem_log.log_file(now_ms(), LogActor::App, "file.rename", &dst, &format!("from {}", file_name(src)));
                 let side = self.active;
                 self.reload_pane(fs, side, Some(trimmed), visible_rows);
                 self.reload_pane(fs, side.other(), None, visible_rows);
@@ -2322,7 +2400,14 @@ impl CommanderEngine {
                         Ok(st) if st.is_dir => join_path(&dst_norm, file_name(src)),
                         _ => dst_norm,
                     };
-                    let s = fs.copy_entry(src, &final_dst).map_err(|e| e.message)?;
+                    let s = match fs.copy_entry(src, &final_dst) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            self.sem_log.log_error(now_ms(), 0, "file.copy", src, &e.message);
+                            return Err(e.message);
+                        }
+                    };
+                    self.sem_log.log_file(now_ms(), LogActor::App, "file.copy", &final_dst, &format!("{}B", s.bytes));
                     total.files += s.files;
                     total.dirs += s.dirs;
                     total.bytes += s.bytes;
@@ -2334,7 +2419,14 @@ impl CommanderEngine {
                     }
                     for src in sources {
                         let target = join_path(&dst_dir, file_name(src));
-                        let s = fs.copy_entry(src, &target).map_err(|e| e.message)?;
+                        let s = match fs.copy_entry(src, &target) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                self.sem_log.log_error(now_ms(), 0, "file.copy", src, &e.message);
+                                return Err(e.message);
+                            }
+                        };
+                        self.sem_log.log_file(now_ms(), LogActor::App, "file.copy", &target, &format!("{}B", s.bytes));
                         total.files += s.files;
                         total.dirs += s.dirs;
                         total.bytes += s.bytes;
@@ -2367,7 +2459,11 @@ impl CommanderEngine {
                         Ok(st) if st.is_dir => join_path(&dst_norm, file_name(src)),
                         _ => dst_norm,
                     };
-                    fs.rename(src, &final_dst).map_err(|e| e.message)?;
+                    if let Err(e) = fs.rename(src, &final_dst) {
+                        self.sem_log.log_error(now_ms(), 0, "file.move", src, &e.message);
+                        return Err(e.message);
+                    }
+                    self.sem_log.log_file(now_ms(), LogActor::App, "file.move", &final_dst, &format!("from {}", file_name(src)));
                     moved = 1;
                 } else {
                     let dst_dir = normalize_path(trimmed);
@@ -2377,7 +2473,11 @@ impl CommanderEngine {
                     }
                     for src in sources {
                         let target = join_path(&dst_dir, file_name(src));
-                        fs.rename(src, &target).map_err(|e| e.message)?;
+                        if let Err(e) = fs.rename(src, &target) {
+                            self.sem_log.log_error(now_ms(), 0, "file.move", src, &e.message);
+                            return Err(e.message);
+                        }
+                        self.sem_log.log_file(now_ms(), LogActor::App, "file.move", &target, &format!("from {}", file_name(src)));
                         moved += 1;
                     }
                 }

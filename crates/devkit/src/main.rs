@@ -17,6 +17,7 @@ mod ui;
 #[cfg(target_os = "none")]
 mod app {
     use alloc::{format, string::String, vec::Vec};
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
     use gui_core::{Font8x16, FONT_W};
     use uitk::{vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use userlib::syscall;
@@ -31,12 +32,21 @@ mod app {
         civil_to_epoch_opt, startup_self_check, DevKitState, FocusField, HitTarget, Layout, Tool,
         ToolbarAction, GUTTER_TEXT_OFFSET, WIN_H, WIN_W, WIN_X, WIN_Y,
     };
-    use crate::semantic::{self, SemanticEffects, SemanticEnv};
+    use crate::semantic::{
+        self, SemanticEffects, SemanticEnv, ID_HASH_ROW_BASE, ID_NAV_BASE, ID_OUTPUT_PRIMARY,
+        ID_PRESET_BASE, ID_PRIMARY_INPUT, ID_REGEX_ROW_BASE, ID_SECONDARY_INPUT, ID_TIME_CARD_BASE,
+        ID_UUID_ROW_BASE, NID_APP_CTL,
+    };
     use crate::ui::{self, PointerUi};
 
     const APP_DIR_PARENT: &str = "/home/.appdata";
     const APP_DIR: &str = "/home/.appdata/devkit";
     const STATE_FILE: &str = "/home/.appdata/devkit/state.txt";
+
+    #[inline]
+    fn now_ms() -> u64 {
+        syscall::clock_ns() / 1_000_000
+    }
 
     fn read_rtc_epoch() -> Option<i64> {
         let cal = syscall::utc_calendar().ok()?;
@@ -82,7 +92,9 @@ mod app {
         String::from_utf8(out).ok()
     }
 
-    fn save_state_to_disk(state: &mut DevKitState) -> bool {
+    fn save_state_to_disk(state: &mut DevKitState, actor: LogActor) -> bool {
+        let ts = now_ms();
+        state.set_clock_ms(ts);
         let _ = syscall::mkdir(APP_DIR_PARENT.as_bytes());
         let _ = syscall::mkdir(APP_DIR.as_bytes());
         let payload = state.serialize_state();
@@ -90,6 +102,9 @@ mod app {
             STATE_FILE.as_bytes(),
             abi::O_CREAT | abi::O_WRONLY | abi::O_TRUNC,
         ) else {
+            state
+                .sem_log
+                .log_error(ts, 0, "state.save", STATE_FILE, "open failed");
             return false;
         };
         let ok = userlib::io::write_all(fd, payload.as_bytes()).is_ok();
@@ -97,8 +112,38 @@ mod app {
         if ok {
             state.dirty_persist = false;
             state.saved_once = true;
+            state.sem_log.log_file(
+                ts,
+                actor,
+                "state.save",
+                STATE_FILE,
+                &format!("{}B", payload.len()),
+            );
+        } else {
+            state
+                .sem_log
+                .log_error(ts, 0, "state.save", STATE_FILE, "write failed");
         }
         ok
+    }
+
+    fn log_exit(state: &mut DevKitState, client: &mut GuiClient, wid: u32, reason: &str) {
+        let ts = now_ms();
+        state.set_clock_ms(ts);
+        state.sem_log.record(
+            ts,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "devkit",
+            reason,
+        );
+        let _ = state.sem_log.flush_to_os(client, wid);
     }
 
     fn copy_to_clipboard(client: &mut GuiClient, text: &str) {
@@ -162,11 +207,20 @@ mod app {
     }
 
     fn handle_click(client: &mut GuiClient, state: &mut DevKitState, target: HitTarget, x: i32, y: i32) {
+        let ts = now_ms();
+        state.set_clock_ms(ts);
         match target {
             HitTarget::Nav(t) => {
                 state.switch_tool(t);
+                state.sem_log.log_human(
+                    ts,
+                    ID_NAV_BASE + t.index() as u32,
+                    "tool.switch",
+                    t.nav_title(),
+                    "select",
+                );
                 if state.dirty_persist {
-                    let _ = save_state_to_disk(state);
+                    let _ = save_state_to_disk(state, LogActor::App);
                 }
             }
             HitTarget::Preset(idx) => {
@@ -175,6 +229,13 @@ mod app {
                     state.rng.mix_entropy(extra);
                 }
                 state.apply_preset(idx);
+                state.sem_log.log_human(
+                    ts,
+                    ID_PRESET_BASE + idx as u32,
+                    "preset",
+                    state.tool.nav_title(),
+                    &format!("idx={idx}"),
+                );
             }
             HitTarget::Toolbar(action) => {
                 if matches!(action, ToolbarAction::UuidGen1 | ToolbarAction::UuidGen5) {
@@ -194,14 +255,41 @@ mod app {
                 if let Some(copy_text) = state.perform_action(action, paste.as_deref(), rtc) {
                     copy_to_clipboard(client, &copy_text);
                 }
+                let (nid, lbl, _, _) = semantic::toolbar_action_meta(action);
+                if action == ToolbarAction::Paste && state.tool == Tool::Jwt {
+                    state
+                        .sem_log
+                        .log_secret(ts, LogActor::Human, nid, "paste", "Encoded JWT Token");
+                } else {
+                    let detail = if semantic::looks_like_jwt_or_secret(&state.status_msg) {
+                        "[REDACTED]"
+                    } else {
+                        state.status_msg.as_str()
+                    };
+                    state.sem_log.log_human(ts, nid, "toolbar", lbl, detail);
+                }
             }
             HitTarget::PrimaryBox => {
                 state.focus = FocusField::PrimaryInput;
                 place_cursor_from_click(state, x, y, target);
+                state.sem_log.log_human(
+                    ts,
+                    ID_PRIMARY_INPUT,
+                    "focus",
+                    state.tool.nav_title(),
+                    "primary",
+                );
             }
             HitTarget::SecondaryBox => {
                 state.focus = FocusField::SecondaryInput;
                 place_cursor_from_click(state, x, y, target);
+                state.sem_log.log_human(
+                    ts,
+                    ID_SECONDARY_INPUT,
+                    "focus",
+                    state.tool.nav_title(),
+                    "secondary",
+                );
             }
             HitTarget::OutputPane => {}
             HitTarget::HashRow(idx) => {
@@ -210,6 +298,13 @@ mod app {
                     let owned = String::from(digest);
                     copy_to_clipboard(client, &owned);
                     state.set_status(format!("Copied {name} digest to clipboard"), false);
+                    state.sem_log.log_human(
+                        ts,
+                        ID_HASH_ROW_BASE + idx as u32,
+                        "hash.copy",
+                        name,
+                        "copied",
+                    );
                 }
             }
             HitTarget::UuidRow(idx) => {
@@ -218,6 +313,13 @@ mod app {
                     if let Some(u) = state.formatted_uuid(idx) {
                         copy_to_clipboard(client, &u);
                         state.set_status(format!("Selected & copied UUID {u}"), false);
+                        state.sem_log.log_human(
+                            ts,
+                            ID_UUID_ROW_BASE + idx as u32,
+                            "uuid.select",
+                            "UUID v4",
+                            &format!("idx={idx}"),
+                        );
                     }
                 }
             }
@@ -225,6 +327,13 @@ mod app {
                 if let Some((label, val)) = state.time_card_value(idx) {
                     copy_to_clipboard(client, &val);
                     state.set_status(format!("Copied {label}: {val}"), false);
+                    state.sem_log.log_human(
+                        ts,
+                        ID_TIME_CARD_BASE + idx as u32,
+                        "time.copy",
+                        label,
+                        "copied",
+                    );
                 }
             }
             HitTarget::RegexMatchRow(row) => {
@@ -233,17 +342,33 @@ mod app {
                     let txt = m.text.clone();
                     copy_to_clipboard(client, &txt);
                     state.set_status(format!("Copied match #{}: {txt}", mi + 1), false);
+                    state.sem_log.log_human(
+                        ts,
+                        ID_REGEX_ROW_BASE + row as u32,
+                        "regex.copy",
+                        "Regex Matches",
+                        &format!("match={}", mi + 1),
+                    );
                 }
             }
         }
     }
 
     fn handle_key(client: &mut GuiClient, state: &mut DevKitState, vk: u16, mods: u32) -> bool {
+        let ts = now_ms();
+        state.set_clock_ms(ts);
         // Alt+1..Alt+8 switch tools directly
         if mods & MOD_ALT != 0 {
             if (0x31..=0x38).contains(&vk) {
                 if let Some(t) = Tool::from_index((vk - 0x31) as usize) {
                     state.switch_tool(t);
+                    state.sem_log.log_human(
+                        ts,
+                        ID_NAV_BASE + t.index() as u32,
+                        "shortcut.tool",
+                        t.nav_title(),
+                        "alt_num",
+                    );
                     return true;
                 }
             }
@@ -258,24 +383,60 @@ mod app {
                     if let Some(txt) = state.primary_copy_text() {
                         copy_to_clipboard(client, &txt);
                         state.set_status(format!("Copied {} byte(s) to clipboard", txt.len()), false);
+                        state.sem_log.log_human(
+                            ts,
+                            ID_OUTPUT_PRIMARY,
+                            "shortcut.copy",
+                            state.tool.nav_title(),
+                            &format!("{}B", txt.len()),
+                        );
                         return true;
                     }
                     return false;
                 }
                 0x46 => {
                     // Ctrl+F: Focus search / regex pattern / checksum verify / primary input
-                    return state.focus_search_or_primary();
+                    let ok = state.focus_search_or_primary();
+                    if ok {
+                        state.sem_log.log_human(
+                            ts,
+                            ID_PRIMARY_INPUT,
+                            "shortcut.focus",
+                            state.tool.nav_title(),
+                            "ctrl_f",
+                        );
+                    }
+                    return ok;
                 }
                 0x56 => {
                     // Ctrl+V: Paste into active (or primary) input box
                     let paste = paste_from_clipboard(client);
                     if let Some(txt) = paste {
+                        let is_jwt =
+                            state.tool == Tool::Jwt || semantic::looks_like_jwt_or_secret(&txt);
                         if let Some(tb) = state.primary_or_active_textbox_mut() {
                             tb.insert_str(&txt);
                             tb.ensure_cursor_visible(6);
                             state.recompute_active();
                             state.dirty_persist = true;
                             state.set_status(format!("Pasted {} byte(s)", txt.len()), false);
+                            if is_jwt {
+                                state.sem_log.log_secret(
+                                    ts,
+                                    LogActor::Human,
+                                    ID_PRIMARY_INPUT,
+                                    "shortcut.paste",
+                                    "Encoded JWT Token",
+                                );
+                            } else {
+                                state.sem_log.log_human(
+                                    ts,
+                                    ID_PRIMARY_INPUT,
+                                    "shortcut.paste",
+                                    state.tool.nav_title(),
+                                    &format!("{}B", txt.len()),
+                                );
+                            }
                             return true;
                         }
                     } else {
@@ -286,7 +447,7 @@ mod app {
                 }
                 0x53 => {
                     // Ctrl+S: Persist workspace to /home/.appdata/devkit/state.txt
-                    if save_state_to_disk(state) {
+                    if save_state_to_disk(state, LogActor::Human) {
                         state.set_status(format!("Saved workspace to {STATE_FILE}"), false);
                     } else {
                         state.set_status("Could not save workspace file", true);
@@ -300,6 +461,13 @@ mod app {
                         state.recompute_active();
                         state.dirty_persist = true;
                         state.set_status("Cleared input", false);
+                        state.sem_log.log_human(
+                            ts,
+                            ID_PRIMARY_INPUT,
+                            "shortcut.clear",
+                            state.tool.nav_title(),
+                            "clear",
+                        );
                         return true;
                     }
                     return false;
@@ -311,16 +479,37 @@ mod app {
                             let (extra, _) = gather_entropy();
                             state.rng.mix_entropy(extra);
                             state.generate_uuids(5);
+                            state.sem_log.log_human(
+                                ts,
+                                ID_PRIMARY_INPUT,
+                                "shortcut.refresh",
+                                "UUID v4",
+                                "gen 5",
+                            );
                             return true;
                         }
                         Tool::Time => {
                             let rtc = read_rtc_epoch();
                             let _ = state.perform_action(ToolbarAction::TimeNow, None, rtc);
+                            state.sem_log.log_human(
+                                ts,
+                                ID_PRIMARY_INPUT,
+                                "shortcut.refresh",
+                                "Timestamp",
+                                "rtc_now",
+                            );
                             return true;
                         }
                         _ => {
                             state.recompute_active();
                             state.set_status("Refreshed output", false);
+                            state.sem_log.log_human(
+                                ts,
+                                ID_PRIMARY_INPUT,
+                                "shortcut.refresh",
+                                state.tool.nav_title(),
+                                "refresh",
+                            );
                             return true;
                         }
                     }
@@ -492,6 +681,28 @@ mod app {
                 tb.ensure_cursor_visible(6);
                 state.recompute_active();
                 state.dirty_persist = true;
+                if state.tool == Tool::Jwt {
+                    state.sem_log.log_secret(
+                        ts,
+                        LogActor::Human,
+                        ID_PRIMARY_INPUT,
+                        "edit.type",
+                        "Encoded JWT Token",
+                    );
+                } else {
+                    let nid = if state.focus == FocusField::SecondaryInput {
+                        ID_SECONDARY_INPUT
+                    } else {
+                        ID_PRIMARY_INPUT
+                    };
+                    state.sem_log.log_human(
+                        ts,
+                        nid,
+                        "edit.type",
+                        state.tool.nav_title(),
+                        "char",
+                    );
+                }
                 return true;
             }
         }
@@ -523,14 +734,45 @@ mod app {
         let (seed, entropy_src) = gather_entropy();
         let rtc_now = read_rtc_epoch();
         let mut state = DevKitState::new(seed, entropy_src, rtc_now);
+        let init_ts = now_ms();
+        state.set_clock_ms(init_ts);
 
         if let Some(saved) = load_saved_state() {
             if state.deserialize_state(&saved) {
                 state.set_status("Restored saved DevKit workspace", false);
+                state.sem_log.log_file(
+                    init_ts,
+                    LogActor::App,
+                    "state.load",
+                    STATE_FILE,
+                    &format!("{}B", saved.len()),
+                );
+            } else {
+                state.sem_log.log_error(
+                    init_ts,
+                    0,
+                    "state.load",
+                    STATE_FILE,
+                    "corrupt state file",
+                );
             }
         } else if self_ok {
             state.set_status("Ready — DevKit Toolbox v0.2.1 (Self-check OK, Alt+1..8 tools)", false);
         }
+
+        state.sem_log.record(
+            init_ts,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "devkit",
+            &format!("tool={} self_check={}", state.tool.nav_title(), self_ok),
+        );
 
         // Allow desktop shell / terminal launch transition and initial theme events to settle
         // cleanly before presenting the window.
@@ -569,6 +811,7 @@ mod app {
 
         draw_frame(&mut client, &mut win, &font, &state, ptr);
         semantic::build_semantic_tree(&state).commit_if_changed(&mut client, &win, &mut semantic_hash);
+        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -580,43 +823,62 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => {
                         if state.dirty_persist {
-                            let _ = save_state_to_disk(&mut state);
+                            let _ = save_state_to_disk(&mut state, LogActor::App);
                         }
                         return 0;
                     }
                     UiEvent::CloseRequest(_) => {
                         if state.dirty_persist {
-                            let _ = save_state_to_disk(&mut state);
+                            let _ = save_state_to_disk(&mut state, LogActor::Human);
                         }
+                        log_exit(&mut state, &mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
                     UiEvent::SemanticAct(act) => {
-                        let paste_clip = if act.node_id == semantic::ID_BTN_PASTE {
+                        let ts = now_ms();
+                        state.set_clock_ms(ts);
+                        let arg_len = (act.arg_len as usize).min(act.arg.len());
+                        let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
+                        let paste_clip = if semantic::needs_clipboard(act.node_id, arg_str) {
                             paste_from_clipboard(&mut client)
                         } else {
                             None
                         };
-                        let rtc_epoch = if act.node_id == semantic::ID_BTN_TIME_NOW {
+                        let rtc_epoch = if semantic::needs_rtc(act.node_id, arg_str) {
                             read_rtc_epoch()
                         } else {
                             None
                         };
-                        let extra_entropy = if semantic::needs_entropy(state.tool, act.node_id) {
-                            Some(gather_entropy().0)
-                        } else {
-                            None
-                        };
+                        let extra_entropy =
+                            if semantic::needs_entropy(state.tool, act.node_id, arg_str) {
+                                Some(gather_entropy().0)
+                            } else {
+                                None
+                            };
                         let env = SemanticEnv {
                             clipboard_text: paste_clip.as_deref(),
                             rtc_epoch,
                             extra_entropy,
                         };
+                        let pre_tree = semantic::build_semantic_tree_for_dispatch(
+                            &state,
+                            act.node_id,
+                            arg_str,
+                        );
+                        let act_id = act.act_id;
                         let mut effects = SemanticEffects::default();
-                        let mutated = app_semantic::dispatch_semantic_act(
+                        let mut log_for_dispatch = core::mem::replace(
+                            &mut state.sem_log,
+                            SemanticLogger::new("devkit"),
+                        );
+                        let mutated = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut log_for_dispatch,
+                            ts,
+                            Some(&pre_tree),
                             |nid, action| {
                                 semantic::handle_semantic_act(
                                     &mut state,
@@ -627,13 +889,16 @@ mod app {
                                 )
                             },
                         );
+                        let inner = core::mem::replace(&mut state.sem_log, log_for_dispatch);
+                        semantic::merge_semantic_log(&mut state.sem_log, &inner, act_id);
                         if let Some(copy_txt) = effects.copy_text {
                             copy_to_clipboard(&mut client, &copy_txt);
                         }
+                        if effects.save_state || (mutated && state.dirty_persist) {
+                            let _ = save_state_to_disk(&mut state, LogActor::Agent);
+                        }
+                        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
                         if mutated {
-                            if state.dirty_persist {
-                                let _ = save_state_to_disk(&mut state);
-                            }
                             redraw = true;
                         }
                     }
@@ -649,8 +914,9 @@ mod app {
                         // Alt+F4: save state and close window cleanly
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
                             if state.dirty_persist {
-                                let _ = save_state_to_disk(&mut state);
+                                let _ = save_state_to_disk(&mut state, LogActor::Human);
                             }
+                            log_exit(&mut state, &mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -660,8 +926,9 @@ mod app {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
                                 if state.dirty_persist {
-                                    let _ = save_state_to_disk(&mut state);
+                                    let _ = save_state_to_disk(&mut state, LogActor::Human);
                                 }
+                                log_exit(&mut state, &mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -696,8 +963,17 @@ mod app {
                         }
                         POINTER_KIND_WHEEL => {
                             let delta = if p.wheel > 0 { -2 } else if p.wheel < 0 { 2 } else { 0 };
-                            if delta != 0 {
-                                redraw |= state.scroll_at(p.x, p.y, delta);
+                            if delta != 0 && state.scroll_at(p.x, p.y, delta) {
+                                let ts = now_ms();
+                                state.set_clock_ms(ts);
+                                state.sem_log.log_human(
+                                    ts,
+                                    ID_OUTPUT_PRIMARY,
+                                    "wheel.scroll",
+                                    state.tool.nav_title(),
+                                    &format!("dy={delta}"),
+                                );
+                                redraw = true;
                             }
                         }
                         _ => {}
@@ -716,10 +992,11 @@ mod app {
                     &mut semantic_hash,
                 );
             }
+            let _ = state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 if state.dirty_persist {
-                    let _ = save_state_to_disk(&mut state);
+                    let _ = save_state_to_disk(&mut state, LogActor::App);
                 }
                 return 0;
             }
@@ -730,4 +1007,9 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let st = engine::DevKitState::new([0x42; 32], "TestRNG", Some(engine::DEFAULT_REF_EPOCH));
+        println!("{}", semantic::schema_json(&st));
+    }
+}

@@ -1,20 +1,27 @@
-//! OS-Native Semantic UI tree builder and direct `OP_SEMANTIC_ACT` handler for DayPlan.
+//! OS-Native Semantic Control v3 tree builder, declarative `COMMANDS` schema,
+//! and direct `OP_SEMANTIC_ACT` handler for DayPlan.
 //! Compiles on BOTH host (`cargo test`) and bare-metal FreeModOS (`x86_64-unknown-none`).
 
 use alloc::{format, string::String, vec::Vec};
-use app_semantic::{sanitize_utf8, SemanticAction, SemanticOutcome, SemanticTree};
+use app_semantic::{
+    format_schema_json, parse_adjust_delta, parse_command_line, parse_kv_arg, sanitize_utf8,
+    verb_eq, CommandSpec, Role, SemanticAction, SemanticOutcome, SemanticTree, CAP_INVOKE,
+    CAP_SELECT, ST_ENABLED, ST_INTERACTIVE, ST_SELECTED, ST_VISIBLE,
+};
 use gui_core::Rect;
+
+pub use app_semantic::NID_APP_CTL;
 
 use crate::{
     engine::{
         days_in_month, format_hhmm, month_grid, month_name, month_short, next_time_slot,
-        truncate_chars, Category, IcsScope, PlannerState, PomodoroPhase, PomodoroPreset,
-        TaskFilter, ViewTab, MAX_TITLE_LEN,
+        truncate_chars, Category, Date, IcsScope, PlannerState, PomodoroPhase, PomodoroPreset,
+        Priority, TaskFilter, ViewTab, MAX_TITLE_LEN,
     },
     layout::{self, FOCUS_PICKER_ROWS, ICS_PREVIEW_LINES, TASK_VISIBLE_ROWS},
 };
 
-// === Globally Unique, Stable Semantic Node IDs ===
+// === Globally Unique, Stable Semantic Node IDs (`NID_APP_CTL = 1` reserved) ===
 // 10..19: Top Header Navigation & Global Actions
 pub const ID_TAB_PLANNER: u32 = 10;
 pub const ID_TAB_FOCUS: u32 = 11;
@@ -79,9 +86,11 @@ pub const ID_EXP_RESET: u32 = 72;
 pub const ID_EXP_SCROLL_UP: u32 = 73;
 pub const ID_EXP_SCROLL_DOWN: u32 = 74;
 
-// 75..79: Textboxes & Documents
+// 75..79: Textboxes, Documents, & ScrollArea Containers
 pub const ID_QUICK_INPUT: u32 = 75;
 pub const ID_EXP_PREVIEW_DOC: u32 = 76;
+pub const ID_TASK_SCROLL: u32 = 77;
+pub const ID_FOCUS_PICK_SCROLL: u32 = 78;
 
 // 80..119: Visible Task Rows & Focus Picker Rows
 pub const ID_TASK_ROW_BASE: u32 = 80; // 80..=85
@@ -90,13 +99,13 @@ pub const ID_TASK_PRIO_BASE: u32 = 92; // 92..=97
 pub const ID_TASK_DEL_BASE: u32 = 98; // 98..=103
 pub const ID_FOCUS_PICK_BASE: u32 = 110; // 110..=113
 
-// 120..139: Output / Readout / Status Nodes
+// 120..139: Output / Readout / Slider / Status Nodes
 pub const ID_OUT_HEADER_DATE: u32 = 120;
 pub const ID_OUT_CAL_MONTH: u32 = 121;
 pub const ID_OUT_MINI_POMO: u32 = 122;
 pub const ID_OUT_DAY_PROGRESS: u32 = 123;
 pub const ID_OUT_SELECTED_TASK: u32 = 124;
-pub const ID_OUT_FOCUS_CLOCK: u32 = 125;
+pub const ID_OUT_FOCUS_CLOCK: u32 = 125; // Role::Slider (CAP_ADJUST | CAP_SET_VALUE)
 pub const ID_OUT_FOCUS_ACTIVE: u32 = 126;
 pub const ID_OUT_FOCUS_STATS: u32 = 127;
 pub const ID_OUT_FOCUS_LOG: u32 = 128;
@@ -106,6 +115,195 @@ pub const ID_OUT_STATUS: u32 = 139;
 
 // 141..=171: In-Month Calendar Day Cells (`ID_CAL_DAY_BASE + day`)
 pub const ID_CAL_DAY_BASE: u32 = 140;
+
+/// Complete declarative Semantic Control v3 command catalog exposed on `NID_APP_CTL` (`id=1`).
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        verb: "tab",
+        args: "<planner|focus|export>",
+        summary: "Switch active DayPlan view tab",
+    },
+    CommandSpec {
+        verb: "date",
+        args: "<YYYY-MM-DD|today|prev|next|+N|-N>",
+        summary: "Select calendar date or jump to Today",
+    },
+    CommandSpec {
+        verb: "month",
+        args: "<prev|next|+N|-N>",
+        summary: "Navigate calendar month",
+    },
+    CommandSpec {
+        verb: "filter",
+        args: "<all|open|high|done>",
+        summary: "Filter day agenda task list",
+    },
+    CommandSpec {
+        verb: "task.add",
+        args: "<TITLE> [time=HH:MM] [prio=high|med|low] [cat=work|dev|study|life]",
+        summary: "Add new task or timed event",
+    },
+    CommandSpec {
+        verb: "task.select",
+        args: "<idx|up|down>",
+        summary: "Select visible task in agenda",
+    },
+    CommandSpec {
+        verb: "task.toggle",
+        args: "[idx]",
+        summary: "Toggle task completion state",
+    },
+    CommandSpec {
+        verb: "task.priority",
+        args: "[high|med|low|next]",
+        summary: "Cycle or set selected task priority",
+    },
+    CommandSpec {
+        verb: "task.category",
+        args: "[work|dev|study|life|next]",
+        summary: "Cycle or set selected task tag",
+    },
+    CommandSpec {
+        verb: "task.time",
+        args: "[HH:MM|todo|next]",
+        summary: "Cycle or set selected task start time",
+    },
+    CommandSpec {
+        verb: "task.duration",
+        args: "<+N|-N|=N|inc|dec>",
+        summary: "Adjust selected task duration (15..360m)",
+    },
+    CommandSpec {
+        verb: "task.reschedule",
+        args: "[+N|YYYY-MM-DD]",
+        summary: "Move selected task to next day or date",
+    },
+    CommandSpec {
+        verb: "task.delete",
+        args: "[idx]",
+        summary: "Delete selected or indexed task",
+    },
+    CommandSpec {
+        verb: "task.focus",
+        args: "[idx] [open]",
+        summary: "Link task to Pomodoro focus timer",
+    },
+    CommandSpec {
+        verb: "task.scroll",
+        args: "<up|down|top|bottom|+N|-N>",
+        summary: "Scroll task list viewport",
+    },
+    CommandSpec {
+        verb: "draft.time",
+        args: "[next|HH:MM|todo]",
+        summary: "Cycle or set quick-add time slot",
+    },
+    CommandSpec {
+        verb: "draft.priority",
+        args: "[next|high|med|low]",
+        summary: "Cycle or set quick-add priority",
+    },
+    CommandSpec {
+        verb: "draft.category",
+        args: "<work|dev|study|life>",
+        summary: "Set quick-add category tag",
+    },
+    CommandSpec {
+        verb: "pomo.toggle",
+        args: "",
+        summary: "Start or pause Pomodoro timer",
+    },
+    CommandSpec {
+        verb: "pomo.reset",
+        args: "",
+        summary: "Reset Pomodoro timer to phase start",
+    },
+    CommandSpec {
+        verb: "pomo.skip",
+        args: "",
+        summary: "Skip to next Pomodoro phase",
+    },
+    CommandSpec {
+        verb: "pomo.phase",
+        args: "<focus|short|long>",
+        summary: "Select Pomodoro phase",
+    },
+    CommandSpec {
+        verb: "pomo.preset",
+        args: "<classic|deep|sprint>",
+        summary: "Apply Pomodoro timer preset",
+    },
+    CommandSpec {
+        verb: "pomo.duration",
+        args: "<+N|-N|=N|inc|dec>",
+        summary: "Adjust active Pomodoro phase minutes",
+    },
+    CommandSpec {
+        verb: "pomo.log",
+        args: "",
+        summary: "Log +1 completed Pomodoro session",
+    },
+    CommandSpec {
+        verb: "ics.scope",
+        args: "<all|month|day>",
+        summary: "Set RFC 5545 .ics export scope",
+    },
+    CommandSpec {
+        verb: "ics.vevent",
+        args: "<on|off|toggle>",
+        summary: "Toggle VEVENT timed events in .ics",
+    },
+    CommandSpec {
+        verb: "ics.vtodo",
+        args: "<on|off|toggle>",
+        summary: "Toggle VTODO checklist items in .ics",
+    },
+    CommandSpec {
+        verb: "ics.done",
+        args: "<on|off|toggle>",
+        summary: "Toggle completed items in .ics",
+    },
+    CommandSpec {
+        verb: "ics.scroll",
+        args: "<up|down|top|bottom|+N|-N>",
+        summary: "Scroll .ics preview viewport",
+    },
+    CommandSpec {
+        verb: "export_ics",
+        args: "",
+        summary: "Export schedule.ics to appdata",
+    },
+    CommandSpec {
+        verb: "copy_ics",
+        args: "",
+        summary: "Copy .ics calendar to clipboard",
+    },
+    CommandSpec {
+        verb: "save",
+        args: "",
+        summary: "Save planner.txt state to appdata",
+    },
+    CommandSpec {
+        verb: "reset_sample",
+        args: "",
+        summary: "Restore starter sample schedule",
+    },
+    CommandSpec {
+        verb: "help",
+        args: "",
+        summary: "List available DayPlan commands",
+    },
+    CommandSpec {
+        verb: "schema",
+        args: "",
+        summary: "Report Semantic v3 schema summary",
+    },
+    CommandSpec {
+        verb: "status",
+        args: "",
+        summary: "Refresh day schedule & timer status",
+    },
+];
 
 /// Platform side effect requested after a semantic action mutates `PlannerState`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,12 +316,38 @@ pub enum SideEffect {
     RefreshFiles,
 }
 
-/// Builds a deterministic, bounded OS-native Semantic Tree matching DayPlan's painted layout.
+fn tab_slug(tab: ViewTab) -> &'static str {
+    match tab {
+        ViewTab::Planner => "planner",
+        ViewTab::Focus => "focus",
+        ViewTab::Export => "export",
+    }
+}
+
+/// Format compact Semantic Control v3 JSON schema (`<= 8 KiB`) for DayPlan.
+pub fn schema_json(state: &PlannerState) -> String {
+    let tree = build_semantic_tree(state);
+    format_schema_json("dayplan", env!("CARGO_PKG_VERSION"), COMMANDS, &tree)
+}
+
+/// Builds a deterministic, bounded OS-native Semantic v3 Tree matching DayPlan's painted layout.
 pub fn build_semantic_tree(state: &PlannerState) -> SemanticTree {
     let mut tree = SemanticTree::new();
 
-    // === Shared Top Bar & Readout ===
+    // === Reserved Root Command/Action Controller (`NID_APP_CTL = 1`) ===
     let (day_total, day_done, day_mins) = state.day_counts(state.selected_date);
+    let ctl_summary = format!(
+        "tab={} | {} | {}/{} done | {} {}",
+        tab_slug(state.tab),
+        state.selected_date.format_iso(),
+        day_done,
+        day_total,
+        state.pomodoro.phase.short_label(),
+        state.pomodoro.format_mmss(),
+    );
+    tree.app_control(layout::APP_CTL_RECT, "DayPlan Control", &ctl_summary);
+
+    // === Shared Top Bar & Readout ===
     let hrs = day_mins / 60;
     let rem_m = day_mins % 60;
     let header_val = if hrs > 0 {
@@ -338,6 +562,20 @@ fn build_planner_nodes(tree: &mut SemanticTree, state: &PlannerState) {
         );
     }
 
+    // ScrollArea container for visible task rows (`parent_id = ID_TASK_SCROLL`)
+    let shown_count = vis.len().saturating_sub(state.task_scroll).min(TASK_VISIBLE_ROWS);
+    let scroll_val = if vis.is_empty() {
+        String::from("0 tasks")
+    } else {
+        format!(
+            "rows {}-{}/{}",
+            state.task_scroll + 1,
+            state.task_scroll + shown_count,
+            vis.len()
+        )
+    };
+    tree.scrollarea(ID_TASK_SCROLL, layout::TASK_LIST_AREA, "Task List", &scroll_val);
+
     // Visible task rows (up to 6 rows x 4 controls = 24 nodes)
     for (row_idx, &task_idx) in vis
         .iter()
@@ -362,8 +600,9 @@ fn build_planner_nodes(tree: &mut SemanticTree, state: &PlannerState) {
             task.pomodoros_est,
             if is_focus { " | ACTIVE" } else { "" }
         );
-        tree.list_item(
+        tree.list_item_in(
             ID_TASK_ROW_BASE + row_idx as u32,
+            ID_TASK_SCROLL,
             layout::task_row_rect(row_idx),
             &row_lbl,
             &row_val,
@@ -467,8 +706,8 @@ fn build_planner_nodes(tree: &mut SemanticTree, state: &PlannerState) {
         );
     }
 
-    // Calendar in-month day cells (28..31 nodes as Button so compsrv's 20-item ListItem
-    // viewport cap never truncates calendar days or hides Today/scheduled dates!)
+    // Calendar in-month day cells (28..31 nodes as Button with CAP_INVOKE | CAP_SELECT so
+    // compsrv's 20-item ListItem viewport cap never truncates calendar days!)
     let grid = month_grid(state.view_year, state.view_month);
     let m_short = month_short(state.view_month);
     for (idx, cell) in grid.iter().enumerate() {
@@ -488,15 +727,13 @@ fn build_planner_nodes(tree: &mut SemanticTree, state: &PlannerState) {
         } else {
             String::new()
         };
-        let mut st = app_semantic::ST_VISIBLE
-            | app_semantic::ST_ENABLED
-            | app_semantic::ST_INTERACTIVE;
+        let mut st = ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_INVOKE | CAP_SELECT;
         if cell.date == state.selected_date {
-            st |= app_semantic::ST_SELECTED;
+            st |= ST_SELECTED;
         }
         tree.push(
             ID_CAL_DAY_BASE + u32::from(day_num),
-            app_semantic::Role::Button,
+            Role::Button,
             st,
             layout::cal_cell_rect(idx),
             &lbl,
@@ -546,7 +783,7 @@ fn build_focus_nodes(tree: &mut SemanticTree, state: &PlannerState) {
         state.pomodoro.cycle_count,
         state.pomodoro.progress_permille() / 10
     );
-    tree.label_val(
+    tree.slider(
         ID_OUT_FOCUS_CLOCK,
         Rect::from_xywh(
             layout::FOCUS_RING_CX - 100,
@@ -556,6 +793,8 @@ fn build_focus_nodes(tree: &mut SemanticTree, state: &PlannerState) {
         ),
         "Pomodoro Clock",
         &clock_val,
+        true,
+        false,
     );
 
     tree.button(
@@ -670,6 +909,13 @@ fn build_focus_nodes(tree: &mut SemanticTree, state: &PlannerState) {
     }
 
     let picker = state.focus_picker_indices();
+    let pick_val = format!("{} open tasks", picker.len());
+    tree.scrollarea(
+        ID_FOCUS_PICK_SCROLL,
+        layout::FOCUS_PICKER_CARD,
+        "Focus Task Picker",
+        &pick_val,
+    );
     for (i, &task_idx) in picker.iter().take(FOCUS_PICKER_ROWS).enumerate() {
         let task = &state.tasks[task_idx];
         let linked = state.pomodoro.active_task_id == Some(task.id);
@@ -681,8 +927,9 @@ fn build_focus_nodes(tree: &mut SemanticTree, state: &PlannerState) {
             task.priority.label(),
             task.format_time_slot()
         );
-        tree.list_item(
+        tree.list_item_in(
             ID_FOCUS_PICK_BASE + i as u32,
+            ID_FOCUS_PICK_SCROLL,
             layout::focus_picker_row(i),
             &lbl,
             &val,
@@ -870,6 +1117,751 @@ fn build_export_nodes(tree: &mut SemanticTree, state: &PlannerState) {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Parsing, Scroll, Adjust & Command Execution Helpers
+// ---------------------------------------------------------------------------
+
+fn unquote_if_wrapped(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2 {
+        let b = t.as_bytes();
+        if (b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'') {
+            return &t[1..t.len() - 1];
+        }
+    }
+    t
+}
+
+fn parse_bool_toggle(arg: &str, cur: bool) -> Option<bool> {
+    let a = arg.trim();
+    if a.is_empty() || verb_eq(a, "toggle") {
+        Some(!cur)
+    } else if verb_eq(a, "on") || verb_eq(a, "true") || a == "1" {
+        Some(true)
+    } else if verb_eq(a, "off") || verb_eq(a, "false") || a == "0" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn parse_hhmm(s: &str) -> Option<u16> {
+    let t = s.trim();
+    let (h_s, m_s) = t.split_once(':')?;
+    let h = h_s.parse::<u16>().ok()?;
+    let m = m_s.parse::<u16>().ok()?;
+    if h < 24 && m < 60 {
+        Some(h * 60 + m)
+    } else {
+        None
+    }
+}
+
+fn parse_priority_opt(s: &str) -> Option<Priority> {
+    let a = s.trim();
+    if verb_eq(a, "high") || verb_eq(a, "h") {
+        Some(Priority::High)
+    } else if verb_eq(a, "med") || verb_eq(a, "medium") || verb_eq(a, "m") {
+        Some(Priority::Medium)
+    } else if verb_eq(a, "low") || verb_eq(a, "l") {
+        Some(Priority::Low)
+    } else {
+        None
+    }
+}
+
+fn parse_category_opt(s: &str) -> Option<Category> {
+    let a = s.trim();
+    if verb_eq(a, "work") {
+        Some(Category::Work)
+    } else if verb_eq(a, "dev") {
+        Some(Category::Dev)
+    } else if verb_eq(a, "study") {
+        Some(Category::Study)
+    } else if verb_eq(a, "life") {
+        Some(Category::Life)
+    } else {
+        None
+    }
+}
+
+fn strip_kv_tokens(raw: &str) -> String {
+    let mut parts = Vec::new();
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            i += 1;
+            let start = i;
+            while i < len && bytes[i] != q {
+                i += 1;
+            }
+            parts.push(&raw[start..i]);
+            if i < len {
+                i += 1;
+            }
+            continue;
+        }
+        let start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let tok = &raw[start..i];
+        if let Some((k, _)) = tok.split_once('=') {
+            if verb_eq(k, "time")
+                || verb_eq(k, "prio")
+                || verb_eq(k, "priority")
+                || verb_eq(k, "cat")
+                || verb_eq(k, "category")
+                || verb_eq(k, "tag")
+            {
+                continue;
+            }
+        }
+        parts.push(tok);
+    }
+    parts.join(" ")
+}
+
+fn handle_task_scroll(state: &mut PlannerState, arg: &str) -> SemanticOutcome {
+    let s = arg.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let total = state.visible_task_indices().len();
+    let max_s = total.saturating_sub(TASK_VISIBLE_ROWS);
+    if verb_eq(s, "up") {
+        state.scroll_tasks(-1, TASK_VISIBLE_ROWS);
+    } else if verb_eq(s, "down") {
+        state.scroll_tasks(1, TASK_VISIBLE_ROWS);
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        state.scroll_tasks(-(TASK_VISIBLE_ROWS as isize), TASK_VISIBLE_ROWS);
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        state.scroll_tasks(TASK_VISIBLE_ROWS as isize, TASK_VISIBLE_ROWS);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        state.task_scroll = 0;
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        state.task_scroll = max_s;
+    } else if let Some(v) = parse_adjust_delta(s, state.task_scroll as i32, 1, 0, max_s as i32) {
+        state.task_scroll = v.max(0) as usize;
+    } else {
+        return SemanticOutcome::Unsupported;
+    }
+    state.status = format!("Task list scroll {}/{}", state.task_scroll, max_s);
+    SemanticOutcome::Ok
+}
+
+fn handle_ics_scroll(state: &mut PlannerState, arg: &str) -> SemanticOutcome {
+    let s = arg.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let total = state.ics_line_count();
+    let max_s = total.saturating_sub(ICS_PREVIEW_LINES);
+    if verb_eq(s, "up") {
+        state.ics_scroll = state.ics_scroll.saturating_sub(5);
+    } else if verb_eq(s, "down") {
+        state.ics_scroll = (state.ics_scroll + 5).min(max_s);
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        state.ics_scroll = state.ics_scroll.saturating_sub(ICS_PREVIEW_LINES);
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        state.ics_scroll = (state.ics_scroll + ICS_PREVIEW_LINES).min(max_s);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        state.ics_scroll = 0;
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        state.ics_scroll = max_s;
+    } else if let Some(v) = parse_adjust_delta(s, state.ics_scroll as i32, 5, 0, max_s as i32) {
+        state.ics_scroll = v.max(0) as usize;
+    } else {
+        return SemanticOutcome::Unsupported;
+    }
+    state.status = format!("Preview scrolled to line {}", state.ics_scroll + 1);
+    SemanticOutcome::Ok
+}
+
+fn handle_pomo_duration_adjust(state: &mut PlannerState, arg: &str) -> SemanticOutcome {
+    let s = arg
+        .trim()
+        .strip_suffix('m')
+        .or_else(|| arg.trim().strip_suffix("min"))
+        .unwrap_or(arg.trim())
+        .trim();
+    let cur = match state.pomodoro.phase {
+        PomodoroPhase::Focus => state.pomodoro.focus_min,
+        PomodoroPhase::ShortBreak => state.pomodoro.short_min,
+        PomodoroPhase::LongBreak => state.pomodoro.long_min,
+    } as i32;
+    let Some(next) = parse_adjust_delta(s, cur, 5, 1, 90) else {
+        return SemanticOutcome::Unsupported;
+    };
+    let delta = (next - cur) as i16;
+    state.pomodoro.adjust_current_minutes(delta);
+    state.dirty = true;
+    state.status = format!(
+        "{} duration set to {}",
+        state.pomodoro.phase.label(),
+        state.pomodoro.format_mmss()
+    );
+    SemanticOutcome::Ok
+}
+
+fn handle_task_duration_adjust(state: &mut PlannerState, arg: &str) -> SemanticOutcome {
+    let Some(sel_id) = state.selected_task_id else {
+        return SemanticOutcome::Unsupported;
+    };
+    let cur = match state.selected_task() {
+        Some(t) => t.duration_min as i32,
+        None => return SemanticOutcome::Unsupported,
+    };
+    let s = arg
+        .trim()
+        .strip_suffix('m')
+        .or_else(|| arg.trim().strip_suffix("min"))
+        .unwrap_or(arg.trim())
+        .trim();
+    let Some(next) = parse_adjust_delta(s, cur, 15, 15, 360) else {
+        return SemanticOutcome::Unsupported;
+    };
+    state.adjust_task_duration(sel_id, (next - cur) as i16);
+    SemanticOutcome::Ok
+}
+
+fn resolve_task_id_arg(state: &PlannerState, arg: &str) -> Option<u32> {
+    let a = arg.trim();
+    if a.is_empty() {
+        return state.selected_task_id;
+    }
+    let idx = a.parse::<usize>().ok()?;
+    let vis = state.visible_task_indices();
+    vis.get(idx).map(|&ti| state.tasks[ti].id)
+}
+
+/// Execute a Semantic Control v3 command string against `PlannerState`.
+pub fn execute_command(state: &mut PlannerState, raw: &str) -> (SemanticOutcome, SideEffect) {
+    let (verb, args) = parse_command_line(raw);
+    if verb.is_empty() {
+        return (SemanticOutcome::Unsupported, SideEffect::None);
+    }
+
+    if verb_eq(verb, "tab") {
+        let a = args.trim();
+        let tab = if verb_eq(a, "planner") || a == "0" || a == "1" {
+            ViewTab::Planner
+        } else if verb_eq(a, "focus") || verb_eq(a, "pomodoro") || a == "2" {
+            ViewTab::Focus
+        } else if verb_eq(a, "export") || verb_eq(a, "ics") || a == "3" {
+            ViewTab::Export
+        } else {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        };
+        state.draft_focused = false;
+        state.tab = tab;
+        state.status = format!("Switched to {} view", tab.label());
+        let eff = if tab == ViewTab::Export {
+            SideEffect::RefreshFiles
+        } else {
+            SideEffect::None
+        };
+        return (SemanticOutcome::Ok, eff);
+    }
+
+    if verb_eq(verb, "date") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "today") {
+            state.goto_today();
+            return (SemanticOutcome::Ok, SideEffect::None);
+        }
+        if verb_eq(a, "prev") || verb_eq(a, "yesterday") {
+            state.step_day(-1);
+            return (SemanticOutcome::Ok, SideEffect::None);
+        }
+        if verb_eq(a, "next") || verb_eq(a, "tomorrow") {
+            state.step_day(1);
+            return (SemanticOutcome::Ok, SideEffect::None);
+        }
+        if let Some(d) = Date::parse_iso(a) {
+            state.select_date(d);
+            state.status = format!("Selected {}", d.format_header());
+            return (SemanticOutcome::Ok, SideEffect::None);
+        }
+        if let Ok(delta) = a.parse::<i64>() {
+            state.step_day(delta);
+            return (SemanticOutcome::Ok, SideEffect::None);
+        }
+        return (SemanticOutcome::Unsupported, SideEffect::None);
+    }
+
+    if verb_eq(verb, "month") {
+        let a = args.trim();
+        let delta = if verb_eq(a, "prev") {
+            -1
+        } else if verb_eq(a, "next") {
+            1
+        } else if let Ok(n) = a.parse::<i32>() {
+            n
+        } else {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        };
+        state.step_month(delta);
+        return (SemanticOutcome::Ok, SideEffect::None);
+    }
+
+    if verb_eq(verb, "filter") {
+        let a = args.trim();
+        let f = if verb_eq(a, "all") {
+            TaskFilter::All
+        } else if verb_eq(a, "open") {
+            TaskFilter::Open
+        } else if verb_eq(a, "high") {
+            TaskFilter::High
+        } else if verb_eq(a, "done") {
+            TaskFilter::Done
+        } else {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        };
+        state.filter = f;
+        state.task_scroll = 0;
+        state.ensure_valid_selection();
+        let count = state.visible_task_indices().len();
+        state.status = format!("Filter: {} ({count} shown)", f.label());
+        return (SemanticOutcome::Ok, SideEffect::None);
+    }
+
+    if verb_eq(verb, "task.add") {
+        if let Some(t_str) = parse_kv_arg(args, "time") {
+            if verb_eq(t_str, "todo") || verb_eq(t_str, "none") {
+                state.draft_time = None;
+            } else if let Some(m) = parse_hhmm(t_str) {
+                state.draft_time = Some(m);
+            } else {
+                return (SemanticOutcome::Unsupported, SideEffect::None);
+            }
+        }
+        if let Some(p_str) = parse_kv_arg(args, "prio").or_else(|| parse_kv_arg(args, "priority")) {
+            let Some(p) = parse_priority_opt(p_str) else {
+                return (SemanticOutcome::Unsupported, SideEffect::None);
+            };
+            state.draft_priority = p;
+        }
+        if let Some(c_str) = parse_kv_arg(args, "cat")
+            .or_else(|| parse_kv_arg(args, "category"))
+            .or_else(|| parse_kv_arg(args, "tag"))
+        {
+            let Some(c) = parse_category_opt(c_str) else {
+                return (SemanticOutcome::Unsupported, SideEffect::None);
+            };
+            state.draft_category = c;
+        }
+        let title_str = strip_kv_tokens(args);
+        let clean = sanitize_utf8(unquote_if_wrapped(&title_str), MAX_TITLE_LEN * 4);
+        if clean.trim().is_empty() {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        }
+        state.draft_title = truncate_chars(clean.trim(), MAX_TITLE_LEN);
+        if state.add_draft_task() {
+            return (SemanticOutcome::Ok, SideEffect::None);
+        }
+        return (SemanticOutcome::Unsupported, SideEffect::None);
+    }
+
+    if verb_eq(verb, "task.select") {
+        let a = args.trim();
+        if verb_eq(a, "up") || verb_eq(a, "prev") {
+            state.select_task_offset(-1, TASK_VISIBLE_ROWS);
+            return (SemanticOutcome::Ok, SideEffect::None);
+        }
+        if verb_eq(a, "down") || verb_eq(a, "next") {
+            state.select_task_offset(1, TASK_VISIBLE_ROWS);
+            return (SemanticOutcome::Ok, SideEffect::None);
+        }
+        let Some(tid) = resolve_task_id_arg(state, a) else {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        };
+        state.selected_task_id = Some(tid);
+        state.ensure_selection_visible(TASK_VISIBLE_ROWS);
+        if let Some(t) = state.selected_task() {
+            let title = truncate_chars(&t.title, 40);
+            state.status = format!("Selected: {title}");
+        }
+        return (SemanticOutcome::Ok, SideEffect::None);
+    }
+
+    if verb_eq(verb, "task.toggle") {
+        let Some(tid) = resolve_task_id_arg(state, args) else {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        };
+        state.selected_task_id = Some(tid);
+        state.toggle_task_done(tid);
+        return (SemanticOutcome::Ok, SideEffect::None);
+    }
+
+    if verb_eq(verb, "task.priority") {
+        let Some(tid) = state.selected_task_id else {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        };
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "next") || verb_eq(a, "cycle") {
+            state.cycle_task_priority(tid);
+            return (SemanticOutcome::Ok, SideEffect::None);
+        }
+        let Some(p) = parse_priority_opt(a) else {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        };
+        if let Some(t) = state.tasks.iter_mut().find(|t| t.id == tid) {
+            t.priority = p;
+            state.dirty = true;
+            state.ensure_valid_selection();
+            state.status = format!("Priority set to {}", p.label());
+            return (SemanticOutcome::Ok, SideEffect::None);
+        }
+        return (SemanticOutcome::Unsupported, SideEffect::None);
+    }
+
+    if verb_eq(verb, "task.category") {
+        let Some(tid) = state.selected_task_id else {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        };
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "next") || verb_eq(a, "cycle") {
+            state.cycle_task_category(tid);
+            return (SemanticOutcome::Ok, SideEffect::None);
+        }
+        let Some(c) = parse_category_opt(a) else {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        };
+        if let Some(t) = state.tasks.iter_mut().find(|t| t.id == tid) {
+            t.category = c;
+            state.dirty = true;
+            state.status = format!("Tag set to {}", c.label());
+            return (SemanticOutcome::Ok, SideEffect::None);
+        }
+        return (SemanticOutcome::Unsupported, SideEffect::None);
+    }
+
+    if verb_eq(verb, "task.time") {
+        let Some(tid) = state.selected_task_id else {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        };
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "next") || verb_eq(a, "cycle") {
+            state.cycle_task_time(tid);
+            return (SemanticOutcome::Ok, SideEffect::None);
+        }
+        let new_time = if verb_eq(a, "todo") || verb_eq(a, "none") {
+            None
+        } else if let Some(m) = parse_hhmm(a) {
+            Some(m)
+        } else {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        };
+        if let Some(t) = state.tasks.iter_mut().find(|t| t.id == tid) {
+            t.start_min = new_time;
+            let slot = t.format_time_slot();
+            state.dirty = true;
+            state.status = format!("Time slot set to {slot}");
+            return (SemanticOutcome::Ok, SideEffect::None);
+        }
+        return (SemanticOutcome::Unsupported, SideEffect::None);
+    }
+
+    if verb_eq(verb, "task.duration") {
+        return (handle_task_duration_adjust(state, args), SideEffect::None);
+    }
+
+    if verb_eq(verb, "task.reschedule") {
+        let Some(tid) = state.selected_task_id else {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        };
+        let a = args.trim();
+        if a.is_empty() || a == "+1" || verb_eq(a, "next") {
+            state.reschedule_task_next_day(tid);
+            return (SemanticOutcome::Ok, SideEffect::None);
+        }
+        if let Some(d) = Date::parse_iso(a) {
+            if let Some(t) = state.tasks.iter_mut().find(|t| t.id == tid) {
+                t.date = d;
+                state.dirty = true;
+                state.ensure_valid_selection();
+                state.status = format!("Rescheduled task to {}", d.format_iso());
+                return (SemanticOutcome::Ok, SideEffect::None);
+            }
+        } else if let Ok(delta) = a.parse::<i64>() {
+            if let Some(t) = state.tasks.iter_mut().find(|t| t.id == tid) {
+                t.date = t.date.add_days(delta);
+                let iso = t.date.format_iso();
+                state.dirty = true;
+                state.ensure_valid_selection();
+                state.status = format!("Rescheduled task to {iso}");
+                return (SemanticOutcome::Ok, SideEffect::None);
+            }
+        }
+        return (SemanticOutcome::Unsupported, SideEffect::None);
+    }
+
+    if verb_eq(verb, "task.delete") {
+        let Some(tid) = resolve_task_id_arg(state, args) else {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        };
+        state.delete_task(tid);
+        return (SemanticOutcome::Ok, SideEffect::None);
+    }
+
+    if verb_eq(verb, "task.focus") {
+        let (first, rest) = parse_command_line(args);
+        let (tid_opt, open) = if verb_eq(first, "open") {
+            (state.selected_task_id, true)
+        } else {
+            let tid = resolve_task_id_arg(state, first);
+            (tid, verb_eq(rest.trim(), "open"))
+        };
+        let Some(tid) = tid_opt else {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        };
+        state.focus_task(tid, open);
+        return (SemanticOutcome::Ok, SideEffect::None);
+    }
+
+    if verb_eq(verb, "task.scroll") {
+        return (handle_task_scroll(state, args), SideEffect::None);
+    }
+
+    if verb_eq(verb, "draft.time") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "next") {
+            state.draft_time = next_time_slot(state.draft_time);
+        } else if verb_eq(a, "todo") || verb_eq(a, "none") {
+            state.draft_time = None;
+        } else if let Some(m) = parse_hhmm(a) {
+            state.draft_time = Some(m);
+        } else {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        }
+        let slot = match state.draft_time {
+            Some(m) => format_hhmm(m),
+            None => String::from("Todo"),
+        };
+        state.status = format!("Draft time slot: {slot}");
+        return (SemanticOutcome::Ok, SideEffect::None);
+    }
+
+    if verb_eq(verb, "draft.priority") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "next") {
+            state.draft_priority = state.draft_priority.next();
+        } else if let Some(p) = parse_priority_opt(a) {
+            state.draft_priority = p;
+        } else {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        }
+        state.status = format!("Draft priority: {}", state.draft_priority.label());
+        return (SemanticOutcome::Ok, SideEffect::None);
+    }
+
+    if verb_eq(verb, "draft.category") {
+        let Some(c) = parse_category_opt(args) else {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        };
+        state.draft_category = c;
+        state.status = format!("Draft tag: {}", c.label());
+        return (SemanticOutcome::Ok, SideEffect::None);
+    }
+
+    // Pomodoro Focus Timer commands
+    if verb_eq(verb, "pomo.toggle") {
+        toggle_pomodoro(state);
+        return (SemanticOutcome::Ok, SideEffect::SyncClock);
+    }
+
+    if verb_eq(verb, "pomo.reset") {
+        state.pomodoro.reset();
+        state.status = format!("Timer reset to {}", state.pomodoro.format_mmss());
+        return (SemanticOutcome::Ok, SideEffect::None);
+    }
+
+    if verb_eq(verb, "pomo.skip") {
+        state.pomodoro.skip_phase();
+        state.status = format!(
+            "Switched phase to {} ({})",
+            state.pomodoro.phase.label(),
+            state.pomodoro.format_mmss()
+        );
+        return (SemanticOutcome::Ok, SideEffect::None);
+    }
+
+    if verb_eq(verb, "pomo.phase") {
+        let a = args.trim();
+        let phase = if verb_eq(a, "focus") {
+            PomodoroPhase::Focus
+        } else if verb_eq(a, "short") || verb_eq(a, "short_break") {
+            PomodoroPhase::ShortBreak
+        } else if verb_eq(a, "long") || verb_eq(a, "long_break") {
+            PomodoroPhase::LongBreak
+        } else {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        };
+        state.pomodoro.set_phase(phase);
+        state.status = format!(
+            "Selected {} ({})",
+            phase.label(),
+            state.pomodoro.format_mmss()
+        );
+        return (SemanticOutcome::Ok, SideEffect::None);
+    }
+
+    if verb_eq(verb, "pomo.preset") {
+        let a = args.trim();
+        let preset = if verb_eq(a, "classic") {
+            PomodoroPreset::Classic
+        } else if verb_eq(a, "deep") {
+            PomodoroPreset::Deep
+        } else if verb_eq(a, "sprint") {
+            PomodoroPreset::Sprint
+        } else {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        };
+        state.pomodoro.apply_preset(preset);
+        state.dirty = true;
+        state.status = format!("Applied {} timer preset", preset.label());
+        return (SemanticOutcome::Ok, SideEffect::None);
+    }
+
+    if verb_eq(verb, "pomo.duration") {
+        return (handle_pomo_duration_adjust(state, args), SideEffect::None);
+    }
+
+    if verb_eq(verb, "pomo.log") {
+        state.log_manual_pomodoro();
+        return (SemanticOutcome::Ok, SideEffect::None);
+    }
+
+    // Export .ICS commands
+    if verb_eq(verb, "ics.scope") {
+        let a = args.trim();
+        let scope = if verb_eq(a, "all") {
+            IcsScope::All
+        } else if verb_eq(a, "month") {
+            IcsScope::CurrentMonth
+        } else if verb_eq(a, "day") {
+            IcsScope::SelectedDay
+        } else {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        };
+        state.ics_options.scope = scope;
+        state.ics_scroll = 0;
+        state.status = format!("Export scope: {}", scope.label());
+        return (SemanticOutcome::Ok, SideEffect::None);
+    }
+
+    if verb_eq(verb, "ics.vevent") {
+        let Some(next) = parse_bool_toggle(args, state.ics_options.include_vevent) else {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        };
+        state.ics_options.include_vevent = next;
+        state.ics_scroll = 0;
+        state.status = format!("Timed Events (VEVENT): {}", if next { "ON" } else { "OFF" });
+        return (SemanticOutcome::Ok, SideEffect::None);
+    }
+
+    if verb_eq(verb, "ics.vtodo") {
+        let Some(next) = parse_bool_toggle(args, state.ics_options.include_vtodo) else {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        };
+        state.ics_options.include_vtodo = next;
+        state.ics_scroll = 0;
+        state.status = format!("Tasks & Checklists (VTODO): {}", if next { "ON" } else { "OFF" });
+        return (SemanticOutcome::Ok, SideEffect::None);
+    }
+
+    if verb_eq(verb, "ics.done") {
+        let Some(next) = parse_bool_toggle(args, state.ics_options.include_completed) else {
+            return (SemanticOutcome::Unsupported, SideEffect::None);
+        };
+        state.ics_options.include_completed = next;
+        state.ics_scroll = 0;
+        state.status = format!("Include Completed: {}", if next { "ON" } else { "OFF" });
+        return (SemanticOutcome::Ok, SideEffect::None);
+    }
+
+    if verb_eq(verb, "ics.scroll") {
+        return (handle_ics_scroll(state, args), SideEffect::None);
+    }
+
+    if verb_eq(verb, "export_ics") {
+        let (_, stats) = state.build_ics();
+        state.status = format!(
+            "Exporting {} VEVENT + {} VTODO ({} B) to schedule.ics",
+            stats.vevent_count, stats.vtodo_count, stats.byte_len
+        );
+        return (SemanticOutcome::Ok, SideEffect::ExportIcs);
+    }
+
+    if verb_eq(verb, "copy_ics") {
+        let (_, stats) = state.build_ics();
+        state.status = format!(
+            "Copying {} VEVENT + {} VTODO ({} B) to clipboard",
+            stats.vevent_count, stats.vtodo_count, stats.byte_len
+        );
+        return (SemanticOutcome::Ok, SideEffect::CopyIcs);
+    }
+
+    if verb_eq(verb, "save") {
+        state.status = String::from("Saving planner state...");
+        return (SemanticOutcome::Ok, SideEffect::SaveNow);
+    }
+
+    if verb_eq(verb, "reset_sample") {
+        let today = state.today;
+        let saved = state.saved_files.clone();
+        let tab = state.tab;
+        let log = core::mem::replace(&mut state.sem_log, app_semantic::SemanticLogger::new("dayplan"));
+        *state = PlannerState::with_sample_data(today);
+        state.tab = tab;
+        state.saved_files = saved;
+        state.sem_log = log;
+        state.dirty = true;
+        state.status = String::from("Restored starter sample schedule");
+        return (SemanticOutcome::Ok, SideEffect::None);
+    }
+
+    if verb_eq(verb, "help") {
+        state.status = String::from(
+            "Cmds: tab date month filter task.* draft.* pomo.* ics.* export_ics copy_ics save reset_sample",
+        );
+        return (SemanticOutcome::Ok, SideEffect::None);
+    }
+
+    if verb_eq(verb, "schema") {
+        let js = schema_json(state);
+        state.status = format!("Schema v3: {} cmds, {} bytes", COMMANDS.len(), js.len());
+        return (SemanticOutcome::Ok, SideEffect::None);
+    }
+
+    if verb_eq(verb, "status") {
+        let (tot, dn, mins) = state.day_counts(state.selected_date);
+        state.status = format!(
+            "{} | {}/{} done ({}m) | {} {} | tab={}",
+            state.selected_date.format_iso(),
+            dn,
+            tot,
+            mins,
+            state.pomodoro.phase.short_label(),
+            state.pomodoro.format_mmss(),
+            tab_slug(state.tab),
+        );
+        return (SemanticOutcome::Ok, SideEffect::None);
+    }
+
+    (SemanticOutcome::Unsupported, SideEffect::None)
+}
+
 /// Host-testable convenience wrapper for `handle_semantic_act_with_effect`.
 #[allow(dead_code)]
 pub fn handle_semantic_act(
@@ -887,6 +1879,17 @@ pub fn handle_semantic_act_with_effect(
     node_id: u32,
     action: SemanticAction<'_>,
 ) -> (SemanticOutcome, SideEffect) {
+    // 0. Root Command/Action Controller (`NID_APP_CTL = 1`) — supports Command + SetValue fallback
+    if node_id == NID_APP_CTL {
+        return match action {
+            SemanticAction::Command(cmd) | SemanticAction::SetValue(cmd) => {
+                execute_command(state, cmd)
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SideEffect::None),
+            _ => (SemanticOutcome::Unsupported, SideEffect::None),
+        };
+    }
+
     // Global top-bar nodes (available on all tabs)
     match node_id {
         ID_TAB_PLANNER => return handle_tab_switch(state, ViewTab::Planner, action),
@@ -961,7 +1964,6 @@ fn handle_planner_act(
     node_id: u32,
     action: SemanticAction<'_>,
 ) -> (SemanticOutcome, SideEffect) {
-    // Blur draft input when acting on other controls
     let blur_if_other = |st: &mut PlannerState| {
         if node_id != ID_QUICK_INPUT {
             st.draft_focused = false;
@@ -1000,8 +2002,7 @@ fn handle_planner_act(
                 SemanticAction::Invoke | SemanticAction::Select | SemanticAction::Focus => {
                     blur_if_other(state);
                     let day = (id - ID_CAL_DAY_BASE) as u8;
-                    if let Some(d) = crate::engine::Date::new(state.view_year, state.view_month, day)
-                    {
+                    if let Some(d) = Date::new(state.view_year, state.view_month, day) {
                         state.select_date(d);
                         state.status = format!("Selected {}", d.format_header());
                         (SemanticOutcome::Ok, SideEffect::None)
@@ -1147,7 +2148,19 @@ fn handle_planner_act(
             }
             _ => (SemanticOutcome::Unsupported, SideEffect::None),
         },
+        ID_TASK_SCROLL => match action {
+            SemanticAction::Scroll(arg) => {
+                blur_if_other(state);
+                (handle_task_scroll(state, arg), SideEffect::None)
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SideEffect::None),
+            _ => (SemanticOutcome::Unsupported, SideEffect::None),
+        },
         id if (ID_TASK_ROW_BASE..ID_TASK_ROW_BASE + TASK_VISIBLE_ROWS as u32).contains(&id) => {
+            if let SemanticAction::Scroll(arg) = action {
+                blur_if_other(state);
+                return (handle_task_scroll(state, arg), SideEffect::None);
+            }
             let row_idx = (id - ID_TASK_ROW_BASE) as usize;
             let Some(task_id) = visible_task_id_at(state, row_idx) else {
                 return (SemanticOutcome::NotFound, SideEffect::None);
@@ -1231,6 +2244,10 @@ fn handle_planner_act(
                     state.adjust_task_duration(sel_id, -15);
                     (SemanticOutcome::Ok, SideEffect::None)
                 }
+                (ID_DETAIL_DEC_DUR | ID_DETAIL_INC_DUR, SemanticAction::Adjust(arg)) => {
+                    blur_if_other(state);
+                    (handle_task_duration_adjust(state, arg), SideEffect::None)
+                }
                 (ID_DETAIL_INC_DUR, SemanticAction::Invoke) => {
                     blur_if_other(state);
                     state.adjust_task_duration(sel_id, 15);
@@ -1291,6 +2308,13 @@ fn handle_focus_act(
             }
             _ => (SemanticOutcome::Unsupported, SideEffect::None),
         },
+        ID_OUT_FOCUS_CLOCK => match action {
+            SemanticAction::Adjust(arg) | SemanticAction::SetValue(arg) => {
+                (handle_pomo_duration_adjust(state, arg), SideEffect::None)
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SideEffect::None),
+            _ => (SemanticOutcome::Unsupported, SideEffect::None),
+        },
         ID_FOCUS_TOGGLE => match action {
             SemanticAction::Invoke | SemanticAction::Toggle => {
                 toggle_pomodoro(state);
@@ -1329,6 +2353,9 @@ fn handle_focus_act(
                     state.pomodoro.format_mmss()
                 );
                 (SemanticOutcome::Ok, SideEffect::None)
+            }
+            SemanticAction::Adjust(arg) => {
+                (handle_pomo_duration_adjust(state, arg), SideEffect::None)
             }
             _ => (SemanticOutcome::Unsupported, SideEffect::None),
         },
@@ -1373,6 +2400,22 @@ fn handle_focus_act(
                 _ => (SemanticOutcome::Unsupported, SideEffect::None),
             }
         }
+        ID_FOCUS_PICK_SCROLL => match action {
+            SemanticAction::Scroll(arg) => {
+                let s = arg.trim();
+                let delta = if verb_eq(s, "up") || verb_eq(s, "prev") {
+                    -1
+                } else if verb_eq(s, "down") || verb_eq(s, "next") {
+                    1
+                } else {
+                    return (SemanticOutcome::Unsupported, SideEffect::None);
+                };
+                let _ = state.select_focus_picker_offset(delta);
+                (SemanticOutcome::Ok, SideEffect::None)
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, SideEffect::None),
+            _ => (SemanticOutcome::Unsupported, SideEffect::None),
+        },
         id if (ID_FOCUS_PICK_BASE..ID_FOCUS_PICK_BASE + FOCUS_PICKER_ROWS as u32).contains(&id) => {
             let row = (id - ID_FOCUS_PICK_BASE) as usize;
             let picker = state.focus_picker_indices();
@@ -1481,9 +2524,14 @@ fn handle_export_act(
             SemanticAction::Invoke => {
                 let today = state.today;
                 let saved = state.saved_files.clone();
+                let log = core::mem::replace(
+                    &mut state.sem_log,
+                    app_semantic::SemanticLogger::new("dayplan"),
+                );
                 *state = PlannerState::with_sample_data(today);
                 state.tab = ViewTab::Export;
                 state.saved_files = saved;
+                state.sem_log = log;
                 state.dirty = true;
                 state.status = String::from("Restored starter sample schedule");
                 (SemanticOutcome::Ok, SideEffect::None)
@@ -1496,6 +2544,7 @@ fn handle_export_act(
                 state.status = format!("Preview scrolled to line {}", state.ics_scroll + 1);
                 (SemanticOutcome::Ok, SideEffect::None)
             }
+            SemanticAction::Scroll(arg) => (handle_ics_scroll(state, arg), SideEffect::None),
             _ => (SemanticOutcome::Unsupported, SideEffect::None),
         },
         ID_EXP_SCROLL_DOWN => match action {
@@ -1506,6 +2555,7 @@ fn handle_export_act(
                 state.status = format!("Preview scrolled to line {}", state.ics_scroll + 1);
                 (SemanticOutcome::Ok, SideEffect::None)
             }
+            SemanticAction::Scroll(arg) => (handle_ics_scroll(state, arg), SideEffect::None),
             _ => (SemanticOutcome::Unsupported, SideEffect::None),
         },
         ID_EXP_PREVIEW_DOC => match action {
@@ -1513,6 +2563,7 @@ fn handle_export_act(
                 state.status = String::from("Focused iCalendar .ics preview (Up/Down to scroll)");
                 (SemanticOutcome::Ok, SideEffect::None)
             }
+            SemanticAction::Scroll(arg) => (handle_ics_scroll(state, arg), SideEffect::None),
             _ => (SemanticOutcome::Unsupported, SideEffect::None),
         },
         _ => (SemanticOutcome::NotFound, SideEffect::None),
@@ -1537,7 +2588,11 @@ mod tests {
     use super::*;
     use crate::engine::{Date, SavedFileInfo, DEFAULT_TODAY};
     use crate::layout::{HEIGHT, WIDTH};
-    use app_semantic::{is_alt_f4, MOD_ALT_BIT, ST_CHECKED, ST_FOCUSED, ST_INTERACTIVE, ST_SELECTED, VK_F4};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, is_alt_f4, LogKind,
+        SemanticLogger, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE, MOD_ALT_BIT,
+        SCHEMA_JSON_MAX, ST_CHECKED, ST_FOCUSED, ST_INTERACTIVE, ST_SELECTED, VK_F4,
+    };
 
     fn assert_unique_interactive_labels(tree: &SemanticTree) {
         let mut labels: Vec<&str> = Vec::new();
@@ -1554,25 +2609,154 @@ mod tests {
         }
     }
 
+    fn validate_json(s: &str) -> Result<(), String> {
+        struct P<'a> {
+            b: &'a [u8],
+            i: usize,
+        }
+        impl<'a> P<'a> {
+            fn ws(&mut self) {
+                while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t')
+                {
+                    self.i += 1;
+                }
+            }
+            fn peek(&self) -> Option<u8> {
+                self.b.get(self.i).copied()
+            }
+            fn val(&mut self) -> Result<(), String> {
+                self.ws();
+                match self.peek() {
+                    Some(b'{') => self.obj(),
+                    Some(b'[') => self.arr(),
+                    Some(b'"') => self.str(),
+                    Some(b'0'..=b'9' | b'-') => self.num(),
+                    Some(b't') if self.b[self.i..].starts_with(b"true") => {
+                        self.i += 4;
+                        Ok(())
+                    }
+                    Some(b'f') if self.b[self.i..].starts_with(b"false") => {
+                        self.i += 5;
+                        Ok(())
+                    }
+                    Some(b'n') if self.b[self.i..].starts_with(b"null") => {
+                        self.i += 4;
+                        Ok(())
+                    }
+                    other => Err(format!("unexpected {:?} at {}", other, self.i)),
+                }
+            }
+            fn obj(&mut self) -> Result<(), String> {
+                self.i += 1;
+                self.ws();
+                if self.peek() == Some(b'}') {
+                    self.i += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.ws();
+                    self.str()?;
+                    self.ws();
+                    if self.peek() != Some(b':') {
+                        return Err(format!("expected ':' at {}", self.i));
+                    }
+                    self.i += 1;
+                    self.val()?;
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b'}') => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        other => return Err(format!("expected ',' or '}}' at {}: {:?}", self.i, other)),
+                    }
+                }
+            }
+            fn arr(&mut self) -> Result<(), String> {
+                self.i += 1;
+                self.ws();
+                if self.peek() == Some(b']') {
+                    self.i += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.val()?;
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b']') => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        other => return Err(format!("expected ',' or ']' at {}: {:?}", self.i, other)),
+                    }
+                }
+            }
+            fn str(&mut self) -> Result<(), String> {
+                if self.peek() != Some(b'"') {
+                    return Err(format!("expected '\"' at {}", self.i));
+                }
+                self.i += 1;
+                while self.i < self.b.len() {
+                    match self.b[self.i] {
+                        b'"' => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        b'\\' => {
+                            self.i += 2;
+                        }
+                        c if c < 0x20 => return Err(format!("control char {} at {}", c, self.i)),
+                        _ => self.i += 1,
+                    }
+                }
+                Err(String::from("unterminated string"))
+            }
+            fn num(&mut self) -> Result<(), String> {
+                if self.peek() == Some(b'-') {
+                    self.i += 1;
+                }
+                let start = self.i;
+                while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                    self.i += 1;
+                }
+                if self.i == start {
+                    return Err(format!("bad number at {}", self.i));
+                }
+                Ok(())
+            }
+        }
+        let mut p = P { b: s.as_bytes(), i: 0 };
+        p.val()?;
+        p.ws();
+        if p.i != p.b.len() {
+            return Err(format!("trailing bytes at {}", p.i));
+        }
+        Ok(())
+    }
+
     #[test]
     fn semantic_tree_valid_on_all_tabs_and_edge_states() {
         let mut st = PlannerState::with_sample_data(DEFAULT_TODAY);
 
         // 1. Default Planner tab (December has 31 days + 6 tasks + selected task)
         let t_planner = build_semantic_tree(&st);
-        t_planner.assert_valid(WIDTH as i32, HEIGHT as i32);
+        t_planner.assert_valid_v3(WIDTH as i32, HEIGHT as i32);
         assert_unique_interactive_labels(&t_planner);
         assert!(t_planner.len() <= app_semantic::MAX_NODES);
+        assert!(t_planner.find(NID_APP_CTL).is_some());
+        assert!(t_planner.find(ID_TASK_SCROLL).is_some());
+        assert_eq!(t_planner.find(ID_TASK_ROW_BASE).unwrap().parent_id, ID_TASK_SCROLL);
         assert!(t_planner.find(ID_OUT_STATUS).is_some());
         assert!(t_planner.find(ID_OUT_HEADER_DATE).is_some());
         assert!(t_planner.find(ID_QUICK_INPUT).is_some());
         assert!(t_planner.find(ID_CAL_DAY_BASE + 25).is_some());
         assert!(t_planner.find(ID_CAL_DAY_BASE + 31).is_some());
-        // Ensure ListItem count stays <= 20 so compsrv's list viewport never truncates items
         let list_items = t_planner
             .nodes()
             .iter()
-            .filter(|n| n.role == app_semantic::Role::ListItem)
+            .filter(|n| n.role == Role::ListItem)
             .count();
         assert!(list_items <= 20, "ListItem count {list_items} exceeds 20-item viewport cap");
 
@@ -1583,14 +2767,14 @@ mod tests {
         assert!(st.add_draft_task());
         st.draft_focused = true;
         let t_dup = build_semantic_tree(&st);
-        t_dup.assert_valid(WIDTH as i32, HEIGHT as i32);
+        t_dup.assert_valid_v3(WIDTH as i32, HEIGHT as i32);
         assert_unique_interactive_labels(&t_dup);
         assert_ne!(t_dup.find(ID_QUICK_INPUT).unwrap().states & ST_FOCUSED, 0);
 
         // 3. Planner tab on an empty day (no tasks selected)
         st.select_date(Date::new(2026, 2, 14).unwrap());
         let t_empty = build_semantic_tree(&st);
-        t_empty.assert_valid(WIDTH as i32, HEIGHT as i32);
+        t_empty.assert_valid_v3(WIDTH as i32, HEIGHT as i32);
         assert_unique_interactive_labels(&t_empty);
         assert!(t_empty.find(ID_CAL_DAY_BASE + 28).is_some());
         assert!(t_empty.find(ID_CAL_DAY_BASE + 29).is_none());
@@ -1599,14 +2783,18 @@ mod tests {
         st.goto_today();
         st.tab = ViewTab::Focus;
         let t_focus = build_semantic_tree(&st);
-        t_focus.assert_valid(WIDTH as i32, HEIGHT as i32);
+        t_focus.assert_valid_v3(WIDTH as i32, HEIGHT as i32);
         assert_unique_interactive_labels(&t_focus);
-        assert!(t_focus.find(ID_OUT_FOCUS_CLOCK).unwrap().value.contains("25:00"));
+        let clk = t_focus.find(ID_OUT_FOCUS_CLOCK).unwrap();
+        assert_eq!(clk.role, Role::Slider);
+        assert_ne!(clk.states & CAP_ADJUST, 0);
+        assert!(clk.value.contains("25:00"));
         assert!(t_focus.find(ID_OUT_FOCUS_STATS).unwrap().value.contains("Sessions: 2"));
+        assert_eq!(t_focus.find(ID_FOCUS_PICK_BASE).unwrap().parent_id, ID_FOCUS_PICK_SCROLL);
 
         st.pomodoro.toggle_run();
         let t_focus_run = build_semantic_tree(&st);
-        t_focus_run.assert_valid(WIDTH as i32, HEIGHT as i32);
+        t_focus_run.assert_valid_v3(WIDTH as i32, HEIGHT as i32);
         assert!(t_focus_run.find(ID_OUT_FOCUS_CLOCK).unwrap().value.contains("RUNNING"));
         assert_ne!(t_focus.fingerprint(), t_focus_run.fingerprint());
 
@@ -1617,7 +2805,7 @@ mod tests {
             size: 2048,
         });
         let t_export = build_semantic_tree(&st);
-        t_export.assert_valid(WIDTH as i32, HEIGHT as i32);
+        t_export.assert_valid_v3(WIDTH as i32, HEIGHT as i32);
         assert_unique_interactive_labels(&t_export);
         assert!(t_export.find(ID_EXP_PREVIEW_DOC).unwrap().value.contains("BEGIN:VCALENDAR"));
         assert!(t_export.find(ID_OUT_EXP_FILES).unwrap().value.contains("schedule.ics"));
@@ -1627,7 +2815,6 @@ mod tests {
     fn semantic_act_supports_invoke_set_value_toggle_select_focus_and_not_found() {
         let mut st = PlannerState::with_sample_data(DEFAULT_TODAY);
 
-        // SetValue + Invoke on Quick-Add adds a new visible task
         assert_eq!(
             handle_semantic_act(&mut st, ID_QUICK_INPUT, SemanticAction::Focus),
             SemanticOutcome::Ok
@@ -1650,7 +2837,6 @@ mod tests {
         assert_eq!(st.tasks.len(), count_before + 1);
         assert!(st.tasks.iter().any(|t| t.title == "Semantic QA review"));
 
-        // Toggle checkbox on visible task row 0
         let first_id = st.tasks[st.visible_task_indices()[0]].id;
         let done_before = st.tasks.iter().find(|t| t.id == first_id).unwrap().done;
         assert_eq!(
@@ -1662,7 +2848,6 @@ mod tests {
             done_before
         );
 
-        // Select a calendar day cell (Dec 26)
         assert_eq!(
             handle_semantic_act(&mut st, ID_CAL_DAY_BASE + 26, SemanticAction::Select),
             SemanticOutcome::Ok
@@ -1674,7 +2859,6 @@ mod tests {
             0
         );
 
-        // Select Focus tab -> Toggle timer -> Select Deep preset -> Select picker item
         assert_eq!(
             handle_semantic_act(&mut st, ID_TAB_FOCUS, SemanticAction::Select),
             SemanticOutcome::Ok
@@ -1695,7 +2879,6 @@ mod tests {
             SemanticOutcome::Ok
         );
 
-        // Switch to Export tab -> Toggle VTODO checkbox -> Select SelectedDay scope
         assert_eq!(
             handle_semantic_act(&mut st, ID_TAB_EXPORT, SemanticAction::Invoke),
             SemanticOutcome::Ok
@@ -1714,21 +2897,19 @@ mod tests {
         );
         assert_eq!(st.ics_options.scope, IcsScope::SelectedDay);
 
-        // Unsupported action on existing node & NotFound for unknown/inactive IDs
         assert_eq!(
             handle_semantic_act(&mut st, ID_TAB_PLANNER, SemanticAction::SetValue("bad")),
             SemanticOutcome::Unsupported
         );
         assert_eq!(
             handle_semantic_act(&mut st, ID_QUICK_INPUT, SemanticAction::Focus),
-            SemanticOutcome::NotFound // inactive because we are on Export tab
+            SemanticOutcome::NotFound
         );
         assert_eq!(
             handle_semantic_act(&mut st, 999_999, SemanticAction::Invoke),
             SemanticOutcome::NotFound
         );
 
-        // Alt+F4 helper sanity check
         assert!(is_alt_f4(VK_F4, MOD_ALT_BIT));
         assert!(!is_alt_f4(VK_F4, 0));
     }
@@ -1737,7 +2918,6 @@ mod tests {
     fn semantic_act_detail_bar_filters_scrolling_and_side_effects() {
         let mut st = PlannerState::with_sample_data(DEFAULT_TODAY);
 
-        // Verify semantic_act_hint ("Open Focus Studio") uniquely matches one interactive node on launch
         let init_tree = build_semantic_tree(&st);
         let hint_matches: Vec<_> = init_tree
             .nodes()
@@ -1747,7 +2927,6 @@ mod tests {
         assert_eq!(hint_matches.len(), 1);
         assert_eq!(hint_matches[0].id, ID_MINI_POMO_FULL);
 
-        // Filter to Done, then add a new open task -> filter must auto-reset to All and task becomes visible
         assert_eq!(
             handle_semantic_act(&mut st, ID_FILTER_DONE, SemanticAction::Select),
             SemanticOutcome::Ok
@@ -1764,7 +2943,6 @@ mod tests {
         assert_eq!(st.filter, TaskFilter::All);
         assert_eq!(st.selected_task().unwrap().title, "Late task");
 
-        // Detail bar adjustments: +15m, -15m, Tag, Time, Focus, Done
         let orig_dur = st.selected_task().unwrap().duration_min;
         assert_eq!(
             handle_semantic_act(&mut st, ID_DETAIL_INC_DUR, SemanticAction::Invoke),
@@ -1789,7 +2967,6 @@ mod tests {
             SemanticOutcome::Ok
         );
 
-        // Toggle Open filter & mark task done -> selection remains valid
         assert_eq!(
             handle_semantic_act(&mut st, ID_FILTER_OPEN, SemanticAction::Select),
             SemanticOutcome::Ok
@@ -1798,9 +2975,8 @@ mod tests {
             handle_semantic_act(&mut st, ID_TASK_CHECK_BASE, SemanticAction::Toggle),
             SemanticOutcome::Ok
         );
-        build_semantic_tree(&st).assert_valid(WIDTH as i32, HEIGHT as i32);
+        build_semantic_tree(&st).assert_valid_v3(WIDTH as i32, HEIGHT as i32);
 
-        // Verify side effects for Pomodoro toggle, Export, Copy, Save
         let (out_pomo, eff_pomo) =
             handle_semantic_act_with_effect(&mut st, ID_MINI_POMO_TOGGLE, SemanticAction::Invoke);
         assert_eq!(out_pomo, SemanticOutcome::Ok);
@@ -1811,7 +2987,6 @@ mod tests {
         assert_eq!(out_exp, SemanticOutcome::Ok);
         assert_eq!(eff_exp, SideEffect::ExportIcs);
 
-        // Open Focus Studio via hint node -> switches cleanly to Focus tab
         assert_eq!(
             handle_semantic_act(&mut st, ID_MINI_POMO_FULL, SemanticAction::Invoke),
             SemanticOutcome::Ok
@@ -1830,9 +3005,8 @@ mod tests {
             handle_semantic_act(&mut st, ID_FOCUS_MINUS5, SemanticAction::Invoke),
             SemanticOutcome::Ok
         );
-        build_semantic_tree(&st).assert_valid(WIDTH as i32, HEIGHT as i32);
+        build_semantic_tree(&st).assert_valid_v3(WIDTH as i32, HEIGHT as i32);
 
-        // Export tab side effects + preview scroll
         let (out_tab, eff_tab) =
             handle_semantic_act_with_effect(&mut st, ID_TAB_EXPORT, SemanticAction::Select);
         assert_eq!(out_tab, SemanticOutcome::Ok);
@@ -1855,6 +3029,180 @@ mod tests {
             handle_semantic_act(&mut st, ID_EXP_PREVIEW_DOC, SemanticAction::Focus),
             SemanticOutcome::Ok
         );
-        build_semantic_tree(&st).assert_valid(WIDTH as i32, HEIGHT as i32);
+        build_semantic_tree(&st).assert_valid_v3(WIDTH as i32, HEIGHT as i32);
+    }
+
+    #[test]
+    fn semantic_v3_commands_scroll_adjust_and_set_value_fallback() {
+        let mut st = PlannerState::with_sample_data(DEFAULT_TODAY);
+        let tree = build_semantic_tree(&st);
+        let ctl = tree.find(NID_APP_CTL).expect("NID_APP_CTL missing");
+        assert_eq!(ctl.role, Role::Command);
+        assert_eq!(ctl.label, "DayPlan Control");
+        assert_ne!(ctl.states & (CAP_COMMAND | CAP_SET_VALUE), 0);
+        assert_ne!(tree.find(ID_TASK_SCROLL).unwrap().states & CAP_SCROLL, 0);
+
+        // Scroll on task list & Adjust on detail duration
+        assert_eq!(
+            handle_semantic_act(&mut st, ID_TASK_SCROLL, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, ID_DETAIL_INC_DUR, SemanticAction::Adjust("=90")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.selected_task().unwrap().duration_min, 90);
+
+        // Focus clock slider Adjust & SetValue, picker Scroll
+        assert_eq!(
+            handle_semantic_act(&mut st, ID_TAB_FOCUS, SemanticAction::Select),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, ID_OUT_FOCUS_CLOCK, SemanticAction::Adjust("=40")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.pomodoro.focus_min, 40);
+        assert_eq!(
+            handle_semantic_act(&mut st, ID_OUT_FOCUS_CLOCK, SemanticAction::Adjust("+5")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.pomodoro.focus_min, 45);
+        assert_eq!(
+            handle_semantic_act(&mut st, ID_FOCUS_PICK_SCROLL, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+
+        // Export preview Scroll
+        assert_eq!(
+            handle_semantic_act(&mut st, ID_TAB_EXPORT, SemanticAction::Select),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, ID_EXP_PREVIEW_DOC, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert!(st.ics_scroll > 0);
+        assert_eq!(
+            handle_semantic_act(&mut st, ID_EXP_PREVIEW_DOC, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.ics_scroll, 0);
+
+        // Exercise EVERY command verb on NID_APP_CTL
+        assert_eq!(COMMANDS.len(), 37);
+        let cmds: &[(&str, SideEffect)] = &[
+            ("tab planner", SideEffect::None),
+            ("date 2026-12-26", SideEffect::None),
+            ("date today", SideEffect::None),
+            ("month next", SideEffect::None),
+            ("month prev", SideEffect::None),
+            ("filter open", SideEffect::None),
+            ("filter all", SideEffect::None),
+            ("draft.time 16:00", SideEffect::None),
+            ("draft.priority high", SideEffect::None),
+            ("draft.category dev", SideEffect::None),
+            ("task.add \"Ship Semantic v3\" time=16:30 prio=high cat=dev", SideEffect::None),
+            ("task.select down", SideEffect::None),
+            ("task.toggle", SideEffect::None),
+            ("task.priority low", SideEffect::None),
+            ("task.category study", SideEffect::None),
+            ("task.time 11:00", SideEffect::None),
+            ("task.duration +30", SideEffect::None),
+            ("task.scroll top", SideEffect::None),
+            ("task.focus 0 open", SideEffect::None),
+            ("tab planner", SideEffect::None),
+            ("task.reschedule +1", SideEffect::None),
+            ("task.delete 0", SideEffect::None),
+            ("pomo.toggle", SideEffect::SyncClock),
+            ("pomo.reset", SideEffect::None),
+            ("pomo.skip", SideEffect::None),
+            ("pomo.phase focus", SideEffect::None),
+            ("pomo.preset sprint", SideEffect::None),
+            ("pomo.duration =20", SideEffect::None),
+            ("pomo.log", SideEffect::None),
+            ("tab export", SideEffect::RefreshFiles),
+            ("ics.scope month", SideEffect::None),
+            ("ics.vevent off", SideEffect::None),
+            ("ics.vevent on", SideEffect::None),
+            ("ics.vtodo toggle", SideEffect::None),
+            ("ics.done off", SideEffect::None),
+            ("ics.scroll down", SideEffect::None),
+            ("export_ics", SideEffect::ExportIcs),
+            ("copy_ics", SideEffect::CopyIcs),
+            ("save", SideEffect::SaveNow),
+            ("reset_sample", SideEffect::None),
+            ("help", SideEffect::None),
+            ("schema", SideEffect::None),
+            ("status", SideEffect::None),
+        ];
+        for &(cmd, expected_eff) in cmds {
+            let (out, eff) = handle_semantic_act_with_effect(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command(cmd),
+            );
+            assert_eq!(out, SemanticOutcome::Ok, "command failed: {cmd}");
+            assert_eq!(eff, expected_eff, "wrong side effect for: {cmd}");
+        }
+
+        // SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::SetValue("tab focus")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.tab, ViewTab::Focus);
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "unknown", "tab bad", "date invalid", "filter bad", "pomo.preset ultra", "ics.scope week"] {
+            assert_eq!(
+                handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {bad:?}"
+            );
+        }
+        build_semantic_tree(&st).assert_valid_v3(WIDTH as i32, HEIGHT as i32);
+    }
+
+    #[test]
+    fn semantic_logger_bounded_and_redacted_contract() {
+        let mut st = PlannerState::with_sample_data(DEFAULT_TODAY);
+        let tree = build_semantic_tree(&st);
+        let mut logger = core::mem::replace(&mut st.sem_log, SemanticLogger::new("dayplan"));
+
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            9,
+            Some(SemanticAction::SetValue("pomo.preset deep")),
+            &mut logger,
+            2000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut st, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(st.pomodoro.focus_min, 50);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().target, "DayPlan Control");
+
+        assert_logger_bounded_and_redacted(&mut logger);
+        st.sem_log = logger;
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_synced_with_disk() {
+        let st = PlannerState::with_sample_data(DEFAULT_TODAY);
+        let js = schema_json(&st);
+        assert!(js.len() <= SCHEMA_JSON_MAX, "schema exceeds 8 KiB: {}", js.len());
+        validate_json(&js).expect("schema_json must be valid JSON");
+        assert!(js.contains("\"app_id\":\"dayplan\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(js.contains(&needle), "schema missing verb {}", cmd.verb);
+        }
+
+        let disk = include_str!("../semantic.schema.json").trim();
+        validate_json(disk).expect("disk semantic.schema.json must be valid JSON");
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(disk, js, "semantic.schema.json out of sync with schema_json()");
     }
 }

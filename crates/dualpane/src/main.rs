@@ -17,6 +17,7 @@ mod semantic;
 mod app {
     use alloc::{format, string::String};
 
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
     use gui_core::Font8x16;
     use uitk::{vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use userlib::syscall;
@@ -29,7 +30,7 @@ mod app {
 
     use crate::{
         engine::{
-            CommanderEngine, ModalState, PreviewMode, StatusKind, APPS_DIR, HOME_DIR,
+            now_ms, CommanderEngine, ModalState, PreviewMode, StatusKind, APPS_DIR, HOME_DIR,
             WORKSPACE_DIR, WORKSPACE_DOCS_DIR,
         },
         layout::{
@@ -39,7 +40,15 @@ mod app {
         },
         native_fs::NativeFs,
         render,
-        semantic,
+        semantic::{
+            self, NID_APP_CTL, NODE_BTN_REFRESH, NODE_BTN_SWAP, NODE_BTN_SYNC, NODE_CHK_HIDDEN,
+            NODE_CHK_PREVIEW, NODE_FILTER_BOX, NODE_FILTER_CLEAR, NODE_FKEY_COPY, NODE_FKEY_DELETE,
+            NODE_FKEY_EDIT, NODE_FKEY_MKDIR, NODE_FKEY_MOVE, NODE_FKEY_RENAME, NODE_FKEY_VIEW,
+            NODE_LEFT_LIST, NODE_LEFT_ROW_BASE, NODE_PANE_LEFT, NODE_PANE_RIGHT,
+            NODE_PREVIEW_COPY_PATH, NODE_PREVIEW_HEX_MODE, NODE_PREVIEW_INSPECT,
+            NODE_PREVIEW_TEXT_MODE, NODE_RIGHT_LIST, NODE_RIGHT_ROW_BASE, NODE_TAB_APPS,
+            NODE_TAB_DOCS, NODE_TAB_HOME, NODE_TAB_WORK,
+        },
     };
 
     const VK_F2: u16 = VK_F1 + 1;
@@ -91,6 +100,23 @@ mod app {
             tree.commit_if_changed(client, win, &mut self.semantic_hash);
         }
 
+        fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+            self.engine.sem_log.record(
+                now_ms(),
+                NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::Human,
+                false,
+                true,
+                "app.exit",
+                "dualpane",
+                reason,
+            );
+            let _ = self.engine.sem_log.flush_to_os(client, wid);
+        }
+
         fn visible_rows(&self) -> usize {
             self.layout.left.visible_rows
         }
@@ -110,24 +136,29 @@ mod app {
         }
 
         fn handle_toolbar(&mut self, act: ToolbarAction) {
+            let ts = now_ms();
             let vr = self.visible_rows();
             let side = self.engine.active;
             match act {
                 ToolbarAction::GoHome => {
                     self.engine.navigate_pane(&self.fs, side, HOME_DIR, None, vr);
                     self.engine.save_state(&mut self.fs);
+                    self.engine.sem_log.log_human(ts, NODE_TAB_HOME, "cd", HOME_DIR, "bookmark");
                 }
                 ToolbarAction::GoWork => {
                     self.engine.navigate_pane(&self.fs, side, WORKSPACE_DIR, None, vr);
                     self.engine.save_state(&mut self.fs);
+                    self.engine.sem_log.log_human(ts, NODE_TAB_WORK, "cd", WORKSPACE_DIR, "bookmark");
                 }
                 ToolbarAction::GoDocs => {
                     self.engine.navigate_pane(&self.fs, side, WORKSPACE_DOCS_DIR, None, vr);
                     self.engine.save_state(&mut self.fs);
+                    self.engine.sem_log.log_human(ts, NODE_TAB_DOCS, "cd", WORKSPACE_DOCS_DIR, "bookmark");
                 }
                 ToolbarAction::GoApps => {
                     self.engine.navigate_pane(&self.fs, side, APPS_DIR, None, vr);
                     self.engine.save_state(&mut self.fs);
+                    self.engine.sem_log.log_human(ts, NODE_TAB_APPS, "cd", APPS_DIR, "bookmark");
                 }
                 ToolbarAction::FocusFilter => {
                     self.engine.filter_focused = true;
@@ -135,44 +166,73 @@ mod app {
                         "Type to filter active pane • Enter to keep • Esc to clear",
                         StatusKind::Info,
                     );
+                    self.engine.sem_log.log_human(ts, NODE_FILTER_BOX, "focus", "filter", "active");
                 }
                 ToolbarAction::ClearFilter => {
                     self.engine.clear_filter(&self.fs, vr);
+                    self.engine.sem_log.log_human(ts, NODE_FILTER_CLEAR, "filter", "clear", "ok");
                 }
                 ToolbarAction::SwapPanes => {
                     self.engine.swap_panes(&self.fs, vr);
                     self.engine.save_state(&mut self.fs);
+                    self.engine.sem_log.log_human(ts, NODE_BTN_SWAP, "swap", "panes", "ok");
                 }
                 ToolbarAction::SyncPanes => {
                     self.engine.sync_pane_to(&self.fs, side, vr);
                     self.engine.save_state(&mut self.fs);
+                    self.engine.sem_log.log_human(ts, NODE_BTN_SYNC, "sync", "panes", "ok");
                 }
                 ToolbarAction::ToggleHidden => {
                     self.engine.toggle_hidden(&self.fs, vr);
                     self.engine.save_state(&mut self.fs);
+                    self.engine.sem_log.log_human(ts, NODE_CHK_HIDDEN, "toggle", "hidden", if self.engine.show_hidden { "on" } else { "off" });
                 }
                 ToolbarAction::TogglePreview => {
                     let next_layout = AppLayout::compute(!self.engine.preview_open);
                     self.engine.toggle_preview(&self.fs, next_layout.left.visible_rows);
                     self.sync_layout();
                     self.engine.save_state(&mut self.fs);
+                    self.engine.sem_log.log_human(ts, NODE_CHK_PREVIEW, "toggle", "preview", if self.engine.preview_open { "on" } else { "off" });
                 }
                 ToolbarAction::Refresh => {
                     self.engine.reload_both(&self.fs, vr);
                     self.engine.set_status("Reloaded both panes from /home", StatusKind::Info);
+                    self.engine.sem_log.log_human(ts, NODE_BTN_REFRESH, "refresh", "panes", "ok");
                 }
             }
         }
 
         fn handle_fkey(&mut self, act: FKeyAction) {
+            let ts = now_ms();
             match act {
-                FKeyAction::View => self.engine.open_viewer(&self.fs),
-                FKeyAction::Edit => self.engine.open_editor(&self.fs),
-                FKeyAction::Copy => self.engine.open_copy_modal(),
-                FKeyAction::Move => self.engine.open_move_modal(),
-                FKeyAction::Rename => self.engine.open_rename_modal(),
-                FKeyAction::MkDir => self.engine.open_mkdir_modal(),
-                FKeyAction::Delete => self.engine.open_delete_modal(),
+                FKeyAction::View => {
+                    self.engine.open_viewer(&self.fs);
+                    self.engine.sem_log.log_human(ts, NODE_FKEY_VIEW, "fkey", "view", &self.engine.preview.name.clone());
+                }
+                FKeyAction::Edit => {
+                    self.engine.open_editor(&self.fs);
+                    self.engine.sem_log.log_human(ts, NODE_FKEY_EDIT, "fkey", "edit", &self.engine.preview.name.clone());
+                }
+                FKeyAction::Copy => {
+                    self.engine.open_copy_modal();
+                    self.engine.sem_log.log_human(ts, NODE_FKEY_COPY, "fkey", "copy", "open");
+                }
+                FKeyAction::Move => {
+                    self.engine.open_move_modal();
+                    self.engine.sem_log.log_human(ts, NODE_FKEY_MOVE, "fkey", "move", "open");
+                }
+                FKeyAction::Rename => {
+                    self.engine.open_rename_modal();
+                    self.engine.sem_log.log_human(ts, NODE_FKEY_RENAME, "fkey", "rename", "open");
+                }
+                FKeyAction::MkDir => {
+                    self.engine.open_mkdir_modal();
+                    self.engine.sem_log.log_human(ts, NODE_FKEY_MKDIR, "fkey", "mkdir", "open");
+                }
+                FKeyAction::Delete => {
+                    self.engine.open_delete_modal();
+                    self.engine.sem_log.log_human(ts, NODE_FKEY_DELETE, "fkey", "delete", "open");
+                }
             }
         }
 
@@ -188,6 +248,7 @@ mod app {
                 return false;
             };
 
+            let ts = now_ms();
             let vr = self.visible_rows();
             match hit {
                 HitTarget::Toolbar(act) if !right_btn => {
@@ -199,6 +260,7 @@ mod app {
                     self.engine.filter_focused = false;
                     self.engine.go_parent(&self.fs, side, vr);
                     self.engine.save_state(&mut self.fs);
+                    self.engine.sem_log.log_human(ts, if side == PaneSide::Left { NODE_PANE_LEFT } else { NODE_PANE_RIGHT }, "cd", "..", &self.engine.pane(side).cwd.clone());
                     true
                 }
                 HitTarget::PaneEqual(side) if !right_btn => {
@@ -206,17 +268,25 @@ mod app {
                     self.engine.filter_focused = false;
                     self.engine.sync_pane_to(&self.fs, side, vr);
                     self.engine.save_state(&mut self.fs);
+                    self.engine.sem_log.log_human(ts, NODE_BTN_SYNC, "sync", "pane", &self.engine.pane(side).cwd.clone());
                     true
                 }
                 HitTarget::PaneSort(side, col) if !right_btn => {
                     self.engine.filter_focused = false;
                     self.engine.set_sort(&self.fs, side, col, vr);
                     self.engine.save_state(&mut self.fs);
+                    self.engine.sem_log.log_human(ts, if side == PaneSide::Left { NODE_PANE_LEFT } else { NODE_PANE_RIGHT }, "sort", "pane", &self.engine.status.clone());
                     true
                 }
                 HitTarget::PaneRow(side, row_i) => {
+                    let row_nid = if side == PaneSide::Left {
+                        NODE_LEFT_ROW_BASE + row_i as u32
+                    } else {
+                        NODE_RIGHT_ROW_BASE + row_i as u32
+                    };
                     if right_btn {
                         self.engine.toggle_mark_at(&self.fs, side, row_i, vr);
+                        self.engine.sem_log.log_human(ts, row_nid, "mark", "row", &self.engine.status.clone());
                         return true;
                     }
                     let now = syscall::ticks();
@@ -229,35 +299,44 @@ mod app {
                             self.engine.last_click = None;
                             self.engine.enter_selected(&self.fs, vr);
                             self.engine.save_state(&mut self.fs);
+                            self.engine.sem_log.log_human(ts, row_nid, "open", &self.engine.preview.name.clone(), "dblclick");
                         } else {
                             self.engine.last_click = Some((side, idx, now));
+                            self.engine.sem_log.log_human(ts, row_nid, "select", &self.engine.preview.name.clone(), "click");
                         }
                     }
                     true
                 }
                 HitTarget::PaneBody(side) => {
                     self.engine.switch_pane(&self.fs, side);
+                    self.engine.sem_log.log_human(ts, if side == PaneSide::Left { NODE_PANE_LEFT } else { NODE_PANE_RIGHT }, "pane", "switch", &self.engine.pane(side).cwd.clone());
                     true
                 }
                 HitTarget::Preview(act) if !right_btn => {
                     self.engine.filter_focused = false;
                     match act {
-                        PreviewAction::Inspect => self.engine.open_viewer(&self.fs),
+                        PreviewAction::Inspect => {
+                            self.engine.open_viewer(&self.fs);
+                            self.engine.sem_log.log_human(ts, NODE_PREVIEW_INSPECT, "preview", "inspect", &self.engine.preview.name.clone());
+                        }
                         PreviewAction::CopyPath => {
                             let path = self.engine.preview.path.clone();
                             if !path.is_empty() {
                                 self.copy_to_clipboard(&path, "path");
+                                self.engine.sem_log.log_human(ts, NODE_PREVIEW_COPY_PATH, "copy_path", &path, "ok");
                             }
                         }
                         PreviewAction::ModeText => {
                             self.engine.preview_mode = PreviewMode::Text;
                             self.engine.set_status("Preview mode: Text", StatusKind::Info);
                             self.engine.save_state(&mut self.fs);
+                            self.engine.sem_log.log_human(ts, NODE_PREVIEW_TEXT_MODE, "preview", "mode", "text");
                         }
                         PreviewAction::ModeHex => {
                             self.engine.preview_mode = PreviewMode::Hex;
                             self.engine.set_status("Preview mode: Hex", StatusKind::Info);
                             self.engine.save_state(&mut self.fs);
+                            self.engine.sem_log.log_human(ts, NODE_PREVIEW_HEX_MODE, "preview", "mode", "hex");
                         }
                     }
                     true
@@ -377,12 +456,15 @@ mod app {
                 ModalState::None => {}
                 _ => return false,
             }
+            let ts = now_ms();
             let vr = self.visible_rows();
             if self.layout.left.frame.contains_point(x, y) {
                 self.engine.scroll_pane(crate::layout::PaneSide::Left, step, vr);
+                self.engine.sem_log.log_human(ts, NODE_LEFT_LIST, "wheel.scroll", "left_pane", &format!("offset={}", self.engine.left.scroll));
                 true
             } else if self.layout.right.frame.contains_point(x, y) {
                 self.engine.scroll_pane(crate::layout::PaneSide::Right, step, vr);
+                self.engine.sem_log.log_human(ts, NODE_RIGHT_LIST, "wheel.scroll", "right_pane", &format!("offset={}", self.engine.right.scroll));
                 true
             } else {
                 false
@@ -707,6 +789,7 @@ mod app {
         let font = Font8x16::embedded();
         let mut app = App::new();
         app.draw(&mut client, &mut win, &font);
+        let _ = app.engine.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -718,10 +801,12 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => {
                         app.engine.save_state(&mut app.fs);
+                        app.log_exit(&mut client, win.wid, "disconnected");
                         return 0;
                     }
                     UiEvent::CloseRequest(_) => {
                         app.engine.save_state(&mut app.fs);
+                        app.log_exit(&mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -734,11 +819,21 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::SemanticAct(act) => {
+                        let ts = now_ms();
+                        let act_id = act.act_id;
+                        let pre_tree = semantic::build_semantic_tree(&app.engine, &app.layout);
                         let mut effects = semantic::SemanticSideEffects::default();
-                        let handled = app_semantic::dispatch_semantic_act(
+                        let mut log_for_dispatch = core::mem::replace(
+                            &mut app.engine.sem_log,
+                            SemanticLogger::new("dualpane"),
+                        );
+                        let handled = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut log_for_dispatch,
+                            ts,
+                            Some(&pre_tree),
                             |nid, action| {
                                 semantic::handle_semantic_act(
                                     &mut app.engine,
@@ -750,6 +845,24 @@ mod app {
                                 )
                             },
                         );
+                        let inner_logs =
+                            core::mem::replace(&mut app.engine.sem_log, log_for_dispatch);
+                        for e in inner_logs.entries() {
+                            app.engine.sem_log.record(
+                                e.ts_ms,
+                                e.node_id,
+                                if e.act_id != 0 { e.act_id } else { act_id },
+                                e.kind,
+                                e.level,
+                                e.actor,
+                                e.sensitive,
+                                e.no_coalesce,
+                                &e.verb,
+                                &e.target,
+                                &e.detail,
+                            );
+                        }
+                        let _ = app.engine.sem_log.flush_to_os(&mut client, win.wid);
                         if handled {
                             app.hover = None;
                             app.modal_hover = None;
@@ -765,15 +878,27 @@ mod app {
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
                             app.engine.save_state(&mut app.fs);
+                            app.log_exit(&mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
-                        redraw |= app.handle_key(k.vk, k.modifiers);
+                        let handled = app.handle_key(k.vk, k.modifiers);
+                        if handled {
+                            app.engine.sem_log.log_human(
+                                now_ms(),
+                                NID_APP_CTL,
+                                "key.act",
+                                "dualpane",
+                                &app.engine.status.clone(),
+                            );
+                        }
+                        redraw |= handled;
                     }
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
                                 app.engine.save_state(&mut app.fs);
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -846,6 +971,7 @@ mod app {
             } else if (win.x, win.y) != app.last_win_pos {
                 app.publish_semantic(&mut client, &win);
             }
+            let _ = app.engine.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 app.engine.save_state(&mut app.fs);
@@ -858,4 +984,12 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let mut fs = engine::MemoryFs::with_starter_tree();
+        let mut eng = engine::CommanderEngine::new();
+        let layout = layout::AppLayout::compute(true);
+        eng.init_and_seed(&mut fs, layout.left.visible_rows);
+        println!("{}", semantic::schema_json(&eng, &layout));
+    }
+}

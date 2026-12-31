@@ -4,6 +4,7 @@
 //!   3D LUT, 24-level Undo/Redo history, and `FsBackend` industry format interop.
 
 use alloc::{format, string::String, vec, vec::Vec};
+use app_semantic::SemanticLogger;
 use studio_io::{decode_image, encode_png, FsBackend, RgbaImage};
 
 use crate::grade::{apply_grade_to_image, bake_default_cube_lut, GradePipeline};
@@ -58,6 +59,7 @@ pub struct ColorGradeDoc {
     pub focus: FocusField,
     pub dirty: bool,
     pub status: String,
+    pub sem_log: SemanticLogger,
 
     pub hover_pixel: Option<(u32, u32, (u8, u8, u8))>,
     pub drag: Option<ActiveDrag>,
@@ -106,6 +108,7 @@ impl ColorGradeDoc {
             focus: FocusField::None,
             dirty: false,
             status: String::from("Teal & Orange active | Cinema Still 420x236 | Drag wheels or press W for Wipe"),
+            sem_log: SemanticLogger::new("colorgrade"),
             hover_pixel: None,
             drag: None,
             drag_start_grade: None,

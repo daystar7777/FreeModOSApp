@@ -1,22 +1,29 @@
-//! Cross-target OS-Native Semantic UI tree builder & `OP_SEMANTIC_ACT` dispatcher
-//! for DesignStudio Pro (39–63 labeled interactive controls across all tabs,
-//! strictly `<= 96` bounded nodes, verified via `tree.assert_valid(WIN_W, WIN_H)`).
+//! Cross-target OS-Native Semantic UI v3 tree builder, declarative command schema,
+//! and `OP_SEMANTIC_ACT` dispatcher for DesignStudio Pro.
 //!
 //! Compiles on BOTH host (`cargo test`) and bare-metal FreeModOS (`x86_64-unknown-none`).
 
 use alloc::{format, string::String};
-use app_semantic::{SemanticAction, SemanticOutcome, SemanticTree};
+use app_semantic::{
+    format_schema_json, parse_adjust_delta, parse_command_line, parse_kv_arg, verb_eq, CommandSpec,
+    LogActor, Role, SemanticAction, SemanticLogger, SemanticOutcome, SemanticTree, CAP_ADJUST,
+    CAP_INVOKE, CAP_SET_VALUE, ST_ENABLED, ST_INTERACTIVE, ST_VISIBLE,
+};
+
+pub use app_semantic::NID_APP_CTL;
 
 use crate::{
     engine::{
-        DesignEngine, FocusField, HitTarget, InspectorTab, PendingIo, FILES_VISIBLE, FRAME_VISIBLE,
-        PAGE_VISIBLE,
+        ColorTarget, DesignEngine, FocusField, HitTarget, InspectorTab, PendingIo, StatusKind,
+        FILES_VISIBLE, FRAME_VISIBLE, PAGE_VISIBLE,
     },
-    model::{FrameKind, PagePreset, TextAlign, ViewMode},
+    model::{
+        FrameKind, ImageMotif, PagePreset, Rgb, TextAlign, TextStyle, ViewMode, EDITORIAL_SWATCHES,
+    },
 };
 
 pub mod ids {
-    // Top Toolbar (10..25)
+    // Top Toolbar (10..25) — ID 1 is reserved for NID_APP_CTL
     pub const BTN_NEW: u32 = 10;
     pub const BTN_SAVE: u32 = 11;
     pub const BTN_PDF: u32 = 12;
@@ -34,7 +41,7 @@ pub mod ids {
     pub const BTN_REDO: u32 = 24;
     pub const BTN_MASTER: u32 = 25;
 
-    // Left Sidebar: Pages & Add Frame Palette (30..49)
+    // Left Sidebar: Pages & Add Frame Palette (30..44)
     pub const LIST_PAGES: u32 = 30;
     pub const BTN_PAGE_UP: u32 = 31;
     pub const BTN_PAGE_DOWN: u32 = 32;
@@ -47,15 +54,16 @@ pub mod ids {
     pub const BTN_ADD_IMAGE: u32 = 43;
     pub const BTN_ADD_RULE: u32 = 44;
 
-    // Center Publication Canvas Document (50)
+    // Center Publication Canvas (50)
     pub const DOC_PUBLICATION: u32 = 50;
 
-    // Right Inspector Tabs (55..57)
+    // Right Inspector Tabs (55..57) & Frame ScrollArea (58)
     pub const TAB_FRAME: u32 = 55;
     pub const TAB_LAYOUT: u32 = 56;
     pub const TAB_FILES: u32 = 57;
+    pub const LIST_FRAMES: u32 = 58;
 
-    // Frame Inspector Tab (60..91)
+    // Frame Inspector Tab (60..89)
     pub const FRAME_ITEM_BASE: u32 = 60; // 60..63
     pub const INPUT_FRAME_TEXT: u32 = 64;
     pub const BTN_STYLE: u32 = 65;
@@ -79,7 +87,7 @@ pub mod ids {
     pub const BTN_DUP_FRAME: u32 = 88;
     pub const BTN_DEL_FRAME: u32 = 89;
 
-    // Layout / Master Page Inspector Tab (100..116)
+    // Layout / Master Page Inspector Tab (100..118)
     pub const CHK_MASTER: u32 = 100;
     pub const INPUT_MASTER_HDR: u32 = 101;
     pub const INPUT_MASTER_FTR: u32 = 102;
@@ -97,8 +105,10 @@ pub mod ids {
     pub const CHK_GUIDES: u32 = 114;
     pub const CHK_CROP: u32 = 115;
     pub const CHK_SPREAD: u32 = 116;
+    pub const SLIDER_MARGIN: u32 = 117;
+    pub const SLIDER_GUTTER: u32 = 118;
 
-    // Files Inspector Tab (120..135)
+    // Files Inspector Tab (120..134)
     pub const INPUT_FILE_PATH: u32 = 120;
     pub const BTN_FILES_SAVE: u32 = 121;
     pub const BTN_FILES_PDF: u32 = 122;
@@ -106,17 +116,279 @@ pub mod ids {
     pub const BTN_FILES_PNG: u32 = 124;
     pub const BTN_FILES_REFRESH: u32 = 125;
     pub const FILE_ITEM_BASE: u32 = 126; // 126..133
+    pub const LIST_FILES: u32 = 134;
 
     // Status Bar (199)
     pub const INFO_STATUS: u32 = 199;
 }
 
-/// Build the deterministic semantic tree matching exact painted window rects.
+/// Complete declarative Semantic Control v3 command surface for DesignStudio Pro.
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        verb: "pub.new",
+        args: "",
+        summary: "Create blank publication",
+    },
+    CommandSpec {
+        verb: "pub.title",
+        args: "<TEXT>",
+        summary: "Set publication title",
+    },
+    CommandSpec {
+        verb: "page.select",
+        args: "<1..N|prev|next|first|last>",
+        summary: "Navigate to page",
+    },
+    CommandSpec {
+        verb: "page.add",
+        args: "",
+        summary: "Insert editorial page",
+    },
+    CommandSpec {
+        verb: "page.dup",
+        args: "",
+        summary: "Duplicate active page",
+    },
+    CommandSpec {
+        verb: "page.delete",
+        args: "",
+        summary: "Delete active page",
+    },
+    CommandSpec {
+        verb: "page.move",
+        args: "<up|down>",
+        summary: "Reorder active page",
+    },
+    CommandSpec {
+        verb: "view",
+        args: "<single|spread|toggle>",
+        summary: "Toggle spread view",
+    },
+    CommandSpec {
+        verb: "guides",
+        args: "<on|off|toggle>",
+        summary: "Toggle column guides",
+    },
+    CommandSpec {
+        verb: "crop",
+        args: "<on|off|toggle>",
+        summary: "Toggle crop marks",
+    },
+    CommandSpec {
+        verb: "preset",
+        args: "<next|a4|letter|magazine>",
+        summary: "Set page size preset",
+    },
+    CommandSpec {
+        verb: "columns",
+        args: "<1|2|3|next|+1|-1>",
+        summary: "Set column grid count",
+    },
+    CommandSpec {
+        verb: "margins",
+        args: "<+N|-N|=N|inc|dec|min|max>",
+        summary: "Adjust page margins (pt)",
+    },
+    CommandSpec {
+        verb: "gutter",
+        args: "<+N|-N|=N|inc|dec|min|max>",
+        summary: "Adjust column gutter (pt)",
+    },
+    CommandSpec {
+        verb: "master",
+        args: "<on|off|toggle>",
+        summary: "Toggle master page",
+    },
+    CommandSpec {
+        verb: "master.header",
+        args: "<TEXT>",
+        summary: "Set master running header",
+    },
+    CommandSpec {
+        verb: "master.footer",
+        args: "<TEXT>",
+        summary: "Set master running footer",
+    },
+    CommandSpec {
+        verb: "master.folio",
+        args: "<on|off|toggle>",
+        summary: "Toggle auto folio numbers",
+    },
+    CommandSpec {
+        verb: "frame.select",
+        args: "<idx>",
+        summary: "Select frame (0-based)",
+    },
+    CommandSpec {
+        verb: "frame.add",
+        args: "<text|shape|quote|image|rule>",
+        summary: "Add layout frame",
+    },
+    CommandSpec {
+        verb: "frame.text",
+        args: "<TEXT>",
+        summary: "Set selected frame text",
+    },
+    CommandSpec {
+        verb: "frame.style",
+        args: "<next|display|heading|subhead|body|caption|pullquote>",
+        summary: "Set style or image motif",
+    },
+    CommandSpec {
+        verb: "frame.align",
+        args: "<left|center|right>",
+        summary: "Set text alignment",
+    },
+    CommandSpec {
+        verb: "frame.link",
+        args: "[toggle|unlink]",
+        summary: "Link/unlink text overflow",
+    },
+    CommandSpec {
+        verb: "frame.color",
+        args: "[text|fill|stroke] <0..5|#RRGGBB|none>",
+        summary: "Set frame color",
+    },
+    CommandSpec {
+        verb: "frame.z",
+        args: "<up|down>",
+        summary: "Adjust frame Z-order",
+    },
+    CommandSpec {
+        verb: "frame.move",
+        args: "dx=<N> dy=<N> | x=<N> y=<N>",
+        summary: "Move selected frame",
+    },
+    CommandSpec {
+        verb: "frame.resize",
+        args: "dw=<N> dh=<N> | w=<N> h=<N>",
+        summary: "Resize selected frame",
+    },
+    CommandSpec {
+        verb: "frame.snap",
+        args: "",
+        summary: "Snap frame to column",
+    },
+    CommandSpec {
+        verb: "frame.dup",
+        args: "",
+        summary: "Duplicate selected frame",
+    },
+    CommandSpec {
+        verb: "frame.delete",
+        args: "",
+        summary: "Delete selected frame",
+    },
+    CommandSpec {
+        verb: "tab",
+        args: "<frame|layout|files>",
+        summary: "Switch inspector tab",
+    },
+    CommandSpec {
+        verb: "undo",
+        args: "",
+        summary: "Undo last edit",
+    },
+    CommandSpec {
+        verb: "redo",
+        args: "",
+        summary: "Redo undone edit",
+    },
+    CommandSpec {
+        verb: "file.path",
+        args: "<PATH>",
+        summary: "Set .dpub file path",
+    },
+    CommandSpec {
+        verb: "file.refresh",
+        args: "",
+        summary: "Scan /home for .dpub",
+    },
+    CommandSpec {
+        verb: "file.open",
+        args: "[PATH]",
+        summary: "Load .dpub publication",
+    },
+    CommandSpec {
+        verb: "file.save",
+        args: "[PATH]",
+        summary: "Save .dpub publication",
+    },
+    CommandSpec {
+        verb: "export.pdf",
+        args: "[PATH]",
+        summary: "Export multi-page PDF 1.4",
+    },
+    CommandSpec {
+        verb: "export.svg",
+        args: "[PATH]",
+        summary: "Export SVG 1.1 page/spread",
+    },
+    CommandSpec {
+        verb: "export.png",
+        args: "[PATH]",
+        summary: "Export PNG raster preview",
+    },
+    CommandSpec {
+        verb: "help",
+        args: "",
+        summary: "Show command summary",
+    },
+    CommandSpec {
+        verb: "schema",
+        args: "",
+        summary: "Report Semantic v3 schema",
+    },
+    CommandSpec {
+        verb: "status",
+        args: "",
+        summary: "Refresh status summary",
+    },
+];
+
+/// Format compact valid Semantic Control v3 JSON schema (`<= 8 KiB`) for DesignStudio Pro.
+pub fn schema_json(eng: &DesignEngine) -> String {
+    let tree = build_semantic_tree(eng);
+    format_schema_json("designstudio", env!("CARGO_PKG_VERSION"), COMMANDS, &tree)
+}
+
+/// Merge entries recorded during `dispatch_semantic_act_logged` back into `DesignEngine::sem_log`.
+pub fn merge_semantic_log(dst: &mut SemanticLogger, src: &SemanticLogger, fallback_act_id: u32) {
+    for e in src.entries() {
+        dst.record(
+            e.ts_ms,
+            e.node_id,
+            if e.act_id != 0 { e.act_id } else { fallback_act_id },
+            e.kind,
+            e.level,
+            e.actor,
+            e.sensitive,
+            e.no_coalesce,
+            &e.verb,
+            &e.target,
+            &e.detail,
+        );
+    }
+}
+
+/// Build the deterministic Semantic UI v3 tree matching exact painted window rects.
 pub fn build_semantic_tree(eng: &DesignEngine) -> SemanticTree {
     let mut tree = SemanticTree::new();
     let lay = eng.layout();
     let total_pages = eng.page_count();
     let page = eng.active_page();
+
+    // 0. Root Command/Action Controller (NID_APP_CTL = 1)
+    let ctl_summary = format!(
+        "Pg {}/{} | {} | {} | {} cols | {}",
+        eng.current_page + 1,
+        total_pages,
+        eng.pub_doc.preset.name(),
+        eng.view_mode.name(),
+        eng.pub_doc.guides.columns,
+        eng.status_msg
+    );
+    tree.app_control(lay.app_control_rect(), "DesignStudio Control", &ctl_summary);
 
     // --- Top Toolbar (16 interactive controls) ---
     tree.button(ids::BTN_NEW, lay.btn_new, "New Publication", true, false);
@@ -157,8 +429,15 @@ pub fn build_semantic_tree(eng: &DesignEngine) -> SemanticTree {
     );
     let preset_lbl = format!("Page Preset: {}", eng.pub_doc.preset.name());
     tree.button(ids::BTN_PRESET, lay.btn_preset, &preset_lbl, true, false);
-    let cols_lbl = format!("Columns: {}", eng.pub_doc.guides.columns);
-    tree.button(ids::BTN_COLS, lay.btn_cols, &cols_lbl, true, false);
+    let cols_val = format!("{} col", eng.pub_doc.guides.columns);
+    tree.push(
+        ids::BTN_COLS,
+        Role::Slider,
+        ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_INVOKE | CAP_ADJUST | CAP_SET_VALUE,
+        lay.btn_cols,
+        "Columns",
+        &cols_val,
+    );
     tree.button(ids::BTN_UNDO, lay.btn_undo, "Undo", eng.can_undo(), false);
     tree.button(ids::BTN_REDO, lay.btn_redo, "Redo", eng.can_redo(), false);
     tree.button(
@@ -169,9 +448,9 @@ pub fn build_semantic_tree(eng: &DesignEngine) -> SemanticTree {
         eng.pub_doc.master.enabled,
     );
 
-    // --- Left Sidebar: Pages & Add Frame Palette ---
-    let pages_val = format!("{total_pages} pages");
-    tree.list(ids::LIST_PAGES, lay.pages_hdr, "Pages List", &pages_val);
+    // --- Left Sidebar: Pages ScrollArea & Add Frame Palette ---
+    let pages_val = format!("{total_pages} pages (offset {})", eng.page_scroll);
+    tree.scrollarea(ids::LIST_PAGES, lay.page_list_rect(), "Pages List", &pages_val);
     tree.button(
         ids::BTN_PAGE_UP,
         lay.btn_page_up,
@@ -191,8 +470,9 @@ pub fn build_semantic_tree(eng: &DesignEngine) -> SemanticTree {
         if let Some(p) = eng.pub_doc.pages.get(abs) {
             let lbl = format!("Page {:02}: {}", abs + 1, p.label);
             let meta = format!("{} frames", p.frames.len());
-            tree.list_item(
+            tree.list_item_in(
                 ids::PAGE_ITEM_BASE + vis as u32,
+                ids::LIST_PAGES,
                 lay.page_card(vis),
                 &lbl,
                 &meta,
@@ -220,7 +500,7 @@ pub fn build_semantic_tree(eng: &DesignEngine) -> SemanticTree {
     tree.button(ids::BTN_ADD_IMAGE, lay.btn_add_image, "Add Image Frame", true, false);
     tree.button(ids::BTN_ADD_RULE, lay.btn_add_rule, "Add Divider Rule", true, false);
 
-    // --- Center Publication Canvas Document ---
+    // --- Center Publication Canvas (Role::Canvas, CAP_COMMAND | CAP_SCROLL) ---
     let doc_label = format!(
         "{} — Page {} of {}",
         eng.pub_doc.title,
@@ -235,7 +515,7 @@ pub fn build_semantic_tree(eng: &DesignEngine) -> SemanticTree {
         if eng.pub_doc.master.enabled { "ON" } else { "OFF" },
         page.summary()
     );
-    tree.document(
+    tree.canvas(
         ids::DOC_PUBLICATION,
         lay.canvas_viewport,
         &doc_label,
@@ -268,12 +548,20 @@ pub fn build_semantic_tree(eng: &DesignEngine) -> SemanticTree {
 
     match eng.inspector_tab {
         InspectorTab::Frame => {
+            let frames_val = format!("{} frames (offset {})", page.frames.len(), eng.frame_scroll);
+            tree.scrollarea(
+                ids::LIST_FRAMES,
+                lay.frame_list_rect(),
+                "Page Frames",
+                &frames_val,
+            );
             for vis in 0..FRAME_VISIBLE {
                 let abs = eng.frame_scroll + vis;
                 if let Some(f) = page.frames.get(abs) {
                     let meta = format!("({},{}) {}x{}", f.x, f.y, f.w, f.h);
-                    tree.list_item(
+                    tree.list_item_in(
                         ids::FRAME_ITEM_BASE + vis as u32,
+                        ids::LIST_FRAMES,
                         lay.frame_row(vis),
                         &f.short_label(),
                         &meta,
@@ -421,6 +709,24 @@ pub fn build_semantic_tree(eng: &DesignEngine) -> SemanticTree {
                 true,
                 eng.pub_doc.guides.columns == 3,
             );
+            let m_val = format!("{}pt", eng.pub_doc.guides.margin_top);
+            tree.slider(
+                ids::SLIDER_MARGIN,
+                lay.margin_slider_rect(),
+                "Page Margins",
+                &m_val,
+                true,
+                false,
+            );
+            let g_val = format!("{}pt", eng.pub_doc.guides.gutter);
+            tree.slider(
+                ids::SLIDER_GUTTER,
+                lay.gutter_slider_rect(),
+                "Column Gutter",
+                &g_val,
+                true,
+                false,
+            );
             tree.button(ids::BTN_MARGIN_DEC, lay.btn_margin_dec, "Decrease Margins", true, false);
             tree.button(ids::BTN_MARGIN_INC, lay.btn_margin_inc, "Increase Margins", true, false);
             tree.button(ids::BTN_GUTTER_DEC, lay.btn_gutter_dec, "Decrease Gutter", true, false);
@@ -466,11 +772,19 @@ pub fn build_semantic_tree(eng: &DesignEngine) -> SemanticTree {
                 true,
                 false,
             );
+            let files_val = format!("{} .dpub file(s)", eng.home_files.len());
+            tree.list(
+                ids::LIST_FILES,
+                lay.file_list_rect(),
+                "Home Publication Files",
+                &files_val,
+            );
             for vis in 0..FILES_VISIBLE {
                 if let Some(f) = eng.home_files.get(vis) {
                     let meta = format!("{} B", f.size);
-                    tree.list_item(
+                    tree.list_item_in(
                         ids::FILE_ITEM_BASE + vis as u32,
+                        ids::LIST_FILES,
                         lay.file_row(vis),
                         &f.name,
                         &meta,
@@ -485,14 +799,811 @@ pub fn build_semantic_tree(eng: &DesignEngine) -> SemanticTree {
     tree
 }
 
-/// Dispatch zero-coordinate `OP_SEMANTIC_ACT` calls against `DesignEngine`.
+fn unquote(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2 {
+        let b = t.as_bytes();
+        if (b[0] == b'"' && b[b.len() - 1] == b'"')
+            || (b[0] == b'\'' && b[b.len() - 1] == b'\'')
+        {
+            return &t[1..t.len() - 1];
+        }
+    }
+    t
+}
+
+fn handle_columns_adjust(eng: &mut DesignEngine, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() || verb_eq(s, "next") {
+        eng.cycle_columns();
+        return SemanticOutcome::Ok;
+    }
+    let cur = eng.pub_doc.guides.columns as i32;
+    let Some(next) = parse_adjust_delta(s, cur, 1, 1, 3) else {
+        return SemanticOutcome::Unsupported;
+    };
+    eng.set_columns(next as u8);
+    SemanticOutcome::Ok
+}
+
+fn handle_margin_adjust(eng: &mut DesignEngine, raw: &str) -> SemanticOutcome {
+    let clean = raw
+        .trim()
+        .strip_suffix("pt")
+        .or_else(|| raw.trim().strip_suffix("PT"))
+        .unwrap_or(raw.trim());
+    let cur = eng.pub_doc.guides.margin_top;
+    let Some(next) = parse_adjust_delta(clean, cur, 4, 24, 96) else {
+        return SemanticOutcome::Unsupported;
+    };
+    eng.set_margins(next);
+    SemanticOutcome::Ok
+}
+
+fn handle_gutter_adjust(eng: &mut DesignEngine, raw: &str) -> SemanticOutcome {
+    let clean = raw
+        .trim()
+        .strip_suffix("pt")
+        .or_else(|| raw.trim().strip_suffix("PT"))
+        .unwrap_or(raw.trim());
+    let cur = eng.pub_doc.guides.gutter;
+    let Some(next) = parse_adjust_delta(clean, cur, 4, 6, 48) else {
+        return SemanticOutcome::Unsupported;
+    };
+    eng.set_gutter(next);
+    SemanticOutcome::Ok
+}
+
+fn handle_scroll_pages(eng: &mut DesignEngine, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let max_s = eng.page_count().saturating_sub(PAGE_VISIBLE);
+    if verb_eq(s, "up") {
+        eng.scroll_pages(-1);
+    } else if verb_eq(s, "down") {
+        eng.scroll_pages(1);
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        eng.scroll_pages(-(PAGE_VISIBLE as i32));
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        eng.scroll_pages(PAGE_VISIBLE as i32);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        eng.page_scroll = 0;
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        eng.page_scroll = max_s;
+    } else if let Some(v) = parse_adjust_delta(s, eng.page_scroll as i32, 1, 0, max_s as i32) {
+        eng.page_scroll = v.max(0) as usize;
+    } else {
+        return SemanticOutcome::Unsupported;
+    }
+    SemanticOutcome::Ok
+}
+
+fn handle_scroll_frames(eng: &mut DesignEngine, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let max_s = eng.active_page().frames.len().saturating_sub(FRAME_VISIBLE);
+    if verb_eq(s, "up") {
+        eng.scroll_frames(-1);
+    } else if verb_eq(s, "down") {
+        eng.scroll_frames(1);
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        eng.scroll_frames(-(FRAME_VISIBLE as i32));
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        eng.scroll_frames(FRAME_VISIBLE as i32);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        eng.frame_scroll = 0;
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        eng.frame_scroll = max_s;
+    } else if let Some(v) = parse_adjust_delta(s, eng.frame_scroll as i32, 1, 0, max_s as i32) {
+        eng.frame_scroll = v.max(0) as usize;
+    } else {
+        return SemanticOutcome::Unsupported;
+    }
+    SemanticOutcome::Ok
+}
+
+fn handle_scroll_canvas(eng: &mut DesignEngine, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let last = eng.page_count().saturating_sub(1);
+    if verb_eq(s, "up") || verb_eq(s, "prev") || verb_eq(s, "left") || verb_eq(s, "page_up") {
+        eng.prev_page();
+        return SemanticOutcome::Ok;
+    }
+    if verb_eq(s, "down") || verb_eq(s, "next") || verb_eq(s, "right") || verb_eq(s, "page_down") {
+        eng.next_page();
+        return SemanticOutcome::Ok;
+    }
+    if verb_eq(s, "top") || verb_eq(s, "home") || verb_eq(s, "first") {
+        eng.select_page(0);
+        return SemanticOutcome::Ok;
+    }
+    if verb_eq(s, "bottom") || verb_eq(s, "end") || verb_eq(s, "last") {
+        eng.select_page(last);
+        return SemanticOutcome::Ok;
+    }
+    if let Some(target) = parse_adjust_delta(s, eng.current_page as i32, 1, 0, last as i32) {
+        eng.select_page(target.max(0) as usize);
+        return SemanticOutcome::Ok;
+    }
+    SemanticOutcome::Unsupported
+}
+
+/// Execute a Semantic Control v3 command string against `DesignEngine`.
+pub fn execute_command(
+    eng: &mut DesignEngine,
+    raw: &str,
+) -> (SemanticOutcome, Option<PendingIo>) {
+    let (verb, args) = parse_command_line(raw);
+    if verb.is_empty() {
+        return (SemanticOutcome::Unsupported, None);
+    }
+
+    let (outcome, io) = execute_command_inner(eng, verb, args);
+    if outcome == SemanticOutcome::Ok {
+        eng.sem_log.log_cmd(
+            eng.clock_ms,
+            LogActor::Agent,
+            0,
+            verb,
+            "designstudio",
+            if args.is_empty() { "ok" } else { args },
+        );
+    }
+    (outcome, io)
+}
+
+fn execute_command_inner(
+    eng: &mut DesignEngine,
+    verb: &str,
+    args: &str,
+) -> (SemanticOutcome, Option<PendingIo>) {
+    if verb_eq(verb, "pub.new") {
+        eng.new_publication();
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "pub.title") {
+        let title = unquote(args);
+        if title.is_empty() {
+            return (SemanticOutcome::Unsupported, None);
+        }
+        eng.pub_doc.title = String::from(title);
+        eng.dirty = true;
+        eng.set_status(StatusKind::Info, format!("Publication title: {title}"));
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "page.select") {
+        let a = args.trim();
+        if a.is_empty() {
+            return (SemanticOutcome::Unsupported, None);
+        }
+        if verb_eq(a, "prev") {
+            eng.prev_page();
+            return (SemanticOutcome::Ok, None);
+        }
+        if verb_eq(a, "next") {
+            eng.next_page();
+            return (SemanticOutcome::Ok, None);
+        }
+        if verb_eq(a, "first") {
+            eng.select_page(0);
+            return (SemanticOutcome::Ok, None);
+        }
+        if verb_eq(a, "last") {
+            let last = eng.page_count().saturating_sub(1);
+            eng.select_page(last);
+            return (SemanticOutcome::Ok, None);
+        }
+        let Ok(num) = a.parse::<usize>() else {
+            return (SemanticOutcome::Unsupported, None);
+        };
+        if num == 0 || num > eng.page_count() {
+            return (SemanticOutcome::Unsupported, None);
+        }
+        eng.select_page(num - 1);
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "page.add") {
+        eng.add_page();
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "page.dup") {
+        eng.duplicate_page();
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "page.delete") {
+        return if eng.delete_page() {
+            (SemanticOutcome::Ok, None)
+        } else {
+            (SemanticOutcome::Unsupported, None)
+        };
+    }
+
+    if verb_eq(verb, "page.move") {
+        let a = args.trim();
+        if verb_eq(a, "up") {
+            eng.move_page_up();
+            return (SemanticOutcome::Ok, None);
+        }
+        if verb_eq(a, "down") {
+            eng.move_page_down();
+            return (SemanticOutcome::Ok, None);
+        }
+        return (SemanticOutcome::Unsupported, None);
+    }
+
+    if verb_eq(verb, "view") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "toggle") {
+            eng.toggle_view_mode();
+        } else if verb_eq(a, "single") {
+            eng.view_mode = ViewMode::Single;
+            eng.set_status(StatusKind::Info, "View mode: Single");
+        } else if verb_eq(a, "spread") {
+            eng.view_mode = ViewMode::Spread;
+            eng.set_status(StatusKind::Info, "View mode: Spread");
+        } else {
+            return (SemanticOutcome::Unsupported, None);
+        }
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "guides") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "toggle") {
+            eng.toggle_guides();
+        } else if verb_eq(a, "on") || a == "1" || verb_eq(a, "true") {
+            eng.pub_doc.guides.show_guides = true;
+            eng.set_status(StatusKind::Info, "Margin & column guides ON");
+        } else if verb_eq(a, "off") || a == "0" || verb_eq(a, "false") {
+            eng.pub_doc.guides.show_guides = false;
+            eng.set_status(StatusKind::Info, "Margin & column guides OFF");
+        } else {
+            return (SemanticOutcome::Unsupported, None);
+        }
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "crop") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "toggle") {
+            eng.toggle_crop_marks();
+        } else if verb_eq(a, "on") || a == "1" || verb_eq(a, "true") {
+            eng.pub_doc.guides.show_crop_marks = true;
+            eng.set_status(StatusKind::Info, "Bleed & printer crop marks ON");
+        } else if verb_eq(a, "off") || a == "0" || verb_eq(a, "false") {
+            eng.pub_doc.guides.show_crop_marks = false;
+            eng.set_status(StatusKind::Info, "Bleed & printer crop marks OFF");
+        } else {
+            return (SemanticOutcome::Unsupported, None);
+        }
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "preset") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "next") {
+            eng.cycle_preset();
+            return (SemanticOutcome::Ok, None);
+        }
+        let Some(preset) = PagePreset::from_name(a) else {
+            return (SemanticOutcome::Unsupported, None);
+        };
+        eng.set_preset(preset);
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "columns") {
+        return (handle_columns_adjust(eng, args), None);
+    }
+
+    if verb_eq(verb, "margins") {
+        return (handle_margin_adjust(eng, args), None);
+    }
+
+    if verb_eq(verb, "gutter") {
+        return (handle_gutter_adjust(eng, args), None);
+    }
+
+    if verb_eq(verb, "master") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "toggle") {
+            eng.toggle_master_page();
+        } else if verb_eq(a, "on") || a == "1" || verb_eq(a, "true") {
+            if !eng.pub_doc.master.enabled {
+                eng.toggle_master_page();
+            }
+        } else if verb_eq(a, "off") || a == "0" || verb_eq(a, "false") {
+            if eng.pub_doc.master.enabled {
+                eng.toggle_master_page();
+            }
+        } else {
+            return (SemanticOutcome::Unsupported, None);
+        }
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "master.header") {
+        let text = unquote(args);
+        eng.pub_doc.master.header_text = String::from(text);
+        eng.dirty = true;
+        eng.set_status(StatusKind::Info, "Updated master header");
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "master.footer") {
+        let text = unquote(args);
+        eng.pub_doc.master.footer_text = String::from(text);
+        eng.dirty = true;
+        eng.set_status(StatusKind::Info, "Updated master footer");
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "master.folio") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "toggle") {
+            eng.toggle_master_folio();
+        } else if verb_eq(a, "on") || a == "1" || verb_eq(a, "true") {
+            if !eng.pub_doc.master.show_folio {
+                eng.toggle_master_folio();
+            }
+        } else if verb_eq(a, "off") || a == "0" || verb_eq(a, "false") {
+            if eng.pub_doc.master.show_folio {
+                eng.toggle_master_folio();
+            }
+        } else {
+            return (SemanticOutcome::Unsupported, None);
+        }
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "frame.select") {
+        let Ok(idx) = args.trim().parse::<usize>() else {
+            return (SemanticOutcome::Unsupported, None);
+        };
+        return if eng.select_frame(idx) {
+            (SemanticOutcome::Ok, None)
+        } else {
+            (SemanticOutcome::Unsupported, None)
+        };
+    }
+
+    if verb_eq(verb, "frame.add") {
+        let Some(kind) = FrameKind::from_name(args.trim()) else {
+            return (SemanticOutcome::Unsupported, None);
+        };
+        eng.add_frame(kind);
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "frame.text") {
+        let text = unquote(args);
+        return if eng.set_selected_text(text) {
+            (SemanticOutcome::Ok, None)
+        } else {
+            (SemanticOutcome::Unsupported, None)
+        };
+    }
+
+    if verb_eq(verb, "frame.style") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "next") {
+            return if eng.cycle_selected_style() {
+                (SemanticOutcome::Ok, None)
+            } else {
+                (SemanticOutcome::Unsupported, None)
+            };
+        }
+        if let Some(style) = TextStyle::from_name(a) {
+            return if eng.set_selected_style(style) {
+                (SemanticOutcome::Ok, None)
+            } else {
+                (SemanticOutcome::Unsupported, None)
+            };
+        }
+        if let Some(motif) = ImageMotif::from_name(a) {
+            return if eng.set_selected_motif(motif) {
+                (SemanticOutcome::Ok, None)
+            } else {
+                (SemanticOutcome::Unsupported, None)
+            };
+        }
+        return (SemanticOutcome::Unsupported, None);
+    }
+
+    if verb_eq(verb, "frame.align") {
+        let Some(align) = TextAlign::from_name(args.trim()) else {
+            return (SemanticOutcome::Unsupported, None);
+        };
+        return if eng.set_selected_align(align) {
+            (SemanticOutcome::Ok, None)
+        } else {
+            (SemanticOutcome::Unsupported, None)
+        };
+    }
+
+    if verb_eq(verb, "frame.link") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "toggle") {
+            return if eng.toggle_link_selected_frame() {
+                (SemanticOutcome::Ok, None)
+            } else {
+                (SemanticOutcome::Unsupported, None)
+            };
+        }
+        if verb_eq(a, "unlink") || verb_eq(a, "off") {
+            if let Some(f) = eng.active_frame_mut() {
+                f.next_frame_id = None;
+                eng.dirty = true;
+                eng.set_status(StatusKind::Info, "Unlinked frame text overflow");
+                return (SemanticOutcome::Ok, None);
+            }
+            return (SemanticOutcome::Unsupported, None);
+        }
+        return (SemanticOutcome::Unsupported, None);
+    }
+
+    if verb_eq(verb, "frame.color") {
+        let (first, rest) = parse_command_line(args);
+        if first.is_empty() {
+            return (SemanticOutcome::Unsupported, None);
+        }
+        let (target, color_str) = if verb_eq(first, "text") {
+            (ColorTarget::Text, rest.trim())
+        } else if verb_eq(first, "fill") {
+            (ColorTarget::Fill, rest.trim())
+        } else if verb_eq(first, "stroke") {
+            (ColorTarget::Stroke, rest.trim())
+        } else {
+            (eng.color_target, first)
+        };
+        if color_str.is_empty() {
+            return (SemanticOutcome::Unsupported, None);
+        }
+        let color_opt = if verb_eq(color_str, "none") || verb_eq(color_str, "transparent") {
+            if target == ColorTarget::Text {
+                return (SemanticOutcome::Unsupported, None);
+            }
+            None
+        } else if let Ok(idx) = color_str.parse::<usize>() {
+            let Some(&rgb) = EDITORIAL_SWATCHES.get(idx) else {
+                return (SemanticOutcome::Unsupported, None);
+            };
+            Some(rgb)
+        } else if let Some(rgb) = Rgb::from_hex(color_str) {
+            Some(rgb)
+        } else {
+            return (SemanticOutcome::Unsupported, None);
+        };
+        return if eng.set_selected_color(target, color_opt) {
+            (SemanticOutcome::Ok, None)
+        } else {
+            (SemanticOutcome::Unsupported, None)
+        };
+    }
+
+    if verb_eq(verb, "frame.z") {
+        let a = args.trim();
+        let forward = if verb_eq(a, "up") || verb_eq(a, "forward") || verb_eq(a, "front") {
+            true
+        } else if verb_eq(a, "down") || verb_eq(a, "back") || verb_eq(a, "backward") {
+            false
+        } else {
+            return (SemanticOutcome::Unsupported, None);
+        };
+        eng.z_move_selected(forward);
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "frame.move") {
+        let x_arg = parse_kv_arg(args, "x");
+        let y_arg = parse_kv_arg(args, "y");
+        if x_arg.is_some() || y_arg.is_some() {
+            let x = match x_arg {
+                Some(v) => match v.parse::<i32>() {
+                    Ok(n) => Some(n),
+                    Err(_) => return (SemanticOutcome::Unsupported, None),
+                },
+                None => None,
+            };
+            let y = match y_arg {
+                Some(v) => match v.parse::<i32>() {
+                    Ok(n) => Some(n),
+                    Err(_) => return (SemanticOutcome::Unsupported, None),
+                },
+                None => None,
+            };
+            return if eng.set_selected_bounds(x, y, None, None) {
+                (SemanticOutcome::Ok, None)
+            } else {
+                (SemanticOutcome::Unsupported, None)
+            };
+        }
+        let dx_arg = parse_kv_arg(args, "dx");
+        let dy_arg = parse_kv_arg(args, "dy");
+        if dx_arg.is_none() && dy_arg.is_none() {
+            return (SemanticOutcome::Unsupported, None);
+        }
+        let dx = match dx_arg {
+            Some(v) => match v.parse::<i32>() {
+                Ok(n) => n,
+                Err(_) => return (SemanticOutcome::Unsupported, None),
+            },
+            None => 0,
+        };
+        let dy = match dy_arg {
+            Some(v) => match v.parse::<i32>() {
+                Ok(n) => n,
+                Err(_) => return (SemanticOutcome::Unsupported, None),
+            },
+            None => 0,
+        };
+        return if eng.nudge_selected(dx, dy) {
+            (SemanticOutcome::Ok, None)
+        } else {
+            (SemanticOutcome::Unsupported, None)
+        };
+    }
+
+    if verb_eq(verb, "frame.resize") {
+        let w_arg = parse_kv_arg(args, "w");
+        let h_arg = parse_kv_arg(args, "h");
+        if w_arg.is_some() || h_arg.is_some() {
+            let w = match w_arg {
+                Some(v) => match v.parse::<i32>() {
+                    Ok(n) => Some(n),
+                    Err(_) => return (SemanticOutcome::Unsupported, None),
+                },
+                None => None,
+            };
+            let h = match h_arg {
+                Some(v) => match v.parse::<i32>() {
+                    Ok(n) => Some(n),
+                    Err(_) => return (SemanticOutcome::Unsupported, None),
+                },
+                None => None,
+            };
+            return if eng.set_selected_bounds(None, None, w, h) {
+                (SemanticOutcome::Ok, None)
+            } else {
+                (SemanticOutcome::Unsupported, None)
+            };
+        }
+        let dw_arg = parse_kv_arg(args, "dw");
+        let dh_arg = parse_kv_arg(args, "dh");
+        if dw_arg.is_none() && dh_arg.is_none() {
+            return (SemanticOutcome::Unsupported, None);
+        }
+        let dw = match dw_arg {
+            Some(v) => match v.parse::<i32>() {
+                Ok(n) => n,
+                Err(_) => return (SemanticOutcome::Unsupported, None),
+            },
+            None => 0,
+        };
+        let dh = match dh_arg {
+            Some(v) => match v.parse::<i32>() {
+                Ok(n) => n,
+                Err(_) => return (SemanticOutcome::Unsupported, None),
+            },
+            None => 0,
+        };
+        return if eng.resize_selected(dw, dh) {
+            (SemanticOutcome::Ok, None)
+        } else {
+            (SemanticOutcome::Unsupported, None)
+        };
+    }
+
+    if verb_eq(verb, "frame.snap") {
+        return if eng.snap_selected_to_column() {
+            (SemanticOutcome::Ok, None)
+        } else {
+            (SemanticOutcome::Unsupported, None)
+        };
+    }
+
+    if verb_eq(verb, "frame.dup") {
+        return if eng.duplicate_selected_frame() {
+            (SemanticOutcome::Ok, None)
+        } else {
+            (SemanticOutcome::Unsupported, None)
+        };
+    }
+
+    if verb_eq(verb, "frame.delete") {
+        return if eng.delete_selected_frame() {
+            (SemanticOutcome::Ok, None)
+        } else {
+            (SemanticOutcome::Unsupported, None)
+        };
+    }
+
+    if verb_eq(verb, "tab") {
+        let a = args.trim();
+        if verb_eq(a, "frame") {
+            eng.inspector_tab = InspectorTab::Frame;
+            eng.focus = FocusField::None;
+            return (SemanticOutcome::Ok, None);
+        }
+        if verb_eq(a, "layout") || verb_eq(a, "master") {
+            eng.inspector_tab = InspectorTab::Layout;
+            eng.focus = FocusField::None;
+            return (SemanticOutcome::Ok, None);
+        }
+        if verb_eq(a, "files") || verb_eq(a, "file") || verb_eq(a, "export") {
+            eng.inspector_tab = InspectorTab::Files;
+            eng.focus = FocusField::None;
+            return (SemanticOutcome::Ok, Some(PendingIo::RefreshFiles));
+        }
+        return (SemanticOutcome::Unsupported, None);
+    }
+
+    if verb_eq(verb, "undo") {
+        eng.undo();
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "redo") {
+        eng.redo();
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "file.path") {
+        let path = unquote(args);
+        if path.is_empty() {
+            return (SemanticOutcome::Unsupported, None);
+        }
+        eng.file_path = String::from(path);
+        eng.set_status(StatusKind::Info, format!("File path: {path}"));
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "file.refresh") {
+        return (SemanticOutcome::Ok, Some(PendingIo::RefreshFiles));
+    }
+
+    if verb_eq(verb, "file.open") {
+        let path = {
+            let a = unquote(args);
+            if a.is_empty() {
+                eng.dpub_save_path()
+            } else {
+                String::from(a)
+            }
+        };
+        return (SemanticOutcome::Ok, Some(PendingIo::LoadDpub(path)));
+    }
+
+    if verb_eq(verb, "file.save") {
+        let path = {
+            let a = unquote(args);
+            if a.is_empty() {
+                eng.dpub_save_path()
+            } else {
+                eng.file_path = String::from(a);
+                eng.dpub_save_path()
+            }
+        };
+        return (SemanticOutcome::Ok, Some(PendingIo::SaveDpub(path)));
+    }
+
+    if verb_eq(verb, "export.pdf") {
+        let path = {
+            let a = unquote(args);
+            if a.is_empty() {
+                eng.pdf_export_path()
+            } else {
+                String::from(a)
+            }
+        };
+        return (SemanticOutcome::Ok, Some(PendingIo::ExportPdf(path)));
+    }
+
+    if verb_eq(verb, "export.svg") {
+        let path = {
+            let a = unquote(args);
+            if a.is_empty() {
+                eng.svg_export_path()
+            } else {
+                String::from(a)
+            }
+        };
+        return (SemanticOutcome::Ok, Some(PendingIo::ExportSvg(path)));
+    }
+
+    if verb_eq(verb, "export.png") {
+        let path = {
+            let a = unquote(args);
+            if a.is_empty() {
+                eng.png_export_path()
+            } else {
+                String::from(a)
+            }
+        };
+        return (SemanticOutcome::Ok, Some(PendingIo::ExportPng(path)));
+    }
+
+    if verb_eq(verb, "help") {
+        eng.set_status(
+            StatusKind::Info,
+            "Cmds: pub.* page.* view guides crop preset columns margins gutter master.* frame.* file.* export.*",
+        );
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "schema") {
+        let js = schema_json(eng);
+        eng.set_status(
+            StatusKind::Info,
+            format!("Schema v3: {} cmds, {} bytes", COMMANDS.len(), js.len()),
+        );
+        return (SemanticOutcome::Ok, None);
+    }
+
+    if verb_eq(verb, "status") {
+        let msg = format!(
+            "{} | Pg {}/{} | {} | {} | {} cols | {} frames",
+            eng.pub_doc.title,
+            eng.current_page + 1,
+            eng.page_count(),
+            eng.pub_doc.preset.name(),
+            eng.view_mode.name(),
+            eng.pub_doc.guides.columns,
+            eng.active_page().frames.len()
+        );
+        eng.set_status(StatusKind::Info, msg);
+        return (SemanticOutcome::Ok, None);
+    }
+
+    (SemanticOutcome::Unsupported, None)
+}
+
+/// Dispatch zero-coordinate `OP_SEMANTIC_ACT` calls against `DesignEngine` covering all 8
+/// `SemanticAction` variants (`Invoke`, `SetValue`, `Toggle`, `Select`, `Focus`,
+/// `Scroll`, `Adjust`, `Command`).
 pub fn handle_semantic_act(
     eng: &mut DesignEngine,
     node_id: u32,
     action: SemanticAction<'_>,
 ) -> (SemanticOutcome, Option<PendingIo>) {
-    // Textboxes supporting Focus & SetValue
+    // 0. Root Command/Action Controller (NID_APP_CTL = 1)
+    if node_id == NID_APP_CTL {
+        return match action {
+            SemanticAction::Command(raw) | SemanticAction::SetValue(raw) => {
+                execute_command(eng, raw)
+            }
+            SemanticAction::Focus => (SemanticOutcome::Ok, None),
+            _ => (SemanticOutcome::Unsupported, None),
+        };
+    }
+
+    // Textboxes, Canvas, ScrollAreas & Sliders
     match node_id {
+        ids::BTN_COLS => {
+            return match action {
+                SemanticAction::Invoke | SemanticAction::Select => {
+                    eng.cycle_columns();
+                    (SemanticOutcome::Ok, None)
+                }
+                SemanticAction::Adjust(arg) | SemanticAction::SetValue(arg) => {
+                    (handle_columns_adjust(eng, arg), None)
+                }
+                SemanticAction::Focus => (SemanticOutcome::Ok, None),
+                _ => (SemanticOutcome::Unsupported, None),
+            };
+        }
         ids::INPUT_FRAME_TEXT => {
             if eng.inspector_tab != InspectorTab::Frame {
                 return (SemanticOutcome::NotFound, None);
@@ -546,6 +1657,30 @@ pub fn handle_semantic_act(
                 _ => (SemanticOutcome::Unsupported, None),
             };
         }
+        ids::SLIDER_MARGIN => {
+            if eng.inspector_tab != InspectorTab::Layout {
+                return (SemanticOutcome::NotFound, None);
+            }
+            return match action {
+                SemanticAction::Adjust(arg) | SemanticAction::SetValue(arg) => {
+                    (handle_margin_adjust(eng, arg), None)
+                }
+                SemanticAction::Focus => (SemanticOutcome::Ok, None),
+                _ => (SemanticOutcome::Unsupported, None),
+            };
+        }
+        ids::SLIDER_GUTTER => {
+            if eng.inspector_tab != InspectorTab::Layout {
+                return (SemanticOutcome::NotFound, None);
+            }
+            return match action {
+                SemanticAction::Adjust(arg) | SemanticAction::SetValue(arg) => {
+                    (handle_gutter_adjust(eng, arg), None)
+                }
+                SemanticAction::Focus => (SemanticOutcome::Ok, None),
+                _ => (SemanticOutcome::Unsupported, None),
+            };
+        }
         ids::INPUT_FILE_PATH => {
             if eng.inspector_tab != InspectorTab::Files {
                 return (SemanticOutcome::NotFound, None);
@@ -568,8 +1703,39 @@ pub fn handle_semantic_act(
                     eng.focus = FocusField::None;
                     (SemanticOutcome::Ok, None)
                 }
+                SemanticAction::Scroll(arg) => (handle_scroll_canvas(eng, arg), None),
+                SemanticAction::Command(raw) => execute_command(eng, raw),
                 _ => (SemanticOutcome::Unsupported, None),
             };
+        }
+        ids::LIST_PAGES => {
+            return match action {
+                SemanticAction::Scroll(arg) => (handle_scroll_pages(eng, arg), None),
+                SemanticAction::Focus => (SemanticOutcome::Ok, None),
+                _ => (SemanticOutcome::Unsupported, None),
+            };
+        }
+        ids::LIST_FRAMES => {
+            if eng.inspector_tab != InspectorTab::Frame {
+                return (SemanticOutcome::NotFound, None);
+            }
+            return match action {
+                SemanticAction::Scroll(arg) => (handle_scroll_frames(eng, arg), None),
+                SemanticAction::Focus => (SemanticOutcome::Ok, None),
+                _ => (SemanticOutcome::Unsupported, None),
+            };
+        }
+        ids::LIST_FILES => {
+            if eng.inspector_tab != InspectorTab::Files {
+                return (SemanticOutcome::NotFound, None);
+            }
+            return match action {
+                SemanticAction::Focus => (SemanticOutcome::Ok, None),
+                _ => (SemanticOutcome::Unsupported, None),
+            };
+        }
+        ids::INFO_STATUS => {
+            return (SemanticOutcome::Unsupported, None);
         }
         _ => {}
     }
@@ -618,6 +1784,7 @@ pub fn handle_semantic_act(
                 eng.apply_swatch(idx);
                 (SemanticOutcome::Ok, None)
             }
+            SemanticAction::Focus => (SemanticOutcome::Ok, None),
             _ => (SemanticOutcome::Unsupported, None),
         };
     }
@@ -636,8 +1803,23 @@ pub fn handle_semantic_act(
             SemanticAction::Invoke | SemanticAction::Select => {
                 (SemanticOutcome::Ok, Some(PendingIo::LoadDpub(path)))
             }
+            SemanticAction::Focus => (SemanticOutcome::Ok, None),
             _ => (SemanticOutcome::Unsupported, None),
         };
+    }
+
+    // Margin/gutter buttons also accept Adjust
+    if eng.inspector_tab == InspectorTab::Layout {
+        if node_id == ids::BTN_MARGIN_DEC || node_id == ids::BTN_MARGIN_INC {
+            if let SemanticAction::Adjust(arg) = action {
+                return (handle_margin_adjust(eng, arg), None);
+            }
+        }
+        if node_id == ids::BTN_GUTTER_DEC || node_id == ids::BTN_GUTTER_INC {
+            if let SemanticAction::Adjust(arg) = action {
+                return (handle_gutter_adjust(eng, arg), None);
+            }
+        }
     }
 
     // Buttons, tabs & checkboxes mapped cleanly to HitTarget
@@ -654,7 +1836,6 @@ pub fn handle_semantic_act(
         ids::BTN_GUIDES => Some(HitTarget::BtnGuides),
         ids::BTN_CROP => Some(HitTarget::BtnCrop),
         ids::BTN_PRESET => Some(HitTarget::BtnPreset),
-        ids::BTN_COLS => Some(HitTarget::BtnCols),
         ids::BTN_UNDO => Some(HitTarget::BtnUndo),
         ids::BTN_REDO => Some(HitTarget::BtnRedo),
         ids::BTN_MASTER => Some(HitTarget::BtnMaster),
@@ -675,7 +1856,9 @@ pub fn handle_semantic_act(
         ids::BTN_ALIGN_L if eng.inspector_tab == InspectorTab::Frame => Some(HitTarget::BtnAlignL),
         ids::BTN_ALIGN_C if eng.inspector_tab == InspectorTab::Frame => Some(HitTarget::BtnAlignC),
         ids::BTN_ALIGN_R if eng.inspector_tab == InspectorTab::Frame => Some(HitTarget::BtnAlignR),
-        ids::BTN_LINK_FLOW if eng.inspector_tab == InspectorTab::Frame => Some(HitTarget::BtnLinkFlow),
+        ids::BTN_LINK_FLOW if eng.inspector_tab == InspectorTab::Frame => {
+            Some(HitTarget::BtnLinkFlow)
+        }
         ids::BTN_COLOR_TARGET if eng.inspector_tab == InspectorTab::Frame => {
             Some(HitTarget::BtnColorTarget)
         }
@@ -689,9 +1872,15 @@ pub fn handle_semantic_act(
         ids::BTN_W_INC if eng.inspector_tab == InspectorTab::Frame => Some(HitTarget::BtnWInc),
         ids::BTN_H_DEC if eng.inspector_tab == InspectorTab::Frame => Some(HitTarget::BtnHDec),
         ids::BTN_H_INC if eng.inspector_tab == InspectorTab::Frame => Some(HitTarget::BtnHInc),
-        ids::BTN_SNAP_COL if eng.inspector_tab == InspectorTab::Frame => Some(HitTarget::BtnSnapCol),
-        ids::BTN_DUP_FRAME if eng.inspector_tab == InspectorTab::Frame => Some(HitTarget::BtnDupFrame),
-        ids::BTN_DEL_FRAME if eng.inspector_tab == InspectorTab::Frame => Some(HitTarget::BtnDelFrame),
+        ids::BTN_SNAP_COL if eng.inspector_tab == InspectorTab::Frame => {
+            Some(HitTarget::BtnSnapCol)
+        }
+        ids::BTN_DUP_FRAME if eng.inspector_tab == InspectorTab::Frame => {
+            Some(HitTarget::BtnDupFrame)
+        }
+        ids::BTN_DEL_FRAME if eng.inspector_tab == InspectorTab::Frame => {
+            Some(HitTarget::BtnDelFrame)
+        }
 
         ids::CHK_MASTER if eng.inspector_tab == InspectorTab::Layout => Some(HitTarget::ChkMaster),
         ids::CHK_FOLIO if eng.inspector_tab == InspectorTab::Layout => Some(HitTarget::ChkFolio),
@@ -748,7 +1937,10 @@ pub fn handle_semantic_act(
                 (SemanticOutcome::Ok, op)
             }
             SemanticAction::Focus => (SemanticOutcome::Ok, None),
-            SemanticAction::SetValue(_) => (SemanticOutcome::Unsupported, None),
+            SemanticAction::SetValue(_)
+            | SemanticAction::Scroll(_)
+            | SemanticAction::Adjust(_)
+            | SemanticAction::Command(_) => (SemanticOutcome::Unsupported, None),
         }
     } else {
         (SemanticOutcome::NotFound, None)

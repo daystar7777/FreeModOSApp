@@ -19,7 +19,12 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::Document::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -31,13 +36,19 @@ mod tests {
         NodeKind,
     };
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_ALIGN_BASE, NID_AUTO_HORIZ, NID_AUTO_VERT,
-        NID_COMPONENT_BASE, NID_EXPORT_HTML, NID_EXPORT_PNG, NID_EXPORT_SVG, NID_FILE_PATH,
-        NID_GAP_UP, NID_NODE_TEXT, NID_PAD_UP, NID_PRESET_BASE, NID_PREVIEW_TOGGLE,
-        NID_PROTO_BACK, NID_PROTO_CYCLE_LINK, NID_SAVE_JSON, NID_TAB_DESIGN, NID_TAB_INSPECT,
-        NID_TAB_PROTO, NID_TOKEN_BASE, NID_TOOL_BASE,
+        build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_ALIGN_BASE,
+        NID_APP_CTL, NID_AUTO_HORIZ, NID_AUTO_VERT, NID_CANVAS, NID_COMPONENT_BASE,
+        NID_EXPORT_HTML, NID_EXPORT_PNG, NID_EXPORT_SVG, NID_FILE_PATH, NID_GAP_SLIDER,
+        NID_GAP_UP, NID_LAYERS_LIST, NID_NODE_TEXT, NID_PAD_SLIDER, NID_PAD_UP, NID_PRESET_BASE,
+        NID_PREVIEW_TOGGLE, NID_PROTO_BACK, NID_PROTO_CYCLE_LINK, NID_RAD_SLIDER, NID_SAVE_JSON,
+        NID_TAB_DESIGN, NID_TAB_INSPECT, NID_TAB_PROTO, NID_TOKEN_BASE, NID_TOOL_BASE,
+        NID_ZOOM_FIT,
     };
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticLogger, SemanticOutcome, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE,
+        SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use studio_io::{decode_image, parse_xml, FsBackend, MemoryFs};
 
     #[test]
@@ -279,14 +290,14 @@ mod tests {
         let mut doc = Document::new();
         let mut fs = MemoryFs::new();
 
-        // Validate Design, Prototype, and Inspect tabs all pass strict bounds & uniqueness invariants
+        // Validate Design, Prototype, and Inspect tabs all pass strict v3 invariants
         for tab_nid in [NID_TAB_DESIGN, NID_TAB_PROTO, NID_TAB_INSPECT] {
             assert_eq!(
                 handle_semantic_act(&mut doc, &mut fs, tab_nid, SemanticAction::Select),
                 SemanticOutcome::Ok
             );
             let tree = build_semantic_tree(&doc);
-            tree.assert_valid(WIN_W, WIN_H);
+            tree.assert_valid_v3(WIN_W, WIN_H);
             let interactive_cnt = tree
                 .nodes()
                 .iter()
@@ -394,7 +405,207 @@ mod tests {
         assert!(fs.read_file("/home/agent_ui.svg", 1024 * 1024).is_ok());
         assert!(fs.read_file("/home/agent_ui.png", 4 * 1024 * 1024).is_ok());
 
-        build_semantic_tree(&doc).assert_valid(WIN_W, WIN_H);
+        build_semantic_tree(&doc).assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_v3_commands_set_value_fallback_scroll_and_adjust() {
+        let mut doc = Document::new();
+        let mut fs = MemoryFs::new();
+
+        let t0 = build_semantic_tree(&doc);
+        t0.assert_valid_v3(WIN_W, WIN_H);
+        let ctl = t0.find(NID_APP_CTL).expect("NID_APP_CTL missing");
+        assert_eq!(ctl.role, Role::Command);
+        assert_ne!(ctl.states & (CAP_COMMAND | CAP_SET_VALUE), 0);
+        let canvas = t0.find(NID_CANVAS).expect("NID_CANVAS missing");
+        assert_eq!(canvas.role, Role::Canvas);
+        assert_ne!(canvas.states & (CAP_COMMAND | CAP_SCROLL), 0);
+        let layers = t0.find(NID_LAYERS_LIST).expect("NID_LAYERS_LIST missing");
+        assert_eq!(layers.role, Role::ScrollArea);
+        assert_ne!(layers.states & CAP_SCROLL, 0);
+        let zoom_slider = t0.find(NID_ZOOM_FIT).expect("NID_ZOOM_FIT missing");
+        assert_eq!(zoom_slider.role, Role::Slider);
+        assert_ne!(zoom_slider.states & CAP_ADJUST, 0);
+
+        // Scroll layers list & canvas
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_LAYERS_LIST, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.layer_scroll >= 1);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_LAYERS_LIST, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.layer_scroll, 0);
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CANVAS, SemanticAction::Scroll("dx=24 dy=-16")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!((doc.pan_x as i32, doc.pan_y as i32), (24, -16));
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CANVAS, SemanticAction::Adjust("=80")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!((doc.zoom * 100.0) as i32, 80);
+
+        // Sliders: Zoom, Gap, Padding, Radius
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_ZOOM_FIT, SemanticAction::Adjust("+20")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!((doc.zoom * 100.0) as i32, 100);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_GAP_SLIDER, SemanticAction::SetValue("=20")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_PAD_SLIDER, SemanticAction::Adjust("+4")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_RAD_SLIDER, SemanticAction::Adjust("=16")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_node().unwrap().radius, 16);
+
+        // NID_APP_CTL Command + SetValue fallback across features
+        for cmd in [
+            "add.frame tablet",
+            "add.node button text=\"Launch Now\" token=success",
+            "add.component navbar",
+            "text \"Updated CTA\"",
+            "token accent",
+            "resize w=240 h=52",
+            "move dx=12 dy=8",
+            "align center_h",
+            "autolayout horizontal",
+            "gap +4",
+            "padding =16",
+            "radius +4",
+            "shadow toggle",
+            "bold on",
+            "duplicate",
+            "undo",
+            "redo",
+            "theme light",
+            "flows off",
+            "zoom fit",
+            "screen 0",
+            "layer.scroll down",
+            "layer.select 0",
+            "tab prototype",
+            "select 19",
+            "link 2",
+            "preview on",
+            "preview trigger",
+            "preview back",
+            "preview off",
+            "tab inspect",
+            "path /home/cmd_test.fig.json",
+            "save",
+            "export html",
+            "export svg",
+            "export png",
+            "load /home/cmd_test.fig.json",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "command failed: {cmd}"
+            );
+        }
+
+        // SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::SetValue("add.node badge text=LIVE")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_text(), "LIVE");
+
+        // Command routed directly via NID_CANVAS
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CANVAS, SemanticAction::Command("theme dark")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.canvas_dark);
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "unknown_verb", "tab bogus", "add.frame spaceship", "export bmp", "zoom bogus"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {bad:?}"
+            );
+        }
+
+        assert!(fs.read_file("/home/cmd_test.fig.json", 1024 * 1024).is_ok());
+        assert!(fs.read_file("/home/cmd_test.html", 1024 * 1024).is_ok());
+        assert!(fs.read_file("/home/cmd_test.svg", 1024 * 1024).is_ok());
+        assert!(fs.read_file("/home/cmd_test.png", 4 * 1024 * 1024).is_ok());
+
+        build_semantic_tree(&doc).assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_logger_bounded_and_redacted_contract() {
+        let mut doc = Document::new();
+        let mut fs = MemoryFs::new();
+        let tree = build_semantic_tree(&doc);
+        let mut logger = SemanticLogger::new("figstudio");
+
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            7,
+            Some(SemanticAction::SetValue("add.node button text=LoggedBtn")),
+            &mut logger,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().target, "FigStudio Control");
+        assert_eq!(doc.selected_text(), "LoggedBtn");
+
+        assert_logger_bounded_and_redacted(&mut logger);
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+    }
+
+    #[test]
+    fn semantic_schema_json_valid_bounded_and_synced() {
+        let doc = Document::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "figstudio schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"figstudio\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                json.contains(&needle),
+                "figstudio schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in figstudio/semantic.schema.json must match schema_json(&Document::new())"
+        );
     }
 
     #[test]

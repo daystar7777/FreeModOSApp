@@ -6,12 +6,32 @@ use alloc::{
     string::String,
     vec::Vec,
 };
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::Rect;
 
 use crate::doc_parse::{
     builtin_welcome_document, parse_document, BlockKind, DocFormat, Document, BUILTIN_GUIDE_NAME,
     BUILTIN_GUIDE_PATH,
 };
+
+/// Cross-target monotonic/wall timestamp in milliseconds (pure integer, zero float).
+pub fn now_ms() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
+
+pub const DEFAULT_EXPORT_PATH: &str = "/home/.appdata/docview/export.txt";
+pub const DEFAULT_PRINT_PATH: &str = "/home/.appdata/docview/print_job.txt";
 
 pub const WIN_W: u32 = 840;
 pub const WIN_H: u32 = 580;
@@ -67,6 +87,8 @@ pub struct SearchHit {
 pub enum PendingIo {
     LoadFile { name: String, path: String },
     RefreshFiles,
+    ExportText { path: String, page_only: bool },
+    PrintJob { path: String, page_only: Option<usize> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +114,7 @@ pub enum HitTarget {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Layout {
+    pub app_control: Rect,
     pub toolbar: Rect,
     pub btn_outline: Rect,
     pub btn_prev: Rect,
@@ -129,6 +152,7 @@ impl Layout {
             Rect::new(2, 72, 838, 550)
         };
         Self {
+            app_control: Rect::from_xywh(1, 1, WIN_W as i32 - 2, TITLEBAR_H - 2),
             toolbar: Rect::new(2, TITLEBAR_H, 838, TITLEBAR_H + 40),
             btn_outline: Rect::from_xywh(10, 38, 68, 28),
             btn_prev: Rect::from_xywh(88, 38, 48, 28),
@@ -570,12 +594,15 @@ pub struct ReaderEngine {
     pub status_kind: StatusKind,
     pub hover: Option<HitTarget>,
     pub pressed: Option<HitTarget>,
+    pub sem_log: SemanticLogger,
 }
 
 impl ReaderEngine {
     pub fn new() -> Self {
         let doc = builtin_welcome_document();
         let guide_size = doc.meta.byte_size as u64;
+        let pages = doc.page_count();
+        let title = doc.meta.title.clone();
         let files = alloc::vec![FileEntry {
             name: String::from(BUILTIN_GUIDE_NAME),
             path: String::from(BUILTIN_GUIDE_PATH),
@@ -583,6 +610,20 @@ impl ReaderEngine {
             format: DocFormat::Markdown,
             built_in: true,
         }];
+        let mut sem_log = SemanticLogger::new("docview");
+        sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "docview",
+            &format!("doc={} pages={}", title, pages),
+        );
         let mut engine = Self {
             doc,
             current_page: 0,
@@ -602,6 +643,7 @@ impl ReaderEngine {
             status_kind: StatusKind::Info,
             hover: None,
             pressed: None,
+            sem_log,
         };
         engine.clamp_scroll();
         engine
@@ -739,6 +781,147 @@ impl ReaderEngine {
         } else {
             false
         }
+    }
+
+    pub fn set_zoom_pct(&mut self, pct: u16) -> bool {
+        let mut best_idx = 0usize;
+        let mut best_diff = u16::MAX;
+        for (i, &lvl) in ZOOM_LEVELS.iter().enumerate() {
+            let d = lvl.abs_diff(pct);
+            if d < best_diff {
+                best_diff = d;
+                best_idx = i;
+            }
+        }
+        let changed = self.zoom_idx != best_idx;
+        self.zoom_idx = best_idx;
+        self.clamp_scroll();
+        self.set_status(StatusKind::Info, format!("Zoom {}%", self.zoom_pct()));
+        changed
+    }
+
+    pub fn set_sidebar_open(&mut self, open: bool) {
+        self.sidebar_open = open;
+        self.clamp_scroll();
+        self.set_status(
+            StatusKind::Info,
+            if self.sidebar_open {
+                "Sidebar shown"
+            } else {
+                "Sidebar hidden (full-width reading)"
+            },
+        );
+    }
+
+    pub fn set_paper_theme(&mut self, paper: bool) {
+        self.paper_theme = paper;
+        self.set_status(
+            StatusKind::Info,
+            if self.paper_theme {
+                "Reading theme: Paper Light"
+            } else {
+                "Reading theme: Dark Slate"
+            },
+        );
+    }
+
+    pub fn scroll_to_y(&mut self, y: i32) -> bool {
+        let clamped = y.clamp(0, self.max_scroll_y());
+        if self.scroll_y == clamped {
+            return false;
+        }
+        self.scroll_y = clamped;
+        true
+    }
+
+    pub fn export_plain_text(&self, page_only: bool) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "# {} [{}]\n",
+            self.doc.meta.title,
+            self.doc.meta.format.short_label()
+        ));
+        if !self.doc.meta.author.is_empty() {
+            out.push_str(&format!("Author: {}\n", self.doc.meta.author));
+        }
+        out.push_str(&format!("Source: {}\n\n", self.doc.meta.source_path));
+        let range = if page_only {
+            self.current_page..=(self.current_page.min(self.page_count().saturating_sub(1)))
+        } else {
+            0..=self.page_count().saturating_sub(1)
+        };
+        for pi in range {
+            if let Some(page) = self.doc.page(pi) {
+                out.push_str(&format!("=== Page {} / {} ===\n", pi + 1, self.page_count()));
+                for blk in &page.blocks {
+                    match blk.kind {
+                        BlockKind::Heading1 => out.push_str(&format!("# {}\n", blk.text)),
+                        BlockKind::Heading2 => out.push_str(&format!("## {}\n", blk.text)),
+                        BlockKind::Heading3 => out.push_str(&format!("### {}\n", blk.text)),
+                        BlockKind::Bullet => out.push_str(&format!("- {}\n", blk.text)),
+                        BlockKind::CodeLine => out.push_str(&format!("    {}\n", blk.text)),
+                        BlockKind::Rule => out.push_str("---\n"),
+                        BlockKind::Blank => out.push('\n'),
+                        BlockKind::Paragraph => out.push_str(&format!("{}\n", blk.text)),
+                    }
+                }
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    pub fn format_print_spool(&self, page_only: Option<usize>) -> String {
+        let mut out = String::new();
+        out.push_str("========================================================================\n");
+        out.push_str(&format!(
+            "  DOCVIEW PRINT JOB  |  {} ({})\n",
+            self.doc.meta.title,
+            self.doc.meta.format.short_label()
+        ));
+        out.push_str("========================================================================\n\n");
+        let range = match page_only {
+            Some(p) => {
+                let idx = p.min(self.page_count().saturating_sub(1));
+                idx..=idx
+            }
+            None => 0..=self.page_count().saturating_sub(1),
+        };
+        for pi in range {
+            if let Some(page) = self.doc.page(pi) {
+                out.push_str(&format!(
+                    "--- Page {} of {} ---\n",
+                    pi + 1,
+                    self.page_count()
+                ));
+                for blk in &page.blocks {
+                    match blk.kind {
+                        BlockKind::Rule => out.push_str("------------------------------------------------------------\n"),
+                        BlockKind::Blank => out.push('\n'),
+                        BlockKind::Bullet => out.push_str(&format!("  * {}\n", blk.text)),
+                        BlockKind::CodeLine => out.push_str(&format!("    {}\n", blk.text)),
+                        _ => out.push_str(&format!("{}\n", blk.text)),
+                    }
+                }
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    pub fn status_summary(&self) -> String {
+        format!(
+            "{} [{}] | p.{}/{} | {}% | {} | hits:{} | y={}/{}",
+            self.doc.meta.title,
+            self.doc.meta.format.short_label(),
+            self.current_page + 1,
+            self.page_count(),
+            self.zoom_pct(),
+            if self.paper_theme { "Paper" } else { "Dark" },
+            self.search_hits.len(),
+            self.scroll_y,
+            self.max_scroll_y()
+        )
     }
 
     pub fn toggle_sidebar(&mut self) {

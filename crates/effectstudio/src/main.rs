@@ -24,7 +24,9 @@ mod app {
     use alloc::format;
     use alloc::string::String;
 
-    use app_semantic::{dispatch_semantic_act, is_alt_f4};
+    use app_semantic::{
+        dispatch_semantic_act_logged, is_alt_f4, LogActor, LogKind, LogLevel, SemanticLogger,
+    };
     use gui_core::Font8x16;
     use studio_io::NativeFs;
     use uitk::{vk_to_ascii, GuiClient, UiEvent};
@@ -36,10 +38,13 @@ mod app {
     };
 
     use crate::engine::{
-        hit_test, layout, AppState, FocusArea, Hit, InspectorTab, Layout, FILES_VISIBLE,
+        hit_test, layout, now_ms, AppState, FocusArea, Hit, InspectorTab, Layout, FILES_VISIBLE,
         TIMELINE_VISIBLE, WIN_H, WIN_W, WIN_X, WIN_Y,
     };
-    use crate::semantic::{build_semantic_tree, handle_semantic_act};
+    use crate::semantic::{
+        build_semantic_tree, handle_semantic_act, NID_APP_CTL, NID_FILE_LIST, NID_TIMELINE_AREA,
+        NID_TIMELINE_RULER, NID_VIEWPORT,
+    };
     use crate::ui::draw_app;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -225,7 +230,31 @@ mod app {
                 }
             }
         }
+        state.sem_log.log_human(
+            now_ms(),
+            NID_APP_CTL,
+            "ui.click",
+            &format!("{:?}", hit),
+            &state.status.clone(),
+        );
         true
+    }
+
+    fn log_exit(state: &mut AppState, client: &mut GuiClient, wid: u32, reason: &str) {
+        state.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "effectstudio",
+            reason,
+        );
+        let _ = state.sem_log.flush_to_os(client, wid);
     }
 
     fn handle_key(state: &mut AppState, vk: u16, mods: u32, fs: &mut NativeFs) -> bool {
@@ -360,6 +389,7 @@ mod app {
 
         draw_app(&mut client, &mut win, &font, &state, &l, hovered);
         build_semantic_tree(&state, &l).commit_if_changed(&mut client, &win, &mut semantic_hash);
+        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -383,6 +413,7 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
+                        log_exit(&mut state, &mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -395,10 +426,39 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::SemanticAct(act) => {
-                        let mutated =
-                            dispatch_semantic_act(act, &win, &mut client, |nid, action| {
-                                handle_semantic_act(&mut state, &l, &mut fs, nid, action)
-                            });
+                        let ts = now_ms();
+                        let act_id = act.act_id;
+                        let pre_tree = build_semantic_tree(&state, &l);
+                        let mut log_for_dispatch = core::mem::replace(
+                            &mut state.sem_log,
+                            SemanticLogger::new("effectstudio"),
+                        );
+                        let mutated = dispatch_semantic_act_logged(
+                            act,
+                            &win,
+                            &mut client,
+                            &mut log_for_dispatch,
+                            ts,
+                            Some(&pre_tree),
+                            |nid, action| handle_semantic_act(&mut state, &l, &mut fs, nid, action),
+                        );
+                        let inner_logs = core::mem::replace(&mut state.sem_log, log_for_dispatch);
+                        for e in inner_logs.entries() {
+                            state.sem_log.record(
+                                e.ts_ms,
+                                e.node_id,
+                                if e.act_id != 0 { e.act_id } else { act_id },
+                                e.kind,
+                                e.level,
+                                e.actor,
+                                e.sensitive,
+                                e.no_coalesce,
+                                &e.verb,
+                                &e.target,
+                                &e.detail,
+                            );
+                        }
+                        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
                         if mutated {
                             last_frame_ns = syscall::clock_ns();
                             redraw = true;
@@ -406,10 +466,18 @@ mod app {
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if is_alt_f4(k.vk, k.modifiers) {
+                            log_exit(&mut state, &mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
                         if handle_key(&mut state, k.vk, k.modifiers, &mut fs) {
+                            state.sem_log.log_human(
+                                now_ms(),
+                                NID_APP_CTL,
+                                "key.act",
+                                "effectstudio",
+                                &state.status.clone(),
+                            );
                             last_frame_ns = syscall::clock_ns();
                             redraw = true;
                         }
@@ -417,6 +485,7 @@ mod app {
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                log_exit(&mut state, &mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -479,7 +548,30 @@ mod app {
                             }
                         },
                         POINTER_KIND_UP => {
-                            drag = None;
+                            if let Some(prev_drag) = drag.take() {
+                                match prev_drag {
+                                    DragMode::DragLayer { .. } => {
+                                        let xf = state.comp.active().evaluate(state.comp.playhead);
+                                        state.sem_log.log_human(
+                                            now_ms(),
+                                            NID_VIEWPORT,
+                                            "drag.layer",
+                                            &state.comp.active().name.clone(),
+                                            &format!("({},{})", xf.pos_x, xf.pos_y),
+                                        );
+                                    }
+                                    DragMode::ScrubTimeline => {
+                                        state.sem_log.log_human(
+                                            now_ms(),
+                                            NID_TIMELINE_RULER,
+                                            "scrub.timeline",
+                                            "playhead",
+                                            &format!("F{:02}", state.comp.playhead + 1),
+                                        );
+                                    }
+                                    DragMode::Window(_, _) => {}
+                                }
+                            }
                         }
                         POINTER_KIND_WHEEL => {
                             if l.timeline_panel.contains_point(p.x, p.y) {
@@ -489,6 +581,13 @@ mod app {
                                 } else if p.wheel < 0 {
                                     state.layer_scroll = (state.layer_scroll + 1).min(max_s);
                                 }
+                                state.sem_log.log_human(
+                                    now_ms(),
+                                    NID_TIMELINE_AREA,
+                                    "wheel.scroll",
+                                    "timeline",
+                                    &format!("offset={}", state.layer_scroll),
+                                );
                                 redraw = true;
                             } else if state.inspector_tab == InspectorTab::Project
                                 && l.file_list_rect.contains_point(p.x, p.y)
@@ -499,6 +598,13 @@ mod app {
                                 } else if p.wheel < 0 {
                                     state.file_scroll = (state.file_scroll + 1).min(max_s);
                                 }
+                                state.sem_log.log_human(
+                                    now_ms(),
+                                    NID_FILE_LIST,
+                                    "wheel.scroll",
+                                    "files",
+                                    &format!("offset={}", state.file_scroll),
+                                );
                                 redraw = true;
                             }
                         }
@@ -519,6 +625,7 @@ mod app {
                     &mut semantic_hash,
                 );
             }
+            let _ = state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() {
                 return 0;
@@ -539,7 +646,13 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let state = engine::AppState::new();
+        let l = engine::layout();
+        println!("{}", semantic::schema_json(&state, &l));
+    }
+}
 
 #[cfg(all(test, not(target_os = "none")))]
 mod tests;

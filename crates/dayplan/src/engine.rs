@@ -11,6 +11,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
+use app_semantic::SemanticLogger;
 
 pub const DEFAULT_TODAY: Date = Date {
     year: 2026,
@@ -976,9 +977,10 @@ pub struct PlannerState {
     pub ics_scroll: usize,
     pub saved_files: Vec<SavedFileInfo>,
 
-    // UI status & persistence dirty flag
+    // UI status, persistence dirty flag, & bounded semantic log v1
     pub status: String,
     pub dirty: bool,
+    pub sem_log: SemanticLogger,
 }
 
 impl PlannerState {
@@ -1179,6 +1181,7 @@ impl PlannerState {
             saved_files: Vec::new(),
             status: String::from("Ready · Select a date, add tasks, or start a Pomodoro"),
             dirty: false,
+            sem_log: SemanticLogger::new("dayplan"),
         };
         st.ensure_valid_selection();
         st
@@ -1777,6 +1780,7 @@ impl PlannerState {
             saved_files: Vec::new(),
             status: String::from("Loaded saved schedule from /home/.appdata/dayplan/planner.txt"),
             dirty: false,
+            sem_log: SemanticLogger::new("dayplan"),
         };
         st.ensure_valid_selection();
         Some(st)

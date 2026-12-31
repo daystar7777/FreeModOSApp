@@ -6,6 +6,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use app_semantic::SemanticLogger;
 use gui_core::{Rect, FONT_W};
 
 use crate::highlight::Language;
@@ -107,6 +108,10 @@ pub enum FocusTarget {
 pub struct Layout;
 
 impl Layout {
+    pub fn app_control_rect() -> Rect {
+        Rect::from_xywh(0, 0, WIN_W as i32, TABBAR_TOP)
+    }
+
     pub fn tabbar_rect() -> Rect {
         Rect::new(1, TABBAR_TOP, WIN_W as i32 - 1, TABBAR_TOP + TABBAR_H)
     }
@@ -241,6 +246,11 @@ impl Layout {
     pub fn drawer_row_rect(find_open: bool, row: usize) -> Rect {
         let top = Self::workspace_top(find_open) + DRAWER_HEADER_H + 4 + (row as i32) * DRAWER_ROW_H;
         Rect::new(6, top, DRAWER_W - 4, top + DRAWER_ROW_H - 2)
+    }
+
+    pub fn drawer_list_rect(find_open: bool) -> Rect {
+        let top = Self::workspace_top(find_open) + DRAWER_HEADER_H;
+        Rect::new(2, top, DRAWER_W, STATUSBAR_TOP - 1)
     }
 
     pub fn editor_panel_rect(find_open: bool, drawer_open: bool) -> Rect {
@@ -693,6 +703,7 @@ pub struct CodePadState {
     pub focus: FocusTarget,
     pub status_msg: String,
     pub status_is_error: bool,
+    pub sem_log: SemanticLogger,
 }
 
 impl CodePadState {
@@ -737,6 +748,7 @@ impl CodePadState {
             focus: FocusTarget::Editor,
             status_msg: status,
             status_is_error: false,
+            sem_log: SemanticLogger::new("codepad"),
         }
     }
 
@@ -875,6 +887,17 @@ impl CodePadState {
         }
     }
 
+    pub fn prev_tab(&mut self) {
+        if !self.tabs.is_empty() {
+            let prev = if self.active_tab == 0 {
+                self.tabs.len() - 1
+            } else {
+                self.active_tab - 1
+            };
+            self.select_tab(prev);
+        }
+    }
+
     pub fn close_tab(&mut self, idx: usize) -> bool {
         if idx >= self.tabs.len() {
             return false;
@@ -975,6 +998,49 @@ impl CodePadState {
         let next = self.doc().language.next();
         self.doc_mut().language = next;
         self.set_status(format!("Syntax language: {}", next.label()), false);
+    }
+
+    pub fn set_language(&mut self, lang: Language) {
+        self.doc_mut().language = lang;
+        self.set_status(format!("Syntax language: {}", lang.label()), false);
+    }
+
+    pub fn goto_line_col(&mut self, line_1based: usize, col_1based: usize) {
+        let target_line = line_1based.max(1);
+        let target_col = col_1based.max(1);
+        let doc = self.doc_mut();
+        let mut cur_line = 1usize;
+        let mut line_start = 0usize;
+        if target_line > 1 {
+            for (idx, b) in doc.text.bytes().enumerate() {
+                if b == b'\n' {
+                    cur_line += 1;
+                    line_start = idx + 1;
+                    if cur_line == target_line {
+                        break;
+                    }
+                }
+            }
+        }
+        let line_end = doc.text[line_start..]
+            .find('\n')
+            .map(|r| line_start + r)
+            .unwrap_or(doc.text.len());
+        let line_slice = &doc.text[line_start..line_end];
+        let mut byte_pos = line_end;
+        for (ci, (off, _)) in line_slice.char_indices().enumerate() {
+            if ci + 1 >= target_col {
+                byte_pos = line_start + off;
+                break;
+            }
+        }
+        doc.cursor = byte_pos;
+        doc.selection_anchor = None;
+        doc.preferred_col = None;
+        self.focus = FocusTarget::Editor;
+        self.ensure_cursor_visible();
+        let (ln, col) = self.doc().cursor_line_col();
+        self.set_status(format!("Cursor at Ln {ln}, Col {col}"), false);
     }
 
     pub fn toggle_find_bar(&mut self) {

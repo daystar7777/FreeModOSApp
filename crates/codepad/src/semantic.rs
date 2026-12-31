@@ -1,17 +1,28 @@
-//! OS-Native Semantic UI tree builder and `OP_SEMANTIC_ACT` dispatcher for CodePad Editor.
+//! OS-Native Semantic Control v3 tree builder, `NID_APP_CTL` command catalog,
+//! declarative JSON schema generator, and `OP_SEMANTIC_ACT` dispatcher for CodePad Editor.
 //!
 //! Compiles on BOTH host (`cargo test`) and FreeModOS (`x86_64-unknown-none`).
 
 use alloc::format;
 use alloc::string::String;
-use app_semantic::{sanitize_utf8, SemanticAction, SemanticOutcome, SemanticTree, VALUE_MAX};
-
-use crate::engine::{
-    CodePadState, FocusTarget, Layout, ToolbarId, MAX_DRAWER_ROWS, MAX_VISIBLE_TABS,
+use alloc::vec::Vec;
+use app_semantic::{
+    contains_secret_pattern, format_schema_json, parse_adjust_delta, parse_command_line,
+    parse_kv_arg, sanitize_utf8, verb_eq, CommandSpec, Role, SemanticAction, SemanticOutcome,
+    SemanticTree, CAP_ADJUST, CAP_INVOKE, CAP_SELECT, CAP_TOGGLE, ST_ENABLED, ST_INTERACTIVE,
+    ST_SECRET, ST_SELECTED, ST_VISIBLE, VALUE_MAX,
 };
 
+pub use app_semantic::NID_APP_CTL;
+
+use crate::engine::{
+    sanitize_home_filename, CodePadState, FocusTarget, Layout, ToolbarId, MAX_DRAWER_ROWS,
+    MAX_VISIBLE_TABS,
+};
+use crate::highlight::Language;
+
 // ---------------------------------------------------------------------------
-// Stable Semantic Node IDs
+// Stable Semantic Node IDs (NID_APP_CTL = 1 reserved by app_semantic)
 // ---------------------------------------------------------------------------
 
 // Visible document tabs (10..=14) and per-tab close buttons (20..=24)
@@ -44,12 +55,172 @@ pub const ID_BTN_FIND_CLOSE: u32 = 46;
 pub const ID_DRAWER_HEADING: u32 = 50;
 pub const ID_DRAWER_REFRESH: u32 = 51;
 pub const ID_DRAWER_CLOSE: u32 = 52;
+pub const ID_DRAWER_SCROLL: u32 = 53;
 pub const ID_DRAWER_FILE_BASE: u32 = 54;
 
 // Active code editor document & status bar (70, 80..=81)
 pub const ID_EDITOR_DOC: u32 = 70;
 pub const ID_STATUS_LEFT: u32 = 80;
 pub const ID_STATUS_RIGHT: u32 = 81;
+
+/// Complete declarative Semantic Control v3 command catalog on `NID_APP_CTL` (`id=1`).
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        verb: "tab.new",
+        args: "",
+        summary: "Create a new untitled editor tab",
+    },
+    CommandSpec {
+        verb: "tab.select",
+        args: "<idx|title|next|prev>",
+        summary: "Switch active document tab",
+    },
+    CommandSpec {
+        verb: "tab.close",
+        args: "[idx]",
+        summary: "Close active or specified document tab",
+    },
+    CommandSpec {
+        verb: "file.open",
+        args: "<path>",
+        summary: "Open a file from disk into a tab",
+    },
+    CommandSpec {
+        verb: "file.save",
+        args: "[path]",
+        summary: "Save active tab to /home (optional path)",
+    },
+    CommandSpec {
+        verb: "file.drawer",
+        args: "<on|off|toggle|refresh>",
+        summary: "Control /home file browser drawer",
+    },
+    CommandSpec {
+        verb: "doc.set",
+        args: "<TEXT>",
+        summary: "Replace active document buffer text",
+    },
+    CommandSpec {
+        verb: "doc.insert",
+        args: "<TEXT>",
+        summary: "Insert text at active cursor position",
+    },
+    CommandSpec {
+        verb: "doc.append",
+        args: "<TEXT>",
+        summary: "Append text to end of active document",
+    },
+    CommandSpec {
+        verb: "doc.clear",
+        args: "",
+        summary: "Clear active document buffer (undoable)",
+    },
+    CommandSpec {
+        verb: "undo",
+        args: "",
+        summary: "Undo last edit in active tab",
+    },
+    CommandSpec {
+        verb: "redo",
+        args: "",
+        summary: "Redo last undone edit in active tab",
+    },
+    CommandSpec {
+        verb: "copy",
+        args: "",
+        summary: "Copy selection or current line to clipboard",
+    },
+    CommandSpec {
+        verb: "cut",
+        args: "",
+        summary: "Cut selection or current line to clipboard",
+    },
+    CommandSpec {
+        verb: "paste",
+        args: "",
+        summary: "Paste clipboard text at cursor",
+    },
+    CommandSpec {
+        verb: "select.all",
+        args: "",
+        summary: "Select entire active buffer",
+    },
+    CommandSpec {
+        verb: "goto",
+        args: "<line[:col]>",
+        summary: "Jump cursor to 1-based line and column",
+    },
+    CommandSpec {
+        verb: "cursor",
+        args: "<start|end|home|line_end|up|down|left|right|page_up|page_down>",
+        summary: "Move editor cursor programmatically",
+    },
+    CommandSpec {
+        verb: "find.bar",
+        args: "<on|off|toggle>",
+        summary: "Show, hide, or toggle Find & Replace bar",
+    },
+    CommandSpec {
+        verb: "find",
+        args: "<QUERY>",
+        summary: "Open Find bar and search active buffer",
+    },
+    CommandSpec {
+        verb: "find.next",
+        args: "",
+        summary: "Jump to next search match",
+    },
+    CommandSpec {
+        verb: "replace.set",
+        args: "<TEXT>",
+        summary: "Set replacement text in Find & Replace bar",
+    },
+    CommandSpec {
+        verb: "replace",
+        args: "[query=<Q> with=<R>]",
+        summary: "Replace current search match",
+    },
+    CommandSpec {
+        verb: "replace.all",
+        args: "[query=<Q> with=<R>]",
+        summary: "Replace all search matches (single undo step)",
+    },
+    CommandSpec {
+        verb: "wrap",
+        args: "<on|off|toggle>",
+        summary: "Toggle editor word wrap",
+    },
+    CommandSpec {
+        verb: "lang",
+        args: "<rust|c|python|json|markdown|toml|plain|next>",
+        summary: "Set or cycle syntax highlighting language",
+    },
+    CommandSpec {
+        verb: "scroll",
+        args: "<up|down|page_up|page_down|top|bottom|+N|-N>",
+        summary: "Scroll active editor viewport",
+    },
+    CommandSpec {
+        verb: "drawer.scroll",
+        args: "<up|down|top|bottom|+N|-N>",
+        summary: "Scroll /home file browser drawer",
+    },
+    CommandSpec {
+        verb: "help",
+        args: "",
+        summary: "List available CodePad commands in status",
+    },
+    CommandSpec {
+        verb: "schema",
+        args: "",
+        summary: "Report Semantic Control v3 JSON schema summary",
+    },
+    CommandSpec {
+        verb: "status",
+        args: "",
+        summary: "Refresh live tab, cursor, and log status",
+    },
+];
 
 /// Host/OS environment inputs optionally supplied before handling a semantic action.
 #[derive(Debug, Default, Clone, Copy)]
@@ -80,7 +251,10 @@ fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
     false
 }
 
-fn line_looks_sensitive(line: &str) -> bool {
+pub fn line_looks_sensitive(line: &str) -> bool {
+    if contains_secret_pattern(line) {
+        return true;
+    }
     const MARKERS: [&str; 8] = [
         "password",
         "passwd",
@@ -116,7 +290,6 @@ pub fn safe_document_preview(text: &str) -> String {
             out.push_str(" | ");
         }
         if line_looks_sensitive(trimmed) {
-            // Preserve key prefix if present, redact value completely
             if let Some(pos) = trimmed.find('=').or_else(|| trimmed.find(':')) {
                 let key = trimmed[..pos].trim();
                 if !key.is_empty() && key.len() <= 24 {
@@ -138,9 +311,27 @@ pub fn safe_document_preview(text: &str) -> String {
     sanitize_utf8(&out, VALUE_MAX)
 }
 
-/// Build the full window-local OS-native semantic tree for the current CodePad state.
+/// Format compact Semantic Control v3 JSON schema (`<= 8 KiB`) for CodePad Editor.
+pub fn schema_json(state: &CodePadState) -> String {
+    let tree = build_semantic_tree(state);
+    format_schema_json("codepad", env!("CARGO_PKG_VERSION"), COMMANDS, &tree)
+}
+
+/// Build the full window-local OS-native Semantic Control v3 tree for CodePad.
 pub fn build_semantic_tree(state: &CodePadState) -> SemanticTree {
     let mut tree = SemanticTree::new();
+    let doc = state.doc();
+    let (ln, col) = doc.cursor_line_col();
+
+    // 0. Reserved Root Command/Action Controller (`NID_APP_CTL = 1`)
+    let ctl_summary = format!(
+        "{} ({}) | Ln {ln}, Col {col} | {} tabs | {}",
+        doc.title,
+        doc.language.label(),
+        state.tabs.len(),
+        if state.word_wrap { "Wrap" } else { "NoWrap" }
+    );
+    tree.app_control(Layout::app_control_rect(), "CodePad Control", &ctl_summary);
 
     // 1. Top tab bar: visible tabs, close buttons, and "+ New" button
     let (start, end) = state.visible_tab_range();
@@ -176,7 +367,6 @@ pub fn build_semantic_tree(state: &CodePadState) -> SemanticTree {
     );
 
     // 2. Toolbar buttons & Word Wrap checkbox
-    let doc = state.doc();
     tree.button(
         ID_BTN_NEW,
         Layout::toolbar_rect_for(ToolbarId::New),
@@ -184,12 +374,18 @@ pub fn build_semantic_tree(state: &CodePadState) -> SemanticTree {
         true,
         false,
     );
-    tree.button(
+    tree.push(
         ID_BTN_OPEN,
+        Role::Button,
+        ST_VISIBLE
+            | ST_ENABLED
+            | ST_INTERACTIVE
+            | CAP_INVOKE
+            | CAP_TOGGLE
+            | if state.open_drawer_open { ST_SELECTED } else { 0 },
         Layout::toolbar_rect_for(ToolbarId::OpenHome),
         "Open /home",
-        true,
-        state.open_drawer_open,
+        "",
     );
     tree.button(
         ID_BTN_SAVE,
@@ -212,12 +408,18 @@ pub fn build_semantic_tree(state: &CodePadState) -> SemanticTree {
         doc.can_redo(),
         false,
     );
-    tree.button(
+    tree.push(
         ID_BTN_FIND,
+        Role::Button,
+        ST_VISIBLE
+            | ST_ENABLED
+            | ST_INTERACTIVE
+            | CAP_INVOKE
+            | CAP_TOGGLE
+            | if state.find_bar_open { ST_SELECTED } else { 0 },
         Layout::toolbar_rect_for(ToolbarId::Find),
         "Find",
-        true,
-        state.find_bar_open,
+        "",
     );
     tree.checkbox(
         ID_CHK_WRAP,
@@ -227,12 +429,13 @@ pub fn build_semantic_tree(state: &CodePadState) -> SemanticTree {
         true,
     );
     let lang_lbl = format!("Language: {}", doc.language.label());
-    tree.button(
+    tree.push(
         ID_BTN_LANG,
+        Role::Button,
+        ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_INVOKE | CAP_SELECT | CAP_ADJUST,
         Layout::toolbar_rect_for(ToolbarId::Language),
         &lang_lbl,
-        true,
-        false,
+        "",
     );
     tree.button(
         ID_BTN_COPY,
@@ -301,7 +504,7 @@ pub fn build_semantic_tree(state: &CodePadState) -> SemanticTree {
         );
     }
 
-    // 4. Collapsible /home file browser drawer
+    // 4. Collapsible /home file browser drawer (ScrollArea parent + child ListItems)
     if state.open_drawer_open {
         tree.heading(
             ID_DRAWER_HEADING,
@@ -322,6 +525,17 @@ pub fn build_semantic_tree(state: &CodePadState) -> SemanticTree {
             true,
             false,
         );
+        let drawer_val = format!(
+            "{} files (scroll {})",
+            state.home_files.len(),
+            state.drawer_scroll
+        );
+        tree.scrollarea(
+            ID_DRAWER_SCROLL,
+            Layout::drawer_list_rect(state.find_bar_open),
+            "Home Files List",
+            &drawer_val,
+        );
         let vis = state
             .home_files
             .len()
@@ -331,8 +545,9 @@ pub fn build_semantic_tree(state: &CodePadState) -> SemanticTree {
             let entry = &state.home_files[state.drawer_scroll + row];
             let val = format!("{} B", entry.size);
             let selected = doc.path.as_deref() == Some(entry.path.as_str());
-            tree.list_item(
+            tree.list_item_in(
                 ID_DRAWER_FILE_BASE + row as u32,
+                ID_DRAWER_SCROLL,
                 Layout::drawer_row_rect(state.find_bar_open, row),
                 &entry.name,
                 &val,
@@ -341,7 +556,7 @@ pub fn build_semantic_tree(state: &CodePadState) -> SemanticTree {
         }
     }
 
-    // 5. Active Editor Document (Role::Document with bounded safe preview)
+    // 5. Active Editor Document (`Role::Document`, `CAP_SET_VALUE | CAP_SCROLL`)
     let doc_label = format!("Editor: {}", doc.title);
     let preview = safe_document_preview(&doc.text);
     tree.document(
@@ -353,11 +568,16 @@ pub fn build_semantic_tree(state: &CodePadState) -> SemanticTree {
     );
 
     // 6. Status bar
+    let safe_status = if line_looks_sensitive(&state.status_msg) {
+        "[REDACTED]"
+    } else {
+        state.status_msg.as_str()
+    };
     tree.label_val(
         ID_STATUS_LEFT,
         Layout::status_left_rect(),
         "Status",
-        &state.status_msg,
+        safe_status,
     );
     tree.label_val(
         ID_STATUS_RIGHT,
@@ -369,7 +589,554 @@ pub fn build_semantic_tree(state: &CodePadState) -> SemanticTree {
     tree
 }
 
-/// Handle a direct `OP_SEMANTIC_ACT` (`Invoke`, `Select`, `Toggle`, `SetValue`, `Focus`).
+/// Build a semantic tree snapshot for `dispatch_action_logged` / `dispatch_semantic_act_logged`,
+/// marking the target node `ST_SECRET` if `raw_arg` contains credentials/secrets so automatic
+/// agent log records never retain sensitive text.
+pub fn build_semantic_tree_for_dispatch(
+    state: &CodePadState,
+    node_id: u32,
+    raw_arg: &str,
+) -> SemanticTree {
+    let base = build_semantic_tree(state);
+    if !line_looks_sensitive(raw_arg) {
+        return base;
+    }
+    let mut masked = SemanticTree::new();
+    for n in base.nodes() {
+        let st = if n.id == node_id {
+            n.states | ST_SECRET
+        } else {
+            n.states
+        };
+        masked.push_child(
+            n.id,
+            n.parent_id,
+            n.role,
+            st,
+            n.rect,
+            &n.label,
+            if (st & ST_SECRET) != 0 { "" } else { &n.value },
+        );
+    }
+    masked
+}
+
+fn scroll_editor_arg(state: &mut CodePadState, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let vis = Layout::visible_rows(state.find_bar_open);
+    let rows = state.visual_rows_for_active().len();
+    let max_s = rows.saturating_sub(vis);
+    if verb_eq(s, "up") {
+        state.scroll_editor(-3);
+    } else if verb_eq(s, "down") {
+        state.scroll_editor(3);
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        state.scroll_editor(-(vis.saturating_sub(1).max(1) as i32));
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        state.scroll_editor(vis.saturating_sub(1).max(1) as i32);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") || verb_eq(s, "min") {
+        state.doc_mut().scroll_y = 0;
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") || verb_eq(s, "max") {
+        state.doc_mut().scroll_y = max_s;
+    } else if let Some(next) = parse_adjust_delta(s, state.doc().scroll_y as i32, 3, 0, max_s as i32) {
+        state.doc_mut().scroll_y = next.max(0) as usize;
+    } else {
+        return SemanticOutcome::Unsupported;
+    }
+    let cur = state.doc().scroll_y;
+    state.set_status(format!("Editor scroll line {}/{}", cur + 1, rows.max(1)), false);
+    SemanticOutcome::Ok
+}
+
+fn scroll_drawer_arg(state: &mut CodePadState, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let max_s = state.home_files.len().saturating_sub(MAX_DRAWER_ROWS);
+    if verb_eq(s, "up") {
+        state.scroll_drawer(-1);
+    } else if verb_eq(s, "down") {
+        state.scroll_drawer(1);
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        state.scroll_drawer(-(MAX_DRAWER_ROWS as i32));
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        state.scroll_drawer(MAX_DRAWER_ROWS as i32);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") || verb_eq(s, "min") {
+        state.drawer_scroll = 0;
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") || verb_eq(s, "max") {
+        state.drawer_scroll = max_s;
+    } else if let Some(next) =
+        parse_adjust_delta(s, state.drawer_scroll as i32, 1, 0, max_s as i32)
+    {
+        state.drawer_scroll = next.max(0) as usize;
+    } else {
+        return SemanticOutcome::Unsupported;
+    }
+    state.set_status(
+        format!("Drawer scroll {}/{}", state.drawer_scroll, max_s),
+        false,
+    );
+    SemanticOutcome::Ok
+}
+
+/// Execute a Semantic Control v3 command string on `NID_APP_CTL`.
+pub fn execute_command(
+    state: &mut CodePadState,
+    raw: &str,
+    env: &SemanticEnv<'_>,
+    effects: &mut SemanticEffects,
+) -> SemanticOutcome {
+    let (verb, args) = parse_command_line(raw);
+    if verb.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+
+    if verb_eq(verb, "tab.new") {
+        state.new_tab();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "tab.select") {
+        let target = parse_kv_arg(args, "tab")
+            .or_else(|| parse_kv_arg(args, "idx"))
+            .unwrap_or(args.trim());
+        if target.is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        if verb_eq(target, "next") {
+            state.next_tab();
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(target, "prev") {
+            state.prev_tab();
+            return SemanticOutcome::Ok;
+        }
+        if let Ok(idx) = target.parse::<usize>() {
+            return if state.select_tab(idx) {
+                SemanticOutcome::Ok
+            } else {
+                SemanticOutcome::NotFound
+            };
+        }
+        if let Some(pos) = state
+            .tabs
+            .iter()
+            .position(|t| t.title.eq_ignore_ascii_case(target))
+        {
+            state.select_tab(pos);
+            return SemanticOutcome::Ok;
+        }
+        return SemanticOutcome::NotFound;
+    }
+
+    if verb_eq(verb, "tab.close") {
+        let idx = if args.trim().is_empty() {
+            state.active_tab
+        } else if let Ok(n) = args.trim().parse::<usize>() {
+            n
+        } else {
+            return SemanticOutcome::Unsupported;
+        };
+        return if state.close_tab(idx) {
+            SemanticOutcome::Ok
+        } else {
+            SemanticOutcome::NotFound
+        };
+    }
+
+    if verb_eq(verb, "file.open") {
+        let path = parse_kv_arg(args, "path").unwrap_or(args.trim());
+        if path.is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        let resolved = if path.starts_with('/') {
+            String::from(path)
+        } else {
+            format!("/home/{}", sanitize_home_filename(path))
+        };
+        effects.open_path = Some(resolved.clone());
+        state.set_status(format!("Opening {resolved}"), false);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "file.save") {
+        let path_arg = parse_kv_arg(args, "path").unwrap_or(args.trim());
+        if !path_arg.is_empty() {
+            let resolved = if path_arg.starts_with('/') {
+                String::from(path_arg)
+            } else {
+                format!("/home/{}", sanitize_home_filename(path_arg))
+            };
+            let name = String::from(resolved.rsplit('/').next().unwrap_or("untitled.txt"));
+            let lang = Language::from_filename(&name);
+            let doc = state.doc_mut();
+            doc.path = Some(resolved);
+            doc.title = name;
+            doc.language = lang;
+        }
+        effects.save_active = true;
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "file.drawer") {
+        let a = args.trim();
+        if verb_eq(a, "refresh") {
+            effects.refresh_home = true;
+            state.set_status("Refreshed /home listing", false);
+            return SemanticOutcome::Ok;
+        }
+        let desired = if a.is_empty() || verb_eq(a, "toggle") {
+            !state.open_drawer_open
+        } else if verb_eq(a, "on") || verb_eq(a, "open") {
+            true
+        } else if verb_eq(a, "off") || verb_eq(a, "close") {
+            false
+        } else {
+            return SemanticOutcome::Unsupported;
+        };
+        if state.open_drawer_open != desired {
+            state.toggle_open_drawer();
+        }
+        if state.open_drawer_open {
+            effects.refresh_home = true;
+        }
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "doc.set") {
+        state.focus = FocusTarget::Editor;
+        state.replace_document_text(args);
+        let title = state.doc().title.clone();
+        let bytes = state.doc().text.len();
+        state.set_status(format!("Updated {title} ({bytes} B)"), false);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "doc.insert") {
+        if args.is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        state.focus = FocusTarget::Editor;
+        state.insert_str_editor(args);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "doc.append") {
+        if args.is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        state.focus = FocusTarget::Editor;
+        state.move_doc_end(false);
+        state.insert_str_editor(args);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "doc.clear") {
+        state.focus = FocusTarget::Editor;
+        state.replace_document_text("");
+        state.set_status("Cleared active document", false);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "undo") {
+        state.undo();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "redo") {
+        state.redo();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "copy") {
+        let txt = state.copy_text();
+        state.set_status(format!("Copied {} byte(s)", txt.len()), false);
+        effects.copy_text = Some(txt);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "cut") {
+        if let Some(txt) = state.cut_text() {
+            effects.copy_text = Some(txt);
+        }
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "paste") {
+        if let Some(clip) = env.clipboard_text {
+            state.paste_text(clip);
+        } else {
+            state.set_status("Clipboard is empty", true);
+        }
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "select.all") {
+        state.focus = FocusTarget::Editor;
+        state.select_all();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "goto") {
+        let a = args.trim();
+        if a.is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        let (ln, col) = if let Some(l_str) = parse_kv_arg(a, "line") {
+            let Ok(l) = l_str.parse::<usize>() else {
+                return SemanticOutcome::Unsupported;
+            };
+            let c = parse_kv_arg(a, "col")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1);
+            (l, c)
+        } else if let Some((l_s, c_s)) = a.split_once(':') {
+            let (Ok(l), Ok(c)) = (l_s.trim().parse::<usize>(), c_s.trim().parse::<usize>()) else {
+                return SemanticOutcome::Unsupported;
+            };
+            (l, c)
+        } else if let Ok(l) = a.parse::<usize>() {
+            (l, 1)
+        } else {
+            return SemanticOutcome::Unsupported;
+        };
+        if ln == 0 || col == 0 {
+            return SemanticOutcome::Unsupported;
+        }
+        state.goto_line_col(ln, col);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "cursor") {
+        let a = args.trim();
+        if a.is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        state.focus = FocusTarget::Editor;
+        if let Some(l_str) = parse_kv_arg(a, "line") {
+            let Ok(l) = l_str.parse::<usize>() else {
+                return SemanticOutcome::Unsupported;
+            };
+            let c = parse_kv_arg(a, "col")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1);
+            if l == 0 || c == 0 {
+                return SemanticOutcome::Unsupported;
+            }
+            state.goto_line_col(l, c);
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(a, "start") || verb_eq(a, "top") {
+            state.move_doc_start(false);
+        } else if verb_eq(a, "end") || verb_eq(a, "bottom") {
+            state.move_doc_end(false);
+        } else if verb_eq(a, "home") || verb_eq(a, "line_start") {
+            state.move_home(false);
+        } else if verb_eq(a, "line_end") {
+            state.move_end(false);
+        } else if verb_eq(a, "up") {
+            state.move_vertical(-1, false);
+        } else if verb_eq(a, "down") {
+            state.move_vertical(1, false);
+        } else if verb_eq(a, "left") {
+            state.move_left(false);
+        } else if verb_eq(a, "right") {
+            state.move_right(false);
+        } else if verb_eq(a, "page_up") || verb_eq(a, "pageup") {
+            state.page_move(true, false);
+        } else if verb_eq(a, "page_down") || verb_eq(a, "pagedown") {
+            state.page_move(false, false);
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        let (ln, col) = state.doc().cursor_line_col();
+        state.set_status(format!("Cursor at Ln {ln}, Col {col}"), false);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "find.bar") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "toggle") {
+            state.toggle_find_bar();
+        } else if verb_eq(a, "on") || verb_eq(a, "open") {
+            state.open_find_bar(false);
+        } else if verb_eq(a, "off") || verb_eq(a, "close") {
+            state.close_find_bar();
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "find") {
+        let q = parse_kv_arg(args, "q")
+            .or_else(|| parse_kv_arg(args, "query"))
+            .unwrap_or(args.trim());
+        state.open_find_bar(false);
+        state.set_find_query(q);
+        if !state.find_matches.is_empty() {
+            state.find_next();
+        }
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "find.next") {
+        if !state.find_bar_open {
+            state.open_find_bar(false);
+        }
+        state.find_next();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "replace.set") {
+        if !state.find_bar_open {
+            state.open_find_bar(true);
+        }
+        state.set_replace_query(args);
+        state.set_status("Updated Replace text", false);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "replace") {
+        if let Some(q) = parse_kv_arg(args, "query") {
+            state.open_find_bar(false);
+            state.set_find_query(q);
+        }
+        if let Some(r) = parse_kv_arg(args, "with").or_else(|| parse_kv_arg(args, "replace")) {
+            state.set_replace_query(r);
+        }
+        state.replace_current();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "replace.all") {
+        if let Some(q) = parse_kv_arg(args, "query") {
+            state.open_find_bar(false);
+            state.set_find_query(q);
+        }
+        if let Some(r) = parse_kv_arg(args, "with").or_else(|| parse_kv_arg(args, "replace")) {
+            state.set_replace_query(r);
+        }
+        state.replace_all();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "wrap") {
+        let a = args.trim();
+        let next = if a.is_empty() || verb_eq(a, "toggle") {
+            !state.word_wrap
+        } else if verb_eq(a, "on") || verb_eq(a, "true") || a == "1" {
+            true
+        } else if verb_eq(a, "off") || verb_eq(a, "false") || a == "0" {
+            false
+        } else {
+            return SemanticOutcome::Unsupported;
+        };
+        if state.word_wrap != next {
+            state.toggle_word_wrap();
+        }
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "lang") {
+        let a = parse_kv_arg(args, "lang").unwrap_or(args.trim());
+        if a.is_empty() || verb_eq(a, "next") {
+            state.cycle_language();
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(a, "prev") {
+            let prev = state.doc().language.prev();
+            state.set_language(prev);
+            return SemanticOutcome::Ok;
+        }
+        let Some(lang) = Language::from_name(a) else {
+            return SemanticOutcome::Unsupported;
+        };
+        state.set_language(lang);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "scroll") {
+        return scroll_editor_arg(state, args);
+    }
+
+    if verb_eq(verb, "drawer.scroll") {
+        return scroll_drawer_arg(state, args);
+    }
+
+    if verb_eq(verb, "help") {
+        let verbs: Vec<&str> = COMMANDS.iter().map(|c| c.verb).collect();
+        state.set_status(
+            format!("Commands ({}): {}", COMMANDS.len(), verbs.join(", ")),
+            false,
+        );
+        state
+            .sem_log
+            .log_state(0, "cmd.help", "codepad", "listed commands");
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "schema") {
+        let json = schema_json(state);
+        state.set_status(
+            format!(
+                "Schema v3: {} commands ({} bytes JSON)",
+                COMMANDS.len(),
+                json.len()
+            ),
+            false,
+        );
+        state.sem_log.log_state(
+            0,
+            "cmd.schema",
+            "codepad",
+            &format!("{} cmds {}B", COMMANDS.len(), json.len()),
+        );
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "status") {
+        let d = state.doc();
+        let (ln, col) = d.cursor_line_col();
+        let title = d.title.clone();
+        let lang = d.language.label();
+        let bytes = d.text.len();
+        let log_tail = state.sem_log.summary_text();
+        let msg = if log_tail.is_empty() {
+            format!(
+                "{title} ({lang}, {bytes}B) Ln {ln}:{col} | {} tabs | matches={}",
+                state.tabs.len(),
+                state.find_matches.len()
+            )
+        } else {
+            format!(
+                "{title} ({lang}) Ln {ln}:{col} | {} tabs | log: {log_tail}",
+                state.tabs.len()
+            )
+        };
+        state.set_status(msg, false);
+        state
+            .sem_log
+            .log_state(0, "cmd.status", "codepad", "reported status");
+        return SemanticOutcome::Ok;
+    }
+
+    let safe_verb = if line_looks_sensitive(raw) {
+        "[REDACTED]"
+    } else {
+        verb
+    };
+    state
+        .sem_log
+        .log_error(0, NID_APP_CTL, "cmd.unknown", safe_verb, "unknown command");
+    SemanticOutcome::Unsupported
+}
+
+/// Handle a direct `OP_SEMANTIC_ACT` covering all 8 `SemanticAction` variants.
 pub fn handle_semantic_act(
     state: &mut CodePadState,
     node_id: u32,
@@ -377,6 +1144,26 @@ pub fn handle_semantic_act(
     env: &SemanticEnv<'_>,
     effects: &mut SemanticEffects,
 ) -> SemanticOutcome {
+    // 0. Root Command/Action Controller (`NID_APP_CTL = 1`)
+    if node_id == NID_APP_CTL {
+        return match action {
+            SemanticAction::Command(cmd) | SemanticAction::SetValue(cmd) => {
+                execute_command(state, cmd, env, effects)
+            }
+            SemanticAction::Invoke | SemanticAction::Select => {
+                execute_command(state, "status", env, effects)
+            }
+            SemanticAction::Focus => SemanticOutcome::Ok,
+            SemanticAction::Toggle => {
+                state.toggle_word_wrap();
+                SemanticOutcome::Ok
+            }
+            SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                scroll_editor_arg(state, arg)
+            }
+        };
+    }
+
     // 1. Visible document tabs
     let (start, end) = state.visible_tab_range();
     let vis_tabs = end - start;
@@ -482,6 +1269,22 @@ pub fn handle_semantic_act(
                 SemanticAction::Invoke | SemanticAction::Select => {
                     state.cycle_language();
                     SemanticOutcome::Ok
+                }
+                SemanticAction::Adjust(arg) => {
+                    let s = arg.trim();
+                    if let Some(lang) = Language::from_name(s) {
+                        state.set_language(lang);
+                        SemanticOutcome::Ok
+                    } else if verb_eq(s, "inc") || verb_eq(s, "next") || s == "+1" {
+                        state.cycle_language();
+                        SemanticOutcome::Ok
+                    } else if verb_eq(s, "dec") || verb_eq(s, "prev") || s == "-1" {
+                        let prev = state.doc().language.prev();
+                        state.set_language(prev);
+                        SemanticOutcome::Ok
+                    } else {
+                        SemanticOutcome::Unsupported
+                    }
                 }
                 _ => SemanticOutcome::Unsupported,
             };
@@ -609,6 +1412,15 @@ pub fn handle_semantic_act(
                     _ => SemanticOutcome::Unsupported,
                 };
             }
+            ID_DRAWER_SCROLL => {
+                return match action {
+                    SemanticAction::Focus => SemanticOutcome::Ok,
+                    SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                        scroll_drawer_arg(state, arg)
+                    }
+                    _ => SemanticOutcome::Unsupported,
+                };
+            }
             _ if (ID_DRAWER_FILE_BASE..ID_DRAWER_FILE_BASE + MAX_DRAWER_ROWS as u32)
                 .contains(&node_id) =>
             {
@@ -623,6 +1435,9 @@ pub fn handle_semantic_act(
                         state.set_status(format!("Opening {}", entry.path), false);
                         SemanticOutcome::Ok
                     }
+                    SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                        scroll_drawer_arg(state, arg)
+                    }
                     _ => SemanticOutcome::Unsupported,
                 };
             }
@@ -630,7 +1445,7 @@ pub fn handle_semantic_act(
         }
     }
 
-    // 6. Active Editor Document (Role::Document)
+    // 6. Active Editor Document (`Role::Document`, `CAP_SET_VALUE | CAP_SCROLL`)
     if node_id == ID_EDITOR_DOC {
         return match action {
             SemanticAction::SetValue(val) => {
@@ -647,6 +1462,10 @@ pub fn handle_semantic_act(
                 state.set_status(format!("Focused editor ({title})"), false);
                 SemanticOutcome::Ok
             }
+            SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                scroll_editor_arg(state, arg)
+            }
+            SemanticAction::Command(cmd) => execute_command(state, cmd, env, effects),
             _ => SemanticOutcome::Unsupported,
         };
     }
@@ -664,15 +1483,163 @@ mod tests {
     use super::*;
     use crate::engine::{DiskFileEntry, WIN_H, WIN_W};
     use crate::highlight::Language;
-    use app_semantic::{Role, ST_CHECKED, ST_FOCUSED, ST_SELECTED};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role,
+        SCHEMA_JSON_MAX, ST_CHECKED, ST_FOCUSED, ST_SELECTED,
+    };
+
+    fn validate_json(s: &str) -> Result<(), String> {
+        struct Parser<'a> {
+            b: &'a [u8],
+            i: usize,
+        }
+        impl<'a> Parser<'a> {
+            fn ws(&mut self) {
+                while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t')
+                {
+                    self.i += 1;
+                }
+            }
+            fn peek(&self) -> Option<u8> {
+                self.b.get(self.i).copied()
+            }
+            fn value(&mut self) -> Result<(), String> {
+                self.ws();
+                match self.peek() {
+                    Some(b'{') => self.object(),
+                    Some(b'[') => self.array(),
+                    Some(b'"') => self.string(),
+                    Some(b'0'..=b'9' | b'-') => self.number(),
+                    Some(b't') if self.b[self.i..].starts_with(b"true") => {
+                        self.i += 4;
+                        Ok(())
+                    }
+                    Some(b'f') if self.b[self.i..].starts_with(b"false") => {
+                        self.i += 5;
+                        Ok(())
+                    }
+                    Some(b'n') if self.b[self.i..].starts_with(b"null") => {
+                        self.i += 4;
+                        Ok(())
+                    }
+                    other => Err(format!("unexpected {:?} at {}", other, self.i)),
+                }
+            }
+            fn object(&mut self) -> Result<(), String> {
+                self.i += 1;
+                self.ws();
+                if self.peek() == Some(b'}') {
+                    self.i += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.ws();
+                    self.string()?;
+                    self.ws();
+                    if self.peek() != Some(b':') {
+                        return Err(format!("expected ':' at {}", self.i));
+                    }
+                    self.i += 1;
+                    self.value()?;
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b'}') => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        other => return Err(format!("expected ',' or '}}' at {}: {:?}", self.i, other)),
+                    }
+                }
+            }
+            fn array(&mut self) -> Result<(), String> {
+                self.i += 1;
+                self.ws();
+                if self.peek() == Some(b']') {
+                    self.i += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.value()?;
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b']') => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        other => return Err(format!("expected ',' or ']' at {}: {:?}", self.i, other)),
+                    }
+                }
+            }
+            fn string(&mut self) -> Result<(), String> {
+                if self.peek() != Some(b'"') {
+                    return Err(format!("expected '\"' at {}", self.i));
+                }
+                self.i += 1;
+                while self.i < self.b.len() {
+                    match self.b[self.i] {
+                        b'"' => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        b'\\' => {
+                            self.i += 1;
+                            match self.peek() {
+                                Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
+                                    self.i += 1;
+                                }
+                                Some(b'u') => {
+                                    self.i += 1;
+                                    if self.i + 4 > self.b.len()
+                                        || !self.b[self.i..self.i + 4]
+                                            .iter()
+                                            .all(|c| c.is_ascii_hexdigit())
+                                    {
+                                        return Err(format!("bad \\u escape at {}", self.i));
+                                    }
+                                    self.i += 4;
+                                }
+                                other => return Err(format!("bad escape {:?} at {}", other, self.i)),
+                            }
+                        }
+                        c if c < 0x20 => return Err(format!("unescaped ctrl {} at {}", c, self.i)),
+                        _ => self.i += 1,
+                    }
+                }
+                Err(String::from("unterminated string"))
+            }
+            fn number(&mut self) -> Result<(), String> {
+                if self.peek() == Some(b'-') {
+                    self.i += 1;
+                }
+                let start = self.i;
+                while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                    self.i += 1;
+                }
+                if self.i == start {
+                    return Err(format!("bad number at {}", self.i));
+                }
+                Ok(())
+            }
+        }
+        let mut p = Parser { b: s.as_bytes(), i: 0 };
+        p.value()?;
+        p.ws();
+        if p.i != p.b.len() {
+            return Err(format!("trailing bytes at {}", p.i));
+        }
+        Ok(())
+    }
 
     #[test]
-    fn semantic_tree_valid_in_all_ui_configurations() {
+    fn semantic_tree_valid_v3_in_all_ui_configurations() {
         let mut st = CodePadState::new(None);
         // Default view
         let t0 = build_semantic_tree(&st);
-        t0.assert_valid(WIN_W as i32, WIN_H as i32);
-        assert_eq!(t0.len(), 20);
+        t0.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+        assert_eq!(t0.len(), 21);
+        assert_eq!(t0.find(NID_APP_CTL).unwrap().label, "CodePad Control");
         assert_eq!(t0.find(ID_EDITOR_DOC).unwrap().role, Role::Document);
         assert_ne!(t0.find(ID_TAB_BASE).unwrap().states & ST_SELECTED, 0);
         assert!(t0.find(ID_STATUS_LEFT).is_some());
@@ -696,14 +1663,15 @@ mod tests {
             st.new_tab();
         }
         let t1 = build_semantic_tree(&st);
-        t1.assert_valid(WIN_W as i32, WIN_H as i32);
+        t1.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert!(t1.find(ID_INPUT_FIND).is_some());
         assert!(t1.find(ID_INPUT_REPLACE).is_some());
-        assert!(t1.find(ID_DRAWER_FILE_BASE).is_some());
+        assert_eq!(t1.find(ID_DRAWER_SCROLL).unwrap().role, Role::ScrollArea);
+        assert_eq!(t1.find(ID_DRAWER_FILE_BASE).unwrap().parent_id, ID_DRAWER_SCROLL);
     }
 
     #[test]
-    fn semantic_actions_drive_tabs_toolbar_wrap_lang_and_document() {
+    fn semantic_actions_drive_tabs_toolbar_wrap_lang_scroll_and_document() {
         let mut st = CodePadState::new(None);
         let env = SemanticEnv {
             clipboard_text: Some("CLIP_SNIPPET"),
@@ -726,16 +1694,51 @@ mod tests {
         );
         assert!(st.word_wrap);
         let tree = build_semantic_tree(&st);
-        tree.assert_valid(WIN_W as i32, WIN_H as i32);
+        tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert_ne!(tree.find(ID_CHK_WRAP).unwrap().states & ST_CHECKED, 0);
 
-        // Cycle language
+        // Cycle language via Invoke & Adjust
         let prev_lang = st.doc().language;
         assert_eq!(
             handle_semantic_act(&mut st, ID_BTN_LANG, SemanticAction::Invoke, &env, &mut eff),
             SemanticOutcome::Ok
         );
         assert_eq!(st.doc().language, prev_lang.next());
+        assert_eq!(
+            handle_semantic_act(&mut st, ID_BTN_LANG, SemanticAction::Adjust("dec"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.doc().language, prev_lang);
+        assert_eq!(
+            handle_semantic_act(&mut st, ID_BTN_LANG, SemanticAction::Adjust("rust"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.doc().language, Language::Rust);
+
+        // Scroll editor via Scroll & Adjust
+        let mut big = String::new();
+        for i in 1..=50 {
+            big.push_str(&format!("line {i}\n"));
+        }
+        assert_eq!(
+            handle_semantic_act(&mut st, ID_EDITOR_DOC, SemanticAction::SetValue(&big), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, ID_EDITOR_DOC, SemanticAction::Scroll("top"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.doc().scroll_y, 0);
+        assert_eq!(
+            handle_semantic_act(&mut st, ID_EDITOR_DOC, SemanticAction::Scroll("down"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.doc().scroll_y, 3);
+        assert_eq!(
+            handle_semantic_act(&mut st, ID_EDITOR_DOC, SemanticAction::Adjust("bottom"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert!(st.doc().scroll_y > 3);
 
         // SetValue on Role::Document + Undo + Redo + Save + Copy + Paste
         assert_eq!(
@@ -810,7 +1813,7 @@ mod tests {
         );
         assert_eq!(st.find_matches.len(), 3);
         let t_find = build_semantic_tree(&st);
-        t_find.assert_valid(WIN_W as i32, WIN_H as i32);
+        t_find.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert_ne!(t_find.find(ID_INPUT_FIND).unwrap().states & ST_FOCUSED, 0);
 
         assert_eq!(
@@ -823,22 +1826,34 @@ mod tests {
         );
         assert_eq!(st.doc().text, "bar 1 bar 2 bar 3");
 
-        // Open /home drawer and pick a file
-        st.home_files.push(DiskFileEntry {
-            name: String::from("demo.py"),
-            path: String::from("/home/demo.py"),
-            size: 42,
-        });
+        // Open /home drawer, scroll drawer, and pick a file
+        for i in 0..18 {
+            st.home_files.push(DiskFileEntry {
+                name: format!("demo_{i:02}.py"),
+                path: format!("/home/demo_{i:02}.py"),
+                size: 42 + i as u64,
+            });
+        }
         assert_eq!(
             handle_semantic_act(&mut st, ID_BTN_OPEN, SemanticAction::Invoke, &env, &mut eff),
             SemanticOutcome::Ok
         );
         assert!(eff.refresh_home);
         assert_eq!(
+            handle_semantic_act(&mut st, ID_DRAWER_SCROLL, SemanticAction::Scroll("down"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.drawer_scroll, 1);
+        assert_eq!(
+            handle_semantic_act(&mut st, ID_DRAWER_SCROLL, SemanticAction::Scroll("top"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.drawer_scroll, 0);
+        assert_eq!(
             handle_semantic_act(&mut st, ID_DRAWER_FILE_BASE, SemanticAction::Select, &env, &mut eff),
             SemanticOutcome::Ok
         );
-        assert_eq!(eff.open_path.as_deref(), Some("/home/demo.py"));
+        assert_eq!(eff.open_path.as_deref(), Some("/home/demo_00.py"));
 
         // Read-only status bar returns Unsupported; bogus ID returns NotFound
         assert_eq!(
@@ -849,6 +1864,190 @@ mod tests {
             handle_semantic_act(&mut st, 9999, SemanticAction::Invoke, &env, &mut eff),
             SemanticOutcome::NotFound
         );
+    }
+
+    #[test]
+    fn nid_app_ctl_commands_and_set_value_fallback_cover_all_editor_features() {
+        let mut st = CodePadState::new(None);
+        let env = SemanticEnv {
+            clipboard_text: Some("PASTED"),
+        };
+        let mut eff = SemanticEffects::default();
+
+        // Tab commands + SetValue fallback
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("tab.new"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.tabs.len(), 4);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::SetValue("tab.select 0"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.active_tab, 0);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("tab.select next"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.active_tab, 1);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("tab.select prev"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.active_tab, 0);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("tab.close 3"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.tabs.len(), 3);
+
+        // Doc edits, goto, cursor, undo/redo, copy/cut/paste, select.all
+        assert_eq!(
+            handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("doc.set alpha\nbeta\ngamma"),
+                &env,
+                &mut eff,
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.doc().text, "alpha\nbeta\ngamma");
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("goto 2:3"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.doc().cursor_line_col(), (2, 3));
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("doc.insert _X_"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert!(st.doc().text.contains("be_X_ta"));
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("doc.append !"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert!(st.doc().text.ends_with("gamma!"));
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("cursor start"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.doc().cursor_line_col(), (1, 1));
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("cursor down"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.doc().cursor_line_col().0, 2);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("paste"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert!(st.doc().text.contains("PASTED"));
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("undo"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("redo"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("select.all"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("copy"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert!(eff.copy_text.is_some());
+
+        // Find / replace / wrap / lang / file / help / schema / status
+        assert_eq!(
+            handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("doc.set one two one"),
+                &env,
+                &mut eff,
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("find one"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.find_matches.len(), 2);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("replace.set ONE"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("replace.all"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.doc().text, "ONE two ONE");
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("find.bar off"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert!(!st.find_bar_open);
+
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("wrap on"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert!(st.word_wrap);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("lang python"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.doc().language, Language::Python);
+
+        eff = SemanticEffects::default();
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("file.open /home/x.rs"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eff.open_path.as_deref(), Some("/home/x.rs"));
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("file.save /home/out.py"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert!(eff.save_active);
+        assert_eq!(st.doc().path.as_deref(), Some("/home/out.py"));
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("file.drawer on"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert!(st.open_drawer_open);
+        assert!(eff.refresh_home);
+
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("help"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert!(st.status_msg.contains("goto"));
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("schema"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+        assert!(st.status_msg.contains("Schema v3"));
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("status"), &env, &mut eff),
+            SemanticOutcome::Ok
+        );
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "unknown_verb", "goto 0:0", "lang cobol", "wrap maybe", "cursor sideways"] {
+            assert_eq!(
+                handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command(bad), &env, &mut eff),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+
+        build_semantic_tree(&st).assert_valid_v3(WIN_W as i32, WIN_H as i32);
     }
 
     #[test]
@@ -876,29 +2075,85 @@ host = \"localhost\"
         );
 
         let tree = build_semantic_tree(&st);
-        tree.assert_valid(WIN_W as i32, WIN_H as i32);
+        tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         let doc_node = tree.find(ID_EDITOR_DOC).unwrap();
         assert!(doc_node.value.len() <= VALUE_MAX);
         assert!(!doc_node.value.contains("SUPERSECRET"));
         assert!(!doc_node.value.contains("hunter2"));
         assert!(!doc_node.value.contains("eyJhbGci"));
         assert!(doc_node.value.contains("[REDACTED]"));
-        // Status bar must also never leak document secrets
         let status_node = tree.find(ID_STATUS_LEFT).unwrap();
         assert!(!status_node.value.contains("SUPERSECRET"));
         assert!(!status_node.value.contains("hunter2"));
     }
 
     #[test]
+    fn semantic_logger_dispatch_bounded_and_redacted() {
+        let mut st = CodePadState::new(None);
+        let env = SemanticEnv::default();
+        let mut eff = SemanticEffects::default();
+        let tree = build_semantic_tree_for_dispatch(&st, NID_APP_CTL, "goto 3:1");
+
+        let mut logger = core::mem::replace(
+            &mut st.sem_log,
+            app_semantic::SemanticLogger::new("codepad"),
+        );
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            7,
+            Some(SemanticAction::SetValue("goto 3:1")),
+            &mut logger,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut st, nid, act, &env, &mut eff),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().target, "CodePad Control");
+        assert_eq!(st.doc().cursor_line_col(), (3, 1));
+
+        assert_logger_bounded_and_redacted(&mut logger);
+        st.sem_log = logger;
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_matches_checked_in_artifact() {
+        let st = CodePadState::new(None);
+        let json = schema_json(&st);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        validate_json(&json).expect("schema_json must be valid JSON");
+        assert!(json.contains("\"app_id\":\"codepad\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                json.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+
+        let disk = include_str!("../semantic.schema.json").trim();
+        validate_json(disk).expect("checked-in semantic.schema.json must be valid JSON");
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&default_state)"
+        );
+    }
+
+    #[test]
     fn semantic_fingerprint_changes_on_state_updates_and_tab_close_works() {
         let mut st = CodePadState::new(None);
         let t0 = build_semantic_tree(&st);
-        t0.assert_valid(WIN_W as i32, WIN_H as i32);
+        t0.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         let fp0 = t0.fingerprint();
 
         let env = SemanticEnv::default();
         let mut eff = SemanticEffects::default();
-        // Close tab 1 via semantic action
         assert_eq!(
             handle_semantic_act(&mut st, ID_TAB_CLOSE_BASE + 1, SemanticAction::Invoke, &env, &mut eff),
             SemanticOutcome::Ok
@@ -906,17 +2161,16 @@ host = \"localhost\"
         assert_eq!(st.tabs.len(), 2);
 
         let t1 = build_semantic_tree(&st);
-        t1.assert_valid(WIN_W as i32, WIN_H as i32);
+        t1.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert_ne!(fp0, t1.fingerprint());
 
-        // Create new tab via "+ New Tab" semantic node
         assert_eq!(
             handle_semantic_act(&mut st, ID_TAB_NEW, SemanticAction::Invoke, &env, &mut eff),
             SemanticOutcome::Ok
         );
         assert_eq!(st.tabs.len(), 3);
         let t2 = build_semantic_tree(&st);
-        t2.assert_valid(WIN_W as i32, WIN_H as i32);
+        t2.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert_ne!(t1.fingerprint(), t2.fingerprint());
     }
 }

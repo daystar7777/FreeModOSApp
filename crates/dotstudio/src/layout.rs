@@ -81,6 +81,16 @@ pub enum UiTarget {
 }
 
 // ============================================================================
+// Root App Control, Inspector Sliders, and Timeline Containers
+// ============================================================================
+
+pub fn app_control_rect() -> Rect { Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H) }
+pub fn zoom_slider_rect() -> Rect { Rect::from_xywh(770, 80, 118, 20) }
+pub fn fps_slider_rect() -> Rect { Rect::from_xywh(770, 102, 118, 20) }
+pub fn layers_list_rect() -> Rect { Rect::from_xywh(6, 474, 158, 98) }
+pub fn timeline_area_rect() -> Rect { Rect::from_xywh(164, 454, 728, 118) }
+
+// ============================================================================
 // Top Toolbar (`y = 37..63`, `h = 26`, strictly inside `0..900`)
 // ============================================================================
 

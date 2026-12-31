@@ -15,6 +15,10 @@ pub const PANE_HEADER_H: i32 = 26;
 pub const PANE_COL_H: i32 = 22;
 pub const PANE_FOOTER_H: i32 = 22;
 
+pub fn app_control_rect() -> Rect {
+    Rect::from_xywh(0, 0, WIDTH as i32, TITLEBAR_H)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneSide {
     Left,

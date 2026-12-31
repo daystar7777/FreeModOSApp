@@ -3,7 +3,11 @@
 use std::fs;
 use std::path::Path;
 
-use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE, ST_SELECTED};
+use app_semantic::{
+    assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+    SemanticLogger, SemanticOutcome, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE,
+    SCHEMA_JSON_MAX, ST_INTERACTIVE, ST_SELECTED,
+};
 use studio_io::{decode_image, decode_wav, FsBackend, MemoryFs};
 
 use crate::engine::{layout, AppState, APPDATA_DIR, HOME_DIR, WIN_H, WIN_W};
@@ -13,11 +17,12 @@ use crate::render::{
     export_storyboard_pdf_bytes, export_wav_bytes, render_audio_mixdown, render_frame, sin256,
 };
 use crate::semantic::{
-    build_semantic_tree, handle_semantic_act, NID_ADD_CLIP_BASE, NID_CLIP_ITEM_BASE,
-    NID_DELETE_CLIP, NID_EXP_GIF, NID_EXP_PDF, NID_EXP_PNG, NID_EXP_WAV, NID_FILENAME,
-    NID_GRADE_INC_BASE, NID_GRADE_PRESET_BASE, NID_LOAD_PROJ, NID_PLAY_PAUSE, NID_PREVIEW,
-    NID_REDO, NID_RULER_SCRUB, NID_SAVE_PROJ, NID_SPLIT, NID_STEP_NEXT, NID_TOGGLE_A1,
-    NID_TRANSITION_BASE, NID_TRIM_OUT_INC, NID_UNDO,
+    build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_ADD_CLIP_BASE,
+    NID_APP_CTL, NID_CLIP_ITEM_BASE, NID_DELETE_CLIP, NID_EXP_GIF, NID_EXP_PDF, NID_EXP_PNG,
+    NID_EXP_WAV, NID_FILENAME, NID_GRADE_INC_BASE, NID_GRADE_PRESET_BASE, NID_GRADE_SLIDER_BASE,
+    NID_LOAD_PROJ, NID_PLAY_PAUSE, NID_PREVIEW, NID_REDO, NID_RULER_SCRUB, NID_SAVE_PROJ,
+    NID_SPLIT, NID_STEP_NEXT, NID_TIMELINE_LIST, NID_TOGGLE_A1, NID_TRANSITION_BASE,
+    NID_TRIM_OUT_INC, NID_UNDO,
 };
 use crate::timeline::{
     unpack_argb, AddClipPreset, GradeField, GradePreset, Timeline, TrackId, TransitionKind,
@@ -305,7 +310,7 @@ fn semantic_tree_and_actions_cover_35_plus_controls() {
     let mut state = AppState::new();
 
     let tree = build_semantic_tree(&state, &l);
-    tree.assert_valid(WIN_W, WIN_H);
+    tree.assert_valid_v3(WIN_W, WIN_H);
 
     let interactive = tree
         .nodes()
@@ -363,7 +368,7 @@ fn semantic_tree_and_actions_cover_35_plus_controls() {
         SemanticOutcome::Ok
     );
     let tree_after_sel = build_semantic_tree(&state, &l);
-    tree_after_sel.assert_valid(WIN_W, WIN_H);
+    tree_after_sel.assert_valid_v3(WIN_W, WIN_H);
     assert_ne!(
         tree_after_sel.find(NID_CLIP_ITEM_BASE + 1).unwrap().states & ST_SELECTED,
         0
@@ -468,4 +473,186 @@ fn export_interop_sample_artifacts_to_tmp() {
     assert!(out_dir.join("sample.png").metadata().unwrap().len() > 1024);
     assert!(out_dir.join("sample.pdf").metadata().unwrap().len() > 4096);
     assert!(out_dir.join("sample.fproj").metadata().unwrap().len() > 512);
+}
+
+#[test]
+fn semantic_v3_commands_set_value_fallback_scroll_and_adjust() {
+    let l = layout();
+    let mut fs = MemoryFs::new();
+    let mut state = AppState::new();
+
+    let t0 = build_semantic_tree(&state, &l);
+    t0.assert_valid_v3(WIN_W, WIN_H);
+    let ctl = t0.find(NID_APP_CTL).expect("NID_APP_CTL missing");
+    assert_eq!(ctl.role, Role::Command);
+    assert_ne!(ctl.states & (CAP_COMMAND | CAP_SET_VALUE), 0);
+    let preview = t0.find(NID_PREVIEW).expect("NID_PREVIEW missing");
+    assert_eq!(preview.role, Role::Canvas);
+    assert_ne!(preview.states & (CAP_COMMAND | CAP_SCROLL), 0);
+    let scrubber = t0.find(NID_RULER_SCRUB).expect("NID_RULER_SCRUB missing");
+    assert_eq!(scrubber.role, Role::Slider);
+    assert_ne!(scrubber.states & (CAP_ADJUST | CAP_SET_VALUE | CAP_SCROLL), 0);
+    let tl_area = t0.find(NID_TIMELINE_LIST).expect("NID_TIMELINE_LIST missing");
+    assert_eq!(tl_area.role, Role::ScrollArea);
+    assert_ne!(tl_area.states & CAP_SCROLL, 0);
+
+    // Adjust grade sliders & scrubber directly
+    for i in 0..5u32 {
+        assert_eq!(t0.find(NID_GRADE_SLIDER_BASE + i).unwrap().role, Role::Slider);
+        assert_eq!(
+            handle_semantic_act(&mut state, &l, &mut fs, NID_GRADE_SLIDER_BASE + i, SemanticAction::Adjust("+15")),
+            SemanticOutcome::Ok
+        );
+    }
+    assert_eq!(state.timeline.grade.exposure, 15);
+    assert_eq!(state.timeline.grade.vignette, 15);
+
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_RULER_SCRUB, SemanticAction::Adjust("=20")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.timeline.playhead, 20);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_RULER_SCRUB, SemanticAction::Scroll("next")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.timeline.playhead, 21);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_TIMELINE_LIST, SemanticAction::Scroll("prev")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.timeline.playhead, 20);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_PREVIEW, SemanticAction::Scroll("+4")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.timeline.playhead, 24);
+
+    // Drive every FilmStudio feature via NID_APP_CTL Command
+    for cmd in [
+        "play",
+        "pause",
+        "toggle_play",
+        "pause",
+        "loop off",
+        "loop on",
+        "scrub 8",
+        "step +2",
+        "clip.select 1",
+        "clip.split",
+        "clip.trim_in 2",
+        "clip.trim_out 4",
+        "clip.title \"Director Opening\"",
+        "transition crossfade",
+        "clip.add title",
+        "clip.delete",
+        "track v2 off",
+        "track v2 on",
+        "track a1 off",
+        "track a1 on",
+        "grade.preset noir_bw",
+        "grade.set exposure +20",
+        "grade 10 15 -20 5 25",
+        "grade.reset",
+        "undo",
+        "redo",
+        "filename v3_cut",
+        "save",
+        "export png",
+        "export wav",
+        "export pdf",
+        "export gif",
+        "load v3_cut",
+        "help",
+        "schema",
+        "status",
+    ] {
+        assert_eq!(
+            handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+            SemanticOutcome::Ok,
+            "filmstudio command failed: {cmd}"
+        );
+    }
+
+    // SetValue fallback on NID_APP_CTL + Command on NID_PREVIEW
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::SetValue("scrub 12")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.timeline.playhead, 12);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_PREVIEW, SemanticAction::Command("grade.preset warm_vintage")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.timeline.grade.preset, GradePreset::WarmVintage);
+
+    // Malformed commands return Unsupported cleanly
+    for bad in ["", "unknown_cmd", "clip.add laser", "transition warp", "track z9 on", "export mp4", "grade 1 2"] {
+        assert_eq!(
+            handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+            SemanticOutcome::Unsupported,
+            "expected Unsupported for {bad:?}"
+        );
+    }
+
+    assert!(fs.read_file(&format!("{}/v3_cut.fproj", APPDATA_DIR), 16).is_ok());
+    assert!(fs.read_file(&format!("{}/v3_cut.gif", HOME_DIR), 16).is_ok());
+    assert!(fs.read_file(&format!("{}/v3_cut.wav", HOME_DIR), 16).is_ok());
+    assert!(fs.read_file(&format!("{}/v3_cut.png", HOME_DIR), 16).is_ok());
+    assert!(fs.read_file(&format!("{}/v3_cut.pdf", HOME_DIR), 16).is_ok());
+
+    build_semantic_tree(&state, &l).assert_valid_v3(WIN_W, WIN_H);
+}
+
+#[test]
+fn semantic_logger_bounded_and_redacted_contract() {
+    let l = layout();
+    let mut fs = MemoryFs::new();
+    let mut state = AppState::new();
+    let tree = build_semantic_tree(&state, &l);
+    let mut logger = SemanticLogger::new("filmstudio");
+
+    let out = dispatch_action_logged(
+        NID_APP_CTL,
+        15,
+        Some(SemanticAction::SetValue("scrub 30")),
+        &mut logger,
+        1000,
+        Some(&tree),
+        |nid, act| handle_semantic_act(&mut state, &l, &mut fs, nid, act),
+    );
+    assert_eq!(out, SemanticOutcome::Ok);
+    assert_eq!(state.timeline.playhead, 30);
+    assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+    assert_eq!(logger.last().unwrap().target, "FilmStudio Control");
+
+    assert_logger_bounded_and_redacted(&mut logger);
+    assert_logger_bounded_and_redacted(&mut state.sem_log);
+}
+
+#[test]
+fn semantic_schema_json_valid_bounded_and_synced() {
+    let state = AppState::new();
+    let l = layout();
+    let json = schema_json(&state, &l);
+    assert!(
+        json.len() <= SCHEMA_JSON_MAX,
+        "filmstudio schema_json exceeded 8 KiB: {} bytes",
+        json.len()
+    );
+    assert!(json.contains("\"app_id\":\"filmstudio\""));
+    for cmd in COMMANDS {
+        let needle = format!("\"verb\":\"{}\"", cmd.verb);
+        assert!(
+            json.contains(&needle),
+            "filmstudio schema_json missing command verb {}",
+            cmd.verb
+        );
+    }
+    let disk = include_str!("../semantic.schema.json").trim();
+    assert!(disk.len() <= SCHEMA_JSON_MAX);
+    assert_eq!(
+        disk, json,
+        "checked-in filmstudio/semantic.schema.json must match schema_json(&AppState::new(), &layout())"
+    );
 }

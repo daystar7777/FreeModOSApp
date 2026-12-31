@@ -16,6 +16,7 @@ mod app {
     use alloc::format;
     use alloc::string::String;
     use alloc::vec::Vec;
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
     use gui_core::Font8x16;
     use uitk::{key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
     use userlib::syscall;
@@ -36,6 +37,11 @@ mod app {
     const HOME_DIR: &str = "/home";
     const SAMPLE_PATH: &str = "/home/sample.txt";
     const VK_F3: u16 = 0x72;
+
+    #[inline]
+    fn now_ms() -> u64 {
+        syscall::clock_ns() / 1_000_000
+    }
 
     fn read_file_text(path: &str) -> Option<String> {
         let fd = syscall::open(path.as_bytes(), abi::O_RDONLY).ok()?;
@@ -125,30 +131,62 @@ mod app {
             .or_else(uitk::clipboard::fs_get_text)
     }
 
-    fn save_active_tab(state: &mut CodePadState) {
+    fn save_active_tab(state: &mut CodePadState, actor: LogActor) {
+        let ts = now_ms();
         let target = state.save_target_path();
         let payload = state.doc().text.clone();
         match write_file_text(&target, &payload) {
             Ok(bytes) => {
-                state.mark_saved(target, bytes);
+                state.mark_saved(target.clone(), bytes);
                 state.home_files = list_home_files();
+                state
+                    .sem_log
+                    .log_file(ts, actor, "file.save", &target, &format!("{bytes}B"));
             }
             Err(()) => {
                 state.set_status(format!("Failed to save {target}"), true);
+                state
+                    .sem_log
+                    .log_error(ts, semantic::ID_BTN_SAVE, "file.save", &target, "write failed");
             }
         }
     }
 
-    fn open_path_from_disk(state: &mut CodePadState, path: &str) {
+    fn open_path_from_disk(state: &mut CodePadState, path: &str, actor: LogActor) {
+        let ts = now_ms();
         match read_file_text(path) {
             Some(content) => {
+                let bytes = content.len();
                 state.open_disk_file(path, &content);
                 state.open_drawer_open = false;
+                state
+                    .sem_log
+                    .log_file(ts, actor, "file.open", path, &format!("{bytes}B"));
             }
             None => {
                 state.set_status(format!("Could not read {path}"), true);
+                state
+                    .sem_log
+                    .log_error(ts, semantic::ID_BTN_OPEN, "file.open", path, "read failed");
             }
         }
+    }
+
+    fn log_exit(state: &mut CodePadState, client: &mut GuiClient, wid: u32, reason: &str) {
+        state.sem_log.record(
+            now_ms(),
+            semantic::NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "codepad",
+            reason,
+        );
+        let _ = state.sem_log.flush_to_os(client, wid);
     }
 
     fn decode_printable(vk: u16, mods: u32, input: u32) -> Option<char> {
@@ -188,9 +226,14 @@ mod app {
     }
 
     fn handle_toolbar_click(client: &mut GuiClient, state: &mut CodePadState, id: ToolbarId) {
+        let ts = now_ms();
         match id {
             ToolbarId::New => {
                 state.new_tab();
+                let title = state.doc().title.clone();
+                state
+                    .sem_log
+                    .log_human(ts, semantic::ID_BTN_NEW, "tab.new", &title, "created");
             }
             ToolbarId::OpenHome => {
                 state.toggle_open_drawer();
@@ -199,25 +242,76 @@ mod app {
                     let n = state.home_files.len();
                     state.set_status(format!("/home browser ({n} file(s))"), false);
                 }
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_BTN_OPEN,
+                    "file.drawer",
+                    "/home",
+                    if state.open_drawer_open { "open" } else { "closed" },
+                );
             }
-            ToolbarId::Save => save_active_tab(state),
+            ToolbarId::Save => save_active_tab(state, LogActor::Human),
             ToolbarId::Undo => {
                 state.undo();
+                state
+                    .sem_log
+                    .log_human(ts, semantic::ID_BTN_UNDO, "undo", "Editor", "undid");
             }
             ToolbarId::Redo => {
                 state.redo();
+                state
+                    .sem_log
+                    .log_human(ts, semantic::ID_BTN_REDO, "redo", "Editor", "redid");
             }
-            ToolbarId::Find => state.toggle_find_bar(),
-            ToolbarId::WordWrap => state.toggle_word_wrap(),
-            ToolbarId::Language => state.cycle_language(),
+            ToolbarId::Find => {
+                state.toggle_find_bar();
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_BTN_FIND,
+                    "find.bar",
+                    "Find",
+                    if state.find_bar_open { "open" } else { "closed" },
+                );
+            }
+            ToolbarId::WordWrap => {
+                state.toggle_word_wrap();
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_CHK_WRAP,
+                    "wrap",
+                    "Word Wrap",
+                    if state.word_wrap { "on" } else { "off" },
+                );
+            }
+            ToolbarId::Language => {
+                state.cycle_language();
+                let lang = state.doc().language.label();
+                state
+                    .sem_log
+                    .log_human(ts, semantic::ID_BTN_LANG, "lang", "Syntax", lang);
+            }
             ToolbarId::Copy => {
                 let txt = state.copy_text();
                 copy_to_clipboard(client, &txt);
                 state.set_status(format!("Copied {} byte(s) to clipboard", txt.len()), false);
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_BTN_COPY,
+                    "copy",
+                    "Editor",
+                    &format!("{}B", txt.len()),
+                );
             }
             ToolbarId::Paste => {
                 if let Some(clip) = paste_from_clipboard(client) {
                     state.paste_text(&clip);
+                    state.sem_log.log_human(
+                        ts,
+                        semantic::ID_BTN_PASTE,
+                        "paste",
+                        "Editor",
+                        &format!("{}B", clip.len()),
+                    );
                 } else {
                     state.set_status("Clipboard is empty", true);
                 }
@@ -226,46 +320,111 @@ mod app {
     }
 
     fn handle_click(client: &mut GuiClient, state: &mut CodePadState, target: HitTarget) {
+        let ts = now_ms();
         match target {
             HitTarget::Tab(idx) => {
-                state.select_tab(idx);
+                if state.select_tab(idx) {
+                    let title = state.doc().title.clone();
+                    state.sem_log.log_human(
+                        ts,
+                        semantic::ID_TAB_BASE,
+                        "tab.select",
+                        &title,
+                        &format!("idx={idx}"),
+                    );
+                }
             }
             HitTarget::TabClose(idx) => {
-                state.close_tab(idx);
+                if state.close_tab(idx) {
+                    state.sem_log.log_human(
+                        ts,
+                        semantic::ID_TAB_CLOSE_BASE,
+                        "tab.close",
+                        "Tab",
+                        &format!("idx={idx}"),
+                    );
+                }
             }
             HitTarget::TabNew => {
                 state.new_tab();
+                let title = state.doc().title.clone();
+                state
+                    .sem_log
+                    .log_human(ts, semantic::ID_TAB_NEW, "tab.new", &title, "created");
             }
             HitTarget::Toolbar(id) => handle_toolbar_click(client, state, id),
             HitTarget::FindInput => {
                 state.focus = FocusTarget::FindInput;
+                state
+                    .sem_log
+                    .log_human(ts, semantic::ID_INPUT_FIND, "focus", "Find", "focused");
             }
             HitTarget::ReplaceInput => {
                 state.focus = FocusTarget::ReplaceInput;
+                state
+                    .sem_log
+                    .log_human(ts, semantic::ID_INPUT_REPLACE, "focus", "Replace", "focused");
             }
             HitTarget::FindNext => {
                 state.find_next();
+                let cnt = state.match_counter_text();
+                state
+                    .sem_log
+                    .log_human(ts, semantic::ID_BTN_FIND_NEXT, "find.next", "Find", &cnt);
             }
             HitTarget::ReplaceOne => {
                 state.replace_current();
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_BTN_REPLACE,
+                    "replace",
+                    "Editor",
+                    "replaced 1",
+                );
             }
             HitTarget::ReplaceAll => {
-                state.replace_all();
+                let n = state.replace_all();
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_BTN_REPLACE_ALL,
+                    "replace.all",
+                    "Editor",
+                    &format!("count={n}"),
+                );
             }
-            HitTarget::FindClose => state.close_find_bar(),
+            HitTarget::FindClose => {
+                state.close_find_bar();
+                state
+                    .sem_log
+                    .log_human(ts, semantic::ID_BTN_FIND_CLOSE, "find.close", "Find", "closed");
+            }
             HitTarget::DrawerRefresh => {
                 state.home_files = list_home_files();
                 let n = state.home_files.len();
                 state.set_status(format!("Refreshed /home ({n} file(s))"), false);
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_DRAWER_REFRESH,
+                    "drawer.refresh",
+                    "/home",
+                    &format!("{n} files"),
+                );
             }
             HitTarget::DrawerClose => {
                 state.open_drawer_open = false;
                 state.ensure_cursor_visible();
+                state.sem_log.log_human(
+                    ts,
+                    semantic::ID_DRAWER_CLOSE,
+                    "drawer.close",
+                    "/home",
+                    "closed",
+                );
             }
             HitTarget::DrawerFile(idx) => {
                 if let Some(entry) = state.home_files.get(idx) {
                     let path = entry.path.clone();
-                    open_path_from_disk(state, &path);
+                    open_path_from_disk(state, &path, LogActor::Human);
                 }
             }
             HitTarget::EditorArea | HitTarget::Scrollbar => {}
@@ -287,27 +446,46 @@ mod app {
             if vk == 0x5A {
                 // Alt+Z: toggle word wrap
                 state.toggle_word_wrap();
+                state.sem_log.log_human(
+                    now_ms(),
+                    semantic::ID_CHK_WRAP,
+                    "key.wrap",
+                    "Word Wrap",
+                    if state.word_wrap { "on" } else { "off" },
+                );
                 return true;
             }
             return false;
         }
 
         if ctrl {
+            let ts = now_ms();
             match vk {
                 0x4E => {
                     // Ctrl+N: New Tab
                     state.new_tab();
+                    let title = state.doc().title.clone();
+                    state
+                        .sem_log
+                        .log_human(ts, semantic::ID_BTN_NEW, "key.new", &title, "created");
                     return true;
                 }
                 0x57 => {
                     // Ctrl+W: Close active tab
                     let idx = state.active_tab;
                     state.close_tab(idx);
+                    state.sem_log.log_human(
+                        ts,
+                        semantic::ID_TAB_CLOSE_BASE,
+                        "key.close",
+                        "Tab",
+                        &format!("idx={idx}"),
+                    );
                     return true;
                 }
                 0x53 => {
                     // Ctrl+S: Save to /home
-                    save_active_tab(state);
+                    save_active_tab(state, LogActor::Human);
                     return true;
                 }
                 0x4F => {
@@ -318,26 +496,45 @@ mod app {
                 0x46 => {
                     // Ctrl+F: Open Find bar
                     state.open_find_bar(false);
+                    state
+                        .sem_log
+                        .log_human(ts, semantic::ID_BTN_FIND, "key.find", "Find", "open");
                     return true;
                 }
                 0x48 => {
                     // Ctrl+H: Open Find & Replace bar focused on Replace
                     state.open_find_bar(true);
+                    state.sem_log.log_human(
+                        ts,
+                        semantic::ID_INPUT_REPLACE,
+                        "key.replace",
+                        "Replace",
+                        "open",
+                    );
                     return true;
                 }
                 0x5A if shift => {
                     // Ctrl+Shift+Z: Redo
                     state.redo();
+                    state
+                        .sem_log
+                        .log_human(ts, semantic::ID_BTN_REDO, "key.redo", "Editor", "redid");
                     return true;
                 }
                 0x5A => {
                     // Ctrl+Z: Undo
                     state.undo();
+                    state
+                        .sem_log
+                        .log_human(ts, semantic::ID_BTN_UNDO, "key.undo", "Editor", "undid");
                     return true;
                 }
                 0x59 => {
                     // Ctrl+Y: Redo
                     state.redo();
+                    state
+                        .sem_log
+                        .log_human(ts, semantic::ID_BTN_REDO, "key.redo", "Editor", "redid");
                     return true;
                 }
                 0x43 => {
@@ -345,12 +542,26 @@ mod app {
                     let txt = state.copy_text();
                     copy_to_clipboard(client, &txt);
                     state.set_status(format!("Copied {} byte(s)", txt.len()), false);
+                    state.sem_log.log_human(
+                        ts,
+                        semantic::ID_BTN_COPY,
+                        "key.copy",
+                        "Editor",
+                        &format!("{}B", txt.len()),
+                    );
                     return true;
                 }
                 0x58 => {
                     // Ctrl+X: Cut
                     if let Some(txt) = state.cut_text() {
                         copy_to_clipboard(client, &txt);
+                        state.sem_log.log_human(
+                            ts,
+                            semantic::ID_EDITOR_DOC,
+                            "key.cut",
+                            "Editor",
+                            &format!("{}B", txt.len()),
+                        );
                         return true;
                     }
                     return false;
@@ -358,7 +569,17 @@ mod app {
                 0x56 => {
                     // Ctrl+V: Paste
                     if let Some(clip) = paste_from_clipboard(client) {
-                        return state.paste_text(&clip);
+                        let ok = state.paste_text(&clip);
+                        if ok {
+                            state.sem_log.log_human(
+                                ts,
+                                semantic::ID_BTN_PASTE,
+                                "key.paste",
+                                "Editor",
+                                &format!("{}B", clip.len()),
+                            );
+                        }
+                        return ok;
                     }
                     state.set_status("Clipboard is empty", true);
                     return true;
@@ -500,13 +721,37 @@ mod app {
         };
 
         // Auto-load /home/sample.txt if present on disk
+        let ts_start = now_ms();
         let sample_content = read_file_text(SAMPLE_PATH);
+        let sample_len = sample_content.as_ref().map(|s| s.len());
         let mut state = CodePadState::new(
             sample_content
                 .as_deref()
                 .map(|txt| (SAMPLE_PATH, txt)),
         );
         state.home_files = list_home_files();
+        if let Some(n) = sample_len {
+            state.sem_log.log_file(
+                ts_start,
+                LogActor::App,
+                "file.autoload",
+                SAMPLE_PATH,
+                &format!("{n}B"),
+            );
+        }
+        state.sem_log.record(
+            ts_start,
+            semantic::NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "codepad",
+            &format!("tabs={} home_files={}", state.tabs.len(), state.home_files.len()),
+        );
 
         let font = Font8x16::embedded();
         let mut ptr = PointerUi::default();
@@ -522,6 +767,7 @@ mod app {
             &win,
             &mut semantic_hash,
         );
+        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -533,11 +779,17 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
+                        log_exit(&mut state, &mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
                     UiEvent::SemanticAct(act) => {
-                        let paste_clip = if act.node_id == semantic::ID_BTN_PASTE {
+                        let ts = now_ms();
+                        let arg_len = (act.arg_len as usize).min(act.arg.len());
+                        let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
+                        let paste_clip = if act.node_id == semantic::ID_BTN_PASTE
+                            || act.node_id == semantic::NID_APP_CTL
+                        {
                             paste_from_clipboard(&mut client)
                         } else {
                             None
@@ -545,11 +797,23 @@ mod app {
                         let env = SemanticEnv {
                             clipboard_text: paste_clip.as_deref(),
                         };
+                        let pre_tree = semantic::build_semantic_tree_for_dispatch(
+                            &state,
+                            act.node_id,
+                            arg_str,
+                        );
                         let mut effects = SemanticEffects::default();
-                        let mutated = app_semantic::dispatch_semantic_act(
+                        let mut logger = core::mem::replace(
+                            &mut state.sem_log,
+                            SemanticLogger::new("codepad"),
+                        );
+                        let mutated = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut logger,
+                            ts,
+                            Some(&pre_tree),
                             |nid, action| {
                                 semantic::handle_semantic_act(
                                     &mut state,
@@ -560,6 +824,23 @@ mod app {
                                 )
                             },
                         );
+                        let inner = core::mem::replace(&mut state.sem_log, logger);
+                        for e in inner.entries() {
+                            let entry_ts = if e.ts_ms == 0 { ts } else { e.ts_ms };
+                            state.sem_log.record(
+                                entry_ts,
+                                e.node_id,
+                                e.act_id,
+                                e.kind,
+                                e.level,
+                                e.actor,
+                                e.sensitive,
+                                e.no_coalesce,
+                                &e.verb,
+                                &e.target,
+                                &e.detail,
+                            );
+                        }
                         if let Some(copy_txt) = effects.copy_text {
                             copy_to_clipboard(&mut client, &copy_txt);
                         }
@@ -567,10 +848,10 @@ mod app {
                             state.home_files = list_home_files();
                         }
                         if effects.save_active {
-                            save_active_tab(&mut state);
+                            save_active_tab(&mut state, LogActor::Agent);
                         }
                         if let Some(open_p) = effects.open_path {
-                            open_path_from_disk(&mut state, &open_p);
+                            open_path_from_disk(&mut state, &open_p, LogActor::Agent);
                         }
                         if mutated {
                             redraw = true;
@@ -589,6 +870,7 @@ mod app {
                         shift_down = (k.modifiers & MOD_SHIFT) != 0;
                         if k.flags & KEY_FLAG_DOWN != 0 {
                             if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                                log_exit(&mut state, &mut client, win.wid, "alt_f4");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -598,6 +880,7 @@ mod app {
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                log_exit(&mut state, &mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -668,6 +951,7 @@ mod app {
                             selecting_editor = false;
                         }
                         POINTER_KIND_WHEEL => {
+                            let ts = now_ms();
                             let step = if p.wheel > 0 {
                                 -3
                             } else if p.wheel < 0 {
@@ -686,13 +970,35 @@ mod app {
                                             .saturating_sub(crate::engine::MAX_VISIBLE_TABS);
                                         state.tab_scroll = (state.tab_scroll + 1).min(max_ts);
                                     }
+                                    state.sem_log.log_human(
+                                        ts,
+                                        semantic::ID_TAB_BASE,
+                                        "wheel.tabs",
+                                        "Tab Bar",
+                                        &format!("scroll={}", state.tab_scroll),
+                                    );
                                 } else if state.open_drawer_open
                                     && Layout::drawer_rect(state.find_bar_open)
                                         .contains_point(p.x, p.y)
                                 {
                                     state.scroll_drawer(if step < 0 { -1 } else { 1 });
+                                    state.sem_log.log_human(
+                                        ts,
+                                        semantic::ID_DRAWER_SCROLL,
+                                        "wheel.drawer",
+                                        "Home Files List",
+                                        &format!("scroll={}", state.drawer_scroll),
+                                    );
                                 } else {
                                     state.scroll_editor(step);
+                                    let sy = state.doc().scroll_y;
+                                    state.sem_log.log_human(
+                                        ts,
+                                        semantic::ID_EDITOR_DOC,
+                                        "wheel.scroll",
+                                        "Editor",
+                                        &format!("line={}", sy + 1),
+                                    );
                                 }
                                 redraw = true;
                             }
@@ -714,6 +1020,7 @@ mod app {
                     &mut semantic_hash,
                 );
             }
+            let _ = state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -725,4 +1032,9 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let st = engine::CodePadState::new(None);
+        println!("{}", semantic::schema_json(&st));
+    }
+}

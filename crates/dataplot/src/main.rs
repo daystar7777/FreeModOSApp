@@ -22,7 +22,12 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = model::DataPlotDoc::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -321,7 +326,7 @@ mod tests {
         for di in 0..DATASET_COUNT {
             doc.select_dataset(di);
             let tree = build_semantic_tree(&doc);
-            tree.assert_valid(WIN_W, WIN_H);
+            tree.assert_valid_v3(WIN_W, WIN_H);
 
             let interactive = tree
                 .nodes()
@@ -484,5 +489,204 @@ mod tests {
             crate::layout::hit_ui(row1.left + 10, row1.top + 5, 5, 4),
             Some(crate::layout::UiTarget::TableRow(1))
         );
+    }
+
+    #[test]
+    fn semantic_v3_commands_scroll_adjust_and_canvas_control() {
+        use crate::semantic::{COMMANDS, NID_APP_CTL, NID_TABLE_SCROLL};
+        use app_semantic::{Role, CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE};
+
+        let mut doc = DataPlotDoc::new();
+        let mut fs = MemoryFs::new();
+        let tree = build_semantic_tree(&doc);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+
+        // Verify v3 roles, capabilities, and ScrollArea parent links
+        let ctl = tree.find(NID_APP_CTL).expect("NID_APP_CTL missing");
+        assert_eq!(ctl.role, Role::Command);
+        assert_eq!(ctl.label, "DataPlot Control");
+        assert_ne!(ctl.states & (CAP_COMMAND | CAP_SET_VALUE), 0);
+
+        let canvas = tree.find(NID_CHART_CANVAS).expect("NID_CHART_CANVAS missing");
+        assert_eq!(canvas.role, Role::Canvas);
+        assert_ne!(canvas.states & (CAP_COMMAND | CAP_SCROLL), 0);
+
+        let bins = tree.find(NID_HIST_BINS).expect("NID_HIST_BINS missing");
+        assert_eq!(bins.role, Role::Slider);
+        assert_ne!(bins.states & CAP_ADJUST, 0);
+
+        let sc = tree.find(NID_TABLE_SCROLL).expect("NID_TABLE_SCROLL missing");
+        assert_eq!(sc.role, Role::ScrollArea);
+        assert_ne!(sc.states & CAP_SCROLL, 0);
+        assert_eq!(tree.find(NID_ROW_BASE).unwrap().parent_id, NID_TABLE_SCROLL);
+
+        // Scroll & Adjust directly on visual controls
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_TABLE_SCROLL, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.table_scroll, 1);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_TABLE_SCROLL, SemanticAction::Scroll("bottom")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.table_scroll > 1);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_TABLE_SCROLL, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.table_scroll, 0);
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CHART_CANVAS, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_row, 1);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CHART_CANVAS, SemanticAction::Command("chart boxplot")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.chart_kind, ChartKind::BoxPlot);
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_HIST_BINS, SemanticAction::Adjust("=12")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.hist_bins, 12);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_HIST_BINS, SemanticAction::Adjust("-2")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.hist_bins, 10);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_NUDGE_UP, SemanticAction::Adjust("+20")),
+            SemanticOutcome::Ok
+        );
+
+        // Exercise EVERY command verb on NID_APP_CTL
+        assert_eq!(COMMANDS.len(), 29);
+        for cmd in [
+            "dataset saas",
+            "dataset 0",
+            "dataset reset",
+            "chart scatter",
+            "palette sunset",
+            "col.x next",
+            "col.x 0",
+            "col.y next",
+            "col.y Throughput",
+            "col.y2 IPC_Kops",
+            "swap_xy",
+            "grid off",
+            "grid toggle",
+            "trendline off",
+            "trendline on",
+            "labels on",
+            "y2 off",
+            "y2 on",
+            "bins 8",
+            "row.select 3",
+            "row.scroll down",
+            "row.scroll top",
+            "row.edit \"v0.4-v3, 300, 280, 250, 30\"",
+            "row.add \"v1.1, 610, 595, 110, 20\"",
+            "row.nudge +5",
+            "row.delete",
+            "sort desc",
+            "sort asc",
+            "undo",
+            "redo",
+            "stats",
+            "path /home/v3_cmd.dataplot.json",
+            "save",
+            "load",
+            "export svg",
+            "export png",
+            "export pdf",
+            "export csv",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "command failed: {cmd}"
+            );
+        }
+
+        // SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::SetValue("chart line")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.chart_kind, ChartKind::Line);
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "unknown", "dataset 99", "chart pie", "palette neon", "export xlsx", "bins nope"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {bad:?}"
+            );
+        }
+        build_semantic_tree(&doc).assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_logger_bounded_and_redacted_contract() {
+        use crate::semantic::NID_APP_CTL;
+        use app_semantic::{
+            assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, SemanticLogger,
+        };
+
+        let mut doc = DataPlotDoc::new();
+        let mut fs = MemoryFs::new();
+        let tree = build_semantic_tree(&doc);
+        let mut logger = core::mem::replace(&mut doc.sem_log, SemanticLogger::new("dataplot"));
+
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            7,
+            Some(SemanticAction::SetValue("chart heatmap")),
+            &mut logger,
+            500,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(doc.chart_kind, ChartKind::Heatmap);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().target, "DataPlot Control");
+
+        assert_logger_bounded_and_redacted(&mut logger);
+        doc.sem_log = logger;
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_synced_with_disk() {
+        use crate::data::parse_json;
+        use crate::semantic::{schema_json, COMMANDS};
+        use app_semantic::SCHEMA_JSON_MAX;
+
+        let doc = DataPlotDoc::new();
+        let js = schema_json(&doc);
+        assert!(js.len() <= SCHEMA_JSON_MAX, "schema exceeds 8 KiB: {}", js.len());
+        assert!(parse_json(&js).is_ok(), "schema_json must be valid JSON");
+        assert!(js.contains("\"app_id\":\"dataplot\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(js.contains(&needle), "schema missing verb {}", cmd.verb);
+        }
+
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(parse_json(disk).is_ok(), "disk semantic.schema.json must be valid JSON");
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(disk, js, "semantic.schema.json out of sync with schema_json()");
     }
 }

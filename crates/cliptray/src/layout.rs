@@ -16,6 +16,9 @@ pub const VISIBLE_ROWS: usize = 7;
 pub const PREVIEW_VISIBLE_LINES: usize = 11;
 pub const PREVIEW_MAX_COLS: usize = 39;
 
+// Reserved root Command/Action Controller rect (titlebar band, non-overlapping)
+pub const APP_CTL_RECT: Rect = Rect::from_xywh(0, 0, WIN_W as i32, TITLEBAR_H);
+
 // Top toolbar (y = 32..80)
 pub const TOOLBAR_RECT: Rect = Rect::new(1, TITLEBAR_H, WIN_W as i32 - 1, 80);
 pub const SEARCH_BOX: Rect = Rect::from_xywh(14, 40, 380, 32);

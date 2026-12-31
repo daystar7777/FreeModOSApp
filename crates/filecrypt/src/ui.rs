@@ -4,6 +4,7 @@
 //! and strict masked password/key rendering.
 
 use alloc::{boxed::Box, format, string::String};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -18,7 +19,7 @@ use winproto::{
 };
 
 use crate::crypto::to_hex;
-use crate::engine::FileCryptDoc;
+use crate::engine::{now_ms, FileCryptDoc};
 use crate::layout::{
     self, UiTarget, AUDIT_CARD, ENC_INSPECTOR_CARD, ENC_PASS_CARD, ENC_TARGET_CARD,
     HASH_COMPARE_CARD, HASH_DIGEST_CARD, HASH_HMAC_CARD, MAIN_RECT, SHRED_CARD, SIDEBAR_RECT,
@@ -82,14 +83,46 @@ pub struct App {
 
 impl App {
     pub fn new() -> Self {
+        let mut doc = FileCryptDoc::new();
+        doc.sem_log.record(
+            now_ms(),
+            semantic::NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "filecrypt",
+            &format!("items={} kdf={}", doc.items.len(), doc.kdf_preset.short_badge()),
+        );
         Self {
-            doc: FileCryptDoc::new(),
+            doc,
             fs: NativeFs::new(),
             font: Font8x16::embedded(),
             hover: None,
             win_drag: None,
             semantic_hash: 0,
         }
+    }
+
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.zeroize_all_secrets();
+        self.doc.sem_log.record(
+            now_ms(),
+            semantic::NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "filecrypt",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
     }
 
     fn flush_clipboard(&mut self, client: &mut GuiClient) {
@@ -1768,128 +1801,183 @@ impl App {
     }
 
     fn handle_click(&mut self, target: UiTarget) {
+        let ts = now_ms();
         match target {
             UiTarget::Tab(i) => {
                 self.doc.active_tab = Tab::from_index(i);
                 self.doc.focus = FocusField::None;
                 self.doc.status = format!("Switched to {}", self.doc.active_tab.label());
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_TAB_ENC + i as u32,
+                    "tab",
+                    self.doc.active_tab.short_name(),
+                    "select",
+                );
             }
             UiTarget::KdfFast => {
                 self.doc.kdf_preset = KdfPreset::Fast1024;
                 self.doc.status = String::from("KDF set to PBKDF2-HMAC-SHA256 (1024 iter)");
+                self.doc.sem_log.log_human(ts, semantic::NID_KDF_FAST, "kdf", "PBKDF2-1024", "select");
             }
             UiTarget::KdfHigh => {
                 self.doc.kdf_preset = KdfPreset::High4096;
                 self.doc.status = String::from("KDF set to PBKDF2-HMAC-SHA256 (4096 iter)");
+                self.doc.sem_log.log_human(ts, semantic::NID_KDF_HIGH, "kdf", "PBKDF2-4096", "select");
             }
             UiTarget::RefreshHome => {
                 self.doc.refresh_home_dir(&self.fs);
+                self.doc.sem_log.log_human(ts, semantic::NID_REFRESH_HOME, "refresh", "/home", "click");
             }
             UiTarget::ClearKeys | UiTarget::ZeroizeAll => {
                 self.doc.zeroize_all_secrets();
+                self.doc.sem_log.log_secret(ts, LogActor::Human, semantic::NID_CLEAR_KEYS, "zeroize", "All Keys");
             }
             UiTarget::ResetDemo => {
                 self.doc.reset_showcase();
+                self.doc.sem_log.log_human(ts, semantic::NID_RESET_DEMO, "reset_demo", "workspace", "click");
             }
             UiTarget::Scope(i) => {
                 self.doc.scope = FileScope::from_index(i);
                 self.doc.file_scroll = 0;
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_SCOPE_BASE + i as u32,
+                    "scope",
+                    self.doc.scope.label(),
+                    "select",
+                );
             }
             UiTarget::FilterInput => {
                 self.doc.focus = FocusField::FileFilter;
+                self.doc.sem_log.log_human(ts, semantic::NID_FILTER_INPUT, "focus", "Filter Workspace", "edit");
             }
             UiTarget::FilterClear => {
                 self.doc.file_filter.clear();
                 self.doc.file_scroll = 0;
+                self.doc.sem_log.log_human(ts, semantic::NID_FILTER_CLEAR, "filter.clear", "Filter", "ok");
             }
             UiTarget::FileRow(r) => {
                 self.doc.focus = FocusField::None;
                 self.doc.select_visible_row(r);
+                let name = self
+                    .doc
+                    .selected_item()
+                    .map(|it| it.name.clone())
+                    .unwrap_or_default();
+                self.doc.sem_log.log_human(ts, semantic::NID_FILE_ROW_BASE + r as u32, "file.select", &name, "click");
             }
             UiTarget::FilePrev => {
                 self.doc.file_scroll = self.doc.file_scroll.saturating_sub(VISIBLE_FILE_ROWS);
+                self.doc.sem_log.log_human(ts, semantic::NID_FILE_PREV, "file.scroll", "prev", "ok");
             }
             UiTarget::FileNext => {
                 let total = self.doc.filtered_item_indices().len();
                 if self.doc.file_scroll + VISIBLE_FILE_ROWS < total {
                     self.doc.file_scroll += VISIBLE_FILE_ROWS;
                 }
+                self.doc.sem_log.log_human(ts, semantic::NID_FILE_NEXT, "file.scroll", "next", "ok");
             }
             UiTarget::TargetPathInput => {
                 self.doc.focus = FocusField::TargetPath;
+                self.doc.sem_log.log_human(ts, semantic::NID_TARGET_PATH, "focus", "Target Path", "edit");
             }
             UiTarget::OpenPath => {
                 let _ = self.doc.open_target_path(&self.fs);
+                let p = self.doc.target_path_input.clone();
+                self.doc.sem_log.log_human(ts, semantic::NID_OPEN_PATH, "open", &p, "click");
             }
             UiTarget::SyncHome => {
                 let _ = self.doc.sync_selected_to_home(&mut self.fs);
+                self.doc.sem_log.log_human(ts, semantic::NID_SYNC_HOME, "sync", "/home", "click");
             }
             UiTarget::NewNote => {
                 let _ = self.doc.create_sample_home_note(&mut self.fs);
+                self.doc.sem_log.log_human(ts, semantic::NID_NEW_NOTE, "new.note", "/home/secret_note.txt", "click");
             }
 
             // Tab 0
             UiTarget::EncVerifyTag => {
                 let _ = self.doc.verify_selected_aead_tag();
+                self.doc.sem_log.log_human(ts, semantic::NID_ENC_VERIFY_TAG, "verify_tag", "AEAD", "click");
             }
             UiTarget::EncTamperTest => {
                 self.doc.run_tamper_test();
+                self.doc.sem_log.log_human(ts, semantic::NID_ENC_TAMPER_TEST, "tamper_test", "AEAD", "click");
             }
             UiTarget::PassphraseInput => {
                 self.doc.focus = FocusField::Passphrase;
+                self.doc.sem_log.log_secret(ts, LogActor::Human, semantic::NID_PASSPHRASE, "focus", "Passphrase");
             }
             UiTarget::GenPass => {
                 self.doc.generate_strong_passphrase();
+                self.doc.sem_log.log_secret(ts, LogActor::Human, semantic::NID_GEN_PASS, "pass.generate", "Passphrase");
             }
             UiTarget::ClearPass => {
                 self.doc.clear_passphrases();
+                self.doc.sem_log.log_secret(ts, LogActor::Human, semantic::NID_CLEAR_PASS, "pass.clear", "Passphrase");
             }
             UiTarget::ConfirmInput => {
                 self.doc.focus = FocusField::ConfirmPassphrase;
+                self.doc.sem_log.log_secret(ts, LogActor::Human, semantic::NID_CONFIRM_PASS, "focus", "Confirm Passphrase");
             }
             UiTarget::DemoKey => {
                 self.doc.load_demo_passphrase();
+                self.doc.sem_log.log_secret(ts, LogActor::Human, semantic::NID_DEMO_KEY, "pass.demo", "Demo Key");
             }
             UiTarget::OptRequireConfirm => {
                 self.doc.require_confirm = !self.doc.require_confirm;
+                self.doc.sem_log.log_human(ts, semantic::NID_OPT_REQUIRE_CONFIRM, "opt.confirm", "toggle", if self.doc.require_confirm { "on" } else { "off" });
             }
             UiTarget::OptBindAad => {
                 self.doc.bind_header_aad = !self.doc.bind_header_aad;
+                self.doc.sem_log.log_human(ts, semantic::NID_OPT_BIND_AAD, "opt.aad", "toggle", if self.doc.bind_header_aad { "on" } else { "off" });
             }
             UiTarget::OptSaveHome => {
                 self.doc.save_output_to_home = !self.doc.save_output_to_home;
+                self.doc.sem_log.log_human(ts, semantic::NID_OPT_SAVE_HOME, "opt.save_home", "toggle", if self.doc.save_output_to_home { "on" } else { "off" });
             }
             UiTarget::OptAutoVerify => {
                 self.doc.auto_verify_roundtrip = !self.doc.auto_verify_roundtrip;
+                self.doc.sem_log.log_human(ts, semantic::NID_OPT_AUTO_VERIFY, "opt.auto_verify", "toggle", if self.doc.auto_verify_roundtrip { "on" } else { "off" });
             }
             UiTarget::EncryptBtn => {
                 let _ = self.doc.encrypt_selected(&mut self.fs);
+                self.doc.sem_log.log_human(ts, semantic::NID_ENCRYPT_BTN, "encrypt", "AEAD", "click");
             }
             UiTarget::DecryptBtn => {
                 let _ = self.doc.decrypt_selected(&mut self.fs);
+                self.doc.sem_log.log_human(ts, semantic::NID_DECRYPT_BTN, "decrypt", "AEAD", "click");
             }
             UiTarget::RoundTripBtn => {
                 self.doc.run_roundtrip_selftest(&mut self.fs);
+                self.doc.sem_log.log_human(ts, semantic::NID_ROUNDTRIP_BTN, "roundtrip", "AEAD", "click");
             }
             UiTarget::EncExportAudit | UiTarget::HashExportAudit | UiTarget::AuditExportTop | UiTarget::WriteAuditBtn => {
                 let _ = self.doc.export_audit_report(&mut self.fs);
+                self.doc.sem_log.log_human(ts, semantic::NID_WRITE_AUDIT, "audit.export", "Audit", "click");
             }
             UiTarget::InspectBtn => {
                 self.doc.inspect_selected_container();
+                self.doc.sem_log.log_human(ts, semantic::NID_INSPECT_BTN, "inspect", "Container", "click");
             }
             UiTarget::SelectOutputBtn => {
                 self.doc.select_last_output();
+                self.doc.sem_log.log_human(ts, semantic::NID_SELECT_OUTPUT, "select_output", "Workspace", "click");
             }
             UiTarget::GotoHashBtn => {
                 self.doc.active_tab = Tab::HashSign;
                 self.doc.focus = FocusField::None;
+                self.doc.sem_log.log_human(ts, semantic::NID_GOTO_HASH, "tab", "Hash & Sign", "click");
             }
             UiTarget::GotoShredBtn | UiTarget::HashGotoShred => {
                 self.doc.active_tab = Tab::ShredAudit;
                 self.doc.focus = FocusField::None;
+                self.doc.sem_log.log_human(ts, semantic::NID_GOTO_SHRED, "tab", "Shred & Audit", "click");
             }
             UiTarget::CopyTagBtn => {
                 self.doc.copy_inspected_tag_hex();
+                self.doc.sem_log.log_human(ts, semantic::NID_COPY_TAG, "copy_tag", "Poly1305", "click");
             }
 
             // Tab 1
@@ -1898,96 +1986,203 @@ impl App {
                 if !self.doc.expected_hash_input.trim().is_empty() {
                     self.doc.compare_expected_hash();
                 }
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_HASH_ALGO_BASE + i as u32,
+                    "hash.algo",
+                    self.doc.hash_algo.label(),
+                    "select",
+                );
             }
             UiTarget::RecomputeHash => {
                 self.doc.recompute_selected_hashes();
+                self.doc.sem_log.log_human(ts, semantic::NID_RECOMPUTE_HASH, "hash.recompute", "Digests", "click");
             }
-            UiTarget::CopySha256 => self.doc.copy_digest(HashAlgo::Sha256),
-            UiTarget::CopySha512 => self.doc.copy_digest(HashAlgo::Sha512_256),
-            UiTarget::CopyCrc32 => self.doc.copy_digest(HashAlgo::Crc32),
-            UiTarget::ExpectedHashInput => self.doc.focus = FocusField::ExpectedHash,
-            UiTarget::FillExpected => self.doc.fill_expected_with_current(),
-            UiTarget::ClearExpected => self.doc.clear_expected_hash(),
+            UiTarget::CopySha256 => {
+                self.doc.copy_digest(HashAlgo::Sha256);
+                self.doc.sem_log.log_human(ts, semantic::NID_COPY_SHA256, "copy", "SHA-256", "click");
+            }
+            UiTarget::CopySha512 => {
+                self.doc.copy_digest(HashAlgo::Sha512_256);
+                self.doc.sem_log.log_human(ts, semantic::NID_COPY_SHA512, "copy", "SHA-512/256", "click");
+            }
+            UiTarget::CopyCrc32 => {
+                self.doc.copy_digest(HashAlgo::Crc32);
+                self.doc.sem_log.log_human(ts, semantic::NID_COPY_CRC32, "copy", "CRC-32", "click");
+            }
+            UiTarget::ExpectedHashInput => {
+                self.doc.focus = FocusField::ExpectedHash;
+                self.doc.sem_log.log_human(ts, semantic::NID_EXPECTED_HASH, "focus", "Expected Hash", "edit");
+            }
+            UiTarget::FillExpected => {
+                self.doc.fill_expected_with_current();
+                self.doc.sem_log.log_human(ts, semantic::NID_FILL_EXPECTED, "expected.fill", "Expected Hash", "click");
+            }
+            UiTarget::ClearExpected => {
+                self.doc.clear_expected_hash();
+                self.doc.sem_log.log_human(ts, semantic::NID_CLEAR_EXPECTED, "expected.clear", "Expected Hash", "click");
+            }
             UiTarget::CompareHash => {
                 self.doc.compare_expected_hash();
+                self.doc.sem_log.log_human(ts, semantic::NID_COMPARE_HASH, "hash.compare", self.doc.compare_status.badge(), "click");
             }
             UiTarget::ExportManifest => {
                 let _ = self.doc.export_sha256_manifest(&mut self.fs);
+                self.doc.sem_log.log_human(ts, semantic::NID_EXPORT_MANIFEST, "manifest.export", "/home/checksums.sha256", "click");
             }
             UiTarget::VerifyManifest => {
                 let _ = self.doc.verify_sha256_manifest(&self.fs);
+                self.doc.sem_log.log_human(ts, semantic::NID_VERIFY_MANIFEST, "manifest.verify", "/home/checksums.sha256", "click");
             }
-            UiTarget::MutateExpected => self.doc.mutate_expected_hash(),
-            UiTarget::HmacKeyInput => self.doc.focus = FocusField::HmacKey,
-            UiTarget::HmacDemoKey => self.doc.load_demo_hmac_key(),
-            UiTarget::HmacClearKey => self.doc.clear_hmac_key(),
+            UiTarget::MutateExpected => {
+                self.doc.mutate_expected_hash();
+                self.doc.sem_log.log_human(ts, semantic::NID_MUTATE_EXPECTED, "expected.flip", "Mismatch Test", "click");
+            }
+            UiTarget::HmacKeyInput => {
+                self.doc.focus = FocusField::HmacKey;
+                self.doc.sem_log.log_secret(ts, LogActor::Human, semantic::NID_HMAC_KEY, "focus", "HMAC Key");
+            }
+            UiTarget::HmacDemoKey => {
+                self.doc.load_demo_hmac_key();
+                self.doc.sem_log.log_secret(ts, LogActor::Human, semantic::NID_HMAC_DEMO_KEY, "hmac.demo", "Demo HMAC Key");
+            }
+            UiTarget::HmacClearKey => {
+                self.doc.clear_hmac_key();
+                self.doc.sem_log.log_secret(ts, LogActor::Human, semantic::NID_HMAC_CLEAR_KEY, "hmac.clear", "HMAC Key");
+            }
             UiTarget::SignMac => {
                 let _ = self.doc.sign_selected_hmac(&mut self.fs);
+                self.doc.sem_log.log_human(ts, semantic::NID_SIGN_MAC, "mac.sign", "HMAC-SHA256", "click");
             }
             UiTarget::VerifyMac => {
                 let _ = self.doc.verify_selected_hmac(&self.fs);
+                self.doc.sem_log.log_human(ts, semantic::NID_VERIFY_MAC, "mac.verify", self.doc.mac_status.badge(), "click");
             }
-            UiTarget::LoadMac => self.doc.load_mac_for_selected(&self.fs),
+            UiTarget::LoadMac => {
+                self.doc.load_mac_for_selected(&self.fs);
+                self.doc.sem_log.log_human(ts, semantic::NID_LOAD_MAC, "mac.load", "Detached .mac", "click");
+            }
             UiTarget::OptHmacFallback => {
                 self.doc.hmac_fallback_passphrase = !self.doc.hmac_fallback_passphrase;
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_OPT_HMAC_FALLBACK,
+                    "opt.hmac_fallback",
+                    "toggle",
+                    if self.doc.hmac_fallback_passphrase { "on" } else { "off" },
+                );
             }
-            UiTarget::CopyMac => self.doc.copy_digest(HashAlgo::HmacSha256),
+            UiTarget::CopyMac => {
+                self.doc.copy_digest(HashAlgo::HmacSha256);
+                self.doc.sem_log.log_human(ts, semantic::NID_COPY_MAC, "copy", "HMAC-SHA256", "click");
+            }
             UiTarget::HashGotoEnc | UiTarget::AuditGotoEnc => {
                 self.doc.active_tab = Tab::EncryptDecrypt;
                 self.doc.focus = FocusField::None;
+                self.doc.sem_log.log_human(ts, semantic::NID_HASH_GOTO_ENC, "tab", "Encrypt/Decrypt", "click");
             }
 
             // Tab 2
             UiTarget::ShredConfirmCb => {
                 self.doc.shred_confirmed = !self.doc.shred_confirmed;
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_SHRED_CONFIRM_CB,
+                    "shred.arm",
+                    "Safety Guard",
+                    if self.doc.shred_confirmed { "armed" } else { "locked" },
+                );
             }
             UiTarget::ShredUnlinkCb => {
                 self.doc.shred_unlink_after = !self.doc.shred_unlink_after;
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_SHRED_UNLINK_CB,
+                    "shred.unlink",
+                    "toggle",
+                    if self.doc.shred_unlink_after { "on" } else { "off" },
+                );
             }
             UiTarget::ShredVerifyCb => {
                 self.doc.shred_verify_pass3 = !self.doc.shred_verify_pass3;
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_SHRED_VERIFY_CB,
+                    "shred.verify_p3",
+                    "toggle",
+                    if self.doc.shred_verify_pass3 { "on" } else { "off" },
+                );
             }
             UiTarget::StageShredBtn => {
                 let _ = self.doc.stage_shred_test_file(&mut self.fs);
+                self.doc.sem_log.log_human(ts, semantic::NID_STAGE_SHRED, "shred.stage", "/home/shred_target.tmp", "click");
             }
             UiTarget::ExecShredBtn => {
                 let _ = self.doc.execute_secure_shred(&mut self.fs);
+                self.doc.sem_log.log_human(ts, semantic::NID_EXEC_SHRED, "shred.exec", "3-Pass Shred", "click");
             }
             UiTarget::VerifyShredBtn => {
                 self.doc.verify_shredded_bytes(&self.fs);
+                self.doc.sem_log.log_human(ts, semantic::NID_VERIFY_SHRED, "shred.verify", "Wiped Bytes", "click");
             }
             UiTarget::DisarmShredBtn => {
                 self.doc.shred_confirmed = false;
                 self.doc.status = String::from("Shredder safety guard disarmed");
+                self.doc.sem_log.log_human(ts, semantic::NID_DISARM_SHRED, "shred.disarm", "Safety Guard", "locked");
             }
             UiTarget::AuditFilter(i) => {
                 self.doc.audit_filter = AuditFilter::from_index(i);
                 self.doc.audit_scroll = 0;
+                self.doc.sem_log.log_human(
+                    ts,
+                    semantic::NID_AUDIT_FILTER_BASE + i as u32,
+                    "audit.filter",
+                    self.doc.audit_filter.label(),
+                    "select",
+                );
             }
             UiTarget::AuditPrev => {
                 self.doc.audit_scroll = self.doc.audit_scroll.saturating_sub(VISIBLE_AUDIT_ROWS);
+                self.doc.sem_log.log_human(ts, semantic::NID_AUDIT_PREV, "audit.scroll", "prev", "ok");
             }
             UiTarget::AuditNext => {
                 let total = self.doc.filtered_audit_indices().len();
                 if self.doc.audit_scroll + VISIBLE_AUDIT_ROWS < total {
                     self.doc.audit_scroll += VISIBLE_AUDIT_ROWS;
                 }
+                self.doc.sem_log.log_human(ts, semantic::NID_AUDIT_NEXT, "audit.scroll", "next", "ok");
             }
-            UiTarget::AuditClear => self.doc.clear_audit_log(),
+            UiTarget::AuditClear => {
+                self.doc.clear_audit_log();
+                self.doc.sem_log.log_human(ts, semantic::NID_AUDIT_CLEAR, "audit.clear", "Activity Log", "click");
+            }
             UiTarget::AuditRow(row) => {
                 let list = self.doc.filtered_audit_indices();
                 if let Some(&idx) = list.get(self.doc.audit_scroll + row) {
                     let e = &self.doc.audit_log[idx];
                     self.doc.selected_audit_seq = e.seq;
+                    let target_s = e.target.clone();
+                    let seq = e.seq;
                     self.doc.status =
                         format!("#{} [{}] {} — {}", e.seq, e.category.tag(), e.target, e.detail);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_AUDIT_ROW_BASE + row as u32,
+                        "audit.select",
+                        &target_s,
+                        &format!("#{seq}"),
+                    );
                 }
             }
-            UiTarget::AuditPathInput => self.doc.focus = FocusField::AuditPath,
+            UiTarget::AuditPathInput => {
+                self.doc.focus = FocusField::AuditPath;
+                self.doc.sem_log.log_human(ts, semantic::NID_AUDIT_PATH, "focus", "Audit Path", "edit");
+            }
         }
     }
 
     fn handle_key(&mut self, vk: u16, modifiers: u32, input_ch: u32) -> bool {
+        let ts = now_ms();
         let ctrl = (modifiers & MOD_CTRL) != 0;
 
         if vk == VK_ESCAPE {
@@ -2013,28 +2208,34 @@ impl App {
                     b'1' => {
                         self.doc.active_tab = Tab::EncryptDecrypt;
                         self.doc.focus = FocusField::None;
+                        self.doc.sem_log.log_human(ts, semantic::NID_TAB_ENC, "shortcut", "Ctrl+1", "Encrypt/Decrypt");
                         return true;
                     }
                     b'2' => {
                         self.doc.active_tab = Tab::HashSign;
                         self.doc.focus = FocusField::None;
+                        self.doc.sem_log.log_human(ts, semantic::NID_TAB_HASH, "shortcut", "Ctrl+2", "Hash & Sign");
                         return true;
                     }
                     b'3' => {
                         self.doc.active_tab = Tab::ShredAudit;
                         self.doc.focus = FocusField::None;
+                        self.doc.sem_log.log_human(ts, semantic::NID_TAB_SHRED, "shortcut", "Ctrl+3", "Shred & Audit");
                         return true;
                     }
                     b'e' if self.doc.active_tab == Tab::EncryptDecrypt => {
                         let _ = self.doc.encrypt_selected(&mut self.fs);
+                        self.doc.sem_log.log_human(ts, semantic::NID_ENCRYPT_BTN, "shortcut", "Ctrl+E", "encrypt");
                         return true;
                     }
                     b'd' if self.doc.active_tab == Tab::EncryptDecrypt => {
                         let _ = self.doc.decrypt_selected(&mut self.fs);
+                        self.doc.sem_log.log_human(ts, semantic::NID_DECRYPT_BTN, "shortcut", "Ctrl+D", "decrypt");
                         return true;
                     }
                     b'l' => {
                         self.doc.zeroize_all_secrets();
+                        self.doc.sem_log.log_secret(ts, LogActor::Human, semantic::NID_CLEAR_KEYS, "shortcut", "Ctrl+L zeroize");
                         return true;
                     }
                     _ => {}
@@ -2047,14 +2248,17 @@ impl App {
             match self.doc.focus {
                 FocusField::TargetPath => {
                     let _ = self.doc.open_target_path(&self.fs);
+                    self.doc.sem_log.log_human(ts, semantic::NID_TARGET_PATH, "path.open", "Enter", "ran");
                     return true;
                 }
                 FocusField::ExpectedHash => {
                     self.doc.compare_expected_hash();
+                    self.doc.sem_log.log_human(ts, semantic::NID_EXPECTED_HASH, "hash.compare", "Enter", self.doc.compare_status.badge());
                     return true;
                 }
                 FocusField::AuditPath => {
                     let _ = self.doc.export_audit_report(&mut self.fs);
+                    self.doc.sem_log.log_human(ts, semantic::NID_AUDIT_PATH, "audit.export", "Enter", "ran");
                     return true;
                 }
                 FocusField::Passphrase | FocusField::ConfirmPassphrase => {
@@ -2063,10 +2267,12 @@ impl App {
                     } else {
                         let _ = self.doc.encrypt_selected(&mut self.fs);
                     }
+                    self.doc.sem_log.log_secret(ts, LogActor::Human, semantic::NID_PASSPHRASE, "pass.submit", "Enter");
                     return true;
                 }
                 FocusField::HmacKey => {
                     let _ = self.doc.sign_selected_hmac(&mut self.fs);
+                    self.doc.sem_log.log_secret(ts, LogActor::Human, semantic::NID_HMAC_KEY, "hmac.submit", "Enter");
                     return true;
                 }
                 _ => return false,
@@ -2183,6 +2389,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed state guarantees minimal bare-metal 64 KiB user stack usage
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -2197,7 +2404,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
-                    app.doc.zeroize_all_secrets();
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -2210,7 +2417,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
-                        app.doc.zeroize_all_secrets();
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -2220,10 +2427,18 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                 }
                 UiEvent::SemanticAct(act) => {
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let mut log = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("filecrypt"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log,
+                        now_ms(),
+                        Some(&pre_tree),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -2234,6 +2449,9 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let domain_log = core::mem::replace(&mut app.doc.sem_log, log);
+                    semantic::merge_semantic_log(&mut app.doc.sem_log, &domain_log);
+                    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
                     if mutated {
                         redraw = true;
                         publish_sem = true;
@@ -2243,7 +2461,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
-                                app.doc.zeroize_all_secrets();
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -2294,6 +2512,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         let _ = client.set_cursor(app.cursor_for_pos(p.x, p.y));
                     }
                     POINTER_KIND_WHEEL => {
+                        let ts = now_ms();
                         if SIDEBAR_RECT.contains_point(p.x, p.y) {
                             let total = app.doc.filtered_item_indices().len();
                             if p.wheel > 0 {
@@ -2301,6 +2520,13 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             } else if p.wheel < 0 && app.doc.file_scroll + VISIBLE_FILE_ROWS < total {
                                 app.doc.file_scroll += 1;
                             }
+                            app.doc.sem_log.log_human(
+                                ts,
+                                semantic::NID_FILE_LIST,
+                                "scroll",
+                                "Workspace File List",
+                                &format!("offset={}", app.doc.file_scroll),
+                            );
                             redraw = true;
                             publish_sem = true;
                         } else if app.doc.active_tab == Tab::ShredAudit
@@ -2313,6 +2539,13 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             {
                                 app.doc.audit_scroll += 1;
                             }
+                            app.doc.sem_log.log_human(
+                                ts,
+                                semantic::NID_AUDIT_LIST,
+                                "scroll",
+                                "Cryptographic Audit Log",
+                                &format!("offset={}", app.doc.audit_scroll),
+                            );
                             redraw = true;
                             publish_sem = true;
                         }
@@ -2330,6 +2563,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             app.publish_semantic(&mut client, &win);
             last_win_pos = (win.x, win.y);
         }
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
 
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {

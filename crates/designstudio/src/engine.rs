@@ -8,6 +8,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
+use app_semantic::{LogActor, SemanticLogger};
 use gui_core::Rect;
 use studio_io::FsBackend;
 
@@ -413,6 +414,36 @@ impl Layout {
         Rect::from_xywh(672, 258 + (vis as i32) * 36, 220, 30)
     }
 
+    /// Reserved non-overlapping Semantic Control v3 `NID_APP_CTL` rect inside titlebar.
+    pub const fn app_control_rect(&self) -> Rect {
+        Rect::from_xywh(8, 4, WIN_W - 88, 24)
+    }
+
+    /// Left sidebar pages `Role::ScrollArea` container rect.
+    pub const fn page_list_rect(&self) -> Rect {
+        Rect::from_xywh(6, 98, 140, 310)
+    }
+
+    /// Frame inspector `Role::ScrollArea` container rect.
+    pub const fn frame_list_rect(&self) -> Rect {
+        Rect::from_xywh(672, 104, 220, 100)
+    }
+
+    /// Files inspector `Role::List` container rect.
+    pub const fn file_list_rect(&self) -> Rect {
+        Rect::from_xywh(672, 254, 220, 294)
+    }
+
+    /// Layout tab margin slider rect (above M-/M+ buttons).
+    pub const fn margin_slider_rect(&self) -> Rect {
+        Rect::from_xywh(672, 378, 108, 16)
+    }
+
+    /// Layout tab gutter slider rect (above G-/G+ buttons).
+    pub const fn gutter_slider_rect(&self) -> Rect {
+        Rect::from_xywh(784, 378, 108, 16)
+    }
+
     /// Compute exact screen rectangles for the currently displayed page(s) inside `canvas_viewport`.
     pub fn page_slots(
         &self,
@@ -657,6 +688,8 @@ pub struct DesignEngine {
     pub home_files: Vec<HomeDpubFile>,
     pub status_msg: String,
     pub status_kind: StatusKind,
+    pub sem_log: SemanticLogger,
+    pub clock_ms: u64,
     undo_stack: Vec<UndoSnapshot>,
     redo_stack: Vec<UndoSnapshot>,
 }
@@ -682,9 +715,15 @@ impl DesignEngine {
             home_files: Vec::new(),
             status_msg: String::from("Ready — FreeModOS Editorial Magazine (4 pages, Magazine 540x720pt)"),
             status_kind: StatusKind::Info,
+            sem_log: SemanticLogger::new("designstudio"),
+            clock_ms: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
+    }
+
+    pub fn set_clock_ms(&mut self, ts_ms: u64) {
+        self.clock_ms = ts_ms;
     }
 
     pub const fn layout(&self) -> Layout {
@@ -723,7 +762,7 @@ impl DesignEngine {
         !self.redo_stack.is_empty()
     }
 
-    fn set_status(&mut self, kind: StatusKind, msg: impl Into<String>) {
+    pub fn set_status(&mut self, kind: StatusKind, msg: impl Into<String>) {
         self.status_kind = kind;
         self.status_msg = msg.into();
     }
@@ -1050,13 +1089,19 @@ impl DesignEngine {
     }
 
     pub fn adjust_margins(&mut self, delta: i32) {
+        let target = (self.pub_doc.guides.margin_top + delta).clamp(24, 96);
+        self.set_margins(target);
+    }
+
+    pub fn set_margins(&mut self, val: i32) {
         self.push_undo();
+        let m = val.clamp(24, 96);
         let (mt, mi, mo) = {
             let g = &mut self.pub_doc.guides;
-            g.margin_top = (g.margin_top + delta).clamp(24, 96);
-            g.margin_bottom = (g.margin_bottom + delta).clamp(24, 96);
-            g.margin_inner = (g.margin_inner + delta).clamp(18, 96);
-            g.margin_outer = (g.margin_outer + delta).clamp(18, 96);
+            g.margin_top = m;
+            g.margin_bottom = m;
+            g.margin_inner = m.clamp(18, 96);
+            g.margin_outer = (m - 4).clamp(18, 96);
             (g.margin_top, g.margin_inner, g.margin_outer)
         };
         self.set_status(
@@ -1066,9 +1111,35 @@ impl DesignEngine {
     }
 
     pub fn adjust_gutter(&mut self, delta: i32) {
+        let target = (self.pub_doc.guides.gutter + delta).clamp(6, 48);
+        self.set_gutter(target);
+    }
+
+    pub fn set_gutter(&mut self, val: i32) {
         self.push_undo();
-        self.pub_doc.guides.gutter = (self.pub_doc.guides.gutter + delta).clamp(6, 48);
-        self.set_status(StatusKind::Info, format!("Column gutter: {}pt", self.pub_doc.guides.gutter));
+        self.pub_doc.guides.gutter = val.clamp(6, 48);
+        self.set_status(
+            StatusKind::Info,
+            format!("Column gutter: {}pt", self.pub_doc.guides.gutter),
+        );
+    }
+
+    pub fn scroll_pages(&mut self, delta: i32) {
+        let max_s = self.page_count().saturating_sub(PAGE_VISIBLE);
+        if delta < 0 {
+            self.page_scroll = self.page_scroll.saturating_sub((-delta) as usize);
+        } else {
+            self.page_scroll = (self.page_scroll + delta as usize).min(max_s);
+        }
+    }
+
+    pub fn scroll_frames(&mut self, delta: i32) {
+        let max_s = self.active_page().frames.len().saturating_sub(FRAME_VISIBLE);
+        if delta < 0 {
+            self.frame_scroll = self.frame_scroll.saturating_sub((-delta) as usize);
+        } else {
+            self.frame_scroll = (self.frame_scroll + delta as usize).min(max_s);
+        }
     }
 
     // --- Frame Operations ---
@@ -1256,6 +1327,87 @@ impl DesignEngine {
             }
         }
         self.set_status(StatusKind::Info, label);
+        true
+    }
+
+    pub fn set_selected_style(&mut self, style: TextStyle) -> bool {
+        if self.active_frame().is_none() {
+            return false;
+        }
+        self.push_undo();
+        if let Some(f) = self.active_frame_mut() {
+            f.style = style;
+        }
+        self.set_status(
+            StatusKind::Info,
+            format!("Typography style: {} ({}pt)", style.name(), style.font_size_pt()),
+        );
+        true
+    }
+
+    pub fn set_selected_motif(&mut self, motif: ImageMotif) -> bool {
+        if self.active_frame().is_none() {
+            return false;
+        }
+        self.push_undo();
+        if let Some(f) = self.active_frame_mut() {
+            f.motif = motif;
+        }
+        self.set_status(StatusKind::Info, format!("Graphic motif: {}", motif.name()));
+        true
+    }
+
+    pub fn set_selected_color(&mut self, target: ColorTarget, rgb: Option<Rgb>) -> bool {
+        if self.active_frame().is_none() {
+            return false;
+        }
+        self.push_undo();
+        self.color_target = target;
+        if let Some(f) = self.active_frame_mut() {
+            match target {
+                ColorTarget::Text => {
+                    if let Some(c) = rgb {
+                        f.text_color = c;
+                    }
+                }
+                ColorTarget::Fill => f.fill = rgb,
+                ColorTarget::Stroke => f.stroke = rgb,
+            }
+        }
+        let desc = rgb.map(|c| c.to_hex()).unwrap_or_else(|| String::from("none"));
+        self.set_status(StatusKind::Info, format!("Applied {} color {}", target.name(), desc));
+        true
+    }
+
+    pub fn set_selected_bounds(
+        &mut self,
+        x: Option<i32>,
+        y: Option<i32>,
+        w: Option<i32>,
+        h: Option<i32>,
+    ) -> bool {
+        if self.active_frame().is_none() {
+            return false;
+        }
+        let (pw, ph) = self.pub_doc.page_size_pt();
+        self.push_undo();
+        if let Some(f) = self.active_frame_mut() {
+            let min_h = if f.kind == FrameKind::Rule { 2 } else { 18 };
+            if let Some(nw) = w {
+                f.w = nw.clamp(24, pw);
+            }
+            if let Some(nh) = h {
+                f.h = nh.clamp(min_h, ph);
+            }
+            if let Some(nx) = x {
+                f.x = nx.clamp(0, (pw - f.w).max(0));
+            }
+            if let Some(ny) = y {
+                f.y = ny.clamp(0, (ph - f.h).max(0));
+            }
+            f.w = f.w.clamp(24, (pw - f.x).max(24));
+            f.h = f.h.clamp(min_h, (ph - f.y).max(min_h));
+        }
         true
     }
 
@@ -1897,7 +2049,18 @@ impl DesignEngine {
     }
 
     /// Execute disk I/O operations against `FsBackend` (`NativeFs` on FreeModOS, `MemoryFs` in host tests).
+    #[cfg(not(target_os = "none"))]
     pub fn execute_io(&mut self, fs: &mut dyn FsBackend, op: PendingIo) {
+        self.execute_io_with_actor(fs, op, LogActor::App);
+    }
+
+    pub fn execute_io_with_actor(
+        &mut self,
+        fs: &mut dyn FsBackend,
+        op: PendingIo,
+        actor: LogActor,
+    ) {
+        let ts = self.clock_ms;
         match op {
             PendingIo::RefreshFiles => {
                 let mut found = Vec::new();
@@ -1918,7 +2081,15 @@ impl DesignEngine {
                     }
                 }
                 found.sort_by(|a, b| a.name.cmp(&b.name));
+                let n = found.len();
                 self.home_files = found;
+                self.sem_log.log_file(
+                    ts,
+                    actor,
+                    "files.refresh",
+                    "/home",
+                    &format!("{n} dpub"),
+                );
             }
             PendingIo::LoadDpub(path) => match fs.read_file(&path, MAX_FILE_READ_BYTES) {
                 Ok(bytes) => match parse_dpub(&bytes) {
@@ -1937,10 +2108,25 @@ impl DesignEngine {
                         self.redo_stack.clear();
                         self.clamp_selection();
                         self.set_status(StatusKind::Success, format!("Loaded {path} ({pc} pages)"));
+                        self.sem_log.log_file(
+                            ts,
+                            actor,
+                            "dpub.load",
+                            &path,
+                            &format!("{pc} pages {}B", bytes.len()),
+                        );
                     }
-                    Err(e) => self.set_status(StatusKind::Warning, format!("Parse error: {e}")),
+                    Err(e) => {
+                        self.set_status(StatusKind::Warning, format!("Parse error: {e}"));
+                        self.sem_log
+                            .log_error(ts, 0, "dpub.load", &path, &format!("parse: {e}"));
+                    }
                 },
-                Err(e) => self.set_status(StatusKind::Warning, format!("Read failed: {e}")),
+                Err(e) => {
+                    self.set_status(StatusKind::Warning, format!("Read failed: {e}"));
+                    self.sem_log
+                        .log_error(ts, 0, "dpub.load", &path, &format!("read: {e}"));
+                }
             },
             PendingIo::SaveDpub(path) => {
                 let bytes = serialize_dpub(&self.pub_doc);
@@ -1952,43 +2138,93 @@ impl DesignEngine {
                             StatusKind::Success,
                             format!("Saved {path} ({} B)", bytes.len()),
                         );
-                        self.execute_io(fs, PendingIo::RefreshFiles);
+                        self.sem_log.log_file(
+                            ts,
+                            actor,
+                            "dpub.save",
+                            &path,
+                            &format!("{} pages {}B", self.page_count(), bytes.len()),
+                        );
+                        self.execute_io_with_actor(fs, PendingIo::RefreshFiles, actor);
                     }
-                    Err(e) => self.set_status(StatusKind::Warning, format!("Save failed: {e}")),
+                    Err(e) => {
+                        self.set_status(StatusKind::Warning, format!("Save failed: {e}"));
+                        self.sem_log
+                            .log_error(ts, 0, "dpub.save", &path, &format!("write: {e}"));
+                    }
                 }
             }
             PendingIo::ExportPdf(path) => {
                 let bytes = export_pdf(&self.pub_doc);
                 match fs.write_file(&path, &bytes) {
-                    Ok(()) => self.set_status(
-                        StatusKind::Success,
-                        format!(
-                            "Exported PDF 1.4: {path} ({} pages, {} B)",
-                            self.page_count(),
-                            bytes.len()
-                        ),
-                    ),
-                    Err(e) => self.set_status(StatusKind::Warning, format!("PDF export failed: {e}")),
+                    Ok(()) => {
+                        self.set_status(
+                            StatusKind::Success,
+                            format!(
+                                "Exported PDF 1.4: {path} ({} pages, {} B)",
+                                self.page_count(),
+                                bytes.len()
+                            ),
+                        );
+                        self.sem_log.log_file(
+                            ts,
+                            actor,
+                            "pdf.export",
+                            &path,
+                            &format!("{} pages {}B", self.page_count(), bytes.len()),
+                        );
+                    }
+                    Err(e) => {
+                        self.set_status(StatusKind::Warning, format!("PDF export failed: {e}"));
+                        self.sem_log
+                            .log_error(ts, 0, "pdf.export", &path, &format!("write: {e}"));
+                    }
                 }
             }
             PendingIo::ExportSvg(path) => {
                 let bytes = export_svg(&self.pub_doc, self.current_page, self.view_mode);
                 match fs.write_file(&path, &bytes) {
-                    Ok(()) => self.set_status(
-                        StatusKind::Success,
-                        format!("Exported SVG 1.1: {path} ({} B)", bytes.len()),
-                    ),
-                    Err(e) => self.set_status(StatusKind::Warning, format!("SVG export failed: {e}")),
+                    Ok(()) => {
+                        self.set_status(
+                            StatusKind::Success,
+                            format!("Exported SVG 1.1: {path} ({} B)", bytes.len()),
+                        );
+                        self.sem_log.log_file(
+                            ts,
+                            actor,
+                            "svg.export",
+                            &path,
+                            &format!("{}B", bytes.len()),
+                        );
+                    }
+                    Err(e) => {
+                        self.set_status(StatusKind::Warning, format!("SVG export failed: {e}"));
+                        self.sem_log
+                            .log_error(ts, 0, "svg.export", &path, &format!("write: {e}"));
+                    }
                 }
             }
             PendingIo::ExportPng(path) => {
                 let bytes = export_png(&self.pub_doc, self.current_page, self.view_mode);
                 match fs.write_file(&path, &bytes) {
-                    Ok(()) => self.set_status(
-                        StatusKind::Success,
-                        format!("Exported PNG preview: {path} ({} B)", bytes.len()),
-                    ),
-                    Err(e) => self.set_status(StatusKind::Warning, format!("PNG export failed: {e}")),
+                    Ok(()) => {
+                        self.set_status(
+                            StatusKind::Success,
+                            format!("Exported PNG preview: {path} ({} B)", bytes.len()),
+                        );
+                        self.sem_log.log_file(
+                            ts,
+                            actor,
+                            "png.export",
+                            &path,
+                            &format!("{}B", bytes.len()),
+                        );
+                    }
+                    Err(e) => {
+                        self.set_status(StatusKind::Warning, format!("PNG export failed: {e}"));
+                        self.sem_log
+                            .log_error(ts, 0, "png.export", &path, &format!("write: {e}"));
+                    }
                 }
             }
         }
