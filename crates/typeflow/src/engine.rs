@@ -5,6 +5,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use app_semantic::SemanticLogger;
 
 use crate::drills::{
     build_default_custom_drills, format_prose_text, normalize_drill_text, Category, Drill,
@@ -107,6 +108,7 @@ pub struct TypeFlowEngine {
     pub status_msg: String,
     pub dirty_stats: bool,
     pub dirty_drills: bool,
+    pub sem_log: SemanticLogger,
 }
 
 impl TypeFlowEngine {
@@ -157,6 +159,7 @@ impl TypeFlowEngine {
             status_msg: String::from("Ready — start typing anytime, or press Tab to restart"),
             dirty_stats: false,
             dirty_drills: false,
+            sem_log: SemanticLogger::new("typeflow"),
         };
         engine.seed_starter_stats();
         engine.load_current_passage();
@@ -440,6 +443,28 @@ impl TypeFlowEngine {
         let slot = &mut self.snippet_idx[self.category.index()];
         *slot = (*slot + count - 1) % count;
         self.load_current_passage();
+    }
+
+    pub fn select_snippet(&mut self, idx: usize) -> bool {
+        let count = self.snippet_count(self.category);
+        if count == 0 || idx >= count {
+            return false;
+        }
+        self.snippet_idx[self.category.index()] = idx;
+        self.load_current_passage();
+        true
+    }
+
+    pub fn clear_stats_now(&mut self) {
+        self.history.clear();
+        self.personal_bests = [[0; 4]; 4];
+        self.key_hits = [0; KEY_BUCKETS];
+        self.key_errors = [0; KEY_BUCKETS];
+        self.last_samples_preview.clear();
+        self.selected_history_row = 0;
+        self.confirm_clear = false;
+        self.dirty_stats = true;
+        self.status_msg = String::from("Cleared typing history and personal bests");
     }
 
     /// Processes one typed character during Practice mode. Returns true if UI should redraw.

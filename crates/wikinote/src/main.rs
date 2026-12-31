@@ -4,6 +4,7 @@
 
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
+#![deny(clippy::float_arithmetic)]
 
 extern crate alloc;
 
@@ -16,7 +17,7 @@ mod storage;
 #[cfg(target_os = "none")]
 mod app {
     use alloc::{format, string::String, vec::Vec};
-    use app_semantic::{SemanticAction, SemanticOutcome};
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, SemanticOutcome};
     use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
     use uitk::{clipboard, fonts, key_char, vk_to_ascii, widgets, GuiClient, ShmWindow, UiEvent};
     use winproto::{
@@ -25,6 +26,10 @@ mod app {
         POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
         VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP, WS_VISIBLE,
     };
+
+    fn now_ms() -> u64 {
+        userlib::syscall::clock_ns() / 1_000_000
+    }
 
     use crate::{
         engine::{
@@ -109,6 +114,7 @@ mod app {
 
     impl WikiNoteApp {
         fn new() -> Self {
+            let ts = now_ms();
             let mut disk_notes = storage::load_vault_notes();
             let seeded = disk_notes.is_empty();
             if seeded {
@@ -120,8 +126,22 @@ mod app {
                         format!("Initialized {written} starter notes in /home/.appdata/wikinote"),
                         true,
                     );
+                    eng.sem_log.log_file(
+                        ts,
+                        LogActor::App,
+                        "vault.seed",
+                        storage::VAULT_DIR,
+                        &format!("{written} starter notes"),
+                    );
                 } else {
                     eng.set_status("Loaded 7 starter notes (in-memory vault)", true);
+                    eng.sem_log.log_error(
+                        ts,
+                        0,
+                        "vault.seed",
+                        storage::VAULT_DIR,
+                        "in-memory fallback (disk unavailable)",
+                    );
                 }
                 let _ = storage::save_config(&eng.serialize_config());
                 return Self::wrap(eng);
@@ -134,6 +154,13 @@ mod app {
             eng.set_status(
                 format!("Loaded {count} notes from /home/.appdata/wikinote"),
                 true,
+            );
+            eng.sem_log.log_file(
+                ts,
+                LogActor::App,
+                "vault.load",
+                storage::VAULT_DIR,
+                &format!("{count} notes"),
             );
             Self::wrap(eng)
         }
@@ -151,42 +178,98 @@ mod app {
             }
         }
 
-        fn save_active_to_disk(&mut self) {
+        fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+            self.eng.sem_log.record(
+                now_ms(),
+                0,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::Human,
+                false,
+                true,
+                "app.exit",
+                "wikinote",
+                reason,
+            );
+            let _ = self.eng.sem_log.flush_to_os(client, wid);
+        }
+
+        fn save_active_to_disk(&mut self, actor: LogActor) {
+            let ts = now_ms();
             if self.eng.focus == FocusArea::Title {
                 if let Some((old_slug, new_slug)) = self.eng.commit_title_rename() {
                     storage::rename_note_file(&old_slug, &new_slug);
+                    self.eng.sem_log.log_file(
+                        ts,
+                        actor,
+                        "note.rename",
+                        &storage::note_path(&new_slug),
+                        &format!("from {old_slug}"),
+                    );
                 }
             }
             let ok = storage::save_note(self.eng.active_note());
             let _ = storage::save_config(&self.eng.serialize_config());
+            let fname = self.eng.active_note().filename();
+            let path = format!("{}/{fname}", storage::VAULT_DIR);
             if ok {
-                let fname = self.eng.active_note().filename();
+                let bytes = self.eng.active_note().body.len();
                 self.eng.active_note_mut().dirty = false;
                 self.eng
                     .set_status(format!("Saved /home/.appdata/wikinote/{fname}"), true);
+                self.eng
+                    .sem_log
+                    .log_file(ts, actor, "note.save", &path, &format!("{bytes} B"));
             } else {
                 self.eng.set_status("Save failed (disk unavailable)", false);
+                self.eng.sem_log.log_error(
+                    ts,
+                    semantic::NODE_BTN_SAVE_NOTE,
+                    "note.save",
+                    &path,
+                    "disk unavailable",
+                );
             }
         }
 
         fn persist_all_dirty(&mut self) {
+            let ts = now_ms();
+            let mut saved = 0usize;
+            let mut failed = 0usize;
             for note in &mut self.eng.notes {
-                if note.dirty && storage::save_note(note) {
-                    note.dirty = false;
+                if note.dirty {
+                    if storage::save_note(note) {
+                        note.dirty = false;
+                        saved += 1;
+                    } else {
+                        failed += 1;
+                    }
                 }
             }
             let _ = storage::save_config(&self.eng.serialize_config());
+            if saved > 0 {
+                self.eng.sem_log.log_file(
+                    ts,
+                    LogActor::App,
+                    "vault.save_dirty",
+                    storage::VAULT_DIR,
+                    &format!("{saved} notes"),
+                );
+            }
+            if failed > 0 {
+                self.eng.sem_log.log_error(
+                    ts,
+                    0,
+                    "vault.save_dirty",
+                    storage::VAULT_DIR,
+                    &format!("{failed} notes failed"),
+                );
+            }
         }
 
-        fn handle_semantic_act(
-            &mut self,
-            node_id: u32,
-            action: SemanticAction<'_>,
-        ) -> SemanticOutcome {
-            let (outcome, effect) = semantic::dispatch_with_effect(&mut self.eng, node_id, action);
-            if outcome != SemanticOutcome::Ok {
-                return outcome;
-            }
+        fn apply_semantic_effect(&mut self, effect: SemanticEffect) {
+            let ts = now_ms();
             match effect {
                 SemanticEffect::None => {}
                 SemanticEffect::SyncScroll => {
@@ -196,25 +279,80 @@ mod app {
                     let _ = storage::save_config(&self.eng.serialize_config());
                 }
                 SemanticEffect::SaveActiveAndConfig => {
+                    let path = storage::note_path(&self.eng.active_note().slug);
+                    let bytes = self.eng.active_note().body.len();
                     if storage::save_note(self.eng.active_note()) {
                         self.eng.active_note_mut().dirty = false;
+                        self.eng.sem_log.log_file(
+                            ts,
+                            LogActor::Agent,
+                            "note.save",
+                            &path,
+                            &format!("{bytes} B"),
+                        );
+                    } else {
+                        self.eng.sem_log.log_error(
+                            ts,
+                            semantic::NODE_BTN_SAVE_NOTE,
+                            "note.save",
+                            &path,
+                            "write failed",
+                        );
                     }
                     let _ = storage::save_config(&self.eng.serialize_config());
                     self.sync_cursor_scroll();
                 }
                 SemanticEffect::SaveActiveNow => {
-                    self.save_active_to_disk();
+                    self.save_active_to_disk(LogActor::Agent);
                 }
                 SemanticEffect::RenameAndSave { old_slug, new_slug } => {
                     storage::rename_note_file(&old_slug, &new_slug);
-                    self.save_active_to_disk();
+                    self.eng.sem_log.log_file(
+                        ts,
+                        LogActor::Agent,
+                        "note.rename",
+                        &storage::note_path(&new_slug),
+                        &format!("from {old_slug}"),
+                    );
+                    self.save_active_to_disk(LogActor::Agent);
                 }
                 SemanticEffect::DeleteFile { slug } => {
+                    let path = storage::note_path(&slug);
                     storage::delete_note_file(&slug);
                     let _ = storage::save_config(&self.eng.serialize_config());
+                    self.eng
+                        .sem_log
+                        .log_file(ts, LogActor::Agent, "note.delete", &path, "deleted");
+                }
+                SemanticEffect::ExportMarkdown { path, content } => {
+                    match storage::write_file_all(&path, content.as_bytes()) {
+                        Ok(()) => {
+                            self.eng.set_status(
+                                format!("Exported Markdown ({} B) -> {path}", content.len()),
+                                true,
+                            );
+                            self.eng.sem_log.log_file(
+                                ts,
+                                LogActor::Agent,
+                                "export.md",
+                                &path,
+                                &format!("{} B", content.len()),
+                            );
+                        }
+                        Err(_) => {
+                            self.eng
+                                .set_status(format!("Markdown export failed -> {path}"), false);
+                            self.eng.sem_log.log_error(
+                                ts,
+                                semantic::NID_APP_CTL,
+                                "export.md",
+                                &path,
+                                "write failed",
+                            );
+                        }
+                    }
                 }
             }
-            outcome
         }
 
         fn cycle_focus(&mut self, reverse: bool) {
@@ -322,11 +460,19 @@ mod app {
         }
 
         fn handle_hit(&mut self, target: HitTarget, px: i32, py: i32) -> bool {
+            let ts = now_ms();
             // Commit pending title rename if user clicks elsewhere
             if target != HitTarget::TitleInput && self.eng.focus == FocusArea::Title {
                 if let Some((old_slug, new_slug)) = self.eng.commit_title_rename() {
                     storage::rename_note_file(&old_slug, &new_slug);
                     let _ = storage::save_note(self.eng.active_note());
+                    self.eng.sem_log.log_file(
+                        ts,
+                        LogActor::Human,
+                        "note.rename",
+                        &storage::note_path(&new_slug),
+                        &format!("from {old_slug}"),
+                    );
                 }
             }
             if target != HitTarget::DeleteNote {
@@ -335,56 +481,95 @@ mod app {
 
             match target {
                 HitTarget::NavBack => {
-                    self.eng.nav_back();
+                    let ok = self.eng.nav_back();
+                    if ok {
+                        let slug = self.eng.active_note().slug.clone();
+                        self.eng.sem_log.log_human(ts, semantic::NODE_BTN_NAV_BACK, "ui.nav_back", &slug, "click");
+                    }
                     true
                 }
                 HitTarget::NavForward => {
-                    self.eng.nav_forward();
+                    let ok = self.eng.nav_forward();
+                    if ok {
+                        let slug = self.eng.active_note().slug.clone();
+                        self.eng.sem_log.log_human(ts, semantic::NODE_BTN_NAV_FORWARD, "ui.nav_fwd", &slug, "click");
+                    }
                     true
                 }
                 HitTarget::NewNote => {
                     self.eng.create_new_note();
+                    let path = storage::note_path(&self.eng.active_note().slug);
+                    let slug = self.eng.active_note().slug.clone();
                     let _ = storage::save_note(self.eng.active_note());
                     let _ = storage::save_config(&self.eng.serialize_config());
+                    self.eng.sem_log.log_human(ts, semantic::NODE_BTN_NEW_NOTE, "ui.note_new", &slug, "click");
+                    self.eng.sem_log.log_file(ts, LogActor::Human, "note.create", &path, "new note");
                     self.sync_cursor_scroll();
                     true
                 }
                 HitTarget::SaveNote => {
-                    self.save_active_to_disk();
+                    self.eng.sem_log.log_human(ts, semantic::NODE_BTN_SAVE_NOTE, "ui.note_save", "Save Note", "click");
+                    self.save_active_to_disk(LogActor::Human);
                     true
                 }
                 HitTarget::PinNote => {
                     self.eng.toggle_pin_active();
                     let _ = storage::save_config(&self.eng.serialize_config());
+                    let state = if self.eng.active_note().pinned { "pinned" } else { "unpinned" };
+                    let slug = self.eng.active_note().slug.clone();
+                    self.eng.sem_log.log_human(ts, semantic::NODE_CHK_PIN_NOTE, "ui.note_pin", &slug, state);
                     true
                 }
                 HitTarget::DeleteNote => {
                     if let Some(removed_slug) = self.eng.request_delete_active() {
+                        let path = storage::note_path(&removed_slug);
                         storage::delete_note_file(&removed_slug);
                         let _ = storage::save_config(&self.eng.serialize_config());
+                        self.eng.sem_log.log_human(ts, semantic::NODE_BTN_DELETE_NOTE, "ui.note_delete", &removed_slug, "confirmed");
+                        self.eng.sem_log.log_file(ts, LogActor::Human, "note.delete", &path, "deleted");
+                    } else if self.eng.delete_armed {
+                        let slug = self.eng.active_note().slug.clone();
+                        self.eng.sem_log.log_human(ts, semantic::NODE_BTN_DELETE_NOTE, "ui.note_delete", &slug, "armed");
                     }
                     true
                 }
                 HitTarget::ViewTab(mode) => {
                     self.eng.set_view_mode(mode);
                     let _ = storage::save_config(&self.eng.serialize_config());
+                    let nid = match mode {
+                        ViewMode::Split => semantic::NODE_TAB_SPLIT,
+                        ViewMode::Edit => semantic::NODE_TAB_EDIT,
+                        ViewMode::Preview => semantic::NODE_TAB_PREVIEW,
+                        ViewMode::Graph => semantic::NODE_TAB_GRAPH,
+                    };
+                    self.eng.sem_log.log_human(ts, nid, "ui.view", mode.label(), "click");
                     true
                 }
                 HitTarget::QuickInsert(kind) => {
                     let changed = self.eng.apply_quick_insert(kind);
                     if changed {
+                        let nid = match kind {
+                            QuickInsert::Heading2 => semantic::NODE_BTN_INS_H2,
+                            QuickInsert::Bold => semantic::NODE_BTN_INS_BOLD,
+                            QuickInsert::WikiLink => semantic::NODE_BTN_INS_WIKILINK,
+                            QuickInsert::Task => semantic::NODE_BTN_INS_TASK,
+                            QuickInsert::Tag => semantic::NODE_BTN_INS_TAG,
+                        };
+                        self.eng.sem_log.log_human(ts, nid, "ui.insert", kind.label(), "click");
                         self.sync_cursor_scroll();
                     }
                     changed
                 }
                 HitTarget::SearchInput => {
                     self.eng.focus = FocusArea::Search;
+                    self.eng.sem_log.log_human(ts, semantic::NODE_INPUT_SEARCH, "ui.focus", "Search Notes", "click");
                     true
                 }
                 HitTarget::SearchClear => {
                     self.eng.search_query.clear();
                     self.eng.note_list_scroll = 0;
                     self.eng.set_status("Cleared search filter", true);
+                    self.eng.sem_log.log_human(ts, semantic::NODE_BTN_SEARCH_CLEAR, "ui.search_clear", "Search", "click");
                     true
                 }
                 HitTarget::NoteRow(row) => {
@@ -393,6 +578,8 @@ mod app {
                     if let Some(&note_idx) = filtered.get(idx) {
                         self.eng.select_note(note_idx, true);
                         let _ = storage::save_config(&self.eng.serialize_config());
+                        let slug = self.eng.active_note().slug.clone();
+                        self.eng.sem_log.log_human(ts, semantic::NODE_NOTE_ROW_BASE + row as u32, "ui.note_select", &slug, "click");
                         return true;
                     }
                     false
@@ -400,6 +587,7 @@ mod app {
                 HitTarget::TagClear => {
                     self.eng.active_tag = None;
                     self.eng.set_status("Showing all tags", true);
+                    self.eng.sem_log.log_human(ts, semantic::NODE_BTN_TAG_CLEAR, "ui.tag_clear", "Tags", "click");
                     true
                 }
                 HitTarget::TagPill(idx) => {
@@ -407,6 +595,7 @@ mod app {
                     if let Some(tc) = tags.get(idx) {
                         let t = tc.tag.clone();
                         self.eng.toggle_tag_filter(&t);
+                        self.eng.sem_log.log_human(ts, semantic::NODE_TAG_PILL_BASE + idx as u32, "ui.tag_filter", &t, "click");
                         return true;
                     }
                     false
@@ -415,11 +604,13 @@ mod app {
                     self.eng.focus = FocusArea::Title;
                     self.eng
                         .set_status("Editing note title — Enter to rename, Esc to cancel", true);
+                    self.eng.sem_log.log_human(ts, semantic::NODE_INPUT_TITLE, "ui.focus", "Note Title", "click");
                     true
                 }
                 HitTarget::Undo => {
                     let ok = self.eng.undo();
                     if ok {
+                        self.eng.sem_log.log_human(ts, semantic::NODE_BTN_UNDO, "ui.undo", "Undo", "click");
                         self.sync_cursor_scroll();
                     }
                     ok
@@ -427,6 +618,7 @@ mod app {
                 HitTarget::Redo => {
                     let ok = self.eng.redo();
                     if ok {
+                        self.eng.sem_log.log_human(ts, semantic::NODE_BTN_REDO, "ui.redo", "Redo", "click");
                         self.sync_cursor_scroll();
                     }
                     ok
@@ -434,6 +626,8 @@ mod app {
                 HitTarget::EditorBody => {
                     self.eng.focus = FocusArea::Editor;
                     self.place_cursor_from_click(px, py);
+                    let (ln, col) = self.eng.cursor_line_col();
+                    self.eng.sem_log.log_human(ts, semantic::NODE_DOC_EDITOR, "ui.focus", "Markdown Editor", &format!("Ln {ln} Col {col}"));
                     true
                 }
                 HitTarget::PreviewBody => {
@@ -446,19 +640,25 @@ mod app {
                     if let Some(ph) = hit_clone {
                         match ph {
                             PreviewHit::WikiLink { target, .. } => {
-                                if self.eng.open_or_create_wikilink(&target).is_some() {
+                                let created = self.eng.open_or_create_wikilink(&target).is_some();
+                                if created {
+                                    let path = storage::note_path(&self.eng.active_note().slug);
                                     let _ = storage::save_note(self.eng.active_note());
+                                    self.eng.sem_log.log_file(ts, LogActor::Human, "note.create_stub", &path, &target);
                                 }
                                 let _ = storage::save_config(&self.eng.serialize_config());
+                                self.eng.sem_log.log_human(ts, semantic::NODE_PANEL_PREVIEW, "ui.link_open", &target, if created { "created" } else { "opened" });
                                 return true;
                             }
                             PreviewHit::Tag { tag, .. } => {
                                 self.eng.toggle_tag_filter(&tag);
+                                self.eng.sem_log.log_human(ts, semantic::NODE_PANEL_PREVIEW, "ui.tag_filter", &tag, "preview");
                                 return true;
                             }
                             PreviewHit::Checkbox { line_idx, .. } => {
                                 if self.eng.toggle_checkbox_at_line(line_idx) {
                                     let _ = storage::save_note(self.eng.active_note());
+                                    self.eng.sem_log.log_human(ts, semantic::NODE_PANEL_PREVIEW, "ui.task_toggle", "Preview", &format!("line={}", line_idx + 1));
                                     return true;
                                 }
                             }
@@ -472,6 +672,7 @@ mod app {
                         if let Some(nidx) = node.note_idx {
                             if nidx == self.eng.active_idx {
                                 self.eng.set_view_mode(ViewMode::Split);
+                                self.eng.sem_log.log_human(ts, semantic::NODE_GRAPH_CANVAS, "ui.graph_open", &node.label, "open");
                             } else {
                                 self.eng.select_note(nidx, true);
                                 self.eng.set_status(
@@ -482,12 +683,16 @@ mod app {
                                     ),
                                     true,
                                 );
+                                self.eng.sem_log.log_human(ts, semantic::NODE_GRAPH_CANVAS, "ui.graph_select", &node.label, "select");
                             }
                         } else {
                             // Clicking an unresolved stub creates & opens it!
                             if self.eng.open_or_create_wikilink(&node.label).is_some() {
+                                let path = storage::note_path(&self.eng.active_note().slug);
                                 let _ = storage::save_note(self.eng.active_note());
+                                self.eng.sem_log.log_file(ts, LogActor::Human, "note.create_stub", &path, &node.label);
                             }
+                            self.eng.sem_log.log_human(ts, semantic::NODE_GRAPH_CANVAS, "ui.graph_stub", &node.label, "create");
                         }
                         let _ = storage::save_config(&self.eng.serialize_config());
                         return true;
@@ -497,6 +702,8 @@ mod app {
                 HitTarget::GraphOpenSelected => {
                     self.eng.set_view_mode(ViewMode::Split);
                     let _ = storage::save_config(&self.eng.serialize_config());
+                    let slug = self.eng.active_note().slug.clone();
+                    self.eng.sem_log.log_human(ts, semantic::NODE_BTN_GRAPH_OPEN, "ui.graph_open", &slug, "click");
                     true
                 }
                 HitTarget::BacklinkRow(row) => {
@@ -504,6 +711,8 @@ mod app {
                     if let Some(b) = bl.get(row) {
                         self.eng.select_note(b.source_idx, true);
                         let _ = storage::save_config(&self.eng.serialize_config());
+                        let slug = self.eng.active_note().slug.clone();
+                        self.eng.sem_log.log_human(ts, semantic::NODE_BACKLINK_ROW_BASE + row as u32, "ui.backlink", &slug, "click");
                         return true;
                     }
                     false
@@ -512,10 +721,14 @@ mod app {
                     let out = self.eng.outgoing_links_for(self.eng.active_idx);
                     if let Some(link) = out.get(row) {
                         let target = link.target.clone();
-                        if self.eng.open_or_create_wikilink(&target).is_some() {
+                        let created = self.eng.open_or_create_wikilink(&target).is_some();
+                        if created {
+                            let path = storage::note_path(&self.eng.active_note().slug);
                             let _ = storage::save_note(self.eng.active_note());
+                            self.eng.sem_log.log_file(ts, LogActor::Human, "note.create_stub", &path, &target);
                         }
                         let _ = storage::save_config(&self.eng.serialize_config());
+                        self.eng.sem_log.log_human(ts, semantic::NODE_OUTGOING_ROW_BASE + row as u32, "ui.link_open", &target, "click");
                         return true;
                     }
                     false
@@ -525,6 +738,7 @@ mod app {
                     if let Some(item) = outline.get(row) {
                         self.eng.jump_to_line(item.line_idx);
                         self.eng.set_status(format!("Jumped to '{}'", item.text), true);
+                        self.eng.sem_log.log_human(ts, semantic::NODE_OUTLINE_ROW_BASE + row as u32, "ui.outline_jump", &item.text, &format!("line={}", item.line_idx + 1));
                         return true;
                     }
                     false
@@ -533,21 +747,52 @@ mod app {
         }
 
         fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
+            let ts = now_ms();
             let ctrl = (mods & MOD_CTRL) != 0;
             let alt = (mods & MOD_ALT) != 0;
             let shift = (mods & MOD_SHIFT) != 0;
 
             if alt {
                 match vk {
-                    0x31 => { self.eng.set_view_mode(ViewMode::Split); return true; }
-                    0x32 => { self.eng.set_view_mode(ViewMode::Edit); return true; }
-                    0x33 => { self.eng.set_view_mode(ViewMode::Preview); return true; }
-                    0x34 => { self.eng.set_view_mode(ViewMode::Graph); return true; }
-                    VK_LEFT => return self.eng.nav_back(),
-                    VK_RIGHT => return self.eng.nav_forward(),
+                    0x31 => {
+                        self.eng.set_view_mode(ViewMode::Split);
+                        self.eng.sem_log.log_human(ts, semantic::NODE_TAB_SPLIT, "ui.key_view", "Split", "Alt+1");
+                        return true;
+                    }
+                    0x32 => {
+                        self.eng.set_view_mode(ViewMode::Edit);
+                        self.eng.sem_log.log_human(ts, semantic::NODE_TAB_EDIT, "ui.key_view", "Edit", "Alt+2");
+                        return true;
+                    }
+                    0x33 => {
+                        self.eng.set_view_mode(ViewMode::Preview);
+                        self.eng.sem_log.log_human(ts, semantic::NODE_TAB_PREVIEW, "ui.key_view", "Preview", "Alt+3");
+                        return true;
+                    }
+                    0x34 => {
+                        self.eng.set_view_mode(ViewMode::Graph);
+                        self.eng.sem_log.log_human(ts, semantic::NODE_TAB_GRAPH, "ui.key_view", "Graph", "Alt+4");
+                        return true;
+                    }
+                    VK_LEFT => {
+                        let ok = self.eng.nav_back();
+                        if ok {
+                            self.eng.sem_log.log_human(ts, semantic::NODE_BTN_NAV_BACK, "ui.nav_back", "History", "Alt+Left");
+                        }
+                        return ok;
+                    }
+                    VK_RIGHT => {
+                        let ok = self.eng.nav_forward();
+                        if ok {
+                            self.eng.sem_log.log_human(ts, semantic::NODE_BTN_NAV_FORWARD, "ui.nav_fwd", "History", "Alt+Right");
+                        }
+                        return ok;
+                    }
                     VK_UP => {
                         if self.eng.select_filtered_delta(-1) {
                             let _ = storage::save_config(&self.eng.serialize_config());
+                            let slug = self.eng.active_note().slug.clone();
+                            self.eng.sem_log.log_human(ts, semantic::NODE_SCROLL_NOTES, "ui.note_prev", &slug, "Alt+Up");
                             return true;
                         }
                         return false;
@@ -555,6 +800,8 @@ mod app {
                     VK_DOWN => {
                         if self.eng.select_filtered_delta(1) {
                             let _ = storage::save_config(&self.eng.serialize_config());
+                            let slug = self.eng.active_note().slug.clone();
+                            self.eng.sem_log.log_human(ts, semantic::NODE_SCROLL_NOTES, "ui.note_next", &slug, "Alt+Down");
                             return true;
                         }
                         return false;
@@ -567,19 +814,29 @@ mod app {
                 match vk {
                     VK_TAB => {
                         self.cycle_focus(shift);
+                        self.eng.sem_log.log_human(ts, semantic::NID_APP_CTL, "ui.focus_cycle", "Focus", "Ctrl+Tab");
                         return true;
                     }
-                    0x53 => { self.save_active_to_disk(); return true; } // Ctrl+S
+                    0x53 => {
+                        self.eng.sem_log.log_human(ts, semantic::NODE_BTN_SAVE_NOTE, "ui.note_save", "Save Note", "Ctrl+S");
+                        self.save_active_to_disk(LogActor::Human);
+                        return true;
+                    } // Ctrl+S
                     0x4E => {
                         self.eng.create_new_note();
+                        let path = storage::note_path(&self.eng.active_note().slug);
+                        let slug = self.eng.active_note().slug.clone();
                         let _ = storage::save_note(self.eng.active_note());
                         let _ = storage::save_config(&self.eng.serialize_config());
+                        self.eng.sem_log.log_human(ts, semantic::NODE_BTN_NEW_NOTE, "ui.note_new", &slug, "Ctrl+N");
+                        self.eng.sem_log.log_file(ts, LogActor::Human, "note.create", &path, "Ctrl+N");
                         self.sync_cursor_scroll();
                         return true;
                     } // Ctrl+N
                     0x46 => {
                         self.eng.focus = FocusArea::Search;
                         self.eng.set_status("Search notes and tags...", true);
+                        self.eng.sem_log.log_human(ts, semantic::NODE_INPUT_SEARCH, "ui.focus", "Search Notes", "Ctrl+F");
                         return true;
                     } // Ctrl+F
                     0x45 => {
@@ -589,6 +846,7 @@ mod app {
                             ViewMode::Preview | ViewMode::Graph => ViewMode::Split,
                         };
                         self.eng.set_view_mode(next);
+                        self.eng.sem_log.log_human(ts, semantic::NID_APP_CTL, "ui.view", next.label(), "Ctrl+E");
                         return true;
                     } // Ctrl+E
                     0x47 => {
@@ -598,27 +856,38 @@ mod app {
                             ViewMode::Graph
                         };
                         self.eng.set_view_mode(next);
+                        self.eng.sem_log.log_human(ts, semantic::NODE_TAB_GRAPH, "ui.view", next.label(), "Ctrl+G");
                         return true;
                     } // Ctrl+G
                     0x5A if shift => {
                         let ok = self.eng.redo();
-                        if ok { self.sync_cursor_scroll(); }
+                        if ok {
+                            self.eng.sem_log.log_human(ts, semantic::NODE_BTN_REDO, "ui.redo", "Redo", "Ctrl+Shift+Z");
+                            self.sync_cursor_scroll();
+                        }
                         return ok;
                     }
                     0x5A => {
                         let ok = self.eng.undo();
-                        if ok { self.sync_cursor_scroll(); }
+                        if ok {
+                            self.eng.sem_log.log_human(ts, semantic::NODE_BTN_UNDO, "ui.undo", "Undo", "Ctrl+Z");
+                            self.sync_cursor_scroll();
+                        }
                         return ok;
                     }
                     0x59 => {
                         let ok = self.eng.redo();
-                        if ok { self.sync_cursor_scroll(); }
+                        if ok {
+                            self.eng.sem_log.log_human(ts, semantic::NODE_BTN_REDO, "ui.redo", "Redo", "Ctrl+Y");
+                            self.sync_cursor_scroll();
+                        }
                         return ok;
                     }
                     0x43 => {
                         let text = self.eng.active_note().body.clone();
                         let _ = clipboard::fs_set(clipboard::CF_UTF8, text.as_bytes());
                         self.eng.set_status("Copied note Markdown to clipboard", true);
+                        self.eng.sem_log.log_human(ts, semantic::NODE_DOC_EDITOR, "ui.copy", "Clipboard", &format!("{} B", text.len()));
                         return true;
                     } // Ctrl+C
                     0x56 => {
@@ -633,17 +902,20 @@ mod app {
                                     FocusArea::Search => {
                                         let flat: String = clean.chars().filter(|&c| c != '\n').take(32).collect();
                                         self.eng.search_query.push_str(&flat);
+                                        self.eng.sem_log.log_human(ts, semantic::NODE_INPUT_SEARCH, "ui.paste", "Search", &format!("{} B", flat.len()));
                                         return true;
                                     }
                                     FocusArea::Title => {
                                         let flat: String = clean.chars().filter(|&c| c != '\n').take(48).collect();
                                         self.eng.title_draft.push_str(&flat);
+                                        self.eng.sem_log.log_human(ts, semantic::NODE_INPUT_TITLE, "ui.paste", "Note Title", &format!("{} B", flat.len()));
                                         return true;
                                     }
                                     _ => {
                                         if self.eng.insert_text(&clean) {
                                             self.sync_cursor_scroll();
                                             self.eng.set_status("Pasted from clipboard", true);
+                                            self.eng.sem_log.log_human(ts, semantic::NODE_DOC_EDITOR, "ui.paste", "Markdown Editor", &format!("{} B", clean.len()));
                                             return true;
                                         }
                                     }
@@ -672,6 +944,7 @@ mod app {
                         } else {
                             FocusArea::None
                         };
+                        self.eng.sem_log.log_human(ts, semantic::NODE_INPUT_SEARCH, "ui.search_clear", "Search", "Esc");
                         return true;
                     }
                     VK_TAB => {
@@ -710,6 +983,7 @@ mod app {
                     VK_BACK => {
                         self.eng.search_query.pop();
                         self.eng.note_list_scroll = 0;
+                        self.eng.sem_log.log_human(ts, semantic::NODE_INPUT_SEARCH, "ui.type", "Search Notes", "backspace");
                         return true;
                     }
                     _ => {
@@ -717,6 +991,7 @@ mod app {
                             if self.eng.search_query.len() < 36 {
                                 self.eng.search_query.push(ch);
                                 self.eng.note_list_scroll = 0;
+                                self.eng.sem_log.log_human(ts, semantic::NODE_INPUT_SEARCH, "ui.type", "Search Notes", "char");
                                 return true;
                             }
                         }
@@ -741,6 +1016,7 @@ mod app {
                     VK_RETURN => {
                         if let Some((old_slug, new_slug)) = self.eng.commit_title_rename() {
                             storage::rename_note_file(&old_slug, &new_slug);
+                            self.eng.sem_log.log_file(ts, LogActor::Human, "note.rename", &storage::note_path(&new_slug), &format!("from {old_slug}"));
                         }
                         let _ = storage::save_note(self.eng.active_note());
                         let _ = storage::save_config(&self.eng.serialize_config());
@@ -749,16 +1025,20 @@ mod app {
                         } else {
                             FocusArea::None
                         };
+                        let title = self.eng.active_note().title.clone();
+                        self.eng.sem_log.log_human(ts, semantic::NODE_INPUT_TITLE, "ui.note_rename", &title, "Enter");
                         return true;
                     }
                     VK_BACK => {
                         self.eng.title_draft.pop();
+                        self.eng.sem_log.log_human(ts, semantic::NODE_INPUT_TITLE, "ui.type", "Note Title", "backspace");
                         return true;
                     }
                     _ => {
                         if let Some(ch) = decode_printable(vk, mods, input) {
                             if self.eng.title_draft.len() < 48 {
                                 self.eng.title_draft.push(ch);
+                                self.eng.sem_log.log_human(ts, semantic::NODE_INPUT_TITLE, "ui.type", "Note Title", "char");
                                 return true;
                             }
                         }
@@ -781,7 +1061,10 @@ mod app {
                         }
                         VK_RETURN => {
                             let ok = self.eng.insert_char('\n');
-                            if ok { self.sync_cursor_scroll(); }
+                            if ok {
+                                self.sync_cursor_scroll();
+                                self.eng.sem_log.log_human(ts, semantic::NODE_DOC_EDITOR, "ui.edit", "Markdown Editor", "newline");
+                            }
                             return ok;
                         }
                         VK_TAB => {
@@ -790,17 +1073,26 @@ mod app {
                                 return true;
                             }
                             let ok = self.eng.insert_text("  ");
-                            if ok { self.sync_cursor_scroll(); }
+                            if ok {
+                                self.sync_cursor_scroll();
+                                self.eng.sem_log.log_human(ts, semantic::NODE_DOC_EDITOR, "ui.edit", "Markdown Editor", "indent");
+                            }
                             return ok;
                         }
                         VK_BACK => {
                             let ok = self.eng.backspace();
-                            if ok { self.sync_cursor_scroll(); }
+                            if ok {
+                                self.sync_cursor_scroll();
+                                self.eng.sem_log.log_human(ts, semantic::NODE_DOC_EDITOR, "ui.edit", "Markdown Editor", "backspace");
+                            }
                             return ok;
                         }
                         VK_DELETE => {
                             let ok = self.eng.delete_forward();
-                            if ok { self.sync_cursor_scroll(); }
+                            if ok {
+                                self.sync_cursor_scroll();
+                                self.eng.sem_log.log_human(ts, semantic::NODE_DOC_EDITOR, "ui.edit", "Markdown Editor", "delete");
+                            }
                             return ok;
                         }
                         VK_LEFT => { self.eng.move_left(); self.sync_cursor_scroll(); return true; }
@@ -812,17 +1104,22 @@ mod app {
                         VK_PRIOR => {
                             for _ in 0..8 { self.eng.move_vertical(-1); }
                             self.sync_cursor_scroll();
+                            self.eng.sem_log.log_human(ts, semantic::NODE_DOC_EDITOR, "ui.scroll", "Markdown Editor", "page_up");
                             return true;
                         }
                         VK_NEXT => {
                             for _ in 0..8 { self.eng.move_vertical(1); }
                             self.sync_cursor_scroll();
+                            self.eng.sem_log.log_human(ts, semantic::NODE_DOC_EDITOR, "ui.scroll", "Markdown Editor", "page_down");
                             return true;
                         }
                         _ => {
                             if let Some(ch) = decode_printable(vk, mods, input) {
                                 let ok = self.eng.insert_char(ch);
-                                if ok { self.sync_cursor_scroll(); }
+                                if ok {
+                                    self.sync_cursor_scroll();
+                                    self.eng.sem_log.log_human(ts, semantic::NODE_DOC_EDITOR, "ui.type", "Markdown Editor", "char");
+                                }
                                 return ok;
                             }
                             return false;
@@ -2880,6 +3177,7 @@ mod app {
             &win,
             &mut semantic_hash,
         );
+        let _ = app.eng.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -2892,6 +3190,7 @@ mod app {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
                         app.persist_all_dirty();
+                        app.log_exit(&mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -2903,18 +3202,43 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::SemanticAct(act) => {
-                        if app_semantic::dispatch_semantic_act(
+                        let ts = now_ms();
+                        let act_id = act.act_id;
+                        let pre_tree = semantic::build_semantic_tree(&app.eng);
+                        let mut pending_effect = SemanticEffect::None;
+                        let mut log_for_dispatch = core::mem::replace(
+                            &mut app.eng.sem_log,
+                            SemanticLogger::new("wikinote"),
+                        );
+                        let mutated = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
-                            |nid, action| app.handle_semantic_act(nid, action),
-                        ) {
+                            &mut log_for_dispatch,
+                            ts,
+                            Some(&pre_tree),
+                            |nid, action| {
+                                let (outcome, eff) =
+                                    semantic::dispatch_with_effect(&mut app.eng, nid, action);
+                                if outcome == SemanticOutcome::Ok {
+                                    pending_effect = eff;
+                                }
+                                outcome
+                            },
+                        );
+                        let inner_logs =
+                            core::mem::replace(&mut app.eng.sem_log, log_for_dispatch);
+                        semantic::merge_semantic_log(&mut app.eng.sem_log, &inner_logs, act_id);
+                        if mutated {
+                            app.apply_semantic_effect(pending_effect);
                             redraw = true;
                         }
+                        let _ = app.eng.sem_log.flush_to_os(&mut client, win.wid);
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
                             app.persist_all_dirty();
+                            app.log_exit(&mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -2924,6 +3248,7 @@ mod app {
                         POINTER_KIND_DOWN if p.buttons & MK_LBUTTON != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
                                 app.persist_all_dirty();
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -3013,6 +3338,7 @@ mod app {
                             }
                         }
                         POINTER_KIND_WHEEL => {
+                            let ts = now_ms();
                             let step = if p.wheel > 0 { -1i32 } else { 1i32 };
                             if layout::editor_pane_rect(app.eng.view_mode).contains_point(p.x, p.y) {
                                 let text_r = layout::editor_text_rect(app.eng.view_mode);
@@ -3025,12 +3351,26 @@ mod app {
                                 };
                                 if next != app.eng.editor_scroll {
                                     app.eng.editor_scroll = next;
+                                    app.eng.sem_log.log_human(
+                                        ts,
+                                        semantic::NODE_DOC_EDITOR,
+                                        "ui.wheel",
+                                        "Markdown Editor",
+                                        &format!("line={next}"),
+                                    );
                                     redraw = true;
                                 }
                             } else if layout::preview_pane_rect(app.eng.view_mode)
                                 .contains_point(p.x, p.y)
                             {
                                 app.scroll_preview(step * 36);
+                                app.eng.sem_log.log_human(
+                                    ts,
+                                    semantic::NODE_PANEL_PREVIEW,
+                                    "ui.wheel",
+                                    "Live Preview",
+                                    &format!("y={}", app.eng.preview_scroll),
+                                );
                                 redraw = true;
                             } else if layout::sidebar_rect().contains_point(p.x, p.y) {
                                 let filtered_n = app.eng.filtered_note_indices().len();
@@ -3042,6 +3382,13 @@ mod app {
                                 };
                                 if next != app.eng.note_list_scroll {
                                     app.eng.note_list_scroll = next;
+                                    app.eng.sem_log.log_human(
+                                        ts,
+                                        semantic::NODE_SCROLL_NOTES,
+                                        "ui.wheel",
+                                        "Notes List",
+                                        &format!("offset={next}"),
+                                    );
                                     redraw = true;
                                 }
                             }
@@ -3064,6 +3411,7 @@ mod app {
                     &mut semantic_hash,
                 );
             }
+            let _ = app.eng.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
                 return 0;
@@ -3075,4 +3423,9 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let eng = engine::VaultEngine::from_notes(engine::starter_notes(), Some("welcome"));
+        println!("{}", semantic::schema_json(&eng));
+    }
+}

@@ -7,6 +7,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::Rect;
 use studio_io::{encode_png, FsBackend, RgbaImage};
 
@@ -97,6 +98,8 @@ pub enum Hit {
 
 #[derive(Debug, Clone)]
 pub struct Layout {
+    pub app_ctl_rect: Rect,
+
     // Row 1 Toolbar
     pub toolbar: Rect,
     pub btn_reset_starter: Rect,
@@ -126,11 +129,14 @@ pub struct Layout {
 
     // Left Sidebar
     pub sidebar: Rect,
+    pub materials_list_rect: Rect,
     pub material_btns: [(MaterialPreset, Rect); 7],
+    pub brush_slider_rect: Rect,
     pub btn_brush_minus: Rect,
     pub btn_brush_plus: Rect,
     pub btn_hardness: Rect,
     pub btn_tile_2x2: Rect,
+    pub val_slider_rect: Rect,
     pub btn_val_minus: Rect,
     pub btn_val_plus: Rect,
     pub swatches: [Rect; 8],
@@ -213,6 +219,8 @@ pub fn layout() -> Layout {
     }
 
     Layout {
+        app_ctl_rect: Rect::from_xywh(0, 0, WIN_W, 32),
+
         toolbar,
         btn_reset_starter: Rect::from_xywh(14, 40, 56, 26),
         btn_blank: Rect::from_xywh(74, 40, 48, 26),
@@ -239,11 +247,14 @@ pub fn layout() -> Layout {
         btn_uv_grid: Rect::from_xywh(836, 78, 50, 24),
 
         sidebar,
+        materials_list_rect: Rect::from_xywh(14, 132, 172, 179),
         material_btns,
+        brush_slider_rect: Rect::from_xywh(14, 318, 90, 22),
         btn_brush_minus: Rect::from_xywh(106, 318, 36, 22),
         btn_brush_plus: Rect::from_xywh(146, 318, 40, 22),
         btn_hardness: Rect::from_xywh(14, 345, 84, 22),
         btn_tile_2x2: Rect::from_xywh(102, 345, 84, 22),
+        val_slider_rect: Rect::from_xywh(14, 372, 90, 22),
         btn_val_minus: Rect::from_xywh(106, 372, 36, 22),
         btn_val_plus: Rect::from_xywh(146, 372, 40, 22),
         swatches,
@@ -368,6 +379,8 @@ pub struct AppState {
     pub hover_uv: Option<(usize, usize)>,
     pub last_export_summary: String,
     pub status: String,
+    pub sem_log: SemanticLogger,
+    clock_ms: u64,
 }
 
 impl AppState {
@@ -377,6 +390,20 @@ impl AppState {
         let cam = Camera3D::default();
         let mut mesh_cache = MeshLutCache::new(PREVIEW_RES);
         let preview_3d = render_pbr_preview_cached(&maps, mesh, cam, &mut mesh_cache);
+        let mut sem_log = SemanticLogger::new("texturestudio");
+        sem_log.record(
+            0,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "texturestudio",
+            "256x256 Sci-Fi Alloy PBR + 3D Sphere",
+        );
         Self {
             maps,
             mesh,
@@ -398,7 +425,17 @@ impl AppState {
             hover_uv: None,
             last_export_summary: String::from("Ready: /home/scifi_panel_{albedo,roughness,metallic,normal}.png + .obj/.mtl"),
             status: String::from("Brushed Sci-Fi Alloy Panel loaded — 256x256 PBR + Cook-Torrance 3D"),
+            sem_log,
+            clock_ms: 0,
         }
+    }
+
+    pub fn set_clock_ms(&mut self, ts_ms: u64) {
+        self.clock_ms = ts_ms;
+    }
+
+    pub fn clock_ms(&self) -> u64 {
+        self.clock_ms
     }
 
     pub fn rerender_3d(&mut self) {
@@ -451,7 +488,11 @@ impl AppState {
     }
 
     pub fn adjust_brush_size(&mut self, delta: i32) {
-        self.brush_size = (self.brush_size + delta).clamp(2, 40);
+        self.set_brush_size(self.brush_size + delta);
+    }
+
+    pub fn set_brush_size(&mut self, size: i32) {
+        self.brush_size = size.clamp(2, 40);
         self.status = format!("Brush radius: {} px", self.brush_size);
     }
 
@@ -492,8 +533,19 @@ impl AppState {
     }
 
     pub fn adjust_channel_value(&mut self, delta: i32) {
-        self.channel_value = (self.channel_value as i32 + delta).clamp(0, 255) as u8;
+        self.set_channel_value((self.channel_value as i32 + delta).clamp(0, 255) as u8);
+    }
+
+    pub fn set_channel_value(&mut self, val: u8) {
+        self.channel_value = val;
         self.status = format!("Channel paint value: {}", self.channel_value);
+    }
+
+    pub fn set_normal_strength(&mut self, strength: u8) {
+        self.maps.normal_strength = strength.clamp(1, 3);
+        self.maps.bake_normal_map();
+        self.rerender_3d();
+        self.status = format!("Sobel Normal Strength: {}x", self.maps.normal_strength);
     }
 
     pub fn orbit(&mut self, dyaw: i32, dpitch: i32) {
@@ -716,6 +768,7 @@ impl AppState {
     /// Export full 4-map PBR PNG set (`<prefix>_albedo.png`, `_roughness.png`, `_metallic.png`,
     /// `_normal.png`) to `/home/` via `studio_io::encode_png`.
     pub fn export_pbr_pngs(&mut self, fs: &mut impl FsBackend) -> Result<Vec<String>, String> {
+        let ts = self.clock_ms;
         let base = self.sanitized_prefix();
         self.maps.bake_normal_map();
         let files = [
@@ -727,7 +780,10 @@ impl AppState {
         let mut written = Vec::with_capacity(4);
         let mut total_bytes = 0usize;
         for (path, bytes) in &files {
-            fs.write_file(path, bytes)?;
+            if let Err(e) = fs.write_file(path, bytes) {
+                self.sem_log.log_error(ts, 0, "export.pbr", path, &e);
+                return Err(e);
+            }
             total_bytes += bytes.len();
             written.push(path.clone());
         }
@@ -737,17 +793,31 @@ impl AppState {
             (total_bytes + 512) / 1024
         );
         self.status = self.last_export_summary.clone();
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.pbr",
+            &format!("/home/{}_*.png", base),
+            &format!("4 maps, {} KiB", (total_bytes + 512) / 1024),
+        );
         Ok(written)
     }
 
     /// Export Wavefront `.obj` + `.mtl` referencing the 4 PBR PNG maps.
     pub fn export_obj_mtl(&mut self, fs: &mut impl FsBackend) -> Result<(String, String), String> {
+        let ts = self.clock_ms;
         let base = self.sanitized_prefix();
         let (obj, mtl) = build_obj_and_mtl(self.mesh, &base);
         let obj_path = format!("/home/{}.obj", base);
         let mtl_path = format!("/home/{}.mtl", base);
-        fs.write_file(&obj_path, obj.as_bytes())?;
-        fs.write_file(&mtl_path, mtl.as_bytes())?;
+        if let Err(e) = fs.write_file(&obj_path, obj.as_bytes()) {
+            self.sem_log.log_error(ts, 0, "export.obj", &obj_path, &e);
+            return Err(e);
+        }
+        if let Err(e) = fs.write_file(&mtl_path, mtl.as_bytes()) {
+            self.sem_log.log_error(ts, 0, "export.mtl", &mtl_path, &e);
+            return Err(e);
+        }
         self.last_export_summary = format!(
             "Saved {} + {} ({} B)",
             obj_path,
@@ -755,6 +825,13 @@ impl AppState {
             obj.len() + mtl.len()
         );
         self.status = self.last_export_summary.clone();
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.obj",
+            &obj_path,
+            &format!("OBJ+MTL {} B", obj.len() + mtl.len()),
+        );
         Ok((obj_path, mtl_path))
     }
 

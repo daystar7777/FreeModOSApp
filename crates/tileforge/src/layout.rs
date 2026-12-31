@@ -17,6 +17,21 @@ pub const VIEWPORT_RECT: Rect = Rect::from_xywh(176, 68, 520, 486);
 pub const RIGHT_PANEL_RECT: Rect = Rect::from_xywh(696, 68, WIN_W - 696, 486);
 pub const STATUS_RECT: Rect = Rect::from_xywh(0, WIN_H - 26, WIN_W, 26);
 
+/// Reserved non-overlapping titlebar rect for root `NID_APP_CTL` (`Role::Command`).
+pub fn app_control_rect() -> Rect {
+    Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H)
+}
+
+/// Container rect enclosing all 24 tileset slot buttons in the left panel.
+pub fn tileset_panel_rect() -> Rect {
+    Rect::from_xywh(6, 266, 164, 236)
+}
+
+/// Container rect enclosing all 4 layer visibility & selector rows in the right panel.
+pub fn layers_panel_rect() -> Rect {
+    Rect::from_xywh(702, 88, 172, 114)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiTarget {
     // Top Toolbar (17)

@@ -40,8 +40,20 @@ pub struct TreemapLayout {
 }
 
 impl TreemapLayout {
-    /// Compute the squarified hierarchical treemap for `root_id` within `bounds`.
+    /// Compute the squarified hierarchical treemap for `root_id` within `bounds`
+    /// using default `MAX_TREEMAP_DEPTH`.
+    #[cfg(test)]
     pub fn compute(tree: &DiskTree, root_id: usize, bounds: Rect) -> Self {
+        Self::compute_with_depth(tree, root_id, bounds, MAX_TREEMAP_DEPTH)
+    }
+
+    /// Compute the squarified hierarchical treemap with a configurable nesting depth (`1..=6`).
+    pub fn compute_with_depth(
+        tree: &DiskTree,
+        root_id: usize,
+        bounds: Rect,
+        max_depth: u8,
+    ) -> Self {
         let mut out = Self {
             bounds,
             root_id,
@@ -70,7 +82,8 @@ impl TreemapLayout {
             return out;
         }
 
-        layout_directory(tree, root_id, bounds, 0, &mut out);
+        let depth_cap = max_depth.clamp(1, 6);
+        layout_directory(tree, root_id, bounds, 0, depth_cap, &mut out);
         out
     }
 
@@ -118,6 +131,7 @@ fn layout_directory(
     dir_id: usize,
     rect: Rect,
     depth: u8,
+    max_depth: u8,
     out: &mut TreemapLayout,
 ) {
     if rect.width() <= 0 || rect.height() <= 0 {
@@ -157,7 +171,7 @@ fn layout_directory(
                 rect: child_rect,
                 depth: depth.saturating_add(1),
             });
-            let can_recurse = depth < MAX_TREEMAP_DEPTH
+            let can_recurse = depth < max_depth
                 && !child.children.is_empty()
                 && child_rect.width() >= 6
                 && child_rect.height() >= 6;
@@ -173,7 +187,7 @@ fn layout_directory(
                 } else {
                     child_rect
                 };
-                layout_directory(tree, cid, inner, depth.saturating_add(1), out);
+                layout_directory(tree, cid, inner, depth.saturating_add(1), max_depth, out);
             } else {
                 // Collapsed tiny folder tile colored by dominant child extension (or teal fallback).
                 let col = dominant_dir_color(tree, cid);

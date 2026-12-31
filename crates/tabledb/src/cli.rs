@@ -148,6 +148,10 @@ pub fn run_cli(args: &[String], storage: &dyn CliStorage) -> CliOutput {
         "version" | "--version" | "-V" => CliOutput::ok(format!(
             "TableDB SQL Studio & Server v1.0.0 ({SERVER_VERSION})\nEngine: SQLite3+ Multi-Page B-Tree + MVCC Row-Lock + CRC32C WAL + MySQL Wire v10 (:3306)\n"
         )),
+        "schema" => {
+            let st = crate::engine::TableDbState::new(Vec::new());
+            CliOutput::ok(format!("{}\n", crate::semantic::schema_json(&st)))
+        }
         "help" | "--help" | "-h" => CliOutput::ok(concat!(
             "TableDB v1.0.0 — SQLite3+ / MySQL-Compat Multi-Session RDB & TCP :3306 Server\n\n",
             "Usage:\n",

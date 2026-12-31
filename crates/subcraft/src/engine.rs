@@ -2,6 +2,7 @@
 //! search/filtering, playback stepping, and `FsBackend` save/load/export.
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use studio_io::FsBackend;
 
 use crate::formats::{
@@ -58,6 +59,8 @@ pub struct SubDocument {
     pub focus: FocusField,
     pub dirty: bool,
     pub status: String,
+    pub sem_log: SemanticLogger,
+    clock_ms: u64,
     undo_stack: Vec<DocSnapshot>,
     redo_stack: Vec<DocSnapshot>,
 }
@@ -67,6 +70,20 @@ impl SubDocument {
     /// with active cue #3 (index 2) selected and playhead inside cue #3.
     pub fn new() -> Self {
         let cues = build_showcase_cues();
+        let mut sem_log = SemanticLogger::new("subcraft");
+        sem_log.record(
+            0,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "subcraft",
+            "10 bilingual cues loaded (paused)",
+        );
         Self {
             title: String::from(SHOWCASE_TITLE),
             cues,
@@ -87,9 +104,19 @@ impl SubDocument {
             status: String::from(
                 "Ready — 10 bilingual cues loaded (Cue #3 active, paused). Space=Play, Ctrl+Z/Y=Undo/Redo",
             ),
+            sem_log,
+            clock_ms: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
+    }
+
+    pub fn set_clock_ms(&mut self, ts_ms: u64) {
+        self.clock_ms = ts_ms;
+    }
+
+    pub fn clock_ms(&self) -> u64 {
+        self.clock_ms
     }
 
     fn snapshot(&self) -> DocSnapshot {
@@ -389,6 +416,11 @@ impl SubDocument {
     pub fn adjust_timeline_zoom(&mut self, delta: i32) {
         let cur = self.timeline_zoom as i32;
         let next = (cur + delta).clamp(MIN_TIMELINE_ZOOM as i32, MAX_TIMELINE_ZOOM as i32) as u32;
+        self.set_timeline_zoom(next);
+    }
+
+    pub fn set_timeline_zoom(&mut self, zoom: u32) {
+        let next = zoom.clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM);
         if next != self.timeline_zoom {
             self.timeline_zoom = next;
             self.status = format!("Timeline zoom: {}%", next * 100);
@@ -655,6 +687,18 @@ impl SubDocument {
         }
     }
 
+    pub fn set_active_cue_speaker(&mut self, speaker: &str) {
+        if self.selected_cue >= self.cues.len() {
+            return;
+        }
+        let cleaned = speaker.trim();
+        if !cleaned.is_empty() && self.cues[self.selected_cue].speaker != cleaned {
+            self.push_undo();
+            self.cues[self.selected_cue].speaker = String::from(cleaned);
+            self.status = format!("Updated Cue #{} speaker: {}", self.selected_cue + 1, cleaned);
+        }
+    }
+
     pub fn set_search_query(&mut self, query: &str) {
         self.search_query = String::from(query);
         self.list_scroll = 0;
@@ -692,8 +736,11 @@ impl SubDocument {
     }
 
     pub fn save_project_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<(), String> {
+        let ts = self.clock_ms;
         let path = String::from(self.file_path.trim());
         if path.is_empty() {
+            self.sem_log
+                .log_error(ts, 0, "file.save", "project", "File path is empty");
             return Err(String::from("File path is empty"));
         }
         let payload = if path.ends_with(".srt") {
@@ -705,24 +752,55 @@ impl SubDocument {
         } else {
             export_project_json(&self.to_project_data())
         };
-        fs.write_file(&path, payload.as_bytes())?;
+        if let Err(e) = fs.write_file(&path, payload.as_bytes()) {
+            self.sem_log.log_error(ts, 0, "file.save", &path, &e);
+            return Err(e);
+        }
         self.dirty = false;
         self.status = format!("Saved {} ({} bytes)", path, payload.len());
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "file.save",
+            &path,
+            &format!("{} bytes, {} cues", payload.len(), self.cues.len()),
+        );
         Ok(())
     }
 
     pub fn load_from_fs(&mut self, fs: &dyn FsBackend) -> Result<(), String> {
+        let ts = self.clock_ms;
         let path = String::from(self.file_path.trim());
         if path.is_empty() {
+            self.sem_log
+                .log_error(ts, 0, "file.load", "project", "File path is empty");
             return Err(String::from("File path is empty"));
         }
-        let bytes = fs.read_file(&path, 512 * 1024)?;
-        let text = core::str::from_utf8(&bytes)
-            .map_err(|_| String::from("File is not valid UTF-8"))?;
+        let bytes = match fs.read_file(&path, 512 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(ts, 0, "file.load", &path, &e);
+                return Err(e);
+            }
+        };
+        let text = match core::str::from_utf8(&bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                let msg = String::from("File is not valid UTF-8");
+                self.sem_log.log_error(ts, 0, "file.load", &path, &msg);
+                return Err(msg);
+            }
+        };
 
         let trimmed = text.trim_start_matches('\u{FEFF}').trim_start();
         if path.ends_with(".sub.json") || path.ends_with(".json") || trimmed.starts_with('{') {
-            let proj = parse_project_json(text)?;
+            let proj = match parse_project_json(text) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.sem_log.log_error(ts, 0, "file.load", &path, &e);
+                    return Err(e);
+                }
+            };
             self.push_undo();
             self.playing = false;
             self.title = proj.title;
@@ -738,15 +816,40 @@ impl SubDocument {
             self.ensure_selected_visible();
             self.dirty = false;
             self.status = format!("Loaded project {} ({} cues)", path, self.cues.len());
+            self.sem_log.log_file(
+                ts,
+                LogActor::App,
+                "file.load",
+                &path,
+                &format!("project loaded ({} cues)", self.cues.len()),
+            );
             return Ok(());
         }
 
         let cues = if path.ends_with(".ass") || trimmed.contains("[Events]") || trimmed.contains("Dialogue:") {
-            parse_ass(text)?
+            match parse_ass(text) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.sem_log.log_error(ts, 0, "file.load", &path, &e);
+                    return Err(e);
+                }
+            }
         } else if path.ends_with(".vtt") || trimmed.starts_with("WEBVTT") {
-            parse_vtt(text)?
+            match parse_vtt(text) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.sem_log.log_error(ts, 0, "file.load", &path, &e);
+                    return Err(e);
+                }
+            }
         } else {
-            parse_srt(text)?
+            match parse_srt(text) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.sem_log.log_error(ts, 0, "file.load", &path, &e);
+                    return Err(e);
+                }
+            }
         };
 
         self.push_undo();
@@ -758,17 +861,36 @@ impl SubDocument {
         self.list_scroll = 0;
         self.dirty = false;
         self.status = format!("Imported {} ({} cues)", path, self.cues.len());
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "file.load",
+            &path,
+            &format!("imported {} cues", self.cues.len()),
+        );
         Ok(())
     }
 
     pub fn export_srt_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<(), String> {
+        let ts = self.clock_ms;
         let srt = export_srt(&self.cues);
-        fs.write_file(EXPORT_SRT_PATH, srt.as_bytes())?;
+        if let Err(e) = fs.write_file(EXPORT_SRT_PATH, srt.as_bytes()) {
+            self.sem_log.log_error(ts, 0, "export.srt", EXPORT_SRT_PATH, &e);
+            return Err(e);
+        }
         self.status = format!("Exported SRT -> {} ({} bytes)", EXPORT_SRT_PATH, srt.len());
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.srt",
+            EXPORT_SRT_PATH,
+            &format!("{} bytes, {} cues", srt.len(), self.cues.len()),
+        );
         Ok(())
     }
 
     pub fn export_ass_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<(), String> {
+        let ts = self.clock_ms;
         let ass = export_ass(
             &self.title,
             self.aspect,
@@ -777,19 +899,41 @@ impl SubDocument {
             self.show_box,
             &self.cues,
         );
-        fs.write_file(EXPORT_ASS_PATH, ass.as_bytes())?;
+        if let Err(e) = fs.write_file(EXPORT_ASS_PATH, ass.as_bytes()) {
+            self.sem_log.log_error(ts, 0, "export.ass", EXPORT_ASS_PATH, &e);
+            return Err(e);
+        }
         self.status = format!("Exported ASS -> {} ({} bytes)", EXPORT_ASS_PATH, ass.len());
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.ass",
+            EXPORT_ASS_PATH,
+            &format!("{} bytes, {} cues", ass.len(), self.cues.len()),
+        );
         Ok(())
     }
 
     pub fn export_vtt_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<(), String> {
+        let ts = self.clock_ms;
         let vtt = export_vtt(self.align, &self.cues);
-        fs.write_file(EXPORT_VTT_PATH, vtt.as_bytes())?;
+        if let Err(e) = fs.write_file(EXPORT_VTT_PATH, vtt.as_bytes()) {
+            self.sem_log.log_error(ts, 0, "export.vtt", EXPORT_VTT_PATH, &e);
+            return Err(e);
+        }
         self.status = format!("Exported WebVTT -> {} ({} bytes)", EXPORT_VTT_PATH, vtt.len());
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.vtt",
+            EXPORT_VTT_PATH,
+            &format!("{} bytes, {} cues", vtt.len(), self.cues.len()),
+        );
         Ok(())
     }
 
     pub fn export_ffmpeg_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<(), String> {
+        let ts = self.clock_ms;
         let ass = export_ass(
             &self.title,
             self.aspect,
@@ -799,8 +943,14 @@ impl SubDocument {
             &self.cues,
         );
         let srt = export_srt(&self.cues);
-        fs.write_file(EXPORT_ASS_PATH, ass.as_bytes())?;
-        fs.write_file(EXPORT_SRT_PATH, srt.as_bytes())?;
+        if let Err(e) = fs.write_file(EXPORT_ASS_PATH, ass.as_bytes()) {
+            self.sem_log.log_error(ts, 0, "export.ffmpeg", EXPORT_ASS_PATH, &e);
+            return Err(e);
+        }
+        if let Err(e) = fs.write_file(EXPORT_SRT_PATH, srt.as_bytes()) {
+            self.sem_log.log_error(ts, 0, "export.ffmpeg", EXPORT_SRT_PATH, &e);
+            return Err(e);
+        }
         let sh = export_ffmpeg_script(
             &self.title,
             self.aspect,
@@ -808,11 +958,21 @@ impl SubDocument {
             EXPORT_ASS_PATH,
             EXPORT_SRT_PATH,
         );
-        fs.write_file(EXPORT_FFMPEG_PATH, sh.as_bytes())?;
+        if let Err(e) = fs.write_file(EXPORT_FFMPEG_PATH, sh.as_bytes()) {
+            self.sem_log.log_error(ts, 0, "export.ffmpeg", EXPORT_FFMPEG_PATH, &e);
+            return Err(e);
+        }
         self.status = format!(
             "Exported FFmpeg burn-in script -> {} ({} bytes)",
             EXPORT_FFMPEG_PATH,
             sh.len()
+        );
+        self.sem_log.log_file(
+            ts,
+            LogActor::App,
+            "export.ffmpeg",
+            EXPORT_FFMPEG_PATH,
+            &format!("{} bytes (+ASS/SRT)", sh.len()),
         );
         Ok(())
     }

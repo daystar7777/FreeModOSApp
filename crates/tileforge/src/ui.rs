@@ -4,6 +4,7 @@
 //! 16×16 pixel tilemap viewport with 4-bit NESW shorelines, collision overlay, and entity labels.
 
 use alloc::{boxed::Box, format, string::String};
+use app_semantic::{LogActor, SemanticLogger};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::{NativeFs, RgbaImage};
 use uitk::{
@@ -11,6 +12,7 @@ use uitk::{
     fonts::{self, Weight},
     theme, vk_to_ascii, widgets, GuiClient, ShmWindow, UiEvent,
 };
+use userlib::syscall;
 use winproto::{
     CLIENT_FLAG_NONE, CURSOR_ARROW, CURSOR_CROSS, CURSOR_HAND, CURSOR_IBEAM, KEY_FLAG_DOWN,
     MK_LBUTTON, MK_RBUTTON, MOD_CTRL, POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP,
@@ -28,8 +30,20 @@ use crate::model::{
     LAYER_GROUND, LAYER_NAMES, LAYER_WALLS, MAP_PRESETS, TILE_CATALOG, TILE_COUNT, TILE_EMPTY,
     TILE_SIZE, TILE_WATER,
 };
-use crate::semantic;
+use crate::semantic::{
+    self, NID_AUTO_COLL, NID_AUTO_MODE, NID_CANVAS, NID_CLEAR_LAYER, NID_COLLISION_OVERLAY,
+    NID_ENTITIES_OVERLAY, NID_ENTITY_KIND_BASE, NID_EXPORT_LDTK, NID_EXPORT_MAP_PNG,
+    NID_EXPORT_TILESET_PNG, NID_EXPORT_TMX, NID_GRID, NID_IMPORT_TILESET_PNG, NID_IMPORT_TMX,
+    NID_LAYER_SEL_BASE, NID_LAYER_VIS_BASE, NID_LOAD, NID_NEW, NID_PATH_INPUT, NID_PRESET_BASE,
+    NID_REDO, NID_SAVE, NID_SHOWCASE, NID_TILE_BASE, NID_TOOL_BASE, NID_UNDO, NID_ZOOM_1X,
+    NID_ZOOM_2X,
+};
 use crate::tileset::water_shore_pixel;
+
+#[inline]
+fn now_ms() -> u64 {
+    syscall::clock_ns() / 1_000_000
+}
 
 #[inline]
 fn c(rgb: u32) -> Color {
@@ -109,8 +123,17 @@ pub struct App {
 
 impl App {
     pub fn new() -> Self {
+        let mut doc = TileDoc::new();
+        let ts = now_ms();
+        let detail = format!(
+            "map={}x{} ents={}",
+            doc.map.width,
+            doc.map.height,
+            doc.map.entities.len()
+        );
+        doc.log_lifecycle(ts, LogActor::App, "app.start", &detail);
         Self {
-            doc: TileDoc::new(),
+            doc,
             fs: NativeFs::new(),
             font: Font8x16::embedded(),
             hover: None,
@@ -120,82 +143,264 @@ impl App {
         }
     }
 
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc
+            .log_lifecycle(now_ms(), LogActor::Human, "app.exit", reason);
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
     fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
         let tree = semantic::build_semantic_tree(&self.doc);
         tree.commit_if_changed(client, win, &mut self.semantic_hash);
     }
 
     fn handle_ui_click(&mut self, target: UiTarget, _secondary: bool) {
+        let ts = now_ms();
+        self.doc.set_clock_ms(ts);
         match target {
-            UiTarget::NewMap => self.doc.new_blank_map(),
+            UiTarget::NewMap => {
+                self.doc.new_blank_map();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_NEW, "ui.map_new", "New Blank Map", &self.doc.status);
+            }
             UiTarget::SaveProj => {
                 if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
                     self.doc.status = format!("Save failed: {e}");
                 }
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_SAVE, "ui.save", "Save Project", &self.doc.file_path);
             }
             UiTarget::LoadProj => {
                 if let Err(e) = self.doc.load_project_from_fs(&self.fs) {
                     self.doc.status = format!("Load failed: {e}");
                 }
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_LOAD, "ui.load", "Load Project", &self.doc.file_path);
             }
             UiTarget::ExportTmx => {
                 if let Err(e) = self.doc.export_tmx_to_fs(&mut self.fs) {
                     self.doc.status = format!("TMX export failed: {e}");
                 }
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_EXPORT_TMX, "ui.export", "TMX", &self.doc.last_export);
             }
             UiTarget::ImportTmx => {
                 if let Err(e) = self.doc.import_tmx_from_fs(&self.fs) {
                     self.doc.status = format!("TMX import failed: {e}");
                 }
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_IMPORT_TMX, "ui.import", "TMX", &self.doc.last_export);
             }
             UiTarget::ExportLdtk => {
                 if let Err(e) = self.doc.export_ldtk_to_fs(&mut self.fs) {
                     self.doc.status = format!("LDtk export failed: {e}");
                 }
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_EXPORT_LDTK, "ui.export", "LDtk", &self.doc.last_export);
             }
             UiTarget::ExportMapPng => {
                 if let Err(e) = self.doc.export_map_png_to_fs(&mut self.fs) {
                     self.doc.status = format!("Map PNG failed: {e}");
                 }
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_EXPORT_MAP_PNG,
+                    "ui.export",
+                    "Map PNG",
+                    &self.doc.last_export,
+                );
             }
             UiTarget::ExportTilesetPng => {
                 if let Err(e) = self.doc.export_tileset_png_to_fs(&mut self.fs) {
                     self.doc.status = format!("Tileset PNG failed: {e}");
                 }
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_EXPORT_TILESET_PNG,
+                    "ui.export",
+                    "Tileset PNG",
+                    &self.doc.last_export,
+                );
             }
             UiTarget::ImportTilesetPng => {
                 if let Err(e) = self.doc.import_tileset_png_from_fs(&self.fs) {
                     self.doc.status = format!("Tileset import failed: {e}");
                 }
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_IMPORT_TILESET_PNG,
+                    "ui.import",
+                    "Tileset PNG",
+                    &self.doc.last_export,
+                );
             }
             UiTarget::Undo => {
                 self.doc.undo();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_UNDO, "ui.undo", "Tilemap Canvas", &self.doc.status);
             }
             UiTarget::Redo => {
                 self.doc.redo();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_REDO, "ui.redo", "Tilemap Canvas", &self.doc.status);
             }
-            UiTarget::ToggleGrid => self.doc.toggle_grid(),
-            UiTarget::ToggleCollision => self.doc.toggle_collision_overlay(),
-            UiTarget::ToggleEntities => self.doc.toggle_entities_overlay(),
-            UiTarget::Zoom1x => self.doc.set_zoom(1),
-            UiTarget::Zoom2x => self.doc.set_zoom(2),
-            UiTarget::ReloadShowcase => self.doc.reload_showcase(),
-            UiTarget::Tool(i) => self.doc.set_tool(Tool::from_index(i)),
-            UiTarget::AutoModeToggle => self.doc.toggle_auto_mode(),
-            UiTarget::Tile(tid) => self.doc.select_tile(tid),
-            UiTarget::LayerVis(li) => self.doc.toggle_layer_visibility(li),
-            UiTarget::LayerSelect(li) => self.doc.select_layer(li),
-            UiTarget::EntityKindBtn(ei) => self.doc.select_entity_kind(EntityKind::from_index(ei)),
+            UiTarget::ToggleGrid => {
+                self.doc.toggle_grid();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_GRID,
+                    "ui.toggle",
+                    "Grid Overlay",
+                    if self.doc.grid_visible { "on" } else { "off" },
+                );
+            }
+            UiTarget::ToggleCollision => {
+                self.doc.toggle_collision_overlay();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_COLLISION_OVERLAY,
+                    "ui.toggle",
+                    "Collision Overlay",
+                    if self.doc.collision_overlay { "on" } else { "off" },
+                );
+            }
+            UiTarget::ToggleEntities => {
+                self.doc.toggle_entities_overlay();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_ENTITIES_OVERLAY,
+                    "ui.toggle",
+                    "Entities Overlay",
+                    if self.doc.layer_visible[LAYER_ENTITIES] { "on" } else { "off" },
+                );
+            }
+            UiTarget::Zoom1x => {
+                self.doc.set_zoom(1);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_ZOOM_1X, "ui.zoom", "Viewport", "1x");
+            }
+            UiTarget::Zoom2x => {
+                self.doc.set_zoom(2);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_ZOOM_2X, "ui.zoom", "Viewport", "2x");
+            }
+            UiTarget::ReloadShowcase => {
+                self.doc.reload_showcase();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_SHOWCASE,
+                    "ui.showcase",
+                    "Dungeon-Village",
+                    "reloaded",
+                );
+            }
+            UiTarget::Tool(i) => {
+                let t = Tool::from_index(i);
+                self.doc.set_tool(t);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_TOOL_BASE + i as u32, "ui.tool", t.name(), "select");
+            }
+            UiTarget::AutoModeToggle => {
+                self.doc.toggle_auto_mode();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_AUTO_MODE,
+                    "ui.auto_mode",
+                    "Auto-Tile",
+                    self.doc.auto_mode.label(),
+                );
+            }
+            UiTarget::Tile(tid) => {
+                self.doc.select_tile(tid);
+                let name = tile_info(tid).map(|i| i.name).unwrap_or("Tile");
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_TILE_BASE + (tid.saturating_sub(1)) as u32,
+                    "ui.tile",
+                    name,
+                    &format!("#{tid:02}"),
+                );
+            }
+            UiTarget::LayerVis(li) => {
+                self.doc.toggle_layer_visibility(li);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_LAYER_VIS_BASE + li as u32,
+                    "ui.layer_vis",
+                    LAYER_NAMES[li],
+                    if self.doc.layer_visible[li] { "on" } else { "off" },
+                );
+            }
+            UiTarget::LayerSelect(li) => {
+                self.doc.select_layer(li);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_LAYER_SEL_BASE + li as u32,
+                    "ui.layer",
+                    LAYER_NAMES[li],
+                    "active",
+                );
+            }
+            UiTarget::EntityKindBtn(ei) => {
+                let k = EntityKind::from_index(ei);
+                self.doc.select_entity_kind(k);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_ENTITY_KIND_BASE + ei as u32,
+                    "ui.entity_kind",
+                    k.type_name(),
+                    "select",
+                );
+            }
             UiTarget::MapPreset(pi) => {
                 if let Some(&(w, h)) = MAP_PRESETS.get(pi) {
                     self.doc.resize_map(w, h);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_PRESET_BASE + pi as u32,
+                        "ui.map_resize",
+                        "Map Size",
+                        &format!("{w}x{h}"),
+                    );
                 }
             }
-            UiTarget::ClearLayer => self.doc.clear_active_layer(),
-            UiTarget::AutoCollision => self.doc.sync_auto_collision(),
+            UiTarget::ClearLayer => {
+                self.doc.clear_active_layer();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_CLEAR_LAYER,
+                    "ui.layer_clear",
+                    LAYER_NAMES[self.doc.active_layer],
+                    "cleared",
+                );
+            }
+            UiTarget::AutoCollision => {
+                self.doc.sync_auto_collision();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_AUTO_COLL,
+                    "ui.auto_coll",
+                    "Collision",
+                    &format!("{} solid", self.doc.map.solid_count()),
+                );
+            }
             UiTarget::PathInput => {
                 self.doc.focus = FocusField::FilePath;
                 self.doc.status = String::from("Editing project path (Enter to confirm)");
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_PATH_INPUT, "ui.focus", "Project Path", "editing");
             }
             UiTarget::Canvas => {}
         }
@@ -210,6 +415,8 @@ impl App {
     }
 
     fn handle_key(&mut self, vk: u16, modifiers: u32, input: u32) -> bool {
+        let ts = now_ms();
+        self.doc.set_clock_ms(ts);
         let ctrl = (modifiers & MOD_CTRL) != 0;
 
         if self.doc.focus == FocusField::FilePath {
@@ -217,6 +424,13 @@ impl App {
                 VK_ESCAPE | VK_RETURN => {
                     self.doc.focus = FocusField::None;
                     self.doc.status = format!("Path set: {}", self.doc.file_path);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_PATH_INPUT,
+                        "ui.path_commit",
+                        "Project Path",
+                        &self.doc.file_path,
+                    );
                     return true;
                 }
                 VK_BACK => {
@@ -242,22 +456,42 @@ impl App {
                 match ch.to_ascii_lowercase() {
                     b'z' => {
                         self.doc.undo();
+                        self.doc
+                            .sem_log
+                            .log_human(ts, NID_UNDO, "ui.key_undo", "Canvas", &self.doc.status);
                         return true;
                     }
                     b'y' => {
                         self.doc.redo();
+                        self.doc
+                            .sem_log
+                            .log_human(ts, NID_REDO, "ui.key_redo", "Canvas", &self.doc.status);
                         return true;
                     }
                     b's' => {
                         if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
                             self.doc.status = format!("Save failed: {e}");
                         }
+                        self.doc.sem_log.log_human(
+                            ts,
+                            NID_SAVE,
+                            "ui.key_save",
+                            "Save Project",
+                            &self.doc.file_path,
+                        );
                         return true;
                     }
                     b'o' => {
                         if let Err(e) = self.doc.load_project_from_fs(&self.fs) {
                             self.doc.status = format!("Load failed: {e}");
                         }
+                        self.doc.sem_log.log_human(
+                            ts,
+                            NID_LOAD,
+                            "ui.key_load",
+                            "Load Project",
+                            &self.doc.file_path,
+                        );
                         return true;
                     }
                     _ => {}
@@ -269,18 +503,22 @@ impl App {
         match vk {
             VK_LEFT => {
                 self.doc.pan_by(-2, 0);
+                self.doc.sem_log.log_human(ts, NID_CANVAS, "ui.pan", "Viewport", "left");
                 return true;
             }
             VK_RIGHT => {
                 self.doc.pan_by(2, 0);
+                self.doc.sem_log.log_human(ts, NID_CANVAS, "ui.pan", "Viewport", "right");
                 return true;
             }
             VK_UP => {
                 self.doc.pan_by(0, -2);
+                self.doc.sem_log.log_human(ts, NID_CANVAS, "ui.pan", "Viewport", "up");
                 return true;
             }
             VK_DOWN => {
                 self.doc.pan_by(0, 2);
+                self.doc.sem_log.log_human(ts, NID_CANVAS, "ui.pan", "Viewport", "down");
                 return true;
             }
             VK_ESCAPE => {
@@ -294,46 +532,69 @@ impl App {
             match ch {
                 b'b' | b'B' => {
                     self.doc.set_tool(Tool::Brush);
+                    self.doc.sem_log.log_human(ts, NID_TOOL_BASE, "ui.key_tool", "Brush", "B");
                     return true;
                 }
                 b'a' | b'A' => {
                     self.doc.set_tool(Tool::AutoTile);
+                    self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 1, "ui.key_tool", "Auto-Tile", "A");
                     return true;
                 }
                 b'r' | b'R' => {
                     self.doc.set_tool(Tool::RectFill);
+                    self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 2, "ui.key_tool", "Rect Fill", "R");
                     return true;
                 }
                 b'g' | b'G' => {
                     self.doc.set_tool(Tool::FloodFill);
+                    self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 3, "ui.key_tool", "Flood Fill", "G");
                     return true;
                 }
                 b'e' | b'E' => {
                     self.doc.set_tool(Tool::Eraser);
+                    self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 4, "ui.key_tool", "Eraser", "E");
                     return true;
                 }
                 b'i' | b'I' => {
                     self.doc.set_tool(Tool::Eyedropper);
+                    self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 5, "ui.key_tool", "Eyedropper", "I");
                     return true;
                 }
                 b't' | b'T' => {
                     self.doc.set_tool(Tool::EntityStamp);
+                    self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 6, "ui.key_tool", "Entity Stamp", "T");
                     return true;
                 }
                 b'#' => {
                     self.doc.toggle_grid();
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_GRID,
+                        "ui.key_toggle",
+                        "Grid",
+                        if self.doc.grid_visible { "on" } else { "off" },
+                    );
                     return true;
                 }
                 b'c' | b'C' => {
                     self.doc.toggle_collision_overlay();
+                    self.doc.sem_log.log_human(
+                        ts,
+                        NID_COLLISION_OVERLAY,
+                        "ui.key_toggle",
+                        "Collision",
+                        if self.doc.collision_overlay { "on" } else { "off" },
+                    );
                     return true;
                 }
                 b'1' | b'-' => {
                     self.doc.set_zoom(1);
+                    self.doc.sem_log.log_human(ts, NID_ZOOM_1X, "ui.key_zoom", "Viewport", "1x");
                     return true;
                 }
                 b'2' | b'+' | b'=' => {
                     self.doc.set_zoom(2);
+                    self.doc.sem_log.log_human(ts, NID_ZOOM_2X, "ui.key_zoom", "Viewport", "2x");
                     return true;
                 }
                 b'[' => {
@@ -343,6 +604,13 @@ impl App {
                         TILE_COUNT as u8
                     };
                     self.doc.select_tile(prev);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_TILE_SLIDER,
+                        "ui.key_tile",
+                        "Tile",
+                        &format!("#{prev:02}"),
+                    );
                     return true;
                 }
                 b']' => {
@@ -352,6 +620,13 @@ impl App {
                         1
                     };
                     self.doc.select_tile(next);
+                    self.doc.sem_log.log_human(
+                        ts,
+                        semantic::NID_TILE_SLIDER,
+                        "ui.key_tile",
+                        "Tile",
+                        &format!("#{next:02}"),
+                    );
                     return true;
                 }
                 _ => {}
@@ -1198,6 +1473,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed state guarantees 64 KiB bare-metal user stack safety
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1212,6 +1488,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1225,6 +1502,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1234,10 +1512,21 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                 }
                 UiEvent::SemanticAct(act) => {
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let ts = now_ms();
+                    let act_id = act.act_id;
+                    app.doc.set_clock_ms(ts);
+                    let snap = semantic::build_semantic_tree(&app.doc);
+                    let mut log_for_dispatch = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("tileforge"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log_for_dispatch,
+                        ts,
+                        Some(&snap),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -1248,6 +1537,22 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let inner_logs = core::mem::replace(&mut app.doc.sem_log, log_for_dispatch);
+                    for e in inner_logs.entries() {
+                        app.doc.sem_log.record(
+                            e.ts_ms,
+                            e.node_id,
+                            if e.act_id != 0 { e.act_id } else { act_id },
+                            e.kind,
+                            e.level,
+                            e.actor,
+                            e.sensitive,
+                            e.no_coalesce,
+                            &e.verb,
+                            &e.target,
+                            &e.detail,
+                        );
+                    }
                     if mutated {
                         redraw = true;
                         user_interaction = true;
@@ -1259,6 +1564,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         let rbtn = (p.buttons & MK_RBUTTON) != 0;
                         if lbtn || rbtn {
                             if lbtn && win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1277,7 +1583,16 @@ pub fn run_main(_args: &[u8]) -> i32 {
                                         app.doc.pan_x,
                                         app.doc.pan_y,
                                     ) {
+                                        let ts = now_ms();
+                                        app.doc.set_clock_ms(ts);
                                         if app.doc.begin_canvas_press(tx, ty, rbtn && !lbtn) {
+                                            app.doc.sem_log.log_human(
+                                                ts,
+                                                NID_CANVAS,
+                                                "ui.canvas_press",
+                                                app.doc.tool.name(),
+                                                &format!("({tx},{ty}) L:{}", LAYER_NAMES[app.doc.active_layer]),
+                                            );
                                             redraw = true;
                                             user_interaction = true;
                                         }
@@ -1346,6 +1661,14 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_UP => {
                         app.win_drag = None;
                         if app.doc.drag.is_some() && app.doc.finish_canvas_drag() {
+                            let ts = now_ms();
+                            app.doc.sem_log.log_human(
+                                ts,
+                                NID_CANVAS,
+                                "ui.canvas_commit",
+                                app.doc.tool.name(),
+                                &app.doc.status,
+                            );
                             redraw = true;
                             user_interaction = true;
                         }
@@ -1353,12 +1676,15 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                     POINTER_KIND_WHEEL => {
                         if VIEWPORT_RECT.contains_point(p.x, p.y) {
+                            let ts = now_ms();
                             if p.wheel > 0 {
                                 app.doc.set_zoom(2);
+                                app.doc.sem_log.log_human(ts, NID_CANVAS, "ui.wheel_zoom", "Viewport", "2x");
                                 redraw = true;
                                 user_interaction = true;
                             } else if p.wheel < 0 {
                                 app.doc.set_zoom(1);
+                                app.doc.sem_log.log_human(ts, NID_CANVAS, "ui.wheel_zoom", "Viewport", "1x");
                                 redraw = true;
                                 user_interaction = true;
                             }
@@ -1378,6 +1704,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             last_win_pos = (win.x, win.y);
         }
 
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {
             return 0;

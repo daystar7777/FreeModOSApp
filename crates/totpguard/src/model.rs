@@ -2,6 +2,7 @@
 //! ChaCha20+HMAC-SHA256 Encrypted Vault Persistence, and Redacted Inventory JSON Export.
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use studio_io::FsBackend;
 
 use crate::crypto::{
@@ -231,6 +232,10 @@ pub struct VaultDoc {
     pub last_copied_code: Option<String>,
     pub entropy_counter: u64,
 
+    // OS-Native Bounded Semantic Log v1 (capacity 64, 500ms coalescing, strict redaction)
+    pub sem_log: SemanticLogger,
+    pub clock_ms: u64,
+
     // 16-level Undo / Redo
     undo_stack: Vec<Snapshot>,
     redo_stack: Vec<Snapshot>,
@@ -280,11 +285,35 @@ impl VaultDoc {
             status: String::from("Vault unlocked — 6 accounts ready (RFC 6238/4226)"),
             last_copied_code: None,
             entropy_counter: 1,
+            sem_log: SemanticLogger::new("totpguard"),
+            clock_ms: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
         doc.sync_form_from_selected();
         doc
+    }
+
+    #[inline]
+    pub fn set_clock_ms(&mut self, ts_ms: u64) {
+        self.clock_ms = ts_ms;
+    }
+
+    pub fn log_lifecycle(&mut self, ts_ms: u64, actor: LogActor, verb: &str, detail: &str) {
+        self.clock_ms = ts_ms;
+        self.sem_log.record(
+            ts_ms,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            actor,
+            false,
+            true,
+            verb,
+            "totpguard",
+            detail,
+        );
     }
 
     fn demo_accounts() -> Vec<AccountEntry> {
@@ -666,6 +695,78 @@ impl VaultDoc {
         self.last_copied_code = Some(raw.clone());
         self.status = format!("Copied {digits}-digit code for {iss}");
         Some(raw)
+    }
+
+    /// Verify a candidate 6- or 8-digit TOTP/HOTP code against the selected account
+    /// using constant-time byte comparison within `+-window` steps (clamped to `0..=3`).
+    /// Never leaks secret seeds or expected OTP codes in status or semantic logs.
+    pub fn verify_selected_code(&mut self, raw_code: &str, window: u64) -> Result<bool, &'static str> {
+        if self.locked {
+            self.status = String::from("Vault locked — unlock to verify codes");
+            return Err("Vault is locked");
+        }
+        let cleaned: String = raw_code
+            .chars()
+            .filter(|c| !matches!(c, ' ' | '-' | '\t'))
+            .collect();
+        let Some(acc) = self.selected_account() else {
+            self.status = String::from("No account selected to verify");
+            return Err("No selection");
+        };
+        let digits = acc.digits;
+        if cleaned.len() != digits as usize || !cleaned.bytes().all(|b| b.is_ascii_digit()) {
+            self.status = format!("Verify requires {digits} ASCII digits");
+            return Err("Invalid code length or characters");
+        }
+        let w = window.min(3);
+        let cand = cleaned.as_bytes();
+        let mut matched = false;
+        let iss = acc.issuer.clone();
+        let is_totp = acc.otp_type == OtpType::Totp;
+        match acc.otp_type {
+            OtpType::Totp => {
+                let period = acc.period.max(1);
+                let base_step = self.unix_secs / period;
+                let lo = base_step.saturating_sub(w);
+                let hi = base_step.saturating_add(w);
+                for step in lo..=hi {
+                    let expected = format_otp_raw(
+                        hotp(&acc.secret, step, acc.algo, digits),
+                        digits,
+                    );
+                    if ct_eq_bytes(cand, expected.as_bytes()) {
+                        matched = true;
+                    }
+                }
+            }
+            OtpType::Hotp => {
+                let hi = acc.counter.saturating_add(w);
+                for ctr in acc.counter..=hi {
+                    let expected = format_otp_raw(
+                        hotp(&acc.secret, ctr, acc.algo, digits),
+                        digits,
+                    );
+                    if ct_eq_bytes(cand, expected.as_bytes()) {
+                        matched = true;
+                    }
+                }
+            }
+        }
+        self.status = if matched {
+            format!(
+                "{} verify: MATCH for {} (win={})",
+                if is_totp { "TOTP" } else { "HOTP" },
+                iss,
+                w
+            )
+        } else {
+            format!(
+                "{} verify: NO MATCH for {}",
+                if is_totp { "TOTP" } else { "HOTP" },
+                iss
+            )
+        };
+        Ok(matched)
     }
 
     pub fn hide_qr(&mut self) {
@@ -1144,6 +1245,12 @@ impl VaultDoc {
         } else {
             String::from("Vault LOCKED — secrets zeroized (click Unlock Vault to resume)")
         };
+        self.sem_log.log_state(
+            self.clock_ms,
+            "vault.lock",
+            "vault",
+            if self.custom_passphrase_set { "locked (custom key)" } else { "locked (demo key)" },
+        );
     }
 
     /// Attempt to unlock the vault using `passphrase_input` (or demo session key if unlocked without custom key).
@@ -1183,12 +1290,20 @@ impl VaultDoc {
                             "Vault unlocked — {} accounts authenticated",
                             self.accounts.len()
                         );
+                        self.sem_log.log_state(
+                            self.clock_ms,
+                            "vault.unlock",
+                            "vault",
+                            &format!("unlocked ({} accounts)", self.accounts.len()),
+                        );
                         Ok(())
                     }
                     Err(e) => {
                         zeroize_vec(&mut candidate);
                         zeroize_string(&mut self.passphrase_input);
                         self.status = format!("Unlock failed: {e}");
+                        self.sem_log
+                            .log_error(self.clock_ms, 0, "vault.unlock", "vault", e);
                         Err(e)
                     }
                 }
@@ -1197,6 +1312,8 @@ impl VaultDoc {
                 zeroize_vec(&mut candidate);
                 zeroize_string(&mut self.passphrase_input);
                 self.status = format!("Unlock failed: {e}");
+                self.sem_log
+                    .log_error(self.clock_ms, 0, "vault.unlock", "vault", e);
                 Err(e)
             }
         }
@@ -1206,6 +1323,8 @@ impl VaultDoc {
     pub fn save_vault_to_fs(&mut self, fs: &mut dyn FsBackend, clock_mix: u64) -> Result<(), String> {
         if self.locked {
             self.status = String::from("Unlock vault before saving");
+            self.sem_log
+                .log_error(self.clock_ms, 0, "vault.save", DEFAULT_VAULT_PATH, "vault locked");
             return Err(String::from("Vault is locked"));
         }
         let (mut pass_bytes, flags) = self.effective_encrypt_passphrase();
@@ -1233,7 +1352,11 @@ impl VaultDoc {
         zeroize_vec(&mut pass_bytes);
         zeroize_string(&mut self.passphrase_input);
 
-        fs.write_file(DEFAULT_VAULT_PATH, &blob)?;
+        if let Err(e) = fs.write_file(DEFAULT_VAULT_PATH, &blob) {
+            self.sem_log
+                .log_error(self.clock_ms, 0, "vault.save", DEFAULT_VAULT_PATH, &e);
+            return Err(e);
+        }
         let mode = if (flags & VAULT_FLAG_CUSTOM_PASS) != 0 {
             "custom key"
         } else {
@@ -1244,12 +1367,26 @@ impl VaultDoc {
             blob.len(),
             DEFAULT_VAULT_PATH
         );
+        self.sem_log.log_file(
+            self.clock_ms,
+            LogActor::App,
+            "vault.save",
+            DEFAULT_VAULT_PATH,
+            &format!("{}B ({mode})", blob.len()),
+        );
         Ok(())
     }
 
     /// Load & authenticate an encrypted `.totp.enc` vault from filesystem.
     pub fn load_vault_from_fs(&mut self, fs: &dyn FsBackend) -> Result<(), String> {
-        let blob = fs.read_file(DEFAULT_VAULT_PATH, 512 * 1024)?;
+        let blob = match fs.read_file(DEFAULT_VAULT_PATH, 512 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log
+                    .log_error(self.clock_ms, 0, "vault.load", DEFAULT_VAULT_PATH, &e);
+                return Err(e);
+            }
+        };
         let mut candidate: Vec<u8> = if !self.passphrase_input.is_empty() {
             self.passphrase_input.as_bytes().to_vec()
         } else if self.custom_passphrase_set && !self.active_passphrase.is_empty() {
@@ -1265,6 +1402,8 @@ impl VaultDoc {
             Err(e) => {
                 zeroize_string(&mut self.passphrase_input);
                 self.status = format!("Load vault failed: {e}");
+                self.sem_log
+                    .log_error(self.clock_ms, 0, "vault.load", DEFAULT_VAULT_PATH, e);
                 return Err(String::from(e));
             }
         };
@@ -1275,6 +1414,8 @@ impl VaultDoc {
             Err(e) => {
                 zeroize_string(&mut self.passphrase_input);
                 self.status = format!("Load vault failed: {e}");
+                self.sem_log
+                    .log_error(self.clock_ms, 0, "vault.load", DEFAULT_VAULT_PATH, e);
                 return Err(String::from(e));
             }
         };
@@ -1298,6 +1439,13 @@ impl VaultDoc {
             "Loaded & verified {} accounts from {}",
             self.accounts.len(),
             DEFAULT_VAULT_PATH
+        );
+        self.sem_log.log_file(
+            self.clock_ms,
+            LogActor::App,
+            "vault.load",
+            DEFAULT_VAULT_PATH,
+            &format!("{} accounts", self.accounts.len()),
         );
         Ok(())
     }
@@ -1333,17 +1481,46 @@ impl VaultDoc {
     pub fn export_redacted_inventory_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<(), String> {
         if self.locked {
             self.status = String::from("Unlock vault before exporting inventory");
+            self.sem_log.log_error(
+                self.clock_ms,
+                0,
+                "export.redacted",
+                DEFAULT_INVENTORY_PATH,
+                "vault locked",
+            );
             return Err(String::from("Vault is locked"));
         }
         let json = self.build_redacted_inventory_json();
-        fs.write_file(DEFAULT_INVENTORY_PATH, json.as_bytes())?;
+        if let Err(e) = fs.write_file(DEFAULT_INVENTORY_PATH, json.as_bytes()) {
+            self.sem_log
+                .log_error(self.clock_ms, 0, "export.redacted", DEFAULT_INVENTORY_PATH, &e);
+            return Err(e);
+        }
         self.status = format!(
             "Exported redacted inventory ({} accounts, 0 secrets) -> {}",
             self.accounts.len(),
             DEFAULT_INVENTORY_PATH
         );
+        self.sem_log.log_file(
+            self.clock_ms,
+            LogActor::App,
+            "export.redacted",
+            DEFAULT_INVENTORY_PATH,
+            &format!("{} accounts (0 secrets)", self.accounts.len()),
+        );
         Ok(())
     }
+}
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn escape_json(s: &str) -> String {

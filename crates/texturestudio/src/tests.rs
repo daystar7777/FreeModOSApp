@@ -8,18 +8,23 @@
 use std::fs;
 use std::path::Path;
 
-use app_semantic::{Role, SemanticAction, SemanticOutcome, ST_CHECKED, ST_INTERACTIVE, ST_SELECTED};
+use app_semantic::{
+    assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+    SemanticLogger, SemanticOutcome, NID_APP_CTL, SCHEMA_JSON_MAX, ST_CHECKED, ST_INTERACTIVE,
+    ST_SELECTED,
+};
 use studio_io::{decode_image, encode_png, FsBackend, MemoryFs};
 
-use crate::engine::{layout, AppState, WIN_H, WIN_W};
+use crate::engine::{layout, AppState, FocusArea, WIN_H, WIN_W};
 use crate::math::{asin_f32, atan2_f32, cos_f32, sin_f32, sqrt_f32, PI};
 use crate::mesh3d::{build_obj_and_mtl, render_pbr_preview, Camera3D, MeshKind};
 use crate::pbr::{pack_rgba, unpack_rgba, Channel, MaterialPreset, PbrMaps, TEX_SIZE};
 use crate::semantic::{
-    build_semantic_tree, handle_semantic_act, NID_BRUSH_PLUS, NID_CANVAS_2D, NID_CHANNEL_BASE,
-    NID_EXPORT_PREFIX, NID_EXP_ALL, NID_EXP_OBJ, NID_EXP_PBR, NID_GEN_BAKE_NORMAL,
-    NID_GEN_EDGE_WEAR, NID_GEN_GRIME, NID_GEN_PANEL_GRID, NID_MATERIAL_BASE, NID_MESH_BASE,
-    NID_ORB_RIGHT, NID_REDO, NID_UNDO, NID_VIEWPORT_3D, NID_WRAP_MODE,
+    build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_BRUSH_PLUS,
+    NID_BRUSH_SLIDER, NID_CANVAS_2D, NID_CHANNEL_BASE, NID_EXPORT_PREFIX, NID_EXP_ALL,
+    NID_EXP_OBJ, NID_EXP_PBR, NID_GEN_BAKE_NORMAL, NID_GEN_EDGE_WEAR, NID_GEN_GRIME,
+    NID_GEN_PANEL_GRID, NID_MATERIALS_LIST, NID_MATERIAL_BASE, NID_MESH_BASE, NID_NORM_STRENGTH,
+    NID_ORB_RIGHT, NID_REDO, NID_UNDO, NID_VAL_SLIDER, NID_VIEWPORT_3D, NID_WRAP_MODE,
 };
 
 #[test]
@@ -238,14 +243,19 @@ fn semantic_tree_exposes_36_plus_controls_and_full_agentic_workflow() {
     let mut state = AppState::new();
 
     let tree = build_semantic_tree(&state, &l);
-    tree.assert_valid(WIN_W, WIN_H);
+    tree.assert_valid_v3(WIN_W, WIN_H);
     let interactive_count = tree.nodes().iter().filter(|n| (n.states & ST_INTERACTIVE) != 0).count();
     assert!(
         interactive_count >= 36,
         "expected >= 36 interactive semantic controls, got {interactive_count}"
     );
-    assert_eq!(tree.find(NID_VIEWPORT_3D).unwrap().role, Role::Document);
-    assert_eq!(tree.find(NID_CANVAS_2D).unwrap().role, Role::Document);
+    assert_eq!(tree.find(NID_APP_CTL).unwrap().role, Role::Command);
+    assert_eq!(tree.find(NID_VIEWPORT_3D).unwrap().role, Role::Canvas);
+    assert_eq!(tree.find(NID_CANVAS_2D).unwrap().role, Role::Canvas);
+    assert_eq!(tree.find(NID_BRUSH_SLIDER).unwrap().role, Role::Slider);
+    assert_eq!(tree.find(NID_VAL_SLIDER).unwrap().role, Role::Slider);
+    assert_eq!(tree.find(NID_MATERIALS_LIST).unwrap().role, Role::List);
+    assert_eq!(tree.find(NID_MATERIAL_BASE).unwrap().parent_id, NID_MATERIALS_LIST);
     assert_eq!(tree.find(NID_EXPORT_PREFIX).unwrap().role, Role::Textbox);
     assert_ne!(tree.find(NID_WRAP_MODE).unwrap().states & ST_CHECKED, 0);
 
@@ -287,7 +297,7 @@ fn semantic_tree_exposes_36_plus_controls_and_full_agentic_workflow() {
     // Switch to Height/Normal channel and check selected state in refreshed tree
     assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_CHANNEL_BASE + 4, SemanticAction::Select), SemanticOutcome::Ok);
     let tree2 = build_semantic_tree(&state, &l);
-    tree2.assert_valid(WIN_W, WIN_H);
+    tree2.assert_valid_v3(WIN_W, WIN_H);
     assert_ne!(tree2.find(NID_CHANNEL_BASE + 4).unwrap().states & ST_SELECTED, 0);
 
     // Set export prefix and export full 6-file pack (4 PBR PNGs + OBJ + MTL)
@@ -448,4 +458,155 @@ fn pure_integer_q12_mesh_lut_cache_all_4_meshes_fast_and_non_blank() {
             );
         }
     }
+}
+
+#[test]
+fn semantic_v3_commands_fallback_sliders_scroll_logger_and_schema() {
+    let l = layout();
+    let mut fs = MemoryFs::new();
+    let mut state = AppState::new();
+    assert!(!state.sem_log.is_empty(), "startup app.start must be logged");
+
+    let tree = build_semantic_tree(&state, &l);
+    tree.assert_valid_v3(WIN_W, WIN_H);
+
+    // Exercise NID_APP_CTL command catalog
+    for cmd in [
+        "mesh cube",
+        "mesh next",
+        "channel rough",
+        "material gold",
+        "material 4",
+        "brush.size +4",
+        "brush.size max",
+        "brush.size =10",
+        "brush.hard on",
+        "channel.value =180",
+        "color #33CCFF",
+        "color 2",
+        "wrap off",
+        "wrap on",
+        "tile on",
+        "grid on",
+        "checker on",
+        "gen.wear",
+        "gen.grime",
+        "gen.panels",
+        "gen.bake",
+        "normal.strength 3",
+        "normal.strength next",
+        "stroke 10,10,40,40",
+        "stamp 128,128",
+        "fill",
+        "height.invert",
+        "height.smooth",
+        "albedo.sharpen",
+        "uv.shift",
+        "orbit 45,20",
+        "orbit turntable",
+        "light 135,30",
+        "light rig",
+        "cam.reset",
+        "undo",
+        "redo",
+        "preset.blank",
+        "preset.starter",
+        "export.prefix cmd_tex",
+        "export.pbr",
+        "export.obj",
+        "export.all",
+        "help",
+        "schema",
+        "status",
+    ] {
+        assert_eq!(
+            handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+            SemanticOutcome::Ok,
+            "command {:?} should succeed",
+            cmd
+        );
+    }
+
+    // SetValue fallback on NID_APP_CTL via dispatch_action_logged
+    let snap = build_semantic_tree(&state, &l);
+    let mut log = std::mem::replace(&mut state.sem_log, SemanticLogger::new("texturestudio"));
+    let out = dispatch_action_logged(
+        NID_APP_CTL,
+        21,
+        Some(SemanticAction::SetValue("mesh torus")),
+        &mut log,
+        3000,
+        Some(&snap),
+        |nid, act| handle_semantic_act(&mut state, &l, &mut fs, nid, act),
+    );
+    assert_eq!(out, SemanticOutcome::Ok);
+    assert_eq!(state.mesh, MeshKind::Torus);
+    assert_eq!(log.last().unwrap().kind, LogKind::Cmd);
+    assert_eq!(log.last().unwrap().target, "TextureStudio Control");
+
+    // Sliders (Adjust + SetValue), Scroll on Canvas, Focus
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_BRUSH_SLIDER, SemanticAction::Adjust("+6")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_VAL_SLIDER, SemanticAction::Adjust("min")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.channel_value, 0);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_VAL_SLIDER, SemanticAction::SetValue("220")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.channel_value, 220);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_NORM_STRENGTH, SemanticAction::Adjust("=2")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.maps.normal_strength, 2);
+
+    let yaw0 = state.cam.yaw_deg;
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_VIEWPORT_3D, SemanticAction::Scroll("right")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.cam.yaw_deg, (yaw0 + 15).rem_euclid(360));
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_CANVAS_2D, SemanticAction::Scroll("up")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_EXPORT_PREFIX, SemanticAction::Focus),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.focus, FocusArea::PrefixBox);
+
+    // Malformed commands return Unsupported cleanly
+    for bad in ["", "bogus_verb", "mesh pyramid", "channel alpha", "material 99", "brush.size nope", "color 99"] {
+        assert_eq!(
+            handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+            SemanticOutcome::Unsupported,
+            "expected Unsupported for {:?}",
+            bad
+        );
+    }
+
+    // Bounded & redacted logger invariant
+    assert_logger_bounded_and_redacted(&mut log);
+
+    // Schema JSON valid, bounded <= 8 KiB, and synced with checked-in semantic.schema.json
+    let fresh = AppState::new();
+    let json = schema_json(&fresh, &l);
+    assert!(json.len() <= SCHEMA_JSON_MAX, "schema exceeded 8 KiB: {}", json.len());
+    assert!(json.contains("\"app_id\":\"texturestudio\""));
+    for cmd in COMMANDS {
+        assert!(
+            json.contains(&format!("\"verb\":\"{}\"", cmd.verb)),
+            "schema missing verb {}",
+            cmd.verb
+        );
+    }
+    let disk = include_str!("../semantic.schema.json").trim();
+    assert!(disk.len() <= SCHEMA_JSON_MAX);
+    assert_eq!(disk, json, "checked-in semantic.schema.json must match schema_json()");
 }

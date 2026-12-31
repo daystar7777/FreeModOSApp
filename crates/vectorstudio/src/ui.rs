@@ -2,6 +2,7 @@
 //! overlay, live vector viewport, keyboard/pointer controller, and OS event loop.
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogEntry, SemanticLogger};
 use gui_core::{Color, Font8x16, PixelFormat, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -9,10 +10,12 @@ use uitk::{
     fonts::{self, Weight},
     theme, vk_to_ascii, widgets, GuiClient, ShmWindow, UiEvent,
 };
+use userlib::syscall;
 use winproto::{
     CLIENT_FLAG_NONE, CURSOR_ARROW, CURSOR_CROSS, CURSOR_HAND, CURSOR_IBEAM, CURSOR_SIZEALL,
     KEY_FLAG_DOWN, MK_LBUTTON, MOD_CTRL, POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP,
-    VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP, WS_VISIBLE,
+    POINTER_KIND_WHEEL, VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
+    VK_UP, WS_VISIBLE,
 };
 
 use crate::engine::{
@@ -24,11 +27,78 @@ use crate::layout::{
     STATUS_RECT, TOOLBAR_RECT, TOOL_RAIL_RECT, VIEWPORT_RECT, WIN_H, WIN_W, WIN_X, WIN_Y,
 };
 use crate::raster::{rasterize_shape, stroke_polyline, stroke_segment, SurfaceCanvas, ViewXform};
-use crate::semantic;
+use crate::semantic::{
+    self, NID_ADD_LAYER, NID_ALIGN_BASE, NID_APP_CTL, NID_ARTBOARD, NID_ARTBOARD_THEME, NID_BACK,
+    NID_DEL, NID_DUP, NID_EXPORT_PDF, NID_EXPORT_PNG, NID_FILENAME, NID_FILES_LOAD, NID_FILES_PDF,
+    NID_FILES_PNG, NID_FILES_REFRESH, NID_FILES_SAVE, NID_FILE_ROW_BASE, NID_FILL_SWATCH_BASE,
+    NID_FINISH_PEN_OR_ADD, NID_FRONT, NID_GRAD_ANGLE, NID_GRAD_TOGGLE, NID_HANDLES,
+    NID_LAYER_ROW_BASE, NID_LAYER_VIS_BASE, NID_NEW, NID_OPACITY_DOWN, NID_OPACITY_UP, NID_OPEN,
+    NID_PROP_GRAD_TOGGLE, NID_REDO, NID_ROT15, NID_SAVE_SVG, NID_SCALE_DOWN, NID_SCALE_UP,
+    NID_SHAPES_LIST, NID_SHAPE_ROW_BASE, NID_SHAPE_SCROLL_DOWN, NID_SHAPE_SCROLL_UP, NID_SNAP,
+    NID_STAR_POLY_MODE, NID_STROKE_SWATCH_BASE, NID_STROKE_W_DOWN, NID_STROKE_W_UP, NID_TAB_FILES,
+    NID_TAB_LAYERS, NID_TEXT_INPUT, NID_TOOL_BASE, NID_UNDO,
+};
 
 #[inline]
 fn c(rgb: u32) -> Color {
     Color::from_xrgb_u32(rgb)
+}
+
+#[inline]
+fn now_ms() -> u64 {
+    syscall::clock_ns() / 1_000_000
+}
+
+fn target_node_id(target: UiTarget) -> u32 {
+    match target {
+        UiTarget::NewDoc => NID_NEW,
+        UiTarget::OpenHome => NID_OPEN,
+        UiTarget::SaveSvg => NID_SAVE_SVG,
+        UiTarget::ExportPng => NID_EXPORT_PNG,
+        UiTarget::ExportPdf => NID_EXPORT_PDF,
+        UiTarget::Undo => NID_UNDO,
+        UiTarget::Redo => NID_REDO,
+        UiTarget::Dup => NID_DUP,
+        UiTarget::Del => NID_DEL,
+        UiTarget::Front => NID_FRONT,
+        UiTarget::Back => NID_BACK,
+        UiTarget::Align(i) => NID_ALIGN_BASE + i as u32,
+        UiTarget::Rot15 => NID_ROT15,
+        UiTarget::ScaleDown => NID_SCALE_DOWN,
+        UiTarget::ScaleUp => NID_SCALE_UP,
+        UiTarget::SnapToggle => NID_SNAP,
+        UiTarget::HandlesToggle => NID_HANDLES,
+        UiTarget::Tool(i) => NID_TOOL_BASE + i as u32,
+        UiTarget::FillSwatch(i) => NID_FILL_SWATCH_BASE + i as u32,
+        UiTarget::GradToggle => NID_GRAD_TOGGLE,
+        UiTarget::StrokeSwatch(i) => NID_STROKE_SWATCH_BASE + i as u32,
+        UiTarget::StrokeWidthDown => NID_STROKE_W_DOWN,
+        UiTarget::StrokeWidthUp => NID_STROKE_W_UP,
+        UiTarget::ArtboardTheme => NID_ARTBOARD_THEME,
+        UiTarget::StarPolyMode => NID_STAR_POLY_MODE,
+        UiTarget::TabLayers => NID_TAB_LAYERS,
+        UiTarget::TabFiles => NID_TAB_FILES,
+        UiTarget::AddLayer => NID_ADD_LAYER,
+        UiTarget::LayerVis(r) => NID_LAYER_VIS_BASE + r as u32,
+        UiTarget::LayerRow(r) => NID_LAYER_ROW_BASE + r as u32,
+        UiTarget::ShapeScrollUp => NID_SHAPE_SCROLL_UP,
+        UiTarget::ShapeScrollDown => NID_SHAPE_SCROLL_DOWN,
+        UiTarget::ShapeRow(r) => NID_SHAPE_ROW_BASE + r as u32,
+        UiTarget::OpacityDown => NID_OPACITY_DOWN,
+        UiTarget::OpacityUp => NID_OPACITY_UP,
+        UiTarget::PropGradToggle => NID_PROP_GRAD_TOGGLE,
+        UiTarget::PropGradAngle => NID_GRAD_ANGLE,
+        UiTarget::TextInput => NID_TEXT_INPUT,
+        UiTarget::FinishPenOrAdd => NID_FINISH_PEN_OR_ADD,
+        UiTarget::FilenameInput => NID_FILENAME,
+        UiTarget::FilesSave => NID_FILES_SAVE,
+        UiTarget::FilesLoad => NID_FILES_LOAD,
+        UiTarget::FilesRefresh => NID_FILES_REFRESH,
+        UiTarget::FilesExportPng => NID_FILES_PNG,
+        UiTarget::FilesExportPdf => NID_FILES_PDF,
+        UiTarget::FileRow(r) => NID_FILE_ROW_BASE + r as u32,
+        UiTarget::Viewport => NID_ARTBOARD,
+    }
 }
 
 pub struct App {
@@ -51,6 +121,26 @@ impl App {
         let mut doc = Document::new();
         let fs = NativeFs::new();
         doc.refresh_home_files(&fs);
+        let start_detail = format!(
+            "{}x{} layers={} objs={}",
+            doc.artboard_w,
+            doc.artboard_h,
+            doc.layers.len(),
+            doc.total_shapes()
+        );
+        doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "vectorstudio",
+            &start_detail,
+        );
         Self {
             doc,
             fs,
@@ -65,69 +155,197 @@ impl App {
         }
     }
 
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "vectorstudio",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
+    fn save_svg_logged(&mut self, actor: LogActor, node_id: u32) {
+        let ts = now_ms();
+        match self.doc.save_svg_to_fs(&mut self.fs) {
+            Ok(bytes) => {
+                let path = self.doc.file_path.clone();
+                let objs = self.doc.total_shapes();
+                self.doc
+                    .sem_log
+                    .log_file(ts, actor, "svg.save", &path, &format!("{bytes}B {objs} objs"));
+            }
+            Err(e) => {
+                let path = self.doc.file_path.clone();
+                self.doc.status = format!("Save SVG failed: {e}");
+                self.doc.sem_log.log_error(ts, node_id, "svg.save", &path, &e);
+            }
+        }
+    }
+
+    fn open_svg_logged(&mut self, actor: LogActor, node_id: u32, path: &str) {
+        let ts = now_ms();
+        match self.doc.open_svg_from_fs(&self.fs, path) {
+            Ok(count) => {
+                self.doc
+                    .sem_log
+                    .log_file(ts, actor, "svg.open", path, &format!("{count} objs"));
+            }
+            Err(e) => {
+                self.doc.status = format!("Open failed: {e}");
+                self.doc.sem_log.log_error(ts, node_id, "svg.open", path, &e);
+            }
+        }
+    }
+
+    fn export_png_logged(&mut self, actor: LogActor, node_id: u32) {
+        let ts = now_ms();
+        match self.doc.export_png_to_fs(&mut self.fs) {
+            Ok((path, bytes)) => {
+                self.doc
+                    .sem_log
+                    .log_file(ts, actor, "png.export", &path, &format!("{bytes}B"));
+            }
+            Err(e) => {
+                let path = self.doc.export_path_with_ext("png");
+                self.doc.status = format!("Export PNG failed: {e}");
+                self.doc
+                    .sem_log
+                    .log_error(ts, node_id, "png.export", &path, &e);
+            }
+        }
+    }
+
+    fn export_pdf_logged(&mut self, actor: LogActor, node_id: u32) {
+        let ts = now_ms();
+        match self.doc.export_pdf_to_fs(&mut self.fs) {
+            Ok((path, bytes)) => {
+                self.doc
+                    .sem_log
+                    .log_file(ts, actor, "pdf.export", &path, &format!("{bytes}B"));
+            }
+            Err(e) => {
+                let path = self.doc.export_path_with_ext("pdf");
+                self.doc.status = format!("Export PDF failed: {e}");
+                self.doc
+                    .sem_log
+                    .log_error(ts, node_id, "pdf.export", &path, &e);
+            }
+        }
+    }
+
     fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
         let tree = semantic::build_semantic_tree(&self.doc);
         tree.commit_if_changed(client, win, &mut self.semantic_hash);
     }
 
     fn handle_ui_click(&mut self, target: UiTarget) {
+        let ts = now_ms();
+        let nid = target_node_id(target);
         match target {
-            UiTarget::NewDoc => self.doc.new_blank_document(),
+            UiTarget::NewDoc => {
+                self.doc.new_blank_document();
+                self.doc
+                    .sem_log
+                    .log_human(ts, nid, "ui.new", "Artboard", "blank 640x420");
+            }
             UiTarget::OpenHome => {
                 self.doc.inspector_tab = InspectorTab::Files;
                 self.doc.refresh_home_files(&self.fs);
-                self.doc.status = format!("Found {} SVG files in /home", self.doc.home_files.len());
+                let n = self.doc.home_files.len();
+                self.doc.status = format!("Found {n} SVG files in /home");
+                self.doc
+                    .sem_log
+                    .log_human(ts, nid, "ui.open", "Files", &format!("{n} svg files"));
             }
-            UiTarget::SaveSvg | UiTarget::FilesSave => {
-                if let Err(e) = self.doc.save_svg_to_fs(&mut self.fs) {
-                    self.doc.status = format!("Save SVG failed: {e}");
-                }
-            }
+            UiTarget::SaveSvg | UiTarget::FilesSave => self.save_svg_logged(LogActor::Human, nid),
             UiTarget::ExportPng | UiTarget::FilesExportPng => {
-                if let Err(e) = self.doc.export_png_to_fs(&mut self.fs) {
-                    self.doc.status = format!("Export PNG failed: {e}");
-                }
+                self.export_png_logged(LogActor::Human, nid)
             }
             UiTarget::ExportPdf | UiTarget::FilesExportPdf => {
-                if let Err(e) = self.doc.export_pdf_to_fs(&mut self.fs) {
-                    self.doc.status = format!("Export PDF failed: {e}");
-                }
+                self.export_pdf_logged(LogActor::Human, nid)
             }
             UiTarget::FilesLoad => {
                 let path = self.doc.normalized_svg_path();
-                if let Err(e) = self.doc.open_svg_from_fs(&self.fs, &path) {
-                    self.doc.status = format!("Load failed: {e}");
-                }
+                self.open_svg_logged(LogActor::Human, nid, &path);
             }
             UiTarget::FilesRefresh => {
                 self.doc.refresh_home_files(&self.fs);
-                self.doc.status = format!("Refreshed /home ({} SVG)", self.doc.home_files.len());
+                let n = self.doc.home_files.len();
+                self.doc.status = format!("Refreshed /home ({n} SVG)");
+                self.doc
+                    .sem_log
+                    .log_human(ts, nid, "ui.refresh", "/home", &format!("{n} svg"));
             }
-            UiTarget::Undo => { self.doc.undo(); }
-            UiTarget::Redo => { self.doc.redo(); }
-            UiTarget::Dup => { self.doc.duplicate_selected(); }
-            UiTarget::Del => { self.doc.delete_selected(); }
-            UiTarget::Front => { self.doc.bring_to_front(); }
-            UiTarget::Back => { self.doc.send_to_back(); }
+            UiTarget::Undo => {
+                self.doc.undo();
+                self.doc.sem_log.log_human(ts, nid, "ui.undo", "Artboard", "undo");
+            }
+            UiTarget::Redo => {
+                self.doc.redo();
+                self.doc.sem_log.log_human(ts, nid, "ui.redo", "Artboard", "redo");
+            }
+            UiTarget::Dup => {
+                self.doc.duplicate_selected();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, nid, "ui.duplicate", "Object", &st);
+            }
+            UiTarget::Del => {
+                self.doc.delete_selected();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, nid, "ui.delete", "Object", &st);
+            }
+            UiTarget::Front => {
+                self.doc.bring_to_front();
+                self.doc.sem_log.log_human(ts, nid, "ui.front", "Object", "front");
+            }
+            UiTarget::Back => {
+                self.doc.send_to_back();
+                self.doc.sem_log.log_human(ts, nid, "ui.back", "Object", "back");
+            }
             UiTarget::Align(i) => {
                 if let Some(&kind) = AlignKind::ALL.get(i) {
                     self.doc.align_selected(kind);
+                    self.doc
+                        .sem_log
+                        .log_human(ts, nid, "ui.align", kind.name(), "aligned");
                 }
             }
-            UiTarget::Rot15 => { self.doc.rotate_selected(15.0); }
-            UiTarget::ScaleDown => { self.doc.scale_selected(0.85); }
-            UiTarget::ScaleUp => { self.doc.scale_selected(1.15); }
+            UiTarget::Rot15 => {
+                self.doc.rotate_selected(15.0);
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, nid, "ui.rotate", "Object", &st);
+            }
+            UiTarget::ScaleDown => {
+                self.doc.scale_selected(0.85);
+                self.doc.sem_log.log_human(ts, nid, "ui.scale", "Object", "85%");
+            }
+            UiTarget::ScaleUp => {
+                self.doc.scale_selected(1.15);
+                self.doc.sem_log.log_human(ts, nid, "ui.scale", "Object", "115%");
+            }
             UiTarget::SnapToggle => {
                 self.doc.snap_grid = !self.doc.snap_grid;
-                self.doc.status = String::from(if self.doc.snap_grid { "Snap Grid ON" } else { "Snap Grid OFF" });
+                let s = if self.doc.snap_grid { "Snap Grid ON" } else { "Snap Grid OFF" };
+                self.doc.status = String::from(s);
+                self.doc.sem_log.log_human(ts, nid, "ui.toggle", "Snap Grid", s);
             }
             UiTarget::HandlesToggle => {
                 self.doc.show_handles = !self.doc.show_handles;
-                self.doc.status = String::from(if self.doc.show_handles {
+                let s = if self.doc.show_handles {
                     "Bezier Handles ON"
                 } else {
                     "Bezier Handles OFF"
-                });
+                };
+                self.doc.status = String::from(s);
+                self.doc.sem_log.log_human(ts, nid, "ui.toggle", "Handles", s);
             }
             UiTarget::Tool(i) => {
                 if self.doc.tool == Tool::Pen && !self.doc.pen_draft.is_empty() {
@@ -135,53 +353,139 @@ impl App {
                 }
                 self.doc.tool = Tool::from_index(i);
                 self.doc.focus = FocusField::None;
-                self.doc.status = format!("Tool: {}", self.doc.tool.name());
+                let name = self.doc.tool.name();
+                self.doc.status = format!("Tool: {name}");
+                self.doc.sem_log.log_human(ts, nid, "ui.tool", name, "select");
             }
-            UiTarget::FillSwatch(i) => self.doc.set_fill_swatch(i),
-            UiTarget::GradToggle | UiTarget::PropGradToggle => self.doc.toggle_gradient(),
-            UiTarget::PropGradAngle => self.doc.step_gradient_angle(),
-            UiTarget::StrokeSwatch(i) => self.doc.set_stroke_swatch(i),
-            UiTarget::StrokeWidthDown => self.doc.adjust_stroke_width(-1.0),
-            UiTarget::StrokeWidthUp => self.doc.adjust_stroke_width(1.0),
+            UiTarget::FillSwatch(i) => {
+                self.doc.set_fill_swatch(i);
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, nid, "ui.fill", "Fill Swatch", &st);
+            }
+            UiTarget::GradToggle | UiTarget::PropGradToggle => {
+                self.doc.toggle_gradient();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, nid, "ui.gradient", "Gradient", &st);
+            }
+            UiTarget::PropGradAngle => {
+                self.doc.step_gradient_angle();
+                let st = self.doc.status.clone();
+                self.doc
+                    .sem_log
+                    .log_human(ts, nid, "ui.grad_angle", "Gradient Angle", &st);
+            }
+            UiTarget::StrokeSwatch(i) => {
+                self.doc.set_stroke_swatch(i);
+                let st = self.doc.status.clone();
+                self.doc
+                    .sem_log
+                    .log_human(ts, nid, "ui.stroke", "Stroke Swatch", &st);
+            }
+            UiTarget::StrokeWidthDown => {
+                self.doc.adjust_stroke_width(-1.0);
+                let st = self.doc.status.clone();
+                self.doc
+                    .sem_log
+                    .log_human(ts, nid, "ui.stroke_width", "Stroke Width", &st);
+            }
+            UiTarget::StrokeWidthUp => {
+                self.doc.adjust_stroke_width(1.0);
+                let st = self.doc.status.clone();
+                self.doc
+                    .sem_log
+                    .log_human(ts, nid, "ui.stroke_width", "Stroke Width", &st);
+            }
             UiTarget::ArtboardTheme => {
                 self.doc.artboard_dark = !self.doc.artboard_dark;
-                self.doc.status = String::from(if self.doc.artboard_dark {
+                let s = if self.doc.artboard_dark {
                     "Artboard: Dark Studio"
                 } else {
                     "Artboard: White Paper"
-                });
+                };
+                self.doc.status = String::from(s);
+                self.doc.sem_log.log_human(ts, nid, "ui.theme", "Artboard", s);
             }
             UiTarget::StarPolyMode => {
                 self.doc.star_mode = !self.doc.star_mode;
-                self.doc.status = String::from(if self.doc.star_mode {
+                let s = if self.doc.star_mode {
                     "Star Tool: 5-Point Star"
                 } else {
                     "Star Tool: Regular Hexagon"
-                });
+                };
+                self.doc.status = String::from(s);
+                self.doc.sem_log.log_human(ts, nid, "ui.star_mode", "Star/Poly", s);
             }
             UiTarget::TabLayers => {
                 self.doc.inspector_tab = InspectorTab::LayersStyle;
+                self.doc
+                    .sem_log
+                    .log_human(ts, nid, "ui.tab", "Layers & Style", "select");
             }
             UiTarget::TabFiles => {
                 self.doc.inspector_tab = InspectorTab::Files;
                 self.doc.refresh_home_files(&self.fs);
+                self.doc.sem_log.log_human(ts, nid, "ui.tab", "Files", "select");
             }
-            UiTarget::AddLayer => self.doc.add_layer(),
-            UiTarget::LayerVis(row) => self.doc.toggle_layer_visible(row),
-            UiTarget::LayerRow(row) => self.doc.select_layer(row),
-            UiTarget::ShapeScrollUp => { self.doc.scroll_shapes(-1); }
-            UiTarget::ShapeScrollDown => { self.doc.scroll_shapes(1); }
+            UiTarget::AddLayer => {
+                self.doc.add_layer();
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, nid, "ui.layer.add", "Layers", &st);
+            }
+            UiTarget::LayerVis(row) => {
+                self.doc.toggle_layer_visible(row);
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, nid, "ui.layer.vis", "Layer", &st);
+            }
+            UiTarget::LayerRow(row) => {
+                self.doc.select_layer(row);
+                let st = self.doc.status.clone();
+                self.doc
+                    .sem_log
+                    .log_human(ts, nid, "ui.layer.select", "Layer", &st);
+            }
+            UiTarget::ShapeScrollUp => {
+                self.doc.scroll_shapes(-1);
+                let detail = format!("scroll={}", self.doc.shape_scroll);
+                self.doc
+                    .sem_log
+                    .log_human(ts, nid, "ui.scroll", "Objects", &detail);
+            }
+            UiTarget::ShapeScrollDown => {
+                self.doc.scroll_shapes(1);
+                let detail = format!("scroll={}", self.doc.shape_scroll);
+                self.doc
+                    .sem_log
+                    .log_human(ts, nid, "ui.scroll", "Objects", &detail);
+            }
             UiTarget::ShapeRow(row) => {
                 if let Some(sid) = semantic::shape_id_for_row(&self.doc, row) {
                     self.doc.select_shape(Some(sid));
                     self.doc.status = format!("Selected shape #{sid}");
+                    self.doc
+                        .sem_log
+                        .log_human(ts, nid, "ui.shape.select", "Objects", &format!("id={sid}"));
                 }
             }
-            UiTarget::OpacityDown => self.doc.adjust_opacity(-10),
-            UiTarget::OpacityUp => self.doc.adjust_opacity(10),
+            UiTarget::OpacityDown => {
+                self.doc.adjust_opacity(-10);
+                let st = self.doc.status.clone();
+                self.doc
+                    .sem_log
+                    .log_human(ts, nid, "ui.opacity", "Opacity", &st);
+            }
+            UiTarget::OpacityUp => {
+                self.doc.adjust_opacity(10);
+                let st = self.doc.status.clone();
+                self.doc
+                    .sem_log
+                    .log_human(ts, nid, "ui.opacity", "Opacity", &st);
+            }
             UiTarget::TextInput => {
                 self.doc.focus = FocusField::TextContent;
                 self.doc.status = String::from("Editing text node — type text, Enter to confirm");
+                self.doc
+                    .sem_log
+                    .log_human(ts, nid, "ui.focus", "Text Content", "editing");
             }
             UiTarget::FinishPenOrAdd => {
                 if !self.doc.pen_draft.is_empty() {
@@ -190,16 +494,19 @@ impl App {
                     let t = self.doc.tool;
                     self.doc.add_quick_shape(t);
                 }
+                let st = self.doc.status.clone();
+                self.doc.sem_log.log_human(ts, nid, "ui.add_shape", "Artboard", &st);
             }
             UiTarget::FilenameInput => {
                 self.doc.focus = FocusField::Filename;
                 self.doc.status = String::from("Editing SVG path — press Enter to save");
+                self.doc
+                    .sem_log
+                    .log_human(ts, nid, "ui.focus", "SVG File Path", "editing");
             }
             UiTarget::FileRow(row) => {
                 if let Some(path) = self.doc.home_files.get(row).cloned() {
-                    if let Err(e) = self.doc.open_svg_from_fs(&self.fs, &path) {
-                        self.doc.status = format!("Open failed: {e}");
-                    }
+                    self.open_svg_logged(LogActor::Human, nid, &path);
                 }
             }
             UiTarget::Viewport => {}
@@ -208,6 +515,7 @@ impl App {
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
         let ctrl = (mods & MOD_CTRL) != 0;
+        let ts = now_ms();
 
         // Textbox editing mode
         if self.doc.focus != FocusField::None && !ctrl {
@@ -218,9 +526,12 @@ impl App {
                 }
                 VK_RETURN => {
                     if self.doc.focus == FocusField::Filename {
-                        if let Err(e) = self.doc.save_svg_to_fs(&mut self.fs) {
-                            self.doc.status = format!("Save failed: {e}");
-                        }
+                        self.save_svg_logged(LogActor::Human, NID_FILENAME);
+                    } else if self.doc.focus == FocusField::TextContent {
+                        let txt = String::from(self.doc.selected_text_content());
+                        self.doc
+                            .sem_log
+                            .log_human(ts, NID_TEXT_INPUT, "ui.key.text", "Text Content", &txt);
                     }
                     self.doc.focus = FocusField::None;
                     return true;
@@ -272,19 +583,39 @@ impl App {
         if ctrl {
             if let Some(b) = vk_to_ascii(vk, 0) {
                 match b.to_ascii_lowercase() {
-                    b'z' => return self.doc.undo(),
-                    b'y' => return self.doc.redo(),
-                    b'd' => return self.doc.duplicate_selected(),
-                    b's' => {
-                        if let Err(e) = self.doc.save_svg_to_fs(&mut self.fs) {
-                            self.doc.status = format!("Save failed: {e}");
+                    b'z' => {
+                        let ok = self.doc.undo();
+                        if ok {
+                            self.doc
+                                .sem_log
+                                .log_human(ts, NID_UNDO, "ui.key.undo", "Artboard", "undo");
                         }
+                        return ok;
+                    }
+                    b'y' => {
+                        let ok = self.doc.redo();
+                        if ok {
+                            self.doc
+                                .sem_log
+                                .log_human(ts, NID_REDO, "ui.key.redo", "Artboard", "redo");
+                        }
+                        return ok;
+                    }
+                    b'd' => {
+                        let ok = self.doc.duplicate_selected();
+                        if ok {
+                            self.doc
+                                .sem_log
+                                .log_human(ts, NID_DUP, "ui.key.dup", "Object", "duplicated");
+                        }
+                        return ok;
+                    }
+                    b's' => {
+                        self.save_svg_logged(LogActor::Human, NID_SAVE_SVG);
                         return true;
                     }
                     b'e' => {
-                        if let Err(e) = self.doc.export_png_to_fs(&mut self.fs) {
-                            self.doc.status = format!("Export PNG failed: {e}");
-                        }
+                        self.export_png_logged(LogActor::Human, NID_EXPORT_PNG);
                         return true;
                     }
                     _ => {}
@@ -296,25 +627,88 @@ impl App {
         // Canvas & tool shortcuts
         let step = if self.doc.snap_grid { GRID_STEP } else { 4.0 };
         match vk {
-            VK_DELETE | VK_BACK => return self.doc.delete_selected(),
+            VK_DELETE | VK_BACK => {
+                let ok = self.doc.delete_selected();
+                if ok {
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_DEL, "ui.key.delete", "Object", "deleted");
+                }
+                return ok;
+            }
             VK_RETURN => {
                 if !self.doc.pen_draft.is_empty() {
-                    return self.doc.finish_pen_path(false);
+                    let ok = self.doc.finish_pen_path(false);
+                    if ok {
+                        self.doc.sem_log.log_human(
+                            ts,
+                            NID_ARTBOARD,
+                            "ui.key.pen_finish",
+                            "Artboard",
+                            "open",
+                        );
+                    }
+                    return ok;
                 }
                 return false;
             }
             VK_ESCAPE => {
                 if !self.doc.pen_draft.is_empty() {
-                    return self.doc.finish_pen_path(false);
+                    let ok = self.doc.finish_pen_path(false);
+                    if ok {
+                        self.doc.sem_log.log_human(
+                            ts,
+                            NID_ARTBOARD,
+                            "ui.key.pen_finish",
+                            "Artboard",
+                            "esc",
+                        );
+                    }
+                    return ok;
                 }
                 self.doc.selected = None;
                 self.doc.drag = None;
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_ARTBOARD, "ui.key.deselect", "Artboard", "none");
                 return true;
             }
-            VK_LEFT => return self.doc.nudge_selected(-step, 0.0),
-            VK_RIGHT => return self.doc.nudge_selected(step, 0.0),
-            VK_UP => return self.doc.nudge_selected(0.0, -step),
-            VK_DOWN => return self.doc.nudge_selected(0.0, step),
+            VK_LEFT => {
+                let ok = self.doc.nudge_selected(-step, 0.0);
+                if ok {
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_ARTBOARD, "ui.key.nudge", "Object", "left");
+                }
+                return ok;
+            }
+            VK_RIGHT => {
+                let ok = self.doc.nudge_selected(step, 0.0);
+                if ok {
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_ARTBOARD, "ui.key.nudge", "Object", "right");
+                }
+                return ok;
+            }
+            VK_UP => {
+                let ok = self.doc.nudge_selected(0.0, -step);
+                if ok {
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_ARTBOARD, "ui.key.nudge", "Object", "up");
+                }
+                return ok;
+            }
+            VK_DOWN => {
+                let ok = self.doc.nudge_selected(0.0, step);
+                if ok {
+                    self.doc
+                        .sem_log
+                        .log_human(ts, NID_ARTBOARD, "ui.key.nudge", "Object", "down");
+                }
+                return ok;
+            }
             _ => {}
         }
 
@@ -336,6 +730,13 @@ impl App {
                 }
                 self.doc.tool = t;
                 self.doc.status = format!("Tool: {}", t.name());
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_TOOL_BASE + (Tool::ALL.iter().position(|&x| x == t).unwrap_or(0) as u32),
+                    "ui.key.tool",
+                    t.name(),
+                    "shortcut",
+                );
                 return true;
             }
         }
@@ -1039,6 +1440,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
 
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1053,6 +1455,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1070,68 +1473,65 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
                     redraw |= app.handle_key(k.vk, k.modifiers, k.input);
                 }
                 UiEvent::SemanticAct(act) => {
-                    if act.wid != win.wid {
-                        let _ = client.reply_semantic_act(
-                            act.act_id,
-                            act.wid,
-                            winproto::SEM_ACT_STATUS_NOT_FOUND,
-                            winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
+                    let act_ts = now_ms();
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let mut sem_log = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("vectorstudio"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
+                        act,
+                        &win,
+                        &mut client,
+                        &mut sem_log,
+                        act_ts,
+                        Some(&pre_tree),
+                        |nid, action| {
+                            let app_ref = &mut *app;
+                            semantic::handle_semantic_act(
+                                &mut app_ref.doc,
+                                &mut app_ref.fs,
+                                nid,
+                                action,
+                            )
+                        },
+                    );
+                    let extra: Vec<SemanticLogEntry> = app.doc.sem_log.entries().to_vec();
+                    for e in extra {
+                        let et = if e.ts_ms == 0 { act_ts } else { e.ts_ms };
+                        sem_log.record(
+                            et,
+                            e.node_id,
+                            e.act_id,
+                            e.kind,
+                            e.level,
+                            e.actor,
+                            e.sensitive,
+                            e.no_coalesce,
+                            &e.verb,
+                            &e.target,
+                            &e.detail,
                         );
-                    } else {
-                        let arg_len = (act.arg_len as usize).min(act.arg.len());
-                        let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
-                        let parsed = match act.action {
-                            winproto::SEM_ACT_INVOKE => Some(app_semantic::SemanticAction::Invoke),
-                            winproto::SEM_ACT_SET_VALUE => Some(app_semantic::SemanticAction::SetValue(arg_str)),
-                            winproto::SEM_ACT_TOGGLE => Some(app_semantic::SemanticAction::Toggle),
-                            winproto::SEM_ACT_SELECT => Some(app_semantic::SemanticAction::Select),
-                            winproto::SEM_ACT_FOCUS => Some(app_semantic::SemanticAction::Focus),
-                            _ => None,
-                        };
-                        let outcome = match parsed {
-                            Some(a) => {
-                                let app_ref = &mut *app;
-                                semantic::handle_semantic_act(
-                                    &mut app_ref.doc,
-                                    &mut app_ref.fs,
-                                    act.node_id,
-                                    a,
-                                )
-                            }
-                            None => app_semantic::SemanticOutcome::Unsupported,
-                        };
-                        let (status, flags) = match outcome {
-                            app_semantic::SemanticOutcome::Ok => {
-                                app.draw(&mut client, &mut win);
-                                last_win_pos = (win.x, win.y);
-                                redraw = false;
-                                (
-                                    winproto::SEM_ACT_STATUS_OK,
-                                    winproto::SEM_ACT_RES_WIN32_NATIVE,
-                                )
-                            }
-                            app_semantic::SemanticOutcome::Unsupported => (
-                                winproto::SEM_ACT_STATUS_UNSUPPORTED,
-                                winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
-                            ),
-                            app_semantic::SemanticOutcome::NotFound => (
-                                winproto::SEM_ACT_STATUS_NOT_FOUND,
-                                winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
-                            ),
-                        };
-                        let _ = client.reply_semantic_act(act.act_id, act.wid, status, flags);
+                    }
+                    app.doc.sem_log = sem_log;
+                    if mutated {
+                        app.draw(&mut client, &mut win);
+                        last_win_pos = (win.x, win.y);
+                        redraw = false;
                     }
                 }
                 UiEvent::Pointer(p) => match p.kind {
                     POINTER_KIND_DOWN => {
                         if p.buttons & MK_LBUTTON != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1151,7 +1551,32 @@ pub fn run_main(_args: &[u8]) -> i32 {
                                 Some(UiTarget::Viewport) => {
                                     let (_, xf) = layout::artboard_viewport(app.doc.artboard_w, app.doc.artboard_h);
                                     let art_pt = xf.unmap(p.x as f32, p.y as f32);
+                                    let prev_sel = app.doc.selected;
+                                    let prev_cnt = app.doc.total_shapes();
                                     app.doc.begin_canvas_press(art_pt);
+                                    if app.doc.total_shapes() > prev_cnt {
+                                        let st = app.doc.status.clone();
+                                        app.doc.sem_log.log_human(
+                                            now_ms(),
+                                            NID_ARTBOARD,
+                                            "ui.canvas.create",
+                                            "Vector Artboard",
+                                            &st,
+                                        );
+                                    } else if app.doc.selected != prev_sel {
+                                        let detail = app
+                                            .doc
+                                            .selected
+                                            .map(|id| format!("id={id}"))
+                                            .unwrap_or_else(|| String::from("none"));
+                                        app.doc.sem_log.log_human(
+                                            now_ms(),
+                                            NID_ARTBOARD,
+                                            "ui.canvas.select",
+                                            "Vector Artboard",
+                                            &detail,
+                                        );
+                                    }
                                     redraw = true;
                                 }
                                 Some(target) => {
@@ -1199,9 +1624,37 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_UP => {
                         app.win_drag = None;
                         if app.doc.drag.is_some() {
-                            redraw |= app.doc.finish_canvas_drag();
+                            if app.doc.finish_canvas_drag() {
+                                let st = app.doc.status.clone();
+                                app.doc.sem_log.log_human(
+                                    now_ms(),
+                                    NID_ARTBOARD,
+                                    "ui.canvas.drag",
+                                    "Vector Artboard",
+                                    &st,
+                                );
+                                redraw = true;
+                            }
                         }
                         let _ = client.set_cursor(app.cursor_for_pos(p.x, p.y));
+                    }
+                    POINTER_KIND_WHEEL => {
+                        if app.doc.inspector_tab == InspectorTab::LayersStyle
+                            && INSPECTOR_RECT.contains_point(p.x, p.y)
+                        {
+                            let delta = if p.wheel < 0 { 1 } else { -1 };
+                            if app.doc.scroll_shapes(delta) {
+                                let detail = format!("scroll={}", app.doc.shape_scroll);
+                                app.doc.sem_log.log_human(
+                                    now_ms(),
+                                    NID_SHAPES_LIST,
+                                    "ui.wheel",
+                                    "Active Layer Objects",
+                                    &detail,
+                                );
+                                redraw = true;
+                            }
+                        }
                     }
                     _ => {}
                 },
@@ -1215,6 +1668,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             app.publish_semantic(&mut client, &win);
             last_win_pos = (win.x, win.y);
         }
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {
             return 0;

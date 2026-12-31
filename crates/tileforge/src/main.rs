@@ -21,12 +21,20 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::TileDoc::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use alloc::{collections::BTreeSet, format, string::String};
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, LogKind, Role, SemanticAction, SemanticOutcome,
+        CAP_ADJUST, CAP_COMMAND, CAP_SCROLL, CAP_SET_VALUE, SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use studio_io::{decode_image, parse_xml, FsBackend, MemoryFs, RgbaImage};
 
     use crate::engine::{TileDoc, MAX_UNDO};
@@ -39,12 +47,13 @@ mod tests {
         TILE_STAIRS, TILE_TORCH, TILE_WALL_CORNER, TILE_WALL_FRONT, TILE_WALL_TOP, TILE_WATER,
     };
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_AUTO_COLL, NID_AUTO_MODE, NID_CANVAS,
-        NID_CLEAR_LAYER, NID_COLLISION_OVERLAY, NID_ENTITY_KIND_BASE, NID_EXPORT_LDTK,
-        NID_EXPORT_MAP_PNG, NID_EXPORT_TILESET_PNG, NID_EXPORT_TMX, NID_GRID, NID_IMPORT_TILESET_PNG,
-        NID_IMPORT_TMX, NID_LAYER_SEL_BASE, NID_LAYER_VIS_BASE, NID_LOAD, NID_NEW, NID_PATH_INPUT,
-        NID_PRESET_BASE, NID_REDO, NID_SAVE, NID_SHOWCASE, NID_TILE_BASE, NID_TOOL_BASE, NID_UNDO,
-        NID_ZOOM_1X, NID_ZOOM_2X,
+        build_semantic_tree, dispatch_logged, handle_semantic_act, schema_json, COMMANDS,
+        NID_APP_CTL, NID_AUTO_COLL, NID_AUTO_MODE, NID_CANVAS, NID_CLEAR_LAYER,
+        NID_COLLISION_OVERLAY, NID_ENTITY_KIND_BASE, NID_EXPORT_LDTK, NID_EXPORT_MAP_PNG,
+        NID_EXPORT_TILESET_PNG, NID_EXPORT_TMX, NID_GRID, NID_IMPORT_TILESET_PNG, NID_IMPORT_TMX,
+        NID_LAYERS_LIST, NID_LAYER_SEL_BASE, NID_LAYER_VIS_BASE, NID_LOAD, NID_NEW, NID_PATH_INPUT,
+        NID_PRESET_BASE, NID_REDO, NID_SAVE, NID_SHOWCASE, NID_TILESET_LIST, NID_TILE_BASE,
+        NID_TILE_SLIDER, NID_TOOL_BASE, NID_UNDO, NID_ZOOM_1X, NID_ZOOM_2X,
     };
 
     #[test]
@@ -367,7 +376,7 @@ mod tests {
         let mut fs = MemoryFs::new();
 
         let tree = build_semantic_tree(&doc);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
 
         let total_nodes = tree.len();
         let interactive_count = tree
@@ -375,11 +384,24 @@ mod tests {
             .iter()
             .filter(|n| (n.states & ST_INTERACTIVE) != 0)
             .count();
-        assert!(total_nodes <= 96, "total semantic nodes {total_nodes} exceeds 96");
+        assert!(total_nodes <= 120, "total semantic nodes {total_nodes} exceeds 120");
         assert!(
             (35..=80).contains(&interactive_count),
             "interactive node count {interactive_count} must be in 35..=80"
         );
+        // Verify v3 roles & hierarchy
+        let ctl = tree.find(NID_APP_CTL).unwrap();
+        assert_eq!(ctl.role, Role::Command);
+        assert_ne!(ctl.states & (CAP_COMMAND | CAP_SET_VALUE), 0);
+        let canvas = tree.find(NID_CANVAS).unwrap();
+        assert_eq!(canvas.role, Role::Canvas);
+        assert_ne!(canvas.states & (CAP_COMMAND | CAP_SCROLL | CAP_ADJUST), 0);
+        let slider = tree.find(NID_TILE_SLIDER).unwrap();
+        assert_eq!(slider.role, Role::Slider);
+        assert_ne!(slider.states & CAP_ADJUST, 0);
+        assert_eq!(tree.find(NID_TILE_BASE).unwrap().parent_id, NID_TILESET_LIST);
+        assert_eq!(tree.find(NID_LAYER_SEL_BASE).unwrap().parent_id, NID_LAYERS_LIST);
+        assert_eq!(tree.find(NID_LAYER_VIS_BASE).unwrap().parent_id, NID_LAYERS_LIST);
 
         // Exercise toolbar, tools, tiles, layers, entities, presets, exports, and direct canvas commands
         assert_eq!(
@@ -504,7 +526,7 @@ mod tests {
 
         // Re-validate semantic tree after mutations
         let after = build_semantic_tree(&doc);
-        after.assert_valid(WIN_W, WIN_H);
+        after.assert_valid_v3(WIN_W, WIN_H);
         assert_ne!(
             format!("{:?}", after.fingerprint()),
             String::from("0")
@@ -515,23 +537,29 @@ mod tests {
     fn layout_hit_testing_zoom_pan_and_non_overlapping_controls() {
         let doc = TileDoc::new();
         let tree = build_semantic_tree(&doc);
-        // Every interactive node center must hit-test to a valid UiTarget
+        tree.assert_valid_v3(WIN_W, WIN_H);
+        // Every interactive node center (except titlebar NID_APP_CTL and tile card slider) must hit-test to a valid UiTarget
         let interactive: alloc::vec::Vec<_> = tree
             .nodes()
             .iter()
             .filter(|n| (n.states & ST_INTERACTIVE) != 0)
             .collect();
         for (i, n) in interactive.iter().enumerate() {
-            let cx = (n.rect.left + n.rect.right) / 2;
-            let cy = (n.rect.top + n.rect.bottom) / 2;
-            assert!(
-                crate::layout::hit_ui(cx, cy).is_some(),
-                "semantic node {} ('{}') center ({cx},{cy}) missed hit_ui",
-                n.id,
-                n.label
-            );
+            if n.id != NID_APP_CTL && n.id != NID_TILE_SLIDER {
+                let cx = (n.rect.left + n.rect.right) / 2;
+                let cy = (n.rect.top + n.rect.bottom) / 2;
+                assert!(
+                    crate::layout::hit_ui(cx, cy).is_some(),
+                    "semantic node {} ('{}') center ({cx},{cy}) missed hit_ui",
+                    n.id,
+                    n.label
+                );
+            }
             // Verify zero overlapping interactive rectangles
             for other in interactive.iter().skip(i + 1) {
+                if n.parent_id == other.id || other.parent_id == n.id {
+                    continue;
+                }
                 let overlap = n.rect.left < other.rect.right
                     && n.rect.right > other.rect.left
                     && n.rect.top < other.rect.bottom
@@ -548,5 +576,141 @@ mod tests {
         assert_eq!(g2.tile_px, 32);
         assert!(g2.pan_x < 9999 && g2.pan_y > -9999, "pan must clamp safely");
         assert!(screen_to_tile(176 + 260, 68 + 243, 24, 16, 2, 0, 0).is_some());
+    }
+
+    #[test]
+    fn v3_commands_all_actions_and_bounded_semantic_logger() {
+        let mut doc = TileDoc::new();
+        let mut fs = MemoryFs::new();
+
+        // Exercise all 8 SemanticAction variants cleanly
+        assert_eq!(
+            dispatch_logged(&mut doc, &mut fs, NID_APP_CTL, 1, Some(SemanticAction::Focus), 100),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            dispatch_logged(&mut doc, &mut fs, NID_TILE_SLIDER, 2, Some(SemanticAction::Adjust("+2")), 120),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_tile, TILE_WALL_CORNER);
+        assert_eq!(
+            dispatch_logged(&mut doc, &mut fs, NID_TILE_SLIDER, 3, Some(SemanticAction::SetValue("15")), 140),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.selected_tile, TILE_TORCH);
+        assert_eq!(
+            dispatch_logged(&mut doc, &mut fs, NID_CANVAS, 4, Some(SemanticAction::Adjust("2")), 160),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.zoom, 2);
+        assert_eq!(
+            dispatch_logged(&mut doc, &mut fs, NID_CANVAS, 5, Some(SemanticAction::Scroll("right")), 180),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.pan_x > 0);
+        assert_eq!(
+            dispatch_logged(&mut doc, &mut fs, NID_CANVAS, 6, Some(SemanticAction::Scroll("reset")), 200),
+            SemanticOutcome::Ok
+        );
+        assert_eq!((doc.pan_x, doc.pan_y), (0, 0));
+
+        // Full NID_APP_CTL command catalog (Command + SetValue fallback)
+        assert_eq!(
+            dispatch_logged(&mut doc, &mut fs, NID_APP_CTL, 10, Some(SemanticAction::SetValue("map.new 16 12")), 300),
+            SemanticOutcome::Ok
+        );
+        assert_eq!((doc.map.width, doc.map.height), (16, 12));
+        assert_eq!(doc.sem_log.last().unwrap().kind, LogKind::Cmd);
+
+        for (idx, cmd) in [
+            "tool autotile",
+            "autotile.mode wall",
+            "autotile 4 4",
+            "layer ground",
+            "tile cobble",
+            "paint 2 2 4",
+            "rect 0 0 3 1",
+            "fill 10 10",
+            "erase 2 2",
+            "solid 5 5 1",
+            "entity.kind portal",
+            "entity 6 6 Portal ExitGate",
+            "entity.remove 6 6",
+            "collision.auto",
+            "layer.vis walls off",
+            "layer.vis walls on",
+            "layer.clear collision",
+            "overlay grid off",
+            "overlay collision on",
+            "overlay entities off",
+            "zoom 2",
+            "pan dx=1 dy=-1",
+            "pan reset",
+            "zoom 1",
+            "map.resize 24 16",
+            "undo",
+            "redo",
+            "path /home/v3_test.tileforge.json",
+            "save",
+            "load",
+            "export tmx",
+            "import tmx",
+            "export ldtk",
+            "export png",
+            "export tileset",
+            "import tileset",
+            "map.showcase",
+            "help",
+            "schema",
+            "status",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let out = dispatch_logged(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                20 + idx as u32,
+                Some(SemanticAction::Command(cmd)),
+                400 + (idx as u64) * 600,
+            );
+            assert_eq!(out, SemanticOutcome::Ok, "command failed: {cmd}");
+        }
+        assert!(doc.status.contains("24x16"));
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "unknown_verb", "tool laser", "layer bogus", "export xml", "map.resize 1 1"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {bad:?}"
+            );
+        }
+
+        // Verify strict logger ring bound, 500ms coalescing, and zero secret leaks
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+        build_semantic_tree(&doc).assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_matches_checked_in_artifact() {
+        let doc = TileDoc::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "tileforge schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        validate_json_syntax(&json).expect("tileforge schema_json must be valid JSON");
+        assert!(json.contains("\"app_id\":\"tileforge\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(json.contains(&needle), "missing command verb {}", cmd.verb);
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        validate_json_syntax(disk).expect("checked-in semantic.schema.json must be valid JSON");
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(disk, json, "checked-in semantic.schema.json must match schema_json(&TileDoc::new())");
     }
 }

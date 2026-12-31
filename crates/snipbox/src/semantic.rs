@@ -1,5 +1,5 @@
-//! Pure host-testable OS-Native Semantic UI tree builder and `OP_SEMANTIC_ACT`
-//! dispatcher for SnipBox.
+//! Pure host-testable OS-Native Semantic UI v3 tree builder, declarative command
+//! schema, and `OP_SEMANTIC_ACT` dispatcher for SnipBox.
 //!
 //! Compiles on BOTH macOS host (`cargo test`) and bare-metal FreeModOS
 //! (`x86_64-unknown-none`). Uses the exact window-local `Rect` geometry painted
@@ -8,17 +8,27 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use app_semantic::{sanitize_utf8, SemanticAction, SemanticOutcome, SemanticTree, VALUE_MAX};
+use app_semantic::{
+    parse_adjust_delta, parse_command_line, parse_kv_arg, sanitize_utf8, verb_eq, CommandSpec,
+    LogActor, Role, SemanticAction, SemanticLogger, SemanticOutcome, SemanticTree, CAP_ADJUST,
+    CAP_INVOKE, CAP_SCROLL, CAP_SET_VALUE, ST_ENABLED, ST_FOCUSED, ST_INTERACTIVE, ST_VISIBLE,
+    VALUE_MAX,
+};
 use gui_core::Rect;
 
-use crate::engine::{extract_variables, AppState, Category, FilterCategory, FocusTarget, StatusKind};
+pub use app_semantic::NID_APP_CTL;
+
+use crate::engine::{
+    extract_variables, normalize_trigger, parse_tags, AppState, Category, FilterCategory,
+    FocusTarget, Snippet, SortMode, StatusKind,
+};
 use crate::layout::{self, MAX_VISIBLE_VARS, SIDEBAR_ROWS};
 
-// --- Stable, Readable Node ID Ranges ---
+// --- Stable, Readable Node ID Ranges (NID_APP_CTL = 1 is reserved) ---
 // 10..29  : Tabs / filter & editor category navigation
 // 30..59  : Toolbar, sidebar, expand, and editor action buttons / toggles
 // 60..79  : Textboxes / variable & editor fields
-// 80..119 : Snippet list container and visible list items
+// 80..119 : Snippet scroll area container and visible list items
 // 120..139: Readable outputs, live expanded result, stats, and status bar
 
 pub const NID_TAB_ALL: u32 = 10;
@@ -75,8 +85,132 @@ pub const NID_EDIT_DETECTED_VARS: u32 = 129;
 
 pub const NID_STATUS: u32 = 130;
 
+/// Complete declarative Semantic Control v3 command surface for SnipBox.
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        verb: "search",
+        args: "<QUERY>|clear",
+        summary: "Set or clear live snippet search filter",
+    },
+    CommandSpec {
+        verb: "filter",
+        args: "<all|ai|shell|email|code|pinned>",
+        summary: "Switch category filter tab",
+    },
+    CommandSpec {
+        verb: "sort",
+        args: "<usage|pinned|alpha|next|prev>",
+        summary: "Set or cycle snippet sort order",
+    },
+    CommandSpec {
+        verb: "select",
+        args: "<id|:trigger|row=N|next|prev>",
+        summary: "Select snippet by ID, trigger, row, or step",
+    },
+    CommandSpec {
+        verb: "scroll",
+        args: "<up|down|page_up|page_down|top|bottom|+N|-N|=N>",
+        summary: "Scroll snippet sidebar list",
+    },
+    CommandSpec {
+        verb: "var",
+        args: "<name|idx>=<VAL>",
+        summary: "Set live template variable value",
+    },
+    CommandSpec {
+        verb: "vars.reset",
+        args: "",
+        summary: "Reset live variables to template defaults",
+    },
+    CommandSpec {
+        verb: "expand",
+        args: "",
+        summary: "Expand active template with current variables",
+    },
+    CommandSpec {
+        verb: "copy",
+        args: "[expanded|raw]",
+        summary: "Copy expanded output or raw template to clipboard",
+    },
+    CommandSpec {
+        verb: "paste",
+        args: "",
+        summary: "Paste clipboard text into focused field",
+    },
+    CommandSpec {
+        verb: "export",
+        args: "",
+        summary: "Export expanded snippet text to expanded.txt",
+    },
+    CommandSpec {
+        verb: "pin",
+        args: "[on|off|toggle]",
+        summary: "Pin or unpin selected snippet",
+    },
+    CommandSpec {
+        verb: "new",
+        args: "[title=<T> trigger=<TR> cat=<C> tags=<TG> body=<B>]",
+        summary: "Open new snippet editor or create snippet directly",
+    },
+    CommandSpec {
+        verb: "edit",
+        args: "",
+        summary: "Open template editor for selected snippet",
+    },
+    CommandSpec {
+        verb: "editor.set",
+        args: "[title=<T>] [trigger=<TR>] [cat=<C>] [tags=<TG>] [body=<B>]",
+        summary: "Update fields in active snippet editor",
+    },
+    CommandSpec {
+        verb: "editor.insert_var",
+        args: "",
+        summary: "Insert {{var=value}} placeholder in editor",
+    },
+    CommandSpec {
+        verb: "editor.save",
+        args: "",
+        summary: "Save active snippet editor changes",
+    },
+    CommandSpec {
+        verb: "editor.cancel",
+        args: "",
+        summary: "Cancel active snippet editor",
+    },
+    CommandSpec {
+        verb: "duplicate",
+        args: "",
+        summary: "Duplicate selected snippet",
+    },
+    CommandSpec {
+        verb: "delete",
+        args: "",
+        summary: "Delete selected snippet",
+    },
+    CommandSpec {
+        verb: "save",
+        args: "",
+        summary: "Persist snippet library to snippets.dat",
+    },
+    CommandSpec {
+        verb: "help",
+        args: "",
+        summary: "List available SnipBox commands in status",
+    },
+    CommandSpec {
+        verb: "schema",
+        args: "",
+        summary: "Report Semantic v3 schema summary",
+    },
+    CommandSpec {
+        verb: "status",
+        args: "",
+        summary: "Refresh full snippet workspace status",
+    },
+];
+
 /// Platform side-effects requested by a semantic action so bare-metal `main.rs`
-/// can perform clipboard/filesystem I/O after `dispatch_semantic_act` releases `&mut client`.
+/// can perform clipboard/filesystem I/O after `dispatch_semantic_act_logged` releases `&mut client`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SemanticSideEffect {
     None,
@@ -85,6 +219,33 @@ pub enum SemanticSideEffect {
     CopyRaw,
     PasteClipboard,
     ExportTxt,
+}
+
+/// Format compact Semantic Control v3 JSON schema (`<= 8 KiB`) for SnipBox.
+pub fn schema_json(state: &AppState, clipboard_hint: Option<&str>) -> String {
+    let tree = build_semantic_tree(state, clipboard_hint);
+    app_semantic::format_schema_json("snipbox", env!("CARGO_PKG_VERSION"), COMMANDS, &tree)
+}
+
+/// Merge entries emitted into a temporary `SemanticLogger` back into `dst`.
+pub fn merge_semantic_log(dst: &mut SemanticLogger, src: &SemanticLogger) {
+    for e in src.entries() {
+        for _ in 0..e.repeat_count.max(1) {
+            dst.record(
+                e.ts_ms,
+                e.node_id,
+                e.act_id,
+                e.kind,
+                e.level,
+                e.actor,
+                e.sensitive,
+                e.no_coalesce,
+                &e.verb,
+                &e.target,
+                &e.detail,
+            );
+        }
+    }
 }
 
 fn filter_tab_id(tab: FilterCategory) -> u32 {
@@ -110,11 +271,42 @@ fn tab_from_id(id: u32) -> Option<FilterCategory> {
     }
 }
 
+fn unquote_if_wrapped(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2 {
+        let b = t.as_bytes();
+        if (b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'') {
+            return &t[1..t.len() - 1];
+        }
+    }
+    t
+}
+
+fn format_status_summary(state: &AppState) -> String {
+    let mode = if state.editor.is_some() {
+        "editor"
+    } else {
+        "expand"
+    };
+    let sel = state
+        .selected_snippet()
+        .map(|s| format!("{} ({})", s.title, s.trigger))
+        .unwrap_or_else(|| String::from("none"));
+    format!(
+        "SnipBox [{}] {}/{} snippets | filter={} sort={} | {}",
+        mode,
+        state.filtered_ids().len(),
+        state.snippets.len(),
+        state.filter.label(),
+        state.sort.label(),
+        sel
+    )
+}
+
 /// Splits a sanitized string into up to two `VALUE_MAX`-byte UTF-8 chunks so an LLM
 /// reading `fmos-bus ui-tree` can read full expanded snippets without Vision screenshots.
 fn split_output_chunks(text: &str) -> (String, String) {
     let first = sanitize_utf8(text, VALUE_MAX);
-    // Find byte offset after the characters consumed by `first` in normalized stream.
     let mut normalized = String::new();
     for ch in text.chars() {
         let mapped = match ch {
@@ -132,9 +324,14 @@ fn split_output_chunks(text: &str) -> (String, String) {
     (first, second)
 }
 
-/// Builds a deterministic, bounded `SemanticTree` reflecting the exact UI painted for `state`.
+/// Builds a deterministic, bounded Semantic Control v3 `SemanticTree` reflecting the
+/// exact UI painted for `state`.
 pub fn build_semantic_tree(state: &AppState, clipboard_hint: Option<&str>) -> SemanticTree {
     let mut tree = SemanticTree::new();
+
+    // 0. Root Command/Action Controller (`NID_APP_CTL = 1`, `Role::Command`).
+    let ctl_summary = format_status_summary(state);
+    tree.app_control(layout::app_control_rect(), "SnipBox Control", &ctl_summary);
 
     // 1. Top Toolbar: Search, Clear Search, Category Filter Tabs, + New, Edit/Preview.
     let sr = layout::search_rect();
@@ -189,9 +386,16 @@ pub fn build_semantic_tree(state: &AppState, clipboard_hint: Option<&str>) -> Se
         is_editing,
     );
 
-    // 2. Left Sidebar: Sort toggle, List container, Visible Snippet Rows, Pager buttons.
+    // 2. Left Sidebar: Sort toggle, ScrollArea container, Visible Snippet Rows, Pager buttons.
     let sort_label = format!("Sort: {}", state.sort.label());
-    tree.button(NID_BTN_SORT, layout::sort_toggle_rect(), &sort_label, true, false);
+    tree.push(
+        NID_BTN_SORT,
+        Role::Button,
+        ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_INVOKE | CAP_ADJUST,
+        layout::sort_toggle_rect(),
+        &sort_label,
+        state.sort.label(),
+    );
 
     let ids = state.filtered_ids();
     let total = ids.len();
@@ -203,8 +407,10 @@ pub fn build_semantic_tree(state: &AppState, clipboard_hint: Option<&str>) -> Se
         let end = (state.list_scroll + SIDEBAR_ROWS).min(total);
         format!("{}-{} of {} snippets", start, end, total)
     };
-    tree.list(
+    tree.push(
         NID_LIST_SNIPPETS,
+        Role::ScrollArea,
+        ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_SCROLL | CAP_ADJUST,
         layout::sidebar_panel_rect(),
         "Snippets List",
         &list_summary,
@@ -212,10 +418,14 @@ pub fn build_semantic_tree(state: &AppState, clipboard_hint: Option<&str>) -> Se
 
     if visible_rows == 0 {
         let panel = layout::sidebar_panel_rect();
-        tree.label(
+        tree.push_child(
             NID_LIST_EMPTY,
+            NID_LIST_SNIPPETS,
+            Role::Label,
+            ST_VISIBLE,
             Rect::from_xywh(panel.left + 14, panel.top + 56, panel.width() - 28, 44),
             "No matching snippets",
+            "",
         );
     } else {
         for slot in 0..visible_rows {
@@ -234,8 +444,9 @@ pub fn build_semantic_tree(state: &AppState, clipboard_hint: Option<&str>) -> Se
                 vcount,
                 snip.use_count
             );
-            tree.list_item(
+            tree.list_item_in(
                 NID_SNIPPET_ROW_BASE + (slot as u32),
+                NID_LIST_SNIPPETS,
                 layout::snippet_row_rect(slot),
                 &row_label,
                 &row_val,
@@ -325,7 +536,7 @@ pub fn build_semantic_tree(state: &AppState, clipboard_hint: Option<&str>) -> Se
             true,
             false,
         );
-        tree.textbox(
+        tree.document(
             NID_EDIT_BODY,
             layout::edit_body_rect(),
             "Template Body",
@@ -452,12 +663,17 @@ pub fn build_semantic_tree(state: &AppState, clipboard_hint: Option<&str>) -> Se
             let spec = &state.var_specs[i];
             let val = state.var_values.get(i).map(|s| s.as_str()).unwrap_or("");
             let label = format!("Variable: {}", spec.name);
-            tree.textbox(
+            let mut st = ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_SET_VALUE | CAP_ADJUST;
+            if state.focus == FocusTarget::VarInput(i) {
+                st |= ST_FOCUSED;
+            }
+            tree.push(
                 NID_INPUT_VAR_BASE + (i as u32),
+                Role::Textbox,
+                st,
                 layout::var_field_rect(i),
                 &label,
                 val,
-                state.focus == FocusTarget::VarInput(i),
             );
         }
 
@@ -469,12 +685,13 @@ pub fn build_semantic_tree(state: &AppState, clipboard_hint: Option<&str>) -> Se
             true,
             false,
         );
-        tree.document(
+        tree.push(
             NID_TEMPLATE_SOURCE,
+            Role::Document,
+            ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_SET_VALUE | CAP_SCROLL | CAP_INVOKE,
             layout::template_body_rect(),
             "Template Source",
             &snip.body,
-            false,
         );
 
         // Live expanded output card.
@@ -499,12 +716,13 @@ pub fn build_semantic_tree(state: &AppState, clipboard_hint: Option<&str>) -> Se
 
         let pb = layout::preview_body_rect();
         let (out_first, out_second) = split_output_chunks(&expanded);
-        tree.document(
+        tree.push(
             NID_EXPANDED_OUTPUT,
+            Role::Document,
+            ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_SCROLL | CAP_INVOKE,
             pb,
             "Live Expanded Output",
             &out_first,
-            false,
         );
         if !out_second.is_empty() {
             tree.label_val(
@@ -522,6 +740,521 @@ pub fn build_semantic_tree(state: &AppState, clipboard_hint: Option<&str>) -> Se
     tree
 }
 
+fn handle_list_scroll_arg(state: &mut AppState, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let total = state.filtered_ids().len();
+    let max_scroll = total.saturating_sub(SIDEBAR_ROWS);
+    let next = if verb_eq(s, "up") {
+        state.list_scroll.saturating_sub(1)
+    } else if verb_eq(s, "down") {
+        (state.list_scroll + 1).min(max_scroll)
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        state.list_scroll.saturating_sub(SIDEBAR_ROWS)
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        (state.list_scroll + SIDEBAR_ROWS).min(max_scroll)
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        0
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        max_scroll
+    } else if let Some(v) =
+        parse_adjust_delta(s, state.list_scroll as i32, 1, 0, max_scroll as i32)
+    {
+        v.max(0) as usize
+    } else {
+        return SemanticOutcome::Unsupported;
+    };
+    state.list_scroll = next;
+    let start = if total == 0 { 0 } else { state.list_scroll + 1 };
+    let end = (state.list_scroll + SIDEBAR_ROWS).min(total);
+    state.set_status(
+        StatusKind::Info,
+        format!("Showing snippets {}-{} of {}", start, end, total),
+    );
+    SemanticOutcome::Ok
+}
+
+/// Execute a Semantic Control v3 command string against SnipBox state.
+pub fn execute_command(state: &mut AppState, raw: &str) -> (SemanticOutcome, SemanticSideEffect) {
+    let (verb, args) = parse_command_line(raw);
+    if verb.is_empty() {
+        return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "search") {
+        let q = unquote_if_wrapped(args);
+        if q.is_empty() || verb_eq(q, "clear") {
+            state.set_search("");
+            state
+                .sem_log
+                .log_cmd(0, LogActor::Agent, 0, "search", "clear", "");
+        } else {
+            state.set_search(q);
+            state.sem_log.log_cmd(0, LogActor::Agent, 0, "search", q, &state.status.clone());
+        }
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "filter") {
+        let Some(cat) = FilterCategory::from_name(args) else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        state.set_filter(cat);
+        state
+            .sem_log
+            .log_cmd(0, LogActor::Agent, 0, "filter", cat.label(), &state.status.clone());
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "sort") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "next") {
+            state.cycle_sort();
+        } else if verb_eq(a, "prev") {
+            state.set_sort(state.sort.prev());
+        } else if let Some(mode) = SortMode::from_name(a) {
+            state.set_sort(mode);
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        let lbl = state.sort.label();
+        state
+            .sem_log
+            .log_cmd(0, LogActor::Agent, 0, "sort", lbl, "ok");
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "select") {
+        let a = unquote_if_wrapped(args);
+        if a.is_empty() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        if verb_eq(a, "next") {
+            state.step_selection(1, SIDEBAR_ROWS);
+        } else if verb_eq(a, "prev") {
+            state.step_selection(-1, SIDEBAR_ROWS);
+        } else if let Some(row_s) = parse_kv_arg(args, "row") {
+            let Ok(row) = row_s.parse::<usize>() else {
+                return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+            };
+            let ids = state.filtered_ids();
+            let Some(&id) = ids.get(state.list_scroll + row) else {
+                return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+            };
+            state.select_snippet(id, true);
+        } else if let Ok(id) = a.parse::<u32>() {
+            if !state.snippets.iter().any(|s| s.id == id) {
+                return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+            }
+            state.select_snippet(id, true);
+        } else {
+            let needle = a.to_ascii_lowercase();
+            let needle_bare = needle.trim_start_matches(':');
+            let found = state
+                .snippets
+                .iter()
+                .find(|s| {
+                    let tl = s.trigger.to_ascii_lowercase();
+                    tl == needle || tl.trim_start_matches(':') == needle_bare
+                })
+                .or_else(|| {
+                    state
+                        .snippets
+                        .iter()
+                        .find(|s| s.title.to_ascii_lowercase().contains(&needle))
+                })
+                .map(|s| s.id);
+            let Some(id) = found else {
+                return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+            };
+            state.select_snippet(id, true);
+        }
+        let target = state
+            .selected_snippet()
+            .map(|s| s.trigger.clone())
+            .unwrap_or_default();
+        state
+            .sem_log
+            .log_cmd(0, LogActor::Agent, 0, "select", &target, "ok");
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "scroll") {
+        let out = handle_list_scroll_arg(state, args);
+        if out == SemanticOutcome::Ok {
+            state
+                .sem_log
+                .log_cmd(0, LogActor::Agent, 0, "scroll", "Snippets List", args.trim());
+        }
+        return (out, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "var") {
+        if state.var_specs.is_empty() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        let trimmed = args.trim();
+        let (key, val) = if let Some(eq) = trimmed.find('=') {
+            (trimmed[..eq].trim(), unquote_if_wrapped(&trimmed[eq + 1..]))
+        } else {
+            let (k, rest) = parse_command_line(trimmed);
+            if k.is_empty() {
+                return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+            }
+            (k, unquote_if_wrapped(rest))
+        };
+        let idx = if let Ok(n) = key.parse::<usize>() {
+            (n < state.var_specs.len()).then_some(n)
+        } else {
+            state
+                .var_specs
+                .iter()
+                .position(|v| v.name.eq_ignore_ascii_case(key))
+        };
+        let Some(i) = idx else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        state.set_var_value(i, val);
+        let vname = state.var_specs[i].name.clone();
+        state
+            .sem_log
+            .log_cmd(0, LogActor::Agent, 0, "var", &vname, val);
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "vars.reset") {
+        if state.var_specs.is_empty() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        state.reset_variables();
+        state
+            .sem_log
+            .log_cmd(0, LogActor::Agent, 0, "vars.reset", "Live Variables", "defaults");
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "expand") {
+        let Some(_) = state.selected_snippet() else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        let (expanded, _, stats) = state.expand_selected(None);
+        let preview = sanitize_utf8(&expanded, 72);
+        state.set_status(
+            StatusKind::Success,
+            format!("Expanded ({}c/{}w): {}", stats.chars, stats.words, preview),
+        );
+        state.sem_log.log_cmd(
+            0,
+            LogActor::Agent,
+            0,
+            "expand",
+            "Live Expanded Output",
+            &format!("{} chars", stats.chars),
+        );
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "copy") {
+        let a = args.trim();
+        let eff = if a.is_empty() || verb_eq(a, "expanded") {
+            SemanticSideEffect::CopyExpanded
+        } else if verb_eq(a, "raw") || verb_eq(a, "template") {
+            SemanticSideEffect::CopyRaw
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        state.sem_log.log_cmd(
+            0,
+            LogActor::Agent,
+            0,
+            "copy",
+            if eff == SemanticSideEffect::CopyRaw { "raw" } else { "expanded" },
+            "clipboard",
+        );
+        return (SemanticOutcome::Ok, eff);
+    }
+
+    if verb_eq(verb, "paste") {
+        state
+            .sem_log
+            .log_cmd(0, LogActor::Agent, 0, "paste", "clipboard", "focused");
+        return (SemanticOutcome::Ok, SemanticSideEffect::PasteClipboard);
+    }
+
+    if verb_eq(verb, "export") {
+        state
+            .sem_log
+            .log_cmd(0, LogActor::Agent, 0, "export", "expanded.txt", "requested");
+        return (SemanticOutcome::Ok, SemanticSideEffect::ExportTxt);
+    }
+
+    if verb_eq(verb, "pin") {
+        let Some(cur_fav) = state.selected_snippet().map(|s| s.favorite) else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        let a = args.trim();
+        let want = if a.is_empty() || verb_eq(a, "toggle") {
+            !cur_fav
+        } else if verb_eq(a, "on") || a == "1" || verb_eq(a, "true") {
+            true
+        } else if verb_eq(a, "off") || a == "0" || verb_eq(a, "false") {
+            false
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        if want != cur_fav {
+            state.toggle_favorite_selected();
+        } else {
+            state.set_status(
+                StatusKind::Info,
+                String::from(if want { "Snippet already pinned" } else { "Snippet already unpinned" }),
+            );
+        }
+        state.sem_log.log_cmd(
+            0,
+            LogActor::Agent,
+            0,
+            "pin",
+            "Pin Snippet",
+            if want { "on" } else { "off" },
+        );
+        return (SemanticOutcome::Ok, SemanticSideEffect::Persist);
+    }
+
+    if verb_eq(verb, "new") {
+        if args.is_empty() {
+            state.start_new_editor();
+            state
+                .sem_log
+                .log_cmd(0, LogActor::Agent, 0, "new", "editor", "opened");
+            return (SemanticOutcome::Ok, SemanticSideEffect::None);
+        }
+        let Some(title) = parse_kv_arg(args, "title").filter(|s| !s.trim().is_empty()) else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        let Some(body) = parse_kv_arg(args, "body").filter(|s| !s.trim().is_empty()) else {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        };
+        let trigger = normalize_trigger(parse_kv_arg(args, "trigger").unwrap_or(":custom"));
+        let category = parse_kv_arg(args, "cat")
+            .or_else(|| parse_kv_arg(args, "category"))
+            .and_then(Category::from_name)
+            .unwrap_or(Category::Ai);
+        let tags = parse_tags(parse_kv_arg(args, "tags").unwrap_or("custom"));
+        let id = state.next_id;
+        state.next_id += 1;
+        state.snippets.push(Snippet {
+            id,
+            title: String::from(title.trim()),
+            trigger: trigger.clone(),
+            category,
+            tags,
+            body: String::from(body),
+            favorite: false,
+            use_count: 0,
+        });
+        state.editor = None;
+        state.dirty = true;
+        state.filter = FilterCategory::All;
+        state.search.clear();
+        state.select_snippet(id, true);
+        state.set_status(
+            StatusKind::Success,
+            format!("Created snippet '{}' ({})", title.trim(), trigger),
+        );
+        state
+            .sem_log
+            .log_cmd(0, LogActor::Agent, 0, "new", &trigger, title.trim());
+        return (SemanticOutcome::Ok, SemanticSideEffect::Persist);
+    }
+
+    if verb_eq(verb, "edit") {
+        state.start_edit_selected();
+        state
+            .sem_log
+            .log_cmd(0, LogActor::Agent, 0, "edit", "editor", "opened");
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "editor.set") {
+        if state.editor.is_none() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        let mut changed = false;
+        if let Some(title) = parse_kv_arg(args, "title") {
+            let clean: String = title.chars().filter(|c| !c.is_control()).take(48).collect();
+            if let Some(ed) = state.editor.as_mut() {
+                ed.title = clean;
+            }
+            changed = true;
+        }
+        if let Some(trig) = parse_kv_arg(args, "trigger") {
+            let clean: String = trig
+                .chars()
+                .filter(|c| !c.is_control() && *c != ' ')
+                .take(20)
+                .collect();
+            if let Some(ed) = state.editor.as_mut() {
+                ed.trigger = clean;
+            }
+            changed = true;
+        }
+        if let Some(cat_s) = parse_kv_arg(args, "cat").or_else(|| parse_kv_arg(args, "category")) {
+            let Some(cat) = Category::from_name(cat_s) else {
+                return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+            };
+            if let Some(ed) = state.editor.as_mut() {
+                ed.category = cat;
+            }
+            changed = true;
+        }
+        if let Some(tags) = parse_kv_arg(args, "tags") {
+            let clean: String = tags.chars().filter(|c| !c.is_control()).take(64).collect();
+            if let Some(ed) = state.editor.as_mut() {
+                ed.tags_text = clean;
+            }
+            changed = true;
+        }
+        if let Some(body) = parse_kv_arg(args, "body") {
+            let clean: String = body
+                .chars()
+                .filter(|c| !c.is_control() || *c == '\n')
+                .take(1200)
+                .collect();
+            if let Some(ed) = state.editor.as_mut() {
+                ed.body = clean;
+            }
+            changed = true;
+        }
+        if !changed {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        state.set_status(StatusKind::Info, String::from("Updated snippet editor fields"));
+        state
+            .sem_log
+            .log_cmd(0, LogActor::Agent, 0, "editor.set", "editor", "updated");
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "editor.insert_var") {
+        if state.editor.is_none() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        state.insert_var_placeholder_in_editor();
+        state
+            .sem_log
+            .log_cmd(0, LogActor::Agent, 0, "editor.insert_var", "Template Body", "inserted");
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "editor.save") {
+        if state.editor.is_none() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        return if state.save_editor() {
+            state
+                .sem_log
+                .log_cmd(0, LogActor::Agent, 0, "editor.save", "snippets.dat", "saved");
+            (SemanticOutcome::Ok, SemanticSideEffect::Persist)
+        } else {
+            (SemanticOutcome::Ok, SemanticSideEffect::None)
+        };
+    }
+
+    if verb_eq(verb, "editor.cancel") {
+        if state.editor.is_none() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        state.cancel_editor();
+        state
+            .sem_log
+            .log_cmd(0, LogActor::Agent, 0, "editor.cancel", "editor", "cancelled");
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "duplicate") || verb_eq(verb, "dup") {
+        if state.selected_snippet().is_none() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        state.duplicate_selected();
+        state
+            .sem_log
+            .log_cmd(0, LogActor::Agent, 0, "duplicate", "snippet", "duplicated");
+        return (SemanticOutcome::Ok, SemanticSideEffect::Persist);
+    }
+
+    if verb_eq(verb, "delete") || verb_eq(verb, "del") {
+        if state.snippets.len() <= 1 || state.selected_snippet().is_none() {
+            return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+        }
+        state.delete_selected();
+        state
+            .sem_log
+            .log_cmd(0, LogActor::Agent, 0, "delete", "snippet", "deleted");
+        return (SemanticOutcome::Ok, SemanticSideEffect::Persist);
+    }
+
+    if verb_eq(verb, "save") {
+        state.dirty = true;
+        state.set_status(
+            StatusKind::Success,
+            String::from("Queued save to /home/.appdata/snipbox/snippets.dat"),
+        );
+        state
+            .sem_log
+            .log_cmd(0, LogActor::Agent, 0, "save", "snippets.dat", "requested");
+        return (SemanticOutcome::Ok, SemanticSideEffect::Persist);
+    }
+
+    if verb_eq(verb, "help") {
+        let mut verbs = String::from("Commands: ");
+        for (i, c) in COMMANDS.iter().enumerate() {
+            if i > 0 {
+                verbs.push_str(", ");
+            }
+            verbs.push_str(c.verb);
+        }
+        state.set_status(StatusKind::Info, verbs);
+        state.sem_log.log_cmd(
+            0,
+            LogActor::Agent,
+            0,
+            "help",
+            "snipbox",
+            &format!("{} commands", COMMANDS.len()),
+        );
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "schema") {
+        let js = schema_json(state, None);
+        let msg = format!(
+            "Schema v3: snipbox v{} ({} cmds, {} bytes)",
+            env!("CARGO_PKG_VERSION"),
+            COMMANDS.len(),
+            js.len()
+        );
+        state.set_status(StatusKind::Info, msg.clone());
+        state
+            .sem_log
+            .log_cmd(0, LogActor::Agent, 0, "schema", "snipbox", &msg);
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    if verb_eq(verb, "status") {
+        let summary = format_status_summary(state);
+        state.set_status(StatusKind::Info, summary.clone());
+        state
+            .sem_log
+            .log_cmd(0, LogActor::Agent, 0, "status", "snipbox", &summary);
+        return (SemanticOutcome::Ok, SemanticSideEffect::None);
+    }
+
+    (SemanticOutcome::Unsupported, SemanticSideEffect::None)
+}
+
 /// Pure semantic action handler returning both the `SemanticOutcome` and any platform
 /// side-effect (clipboard / persistence / export) to perform in `main.rs`.
 pub fn handle_semantic_act_with_effect(
@@ -529,6 +1262,21 @@ pub fn handle_semantic_act_with_effect(
     node_id: u32,
     action: SemanticAction<'_>,
 ) -> (SemanticOutcome, SemanticSideEffect) {
+    // 0. Root Command/Action Controller (`NID_APP_CTL = 1`), supporting Command + SetValue fallback.
+    if node_id == NID_APP_CTL {
+        return match action {
+            SemanticAction::Command(cmd) | SemanticAction::SetValue(cmd) => {
+                execute_command(state, cmd)
+            }
+            SemanticAction::Focus | SemanticAction::Invoke => {
+                let summary = format_status_summary(state);
+                state.set_status(StatusKind::Info, summary);
+                (SemanticOutcome::Ok, SemanticSideEffect::None)
+            }
+            _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
+        };
+    }
+
     // 1. Always-present filter tabs (10..15).
     if let Some(tab) = tab_from_id(node_id) {
         return match action {
@@ -597,6 +1345,34 @@ pub fn handle_semantic_act_with_effect(
             return match action {
                 SemanticAction::Invoke | SemanticAction::Toggle => {
                     state.cycle_sort();
+                    (SemanticOutcome::Ok, SemanticSideEffect::None)
+                }
+                SemanticAction::Adjust(arg) => {
+                    let s = arg.trim();
+                    if verb_eq(s, "inc") || s.starts_with('+') {
+                        state.cycle_sort();
+                        (SemanticOutcome::Ok, SemanticSideEffect::None)
+                    } else if verb_eq(s, "dec") || s.starts_with('-') {
+                        state.set_sort(state.sort.prev());
+                        (SemanticOutcome::Ok, SemanticSideEffect::None)
+                    } else if let Some(m) = SortMode::from_name(s) {
+                        state.set_sort(m);
+                        (SemanticOutcome::Ok, SemanticSideEffect::None)
+                    } else {
+                        (SemanticOutcome::Unsupported, SemanticSideEffect::None)
+                    }
+                }
+                _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
+            };
+        }
+        NID_LIST_SNIPPETS => {
+            return match action {
+                SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                    (handle_list_scroll_arg(state, arg), SemanticSideEffect::None)
+                }
+                SemanticAction::Focus => {
+                    state.focus = FocusTarget::None;
+                    state.set_status(StatusKind::Info, String::from("Focused snippets list"));
                     (SemanticOutcome::Ok, SemanticSideEffect::None)
                 }
                 _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
@@ -682,7 +1458,6 @@ pub fn handle_semantic_act_with_effect(
                     if state.save_editor() {
                         (SemanticOutcome::Ok, SemanticSideEffect::Persist)
                     } else {
-                        // Status already explains why validation failed (e.g. empty title).
                         (SemanticOutcome::Ok, SemanticSideEffect::None)
                     }
                 }
@@ -764,7 +1539,7 @@ pub fn handle_semantic_act_with_effect(
                     state.set_status(StatusKind::Info, String::from("Updated template body"));
                     (SemanticOutcome::Ok, SemanticSideEffect::None)
                 }
-                SemanticAction::Focus | SemanticAction::Invoke => {
+                SemanticAction::Focus | SemanticAction::Invoke | SemanticAction::Scroll(_) => {
                     state.focus = FocusTarget::EditBody;
                     state.set_status(StatusKind::Info, String::from("Editing template body"));
                     (SemanticOutcome::Ok, SemanticSideEffect::None)
@@ -788,6 +1563,18 @@ pub fn handle_semantic_act_with_effect(
         return match action {
             SemanticAction::SetValue(text) => {
                 state.set_var_value(idx, text);
+                (SemanticOutcome::Ok, SemanticSideEffect::None)
+            }
+            SemanticAction::Adjust(arg) => {
+                let cur = state
+                    .var_values
+                    .get(idx)
+                    .and_then(|v| v.trim().parse::<i32>().ok())
+                    .unwrap_or(0);
+                let Some(next) = parse_adjust_delta(arg, cur, 1, -1_000_000, 1_000_000) else {
+                    return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+                };
+                state.set_var_value(idx, &format!("{}", next));
                 (SemanticOutcome::Ok, SemanticSideEffect::None)
             }
             SemanticAction::Focus | SemanticAction::Invoke => {
@@ -863,10 +1650,42 @@ pub fn handle_semantic_act_with_effect(
                 state.start_edit_selected();
                 (SemanticOutcome::Ok, SemanticSideEffect::None)
             }
+            SemanticAction::SetValue(body) => {
+                let clean: String = body
+                    .chars()
+                    .filter(|c| !c.is_control() || *c == '\n')
+                    .take(1200)
+                    .collect();
+                if clean.trim().is_empty() {
+                    return (SemanticOutcome::Unsupported, SemanticSideEffect::None);
+                }
+                if let Some(snip) = state.selected_snippet_mut() {
+                    snip.body = clean;
+                }
+                state.dirty = true;
+                state.sync_variables_from_selected();
+                state.set_status(StatusKind::Success, String::from("Updated template source"));
+                (SemanticOutcome::Ok, SemanticSideEffect::Persist)
+            }
+            SemanticAction::Focus | SemanticAction::Scroll(_) => {
+                state.set_status(StatusKind::Info, String::from("Viewing template source"));
+                (SemanticOutcome::Ok, SemanticSideEffect::None)
+            }
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
         NID_EXPANDED_OUTPUT => match action {
             SemanticAction::Invoke => (SemanticOutcome::Ok, SemanticSideEffect::CopyExpanded),
+            SemanticAction::Focus | SemanticAction::Scroll(_) => {
+                let (_, _, stats) = state.expand_selected(None);
+                state.set_status(
+                    StatusKind::Info,
+                    format!(
+                        "Expanded output: {} chars, {} words, {} lines",
+                        stats.chars, stats.words, stats.lines
+                    ),
+                );
+                (SemanticOutcome::Ok, SemanticSideEffect::None)
+            }
             _ => (SemanticOutcome::Unsupported, SemanticSideEffect::None),
         },
         _ => (SemanticOutcome::NotFound, SemanticSideEffect::None),
@@ -908,15 +1727,159 @@ pub fn handle_semantic_act(
 mod tests {
     use super::*;
     use crate::layout::{HEIGHT, WIDTH};
-    use app_semantic::{Role, ST_CHECKED, ST_FOCUSED, ST_SELECTED};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, CAP_COMMAND,
+        CAP_SET_VALUE, SCHEMA_JSON_MAX, ST_CHECKED, ST_FOCUSED, ST_SELECTED,
+    };
+
+    fn validate_json(s: &str) -> Result<(), String> {
+        struct P<'a> {
+            b: &'a [u8],
+            i: usize,
+        }
+        impl<'a> P<'a> {
+            fn ws(&mut self) {
+                while self.i < self.b.len()
+                    && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t')
+                {
+                    self.i += 1;
+                }
+            }
+            fn peek(&self) -> Option<u8> {
+                self.b.get(self.i).copied()
+            }
+            fn val(&mut self) -> Result<(), String> {
+                self.ws();
+                match self.peek() {
+                    Some(b'{') => self.obj(),
+                    Some(b'[') => self.arr(),
+                    Some(b'"') => self.str_(),
+                    Some(b'0'..=b'9' | b'-') => self.num(),
+                    Some(b't') if self.b[self.i..].starts_with(b"true") => {
+                        self.i += 4;
+                        Ok(())
+                    }
+                    Some(b'f') if self.b[self.i..].starts_with(b"false") => {
+                        self.i += 5;
+                        Ok(())
+                    }
+                    Some(b'n') if self.b[self.i..].starts_with(b"null") => {
+                        self.i += 4;
+                        Ok(())
+                    }
+                    o => Err(format!("bad token {:?} at {}", o, self.i)),
+                }
+            }
+            fn obj(&mut self) -> Result<(), String> {
+                self.i += 1;
+                self.ws();
+                if self.peek() == Some(b'}') {
+                    self.i += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.ws();
+                    self.str_()?;
+                    self.ws();
+                    if self.peek() != Some(b':') {
+                        return Err(format!("expected ':' at {}", self.i));
+                    }
+                    self.i += 1;
+                    self.val()?;
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b'}') => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        o => return Err(format!("bad obj sep {:?} at {}", o, self.i)),
+                    }
+                }
+            }
+            fn arr(&mut self) -> Result<(), String> {
+                self.i += 1;
+                self.ws();
+                if self.peek() == Some(b']') {
+                    self.i += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.val()?;
+                    self.ws();
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b']') => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        o => return Err(format!("bad arr sep {:?} at {}", o, self.i)),
+                    }
+                }
+            }
+            fn str_(&mut self) -> Result<(), String> {
+                if self.peek() != Some(b'"') {
+                    return Err(format!("expected '\"' at {}", self.i));
+                }
+                self.i += 1;
+                while self.i < self.b.len() {
+                    match self.b[self.i] {
+                        b'"' => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        b'\\' => {
+                            self.i += 2;
+                        }
+                        c if c < 0x20 => return Err(format!("control byte {} at {}", c, self.i)),
+                        _ => self.i += 1,
+                    }
+                }
+                Err(String::from("unterminated string"))
+            }
+            fn num(&mut self) -> Result<(), String> {
+                if self.peek() == Some(b'-') {
+                    self.i += 1;
+                }
+                let start = self.i;
+                while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                    self.i += 1;
+                }
+                if self.i == start {
+                    return Err(format!("bad num at {}", self.i));
+                }
+                Ok(())
+            }
+        }
+        let mut p = P {
+            b: s.as_bytes(),
+            i: 0,
+        };
+        p.val()?;
+        p.ws();
+        if p.i != p.b.len() {
+            return Err(format!("trailing bytes at {}", p.i));
+        }
+        Ok(())
+    }
 
     #[test]
-    fn semantic_tree_valid_in_default_and_alternate_states() {
+    fn semantic_tree_valid_v3_in_default_and_alternate_states() {
         let mut st = AppState::new(None);
 
         // 1. Default Expand state
         let t1 = build_semantic_tree(&st, None);
-        t1.assert_valid(WIDTH as i32, HEIGHT as i32);
+        t1.assert_valid_v3(WIDTH as i32, HEIGHT as i32);
+        let ctl = t1.find(NID_APP_CTL).expect("NID_APP_CTL must exist");
+        assert_eq!(ctl.role, Role::Command);
+        assert_eq!(ctl.label, "SnipBox Control");
+        assert_ne!(ctl.states & CAP_COMMAND, 0);
+        assert_ne!(ctl.states & CAP_SET_VALUE, 0);
+        assert_eq!(t1.find(NID_LIST_SNIPPETS).unwrap().role, Role::ScrollArea);
+        assert_eq!(
+            t1.find(NID_SNIPPET_ROW_BASE).unwrap().parent_id,
+            NID_LIST_SNIPPETS
+        );
         assert!(t1.len() >= 25);
         assert_eq!(t1.find(NID_TAB_ALL).unwrap().states & ST_SELECTED, ST_SELECTED);
         assert!(t1.find(NID_EXPANDED_OUTPUT).unwrap().value.contains("Rust"));
@@ -925,21 +1888,25 @@ mod tests {
         // 2. Filtered + search state (including empty search result state)
         st.set_search("docker");
         let t2 = build_semantic_tree(&st, None);
-        t2.assert_valid(WIDTH as i32, HEIGHT as i32);
+        t2.assert_valid_v3(WIDTH as i32, HEIGHT as i32);
         assert!(t2.find(NID_BTN_SEARCH_CLEAR).is_some());
         assert_eq!(t2.find(NID_INPUT_SEARCH).unwrap().states & ST_FOCUSED, ST_FOCUSED);
 
         st.set_search("zzz_no_match_zzz");
         let t_empty = build_semantic_tree(&st, None);
-        t_empty.assert_valid(WIDTH as i32, HEIGHT as i32);
+        t_empty.assert_valid_v3(WIDTH as i32, HEIGHT as i32);
         assert!(t_empty.find(NID_LIST_EMPTY).is_some());
+        assert_eq!(
+            t_empty.find(NID_LIST_EMPTY).unwrap().parent_id,
+            NID_LIST_SNIPPETS
+        );
         assert!(t_empty.find(NID_SNIPPET_ROW_BASE).is_none());
 
         // 3. Editor Mode state
         st.set_search("");
         st.start_edit_selected();
         let t_edit = build_semantic_tree(&st, None);
-        t_edit.assert_valid(WIDTH as i32, HEIGHT as i32);
+        t_edit.assert_valid_v3(WIDTH as i32, HEIGHT as i32);
         assert!(t_edit.find(NID_EDIT_TITLE).is_some());
         assert!(t_edit.find(NID_EDIT_BODY).is_some());
         assert!(t_edit.find(NID_BTN_EDIT_SAVE).is_some());
@@ -947,7 +1914,7 @@ mod tests {
     }
 
     #[test]
-    fn handle_semantic_act_supports_invoke_select_toggle_set_value_focus_and_not_found() {
+    fn handle_semantic_act_supports_all_eight_actions_and_not_found() {
         let mut st = AppState::new(None);
 
         // Unknown ID -> NotFound
@@ -968,14 +1935,60 @@ mod tests {
             handle_semantic_act(&mut st, NID_INPUT_VAR_BASE, SemanticAction::SetValue("production")),
             SemanticOutcome::Ok
         );
+        // Adjust numeric variable ({{lines=120}} at index 2)
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_INPUT_VAR_BASE + 2, SemanticAction::Adjust("+30")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.var_values[2], "150");
+
         let tree_after_var = build_semantic_tree(&st, None);
-        tree_after_var.assert_valid(WIDTH as i32, HEIGHT as i32);
+        tree_after_var.assert_valid_v3(WIDTH as i32, HEIGHT as i32);
         assert_eq!(tree_after_var.find(NID_INPUT_VAR_BASE).unwrap().value, "production");
         assert!(tree_after_var
             .find(NID_EXPANDED_OUTPUT)
             .unwrap()
             .value
             .contains("compose.production.yml"));
+
+        // Scroll & Adjust on NID_LIST_SNIPPETS
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_LIST_SNIPPETS, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.list_scroll, 1);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_LIST_SNIPPETS, SemanticAction::Scroll("bottom")),
+            SemanticOutcome::Ok
+        );
+        assert!(st.list_scroll > 0);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_LIST_SNIPPETS, SemanticAction::Adjust("min")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.list_scroll, 0);
+
+        // Adjust on NID_BTN_SORT
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_BTN_SORT, SemanticAction::Adjust("inc")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.sort, SortMode::Pinned);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_BTN_SORT, SemanticAction::Adjust("dec")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.sort, SortMode::Usage);
+
+        // Scroll on NID_EXPANDED_OUTPUT and NID_TEMPLATE_SOURCE
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_EXPANDED_OUTPUT, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_TEMPLATE_SOURCE, SemanticAction::Focus),
+            SemanticOutcome::Ok
+        );
 
         // Toggle Pin checkbox
         let was_fav = st.selected_snippet().unwrap().favorite;
@@ -1062,10 +2075,266 @@ mod tests {
     }
 
     #[test]
+    fn app_ctl_commands_and_set_value_fallback_cover_all_features() {
+        let mut st = AppState::new(None);
+
+        // SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::SetValue("select :docker")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.selected_snippet().unwrap().trigger, ":docker");
+
+        // var, expand, copy, export, vars.reset
+        assert_eq!(
+            handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("var env=\"prod-eu\"")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.var_values[0], "prod-eu");
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("expand")),
+            SemanticOutcome::Ok
+        );
+        assert!(st.status.contains("compose.prod-eu.yml"));
+
+        let (o_copy, e_copy) = handle_semantic_act_with_effect(
+            &mut st,
+            NID_APP_CTL,
+            SemanticAction::Command("copy raw"),
+        );
+        assert_eq!((o_copy, e_copy), (SemanticOutcome::Ok, SemanticSideEffect::CopyRaw));
+
+        let (o_exp, e_exp) = handle_semantic_act_with_effect(
+            &mut st,
+            NID_APP_CTL,
+            SemanticAction::Command("export"),
+        );
+        assert_eq!((o_exp, e_exp), (SemanticOutcome::Ok, SemanticSideEffect::ExportTxt));
+
+        let (o_paste, e_paste) = handle_semantic_act_with_effect(
+            &mut st,
+            NID_APP_CTL,
+            SemanticAction::Command("paste"),
+        );
+        assert_eq!(
+            (o_paste, e_paste),
+            (SemanticOutcome::Ok, SemanticSideEffect::PasteClipboard)
+        );
+
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("vars.reset")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.var_values[0], "staging");
+
+        // search, filter, sort, scroll, pin
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("search ssh")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.search, "ssh");
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("search clear")),
+            SemanticOutcome::Ok
+        );
+        assert!(st.search.is_empty());
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("filter shell")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.filter, FilterCategory::Shell);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("filter all")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("sort alpha")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.sort, SortMode::Alpha);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("scroll down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.list_scroll, 1);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("pin off")),
+            SemanticOutcome::Ok
+        );
+        assert!(!st.selected_snippet().unwrap().favorite);
+
+        // Inline new + edit + editor.set + editor.insert_var + editor.save + duplicate + delete + save
+        let before = st.snippets.len();
+        assert_eq!(
+            handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command(
+                    "new title=\"Deploy Note\" trigger=:dep cat=shell tags=ops,k8s body=\"kubectl apply -f {{file=app.yaml}}\""
+                )
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.snippets.len(), before + 1);
+        assert_eq!(st.selected_snippet().unwrap().trigger, ":dep");
+
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("edit")),
+            SemanticOutcome::Ok
+        );
+        assert!(st.editor.is_some());
+        assert_eq!(
+            handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("editor.set title=\"Deploy Note v2\" cat=code")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut st,
+                NID_APP_CTL,
+                SemanticAction::Command("editor.insert_var")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("editor.save")),
+            SemanticOutcome::Ok
+        );
+        assert!(st.editor.is_none());
+        assert_eq!(st.selected_snippet().unwrap().title, "Deploy Note v2");
+        assert_eq!(st.selected_snippet().unwrap().category, Category::Code);
+
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("duplicate")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.snippets.len(), before + 2);
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("delete")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(st.snippets.len(), before + 1);
+
+        let (o_save, e_save) = handle_semantic_act_with_effect(
+            &mut st,
+            NID_APP_CTL,
+            SemanticAction::Command("save"),
+        );
+        assert_eq!((o_save, e_save), (SemanticOutcome::Ok, SemanticSideEffect::Persist));
+
+        // help, schema, status
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("help")),
+            SemanticOutcome::Ok
+        );
+        assert!(st.status.contains("Commands:"));
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("schema")),
+            SemanticOutcome::Ok
+        );
+        assert!(st.status.contains("Schema v3"));
+        assert_eq!(
+            handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command("status")),
+            SemanticOutcome::Ok
+        );
+        assert!(st.status.contains("SnipBox"));
+
+        // Malformed commands return Unsupported cleanly
+        for bad in [
+            "",
+            "bogus_cmd",
+            "filter invalid",
+            "sort bogus",
+            "select :nonexistent",
+            "scroll sideways",
+            "var nope=1",
+            "copy invalid",
+            "pin maybe",
+            "editor.save",
+            "editor.cancel",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut st, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+
+        build_semantic_tree(&st, None).assert_valid_v3(WIDTH as i32, HEIGHT as i32);
+    }
+
+    #[test]
+    fn semantic_logger_dispatch_bounded_and_redacted() {
+        let mut st = AppState::new(None);
+        // Startup lifecycle entry already recorded
+        assert!(st.sem_log.entries().iter().any(|e| e.verb == "app.start"));
+
+        let tree = build_semantic_tree(&st, None);
+        let mut outer_log = core::mem::replace(&mut st.sem_log, SemanticLogger::new("snipbox"));
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            7,
+            Some(SemanticAction::SetValue("filter shell")),
+            &mut outer_log,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut st, nid, act),
+        );
+        merge_semantic_log(&mut outer_log, &st.sem_log);
+        st.sem_log = outer_log;
+
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(st.filter, FilterCategory::Shell);
+        assert!(st.sem_log.entries().iter().any(|e| e.kind == LogKind::Cmd));
+        assert_logger_bounded_and_redacted(&mut st.sem_log);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_and_matches_checked_in_artifact() {
+        let st = AppState::new(None);
+        let json = schema_json(&st, None);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        validate_json(&json).expect("schema_json must produce strictly valid JSON");
+        assert!(json.contains("\"app_id\":\"snipbox\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(
+                json.contains(&needle),
+                "schema_json missing command verb {}",
+                cmd.verb
+            );
+        }
+
+        let disk = include_str!("../semantic.schema.json").trim();
+        validate_json(disk).expect("checked-in semantic.schema.json must be valid JSON");
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&AppState::new(None), None)"
+        );
+    }
+
+    #[test]
     fn interactive_labels_are_unique_and_extended_actions_work() {
         let mut st = AppState::new(None);
         let check_unique_labels = |tree: &SemanticTree| {
-            tree.assert_valid(WIDTH as i32, HEIGHT as i32);
+            tree.assert_valid_v3(WIDTH as i32, HEIGHT as i32);
             let mut seen: Vec<&str> = Vec::new();
             for n in tree.nodes() {
                 if (n.states & app_semantic::ST_INTERACTIVE) != 0 {
@@ -1083,7 +2352,6 @@ mod tests {
         // Expand mode (default)
         let t_expand = build_semantic_tree(&st, None);
         check_unique_labels(&t_expand);
-        // Long expanded output exposes continuation chunk so full text is LLM-readable
         assert!(t_expand.find(NID_EXPANDED_OUTPUT_CONT).is_some());
 
         // Paging next and prev via semantic act

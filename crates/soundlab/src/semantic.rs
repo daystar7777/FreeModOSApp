@@ -1,10 +1,18 @@
-//! Cross-target OS-Native Semantic UI tree builder and `OP_SEMANTIC_ACT` dispatcher for SoundLab.
+//! Cross-target OS-Native Semantic UI v3 tree builder, declarative command schema,
+//! and `OP_SEMANTIC_ACT` dispatcher for SoundLab.
 //! Compiles on BOTH host (`cargo test`) and bare-metal `x86_64-unknown-none` (`no_std + alloc`).
 
 #![cfg_attr(not(target_os = "none"), allow(dead_code))]
 
 use alloc::format;
-use app_semantic::{SemanticAction, SemanticOutcome, SemanticTree};
+use alloc::string::String;
+use app_semantic::{
+    parse_adjust_delta, parse_command_line, parse_kv_arg, verb_eq, CommandSpec, LogActor, Role,
+    SemanticAction, SemanticLogger, SemanticOutcome, SemanticTree, CAP_ADJUST, CAP_COMMAND,
+    CAP_SCROLL, CAP_SELECT, CAP_SET_VALUE, ST_ENABLED, ST_FOCUSED, ST_INTERACTIVE, ST_VISIBLE,
+};
+
+pub use app_semantic::NID_APP_CTL;
 
 use crate::{
     engine::{
@@ -18,7 +26,7 @@ use crate::{
 };
 
 // ============================================================================
-// Stable Semantic Node IDs (1..=u32::MAX, unique across active tree)
+// Stable Semantic Node IDs (`NID_APP_CTL = 1` is reserved)
 // ============================================================================
 
 // Sidebar Tabs (10..19)
@@ -108,6 +116,170 @@ const RATE_LABELS: [&str; 3] = [
     "Sample Rate 48 kHz",
 ];
 
+/// Complete declarative Semantic Control v3 command surface for SoundLab.
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        verb: "play",
+        args: "[toggle|on|off]",
+        summary: "Play, pause, or toggle playback",
+    },
+    CommandSpec {
+        verb: "stop",
+        args: "",
+        summary: "Stop playback and rewind",
+    },
+    CommandSpec {
+        verb: "loop",
+        args: "[on|off|toggle]",
+        summary: "Toggle or set loop playback",
+    },
+    CommandSpec {
+        verb: "seek",
+        args: "<TIME>",
+        summary: "Seek playhead (e.g. 1.25s or 500ms)",
+    },
+    CommandSpec {
+        verb: "select",
+        args: "<start-end|all|clear>",
+        summary: "Select waveform range, all, or clear",
+    },
+    CommandSpec {
+        verb: "zoom",
+        args: "<in|out|fit|+N|-N|=0..5>",
+        summary: "Adjust or reset waveform zoom",
+    },
+    CommandSpec {
+        verb: "pan",
+        args: "<left|right|start|end|0..100%>",
+        summary: "Pan zoomed waveform viewport",
+    },
+    CommandSpec {
+        verb: "edit",
+        args: "<trim|cut|silence|fade_in|fade_out|normalize|gain_down|gain_up|reverse>",
+        summary: "Apply waveform edit to selection/clip",
+    },
+    CommandSpec {
+        verb: "gain",
+        args: "<+3|-3|+6|-6>",
+        summary: "Apply gain change in dB",
+    },
+    CommandSpec {
+        verb: "normalize",
+        args: "[0|-1|-3]",
+        summary: "Peak-normalize audio to dBFS target",
+    },
+    CommandSpec {
+        verb: "fx",
+        args: "<dc|lowpass|highpass|echo|softclip|invert|mono|widen>",
+        summary: "Apply DSP filter or audio effect",
+    },
+    CommandSpec {
+        verb: "synth.wave",
+        args: "<sine|square|saw|tri|chord|chirp>",
+        summary: "Select oscillator waveform",
+    },
+    CommandSpec {
+        verb: "synth.freq",
+        args: "<55..4000|+N|-N>",
+        summary: "Set or adjust oscillator Hz",
+    },
+    CommandSpec {
+        verb: "synth.dur",
+        args: "<0.5s..6s|+N|-N>",
+        summary: "Set or adjust oscillator duration",
+    },
+    CommandSpec {
+        verb: "synth.amp",
+        args: "<10..100|+N|-N>",
+        summary: "Set or adjust oscillator amplitude %",
+    },
+    CommandSpec {
+        verb: "synth.rate",
+        args: "<22050|44100|48000>",
+        summary: "Select oscillator sample rate",
+    },
+    CommandSpec {
+        verb: "synth.generate",
+        args: "",
+        summary: "Generate new synthesized audio clip",
+    },
+    CommandSpec {
+        verb: "synth.mix",
+        args: "",
+        summary: "Mix oscillator tone over selection",
+    },
+    CommandSpec {
+        verb: "preset",
+        args: "<0..3>",
+        summary: "Load starter studio audio preset",
+    },
+    CommandSpec {
+        verb: "channels",
+        args: "<split|merged|toggle>",
+        summary: "Switch stereo L/R channel view",
+    },
+    CommandSpec {
+        verb: "undo",
+        args: "",
+        summary: "Undo last audio edit",
+    },
+    CommandSpec {
+        verb: "redo",
+        args: "",
+        summary: "Redo undone audio edit",
+    },
+    CommandSpec {
+        verb: "tab",
+        args: "<synth|fx|files>",
+        summary: "Switch left sidebar tab",
+    },
+    CommandSpec {
+        verb: "files.dir",
+        args: "<home|appdata>",
+        summary: "Browse /home or AppData WAV folder",
+    },
+    CommandSpec {
+        verb: "files.scan",
+        args: "",
+        summary: "Refresh WAV file listing",
+    },
+    CommandSpec {
+        verb: "files.select",
+        args: "<idx|name>",
+        summary: "Select WAV file entry",
+    },
+    CommandSpec {
+        verb: "files.load",
+        args: "[idx|name]",
+        summary: "Load selected or named WAV file",
+    },
+    CommandSpec {
+        verb: "files.delete",
+        args: "",
+        summary: "Delete selected AppData WAV file",
+    },
+    CommandSpec {
+        verb: "export",
+        args: "[name=<FILE.wav>]",
+        summary: "Save 16-bit PCM WAV file",
+    },
+    CommandSpec {
+        verb: "help",
+        args: "",
+        summary: "List SoundLab commands in status",
+    },
+    CommandSpec {
+        verb: "schema",
+        args: "",
+        summary: "Report Semantic v3 schema summary",
+    },
+    CommandSpec {
+        verb: "status",
+        args: "",
+        summary: "Refresh full audio clip status",
+    },
+];
+
 /// Side effects requested by a semantic action that bare-metal `main.rs` executes
 /// (audio stream sync, VFS file list/read/write/delete, session persistence).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +294,47 @@ pub enum SemanticEffect {
     QuickExport,
     LoadSelectedFile,
     DeleteSelectedFile,
+}
+
+/// Format compact Semantic Control v3 JSON schema (`<= 8 KiB`) for SoundLab.
+pub fn schema_json(eng: &SoundLabEngine) -> String {
+    let tree = build_semantic_tree(eng);
+    app_semantic::format_schema_json("soundlab", env!("CARGO_PKG_VERSION"), COMMANDS, &tree)
+}
+
+/// Merge entries emitted into a temporary `SemanticLogger` back into `dst`.
+pub fn merge_semantic_log(dst: &mut SemanticLogger, src: &SemanticLogger) {
+    for e in src.entries() {
+        for _ in 0..e.repeat_count.max(1) {
+            dst.record(
+                e.ts_ms,
+                e.node_id,
+                e.act_id,
+                e.kind,
+                e.level,
+                e.actor,
+                e.sensitive,
+                e.no_coalesce,
+                &e.verb,
+                &e.target,
+                &e.detail,
+            );
+        }
+    }
+}
+
+fn format_status_summary(eng: &SoundLabEngine) -> String {
+    let ch = if eng.clip.channels == 2 { "Stereo" } else { "Mono" };
+    format!(
+        "{} | {} {}Hz {} | {} | Peak {} | Zoom {}x",
+        eng.clip_name,
+        ch,
+        eng.clip.sample_rate,
+        format_short_sec(eng.clip.duration_ms()),
+        if eng.playing { "Playing" } else { "Paused" },
+        format_db_tenths(eng.metrics.peak_db_tenths),
+        eng.zoom_factor()
+    )
 }
 
 fn edit_action_id(action: EditAction) -> u32 {
@@ -180,11 +393,15 @@ fn dsp_semantic_label(fx: DspEffect) -> &'static str {
     }
 }
 
-/// Builds the complete, window-local OS-Native Semantic UI tree from engine state.
+/// Builds the complete, window-local OS-Native Semantic UI v3 tree from engine state.
 pub fn build_semantic_tree(eng: &SoundLabEngine) -> SemanticTree {
     let mut tree = SemanticTree::new();
     let has_audio = eng.clip.frames() > 0;
     let has_sel = eng.selection_range().is_some();
+
+    // --- Root Command/Action Controller (`NID_APP_CTL = 1`, `Role::Command`) ---
+    let ctl_summary = format_status_summary(eng);
+    tree.app_control(layout::app_control_rect(), "SoundLab Control", &ctl_summary);
 
     // --- Top Transport & History Toolbar ---
     let play_label = if eng.playing { "Pause" } else { "Play" };
@@ -326,12 +543,22 @@ pub fn build_semantic_tree(eng: &SoundLabEngine) -> SemanticTree {
                 true,
                 false,
             );
-            tree.textbox(
+            tree.push(
                 ID_FREQ_INPUT,
+                Role::Textbox,
+                ST_VISIBLE
+                    | ST_ENABLED
+                    | ST_INTERACTIVE
+                    | CAP_SET_VALUE
+                    | CAP_ADJUST
+                    | if eng.focused_input == FocusedInput::SynthFreq {
+                        ST_FOCUSED
+                    } else {
+                        0
+                    },
                 layout::freq_value_rect(),
                 "Frequency (Hz)",
                 &freq_val,
-                eng.focused_input == FocusedInput::SynthFreq,
             );
             tree.button(
                 ID_FREQ_UP,
@@ -353,12 +580,22 @@ pub fn build_semantic_tree(eng: &SoundLabEngine) -> SemanticTree {
                 true,
                 false,
             );
-            tree.textbox(
+            tree.push(
                 ID_DUR_INPUT,
+                Role::Textbox,
+                ST_VISIBLE
+                    | ST_ENABLED
+                    | ST_INTERACTIVE
+                    | CAP_SET_VALUE
+                    | CAP_ADJUST
+                    | if eng.focused_input == FocusedInput::SynthDur {
+                        ST_FOCUSED
+                    } else {
+                        0
+                    },
                 layout::dur_value_rect(),
                 "Duration (s)",
                 &dur_val,
-                eng.focused_input == FocusedInput::SynthDur,
             );
             tree.button(
                 ID_DUR_UP,
@@ -380,12 +617,22 @@ pub fn build_semantic_tree(eng: &SoundLabEngine) -> SemanticTree {
                 true,
                 false,
             );
-            tree.textbox(
+            tree.push(
                 ID_AMP_INPUT,
+                Role::Textbox,
+                ST_VISIBLE
+                    | ST_ENABLED
+                    | ST_INTERACTIVE
+                    | CAP_SET_VALUE
+                    | CAP_ADJUST
+                    | if eng.focused_input == FocusedInput::SynthAmp {
+                        ST_FOCUSED
+                    } else {
+                        0
+                    },
                 layout::amp_value_rect(),
                 "Amplitude (%)",
                 &amp_val,
-                eng.focused_input == FocusedInput::SynthAmp,
             );
             tree.button(
                 ID_AMP_UP,
@@ -503,8 +750,10 @@ pub fn build_semantic_tree(eng: &SoundLabEngine) -> SemanticTree {
                 eng.browse_dir.path(),
                 eng.file_entries.len()
             );
-            tree.list(
+            tree.push(
                 ID_FILE_LIST,
+                Role::ScrollArea,
+                ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_SCROLL | CAP_ADJUST,
                 layout::file_list_box_rect(),
                 "WAV File List",
                 &list_summary,
@@ -517,8 +766,9 @@ pub fn build_semantic_tree(eng: &SoundLabEngine) -> SemanticTree {
                     break;
                 };
                 let sz = format_file_size(entry.size);
-                tree.list_item(
+                tree.list_item_in(
                     ID_FILE_ROW_BASE + vis as u32,
+                    ID_FILE_LIST,
                     layout::file_row_rect(vis),
                     &entry.name,
                     &sz,
@@ -574,7 +824,7 @@ pub fn build_semantic_tree(eng: &SoundLabEngine) -> SemanticTree {
         }
     }
 
-    // --- Main Stage Readouts & Interactive Viewport ---
+    // --- Main Stage Readouts & Interactive Canvas / Slider ---
     let ch_str = if eng.clip.channels == 2 {
         "Stereo"
     } else {
@@ -626,20 +876,40 @@ pub fn build_semantic_tree(eng: &SoundLabEngine) -> SemanticTree {
         format_short_sec(cur_ms),
         sel_desc
     );
-    tree.document(
+    tree.push(
         ID_WAVEFORM,
+        Role::Canvas,
+        ST_VISIBLE
+            | ST_ENABLED
+            | ST_INTERACTIVE
+            | CAP_COMMAND
+            | CAP_SCROLL
+            | CAP_ADJUST
+            | CAP_SET_VALUE
+            | CAP_SELECT
+            | if eng.focused_semantic_id == Some(ID_WAVEFORM) {
+                ST_FOCUSED
+            } else {
+                0
+            },
         layout::waveform_rect(),
         "Waveform Viewport",
         &wave_val,
-        eng.focused_semantic_id == Some(ID_WAVEFORM),
     );
 
     let total_f = eng.clip.frames().max(1);
     let p0 = (eng.view_start as u64 * 100) / total_f as u64;
     let p1 = ((eng.view_start + eng.view_len()) as u64 * 100 / total_f as u64).min(100);
     let mini_val = format!("Viewport {}%..{}% ({}x)", p0, p1, eng.zoom_factor());
-    tree.panel(
+    tree.push(
         ID_MINIMAP,
+        Role::Slider,
+        ST_VISIBLE
+            | ST_ENABLED
+            | ST_INTERACTIVE
+            | CAP_ADJUST
+            | CAP_SET_VALUE
+            | CAP_SCROLL,
         layout::minimap_rect(),
         "Overview Minimap",
         &mini_val,
@@ -705,12 +975,810 @@ pub fn build_semantic_tree(eng: &SoundLabEngine) -> SemanticTree {
     tree
 }
 
+fn parse_wave_shape(s: &str) -> Option<WaveShape> {
+    let t = s.trim();
+    if verb_eq(t, "sine") {
+        Some(WaveShape::Sine)
+    } else if verb_eq(t, "square") || verb_eq(t, "sq") {
+        Some(WaveShape::Square)
+    } else if verb_eq(t, "saw") || verb_eq(t, "sawtooth") {
+        Some(WaveShape::Saw)
+    } else if verb_eq(t, "tri") || verb_eq(t, "triangle") {
+        Some(WaveShape::Triangle)
+    } else if verb_eq(t, "chord") {
+        Some(WaveShape::Chord)
+    } else if verb_eq(t, "chirp") || verb_eq(t, "sweep") {
+        Some(WaveShape::Chirp)
+    } else {
+        None
+    }
+}
+
+fn parse_edit_action(s: &str) -> Option<EditAction> {
+    let t = s.trim();
+    if verb_eq(t, "trim") {
+        Some(EditAction::Trim)
+    } else if verb_eq(t, "cut") {
+        Some(EditAction::Cut)
+    } else if verb_eq(t, "silence") {
+        Some(EditAction::Silence)
+    } else if verb_eq(t, "fade_in") || verb_eq(t, "fadein") {
+        Some(EditAction::FadeIn)
+    } else if verb_eq(t, "fade_out") || verb_eq(t, "fadeout") {
+        Some(EditAction::FadeOut)
+    } else if verb_eq(t, "normalize") || verb_eq(t, "norm") {
+        Some(EditAction::Normalize)
+    } else if verb_eq(t, "gain_down") || verb_eq(t, "-3db") {
+        Some(EditAction::GainDown)
+    } else if verb_eq(t, "gain_up") || verb_eq(t, "+3db") {
+        Some(EditAction::GainUp)
+    } else if verb_eq(t, "reverse") || verb_eq(t, "rev") {
+        Some(EditAction::Reverse)
+    } else if verb_eq(t, "select_all") || verb_eq(t, "all") {
+        Some(EditAction::SelectAll)
+    } else if verb_eq(t, "clear_sel") || verb_eq(t, "clear") {
+        Some(EditAction::ClearSel)
+    } else {
+        None
+    }
+}
+
+fn parse_dsp_effect(s: &str) -> Option<DspEffect> {
+    let t = s.trim();
+    if verb_eq(t, "dc") || verb_eq(t, "dc_remove") || verb_eq(t, "dcremove") {
+        Some(DspEffect::DcRemove)
+    } else if verb_eq(t, "lowpass") || verb_eq(t, "low_pass") || verb_eq(t, "lp") || verb_eq(t, "lpf") {
+        Some(DspEffect::LowPass)
+    } else if verb_eq(t, "highpass") || verb_eq(t, "high_pass") || verb_eq(t, "hp") || verb_eq(t, "hpf") {
+        Some(DspEffect::HighPass)
+    } else if verb_eq(t, "echo") || verb_eq(t, "delay") {
+        Some(DspEffect::Echo)
+    } else if verb_eq(t, "softclip") || verb_eq(t, "soft_clip") || verb_eq(t, "clip") || verb_eq(t, "sat") {
+        Some(DspEffect::SoftClip)
+    } else if verb_eq(t, "invert") || verb_eq(t, "invert_phase") || verb_eq(t, "phase") {
+        Some(DspEffect::InvertPhase)
+    } else if verb_eq(t, "mono") || verb_eq(t, "mono_mix") {
+        Some(DspEffect::MonoMix)
+    } else if verb_eq(t, "widen") || verb_eq(t, "stereo_widen") || verb_eq(t, "wide") || verb_eq(t, "stereo") {
+        Some(DspEffect::StereoWiden)
+    } else {
+        None
+    }
+}
+
+fn handle_waveform_scroll(eng: &mut SoundLabEngine, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let step = (eng.view_len() / 4).max(64) as isize;
+    if verb_eq(s, "left") || verb_eq(s, "up") {
+        eng.pan_view_frames(-step);
+        return SemanticOutcome::Ok;
+    }
+    if verb_eq(s, "right") || verb_eq(s, "down") {
+        eng.pan_view_frames(step);
+        return SemanticOutcome::Ok;
+    }
+    if verb_eq(s, "start") || verb_eq(s, "home") || verb_eq(s, "top") {
+        eng.view_start = 0;
+        eng.clamp_view();
+        eng.status_msg = String::from("Viewport at start");
+        eng.status_ok = true;
+        return SemanticOutcome::Ok;
+    }
+    if verb_eq(s, "end") || verb_eq(s, "bottom") {
+        eng.view_start = eng.clip.frames().saturating_sub(eng.view_len());
+        eng.clamp_view();
+        eng.status_msg = String::from("Viewport at end");
+        eng.status_ok = true;
+        return SemanticOutcome::Ok;
+    }
+    if verb_eq(s, "zoom_in") || verb_eq(s, "in") {
+        eng.zoom_in(None);
+        return SemanticOutcome::Ok;
+    }
+    if verb_eq(s, "zoom_out") || verb_eq(s, "out") {
+        eng.zoom_out(None);
+        return SemanticOutcome::Ok;
+    }
+    if verb_eq(s, "fit") || verb_eq(s, "reset") {
+        eng.zoom_fit();
+        return SemanticOutcome::Ok;
+    }
+    handle_minimap_adjust(eng, s)
+}
+
+fn handle_minimap_adjust(eng: &mut SoundLabEngine, raw: &str) -> SemanticOutcome {
+    let s = raw.trim().trim_end_matches('%').trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let total = eng.clip.frames().max(1);
+    let max_start = total.saturating_sub(eng.view_len());
+    let cur_pct = if max_start == 0 {
+        0
+    } else {
+        ((eng.view_start as u64 * 100) / max_start as u64) as i32
+    };
+    let Some(next_pct) = parse_adjust_delta(s, cur_pct, 10, 0, 100) else {
+        return SemanticOutcome::Unsupported;
+    };
+    eng.view_start = ((max_start as u64 * next_pct as u64) / 100) as usize;
+    eng.clamp_view();
+    eng.status_msg = format!("Viewport position {}%", next_pct);
+    eng.status_ok = true;
+    SemanticOutcome::Ok
+}
+
+fn handle_zoom_arg(eng: &mut SoundLabEngine, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    if verb_eq(s, "in") {
+        eng.zoom_in(None);
+        return SemanticOutcome::Ok;
+    }
+    if verb_eq(s, "out") {
+        eng.zoom_out(None);
+        return SemanticOutcome::Ok;
+    }
+    if verb_eq(s, "fit") || verb_eq(s, "reset") {
+        eng.zoom_fit();
+        return SemanticOutcome::Ok;
+    }
+    let Some(next) = parse_adjust_delta(s, eng.zoom_level as i32, 1, 0, 5) else {
+        return SemanticOutcome::Unsupported;
+    };
+    eng.set_zoom_level(next as u8);
+    SemanticOutcome::Ok
+}
+
+fn handle_file_scroll(eng: &mut SoundLabEngine, raw: &str) -> SemanticOutcome {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+    let max_s = eng.file_entries.len().saturating_sub(FILE_VISIBLE_ROWS);
+    let next = if verb_eq(s, "up") {
+        eng.file_scroll.saturating_sub(1)
+    } else if verb_eq(s, "down") {
+        (eng.file_scroll + 1).min(max_s)
+    } else if verb_eq(s, "top") || verb_eq(s, "home") {
+        0
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+        max_s
+    } else if let Some(v) = parse_adjust_delta(s, eng.file_scroll as i32, 1, 0, max_s as i32) {
+        v.max(0) as usize
+    } else {
+        return SemanticOutcome::Unsupported;
+    };
+    eng.file_scroll = next;
+    eng.status_msg = format!("Files scroll {}/{}", eng.file_scroll, max_s);
+    eng.status_ok = true;
+    SemanticOutcome::Ok
+}
+
+/// Execute a Semantic Control v3 command string against `SoundLabEngine`.
+pub fn execute_command(eng: &mut SoundLabEngine, raw: &str) -> (SemanticOutcome, SemanticEffect) {
+    let (verb, args) = parse_command_line(raw);
+    if verb.is_empty() {
+        return (SemanticOutcome::Unsupported, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "play") {
+        if eng.clip.frames() == 0 {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        let a = args.trim();
+        let want = if a.is_empty() || verb_eq(a, "toggle") {
+            !eng.playing
+        } else if verb_eq(a, "on") || a == "1" || verb_eq(a, "start") {
+            true
+        } else if verb_eq(a, "off") || verb_eq(a, "pause") || a == "0" {
+            false
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        eng.clear_input_focus();
+        if eng.playing != want {
+            eng.toggle_play();
+        }
+        eng.sem_log.log_cmd(
+            0,
+            LogActor::Agent,
+            0,
+            "play",
+            "Transport",
+            if eng.playing { "playing" } else { "paused" },
+        );
+        return (SemanticOutcome::Ok, SemanticEffect::SyncAudio);
+    }
+
+    if verb_eq(verb, "stop") {
+        eng.clear_input_focus();
+        eng.stop_playback();
+        eng.sem_log
+            .log_cmd(0, LogActor::Agent, 0, "stop", "Transport", "stopped");
+        return (SemanticOutcome::Ok, SemanticEffect::StopAudio);
+    }
+
+    if verb_eq(verb, "loop") {
+        let a = args.trim();
+        let want = if a.is_empty() || verb_eq(a, "toggle") {
+            !eng.loop_enabled
+        } else if verb_eq(a, "on") || a == "1" || verb_eq(a, "true") {
+            true
+        } else if verb_eq(a, "off") || a == "0" || verb_eq(a, "false") {
+            false
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        eng.loop_enabled = want;
+        eng.status_msg = String::from(if want { "Loop playback ON" } else { "Loop playback OFF" });
+        eng.status_ok = true;
+        eng.sem_log.log_cmd(
+            0,
+            LogActor::Agent,
+            0,
+            "loop",
+            "Loop Playback",
+            if want { "on" } else { "off" },
+        );
+        return (SemanticOutcome::Ok, SemanticEffect::PersistSession);
+    }
+
+    if verb_eq(verb, "seek") {
+        let a = args.trim();
+        if a.is_empty() || a.contains('-') || !eng.apply_waveform_spec(a) {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        eng.sem_log
+            .log_cmd(0, LogActor::Agent, 0, "seek", "Playhead", a);
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "select") {
+        let a = args.trim();
+        if verb_eq(a, "all") {
+            if eng.clip.frames() == 0 {
+                return (SemanticOutcome::Unsupported, SemanticEffect::None);
+            }
+            eng.select_all();
+        } else if verb_eq(a, "clear") || verb_eq(a, "none") {
+            eng.clear_selection();
+        } else if a.contains('-') && eng.apply_waveform_spec(a) {
+            // range selected
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        eng.sem_log
+            .log_cmd(0, LogActor::Agent, 0, "select", "Waveform", a);
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "zoom") {
+        let out = handle_zoom_arg(eng, args);
+        if out == SemanticOutcome::Ok {
+            eng.sem_log
+                .log_cmd(0, LogActor::Agent, 0, "zoom", "Waveform", args.trim());
+        }
+        return (out, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "pan") {
+        let out = handle_waveform_scroll(eng, args);
+        if out == SemanticOutcome::Ok {
+            eng.sem_log
+                .log_cmd(0, LogActor::Agent, 0, "pan", "Waveform", args.trim());
+        }
+        return (out, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "edit") {
+        let Some(act) = parse_edit_action(args) else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        if eng.clip.frames() == 0 {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        if matches!(act, EditAction::Cut | EditAction::ClearSel) && eng.selection_range().is_none()
+        {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        eng.clear_input_focus();
+        eng.playing = false;
+        eng.apply_edit(act);
+        eng.sem_log.log_cmd(
+            0,
+            LogActor::Agent,
+            0,
+            "edit",
+            edit_action_semantic_label(act),
+            &eng.status_msg.clone(),
+        );
+        return (SemanticOutcome::Ok, SemanticEffect::StopAudio);
+    }
+
+    if verb_eq(verb, "gain") {
+        if eng.clip.frames() == 0 {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        let s = args.trim().trim_end_matches("dB").trim_end_matches("db").trim();
+        let db_tenths = match s {
+            "+3" | "3" => 30,
+            "-3" => -30,
+            "+6" | "6" => 60,
+            "-6" => -60,
+            _ => return (SemanticOutcome::Unsupported, SemanticEffect::None),
+        };
+        eng.playing = false;
+        eng.apply_gain_db_tenths(db_tenths);
+        eng.sem_log
+            .log_cmd(0, LogActor::Agent, 0, "gain", "Waveform", args.trim());
+        return (SemanticOutcome::Ok, SemanticEffect::StopAudio);
+    }
+
+    if verb_eq(verb, "normalize") {
+        if eng.clip.frames() == 0 {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        let s = args.trim().trim_end_matches("dB").trim_end_matches("db").trim();
+        let target_tenths = match s {
+            "" | "-1" | "-1.0" => -10,
+            "-3" | "-3.0" => -30,
+            "0" | "0.0" => 0,
+            _ => return (SemanticOutcome::Unsupported, SemanticEffect::None),
+        };
+        eng.playing = false;
+        eng.normalize(target_tenths);
+        eng.sem_log
+            .log_cmd(0, LogActor::Agent, 0, "normalize", "Waveform", &eng.status_msg.clone());
+        return (SemanticOutcome::Ok, SemanticEffect::StopAudio);
+    }
+
+    if verb_eq(verb, "fx") || verb_eq(verb, "dsp") {
+        if eng.clip.frames() == 0 {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        let Some(fx) = parse_dsp_effect(args) else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        eng.clear_input_focus();
+        eng.playing = false;
+        eng.apply_dsp(fx);
+        eng.sem_log
+            .log_cmd(0, LogActor::Agent, 0, "fx", fx.label(), &eng.status_msg.clone());
+        return (SemanticOutcome::Ok, SemanticEffect::StopAudio);
+    }
+
+    if verb_eq(verb, "synth.wave") {
+        let Some(shape) = parse_wave_shape(args) else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        eng.synth.shape = shape;
+        eng.status_msg = format!("Oscillator waveform: {}", shape.label());
+        eng.status_ok = true;
+        eng.sem_log
+            .log_cmd(0, LogActor::Agent, 0, "synth.wave", shape.label(), "ok");
+        return (SemanticOutcome::Ok, SemanticEffect::PersistSession);
+    }
+
+    if verb_eq(verb, "synth.freq") {
+        let s = args.trim();
+        let ok = if s.starts_with('+')
+            || s.starts_with('-')
+            || verb_eq(s, "inc")
+            || verb_eq(s, "dec")
+            || verb_eq(s, "min")
+            || verb_eq(s, "max")
+        {
+            if let Some(next) =
+                parse_adjust_delta(s, eng.synth.freq_hz as i32, 20, 55, 4000)
+            {
+                eng.set_freq_from_str(&format!("{}", next))
+            } else {
+                false
+            }
+        } else {
+            eng.set_freq_from_str(s)
+        };
+        if !ok {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        eng.sem_log.log_cmd(
+            0,
+            LogActor::Agent,
+            0,
+            "synth.freq",
+            "Frequency (Hz)",
+            &format!("{} Hz", eng.synth.freq_hz),
+        );
+        return (SemanticOutcome::Ok, SemanticEffect::PersistSession);
+    }
+
+    if verb_eq(verb, "synth.dur") {
+        let s = args.trim();
+        let ok = if s.starts_with('+')
+            || s.starts_with('-')
+            || verb_eq(s, "inc")
+            || verb_eq(s, "dec")
+            || verb_eq(s, "min")
+            || verb_eq(s, "max")
+        {
+            if let Some(next) =
+                parse_adjust_delta(s, eng.synth.duration_ms as i32, 250, 500, 6000)
+            {
+                eng.set_duration_from_str(&format!("{}ms", next))
+            } else {
+                false
+            }
+        } else {
+            eng.set_duration_from_str(s)
+        };
+        if !ok {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        eng.sem_log.log_cmd(
+            0,
+            LogActor::Agent,
+            0,
+            "synth.dur",
+            "Duration (s)",
+            &format!("{}ms", eng.synth.duration_ms),
+        );
+        return (SemanticOutcome::Ok, SemanticEffect::PersistSession);
+    }
+
+    if verb_eq(verb, "synth.amp") {
+        let s = args.trim().trim_end_matches('%').trim();
+        let ok = if s.starts_with('+')
+            || s.starts_with('-')
+            || verb_eq(s, "inc")
+            || verb_eq(s, "dec")
+            || verb_eq(s, "min")
+            || verb_eq(s, "max")
+        {
+            if let Some(next) =
+                parse_adjust_delta(s, eng.synth.amplitude_pct as i32, 5, 10, 100)
+            {
+                eng.set_amp_from_str(&format!("{}", next))
+            } else {
+                false
+            }
+        } else {
+            eng.set_amp_from_str(s)
+        };
+        if !ok {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        eng.sem_log.log_cmd(
+            0,
+            LogActor::Agent,
+            0,
+            "synth.amp",
+            "Amplitude (%)",
+            &format!("{}%", eng.synth.amplitude_pct),
+        );
+        return (SemanticOutcome::Ok, SemanticEffect::PersistSession);
+    }
+
+    if verb_eq(verb, "synth.rate") {
+        let s = args.trim();
+        let idx = match s {
+            "0" | "22050" | "22k" | "22.05k" => Some(0),
+            "1" | "44100" | "44.1k" | "44k" => Some(1),
+            "2" | "48000" | "48k" => Some(2),
+            _ => None,
+        };
+        let Some(i) = idx else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        eng.synth.rate_index = i;
+        eng.status_msg = format!("Synth rate: {} Hz", SAMPLE_RATES[i]);
+        eng.status_ok = true;
+        eng.sem_log.log_cmd(
+            0,
+            LogActor::Agent,
+            0,
+            "synth.rate",
+            "Sample Rate",
+            &format!("{} Hz", SAMPLE_RATES[i]),
+        );
+        return (SemanticOutcome::Ok, SemanticEffect::PersistSession);
+    }
+
+    if verb_eq(verb, "synth.generate") {
+        eng.clear_input_focus();
+        eng.generate_synth();
+        eng.sem_log.log_cmd(
+            0,
+            LogActor::Agent,
+            0,
+            "synth.generate",
+            &eng.clip_name.clone(),
+            "generated",
+        );
+        return (SemanticOutcome::Ok, SemanticEffect::StopAudioAndPersist);
+    }
+
+    if verb_eq(verb, "synth.mix") {
+        eng.clear_input_focus();
+        eng.playing = false;
+        eng.mix_synth_over();
+        eng.sem_log.log_cmd(
+            0,
+            LogActor::Agent,
+            0,
+            "synth.mix",
+            &eng.clip_name.clone(),
+            "mixed",
+        );
+        return (SemanticOutcome::Ok, SemanticEffect::StopAudio);
+    }
+
+    if verb_eq(verb, "preset") {
+        let Ok(idx) = args.trim().parse::<usize>() else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        if idx >= PRESET_NAMES.len() {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        eng.clear_input_focus();
+        eng.load_preset(idx);
+        eng.sem_log
+            .log_cmd(0, LogActor::Agent, 0, "preset", PRESET_NAMES[idx], "loaded");
+        return (SemanticOutcome::Ok, SemanticEffect::StopAudioAndPersist);
+    }
+
+    if verb_eq(verb, "channels") {
+        if eng.clip.channels != 2 {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        let a = args.trim();
+        let want = if a.is_empty() || verb_eq(a, "toggle") {
+            !eng.split_stereo
+        } else if verb_eq(a, "split") {
+            true
+        } else if verb_eq(a, "merged") || verb_eq(a, "merge") {
+            false
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        eng.split_stereo = want;
+        eng.status_msg = String::from(if want {
+            "View: Split L / R channels"
+        } else {
+            "View: Merged stereo waveform"
+        });
+        eng.status_ok = true;
+        eng.sem_log.log_cmd(
+            0,
+            LogActor::Agent,
+            0,
+            "channels",
+            "Split L/R Channels",
+            if want { "split" } else { "merged" },
+        );
+        return (SemanticOutcome::Ok, SemanticEffect::PersistSession);
+    }
+
+    if verb_eq(verb, "undo") {
+        if eng.undo_count() == 0 {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        eng.playing = false;
+        eng.undo();
+        eng.sem_log
+            .log_cmd(0, LogActor::Agent, 0, "undo", "Audio", &eng.status_msg.clone());
+        return (SemanticOutcome::Ok, SemanticEffect::StopAudio);
+    }
+
+    if verb_eq(verb, "redo") {
+        if eng.redo_count() == 0 {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        eng.playing = false;
+        eng.redo();
+        eng.sem_log
+            .log_cmd(0, LogActor::Agent, 0, "redo", "Audio", &eng.status_msg.clone());
+        return (SemanticOutcome::Ok, SemanticEffect::StopAudio);
+    }
+
+    if verb_eq(verb, "tab") {
+        let a = args.trim();
+        let (tab, eff) = if verb_eq(a, "synth") {
+            (SidebarTab::Synth, SemanticEffect::None)
+        } else if verb_eq(a, "fx") || verb_eq(a, "info") || verb_eq(a, "fxinfo") {
+            (SidebarTab::FxInfo, SemanticEffect::None)
+        } else if verb_eq(a, "files") {
+            (SidebarTab::Files, SemanticEffect::RefreshFiles)
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        eng.clear_input_focus();
+        eng.active_tab = tab;
+        eng.status_msg = format!("Switched to {} tab", a);
+        eng.status_ok = true;
+        eng.sem_log
+            .log_cmd(0, LogActor::Agent, 0, "tab", a, "switched");
+        return (SemanticOutcome::Ok, eff);
+    }
+
+    if verb_eq(verb, "files.dir") {
+        let a = args.trim();
+        let dir = if verb_eq(a, "home") || a == "/home" {
+            BrowseDir::Home
+        } else if verb_eq(a, "appdata") {
+            BrowseDir::AppData
+        } else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        eng.browse_dir = dir;
+        eng.selected_file = None;
+        eng.file_scroll = 0;
+        eng.status_msg = format!("Browsing {}", dir.path());
+        eng.status_ok = true;
+        eng.sem_log
+            .log_cmd(0, LogActor::Agent, 0, "files.dir", dir.path(), "browse");
+        return (SemanticOutcome::Ok, SemanticEffect::RefreshFiles);
+    }
+
+    if verb_eq(verb, "files.scan") {
+        eng.status_msg = format!("Scanning {}...", eng.browse_dir.path());
+        eng.status_ok = true;
+        eng.sem_log
+            .log_cmd(0, LogActor::Agent, 0, "files.scan", eng.browse_dir.path(), "scan");
+        return (SemanticOutcome::Ok, SemanticEffect::RefreshFiles);
+    }
+
+    if verb_eq(verb, "files.select") {
+        let a = args.trim();
+        let found = if let Ok(i) = a.parse::<usize>() {
+            (i < eng.file_entries.len()).then_some(i)
+        } else {
+            let low = a.to_ascii_lowercase();
+            eng.file_entries
+                .iter()
+                .position(|f| f.name.to_ascii_lowercase().contains(&low))
+        };
+        let Some(idx) = found else {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        };
+        eng.selected_file = Some(idx);
+        let nm = eng.file_entries[idx].name.clone();
+        eng.export_name = nm.clone();
+        eng.status_msg = format!("Selected {nm}");
+        eng.status_ok = true;
+        eng.sem_log
+            .log_cmd(0, LogActor::Agent, 0, "files.select", &nm, "selected");
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "files.load") {
+        let a = args.trim();
+        if !a.is_empty() {
+            let found = if let Ok(i) = a.parse::<usize>() {
+                (i < eng.file_entries.len()).then_some(i)
+            } else {
+                let low = a.to_ascii_lowercase();
+                eng.file_entries
+                    .iter()
+                    .position(|f| f.name.to_ascii_lowercase().contains(&low))
+            };
+            let Some(idx) = found else {
+                return (SemanticOutcome::Unsupported, SemanticEffect::None);
+            };
+            eng.selected_file = Some(idx);
+        }
+        if eng.selected_file.is_none() {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        eng.sem_log
+            .log_cmd(0, LogActor::Agent, 0, "files.load", "WAV", "requested");
+        return (SemanticOutcome::Ok, SemanticEffect::LoadSelectedFile);
+    }
+
+    if verb_eq(verb, "files.delete") {
+        if eng.selected_file.is_none() || eng.browse_dir != BrowseDir::AppData {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        eng.sem_log
+            .log_cmd(0, LogActor::Agent, 0, "files.delete", "WAV", "requested");
+        return (SemanticOutcome::Ok, SemanticEffect::DeleteSelectedFile);
+    }
+
+    if verb_eq(verb, "export") || verb_eq(verb, "save") {
+        if eng.clip.frames() == 0 {
+            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+        }
+        if let Some(name) = parse_kv_arg(args, "name") {
+            if !eng.set_export_name_sanitized(name) {
+                return (SemanticOutcome::Unsupported, SemanticEffect::None);
+            }
+        } else if !args.trim().is_empty() {
+            if !eng.set_export_name_sanitized(args.trim().trim_matches('"')) {
+                return (SemanticOutcome::Unsupported, SemanticEffect::None);
+            }
+        }
+        let path = eng.formatted_export_path();
+        eng.status_msg = format!("Saving {}...", path);
+        eng.status_ok = true;
+        eng.sem_log
+            .log_cmd(0, LogActor::Agent, 0, "export", &path, "wav");
+        return (SemanticOutcome::Ok, SemanticEffect::SaveWav);
+    }
+
+    if verb_eq(verb, "help") {
+        let mut verbs = String::from("Commands: ");
+        for (i, c) in COMMANDS.iter().enumerate() {
+            if i > 0 {
+                verbs.push_str(", ");
+            }
+            verbs.push_str(c.verb);
+        }
+        eng.status_msg = verbs;
+        eng.status_ok = true;
+        eng.sem_log.log_cmd(
+            0,
+            LogActor::Agent,
+            0,
+            "help",
+            "soundlab",
+            &format!("{} commands", COMMANDS.len()),
+        );
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "schema") {
+        let js = schema_json(eng);
+        let msg = format!(
+            "Schema v3: soundlab v{} ({} cmds, {} bytes)",
+            env!("CARGO_PKG_VERSION"),
+            COMMANDS.len(),
+            js.len()
+        );
+        eng.status_msg = msg.clone();
+        eng.status_ok = true;
+        eng.sem_log
+            .log_cmd(0, LogActor::Agent, 0, "schema", "soundlab", &msg);
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    if verb_eq(verb, "status") {
+        let summary = format_status_summary(eng);
+        eng.status_msg = summary.clone();
+        eng.status_ok = true;
+        eng.sem_log
+            .log_cmd(0, LogActor::Agent, 0, "status", "soundlab", &summary);
+        return (SemanticOutcome::Ok, SemanticEffect::None);
+    }
+
+    (SemanticOutcome::Unsupported, SemanticEffect::None)
+}
+
 /// Pure host-testable semantic action handler returning outcome + target side effects.
 pub fn handle_semantic_act_with_effects(
     eng: &mut SoundLabEngine,
     node_id: u32,
     action: SemanticAction<'_>,
 ) -> (SemanticOutcome, SemanticEffect) {
+    // --- Root Command/Action Controller (`NID_APP_CTL = 1`) ---
+    if node_id == NID_APP_CTL {
+        return match action {
+            SemanticAction::Command(cmd) | SemanticAction::SetValue(cmd) => {
+                execute_command(eng, cmd)
+            }
+            SemanticAction::Focus | SemanticAction::Invoke => {
+                eng.status_msg = format_status_summary(eng);
+                eng.status_ok = true;
+                (SemanticOutcome::Ok, SemanticEffect::None)
+            }
+            _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
+        };
+    }
+
     let has_audio = eng.clip.frames() > 0;
     let has_sel = eng.selection_range().is_some();
 
@@ -732,7 +1800,7 @@ pub fn handle_semantic_act_with_effects(
                         SidebarTab::FxInfo => ("Switched to FX / Info tab", SemanticEffect::None),
                         SidebarTab::Files => ("Switched to Files tab", SemanticEffect::RefreshFiles),
                     };
-                    eng.status_msg = alloc::string::String::from(msg);
+                    eng.status_msg = String::from(msg);
                     eng.status_ok = true;
                     (SemanticOutcome::Ok, eff)
                 }
@@ -785,7 +1853,7 @@ pub fn handle_semantic_act_with_effects(
                 SemanticAction::Toggle | SemanticAction::Invoke => {
                     eng.clear_input_focus();
                     eng.loop_enabled = !eng.loop_enabled;
-                    eng.status_msg = alloc::string::String::from(if eng.loop_enabled {
+                    eng.status_msg = String::from(if eng.loop_enabled {
                         "Loop playback ON"
                     } else {
                         "Loop playback OFF"
@@ -796,7 +1864,7 @@ pub fn handle_semantic_act_with_effects(
                 SemanticAction::Select => {
                     eng.clear_input_focus();
                     eng.loop_enabled = true;
-                    eng.status_msg = alloc::string::String::from("Loop playback ON");
+                    eng.status_msg = String::from("Loop playback ON");
                     eng.status_ok = true;
                     (SemanticOutcome::Ok, SemanticEffect::PersistSession)
                 }
@@ -937,7 +2005,7 @@ pub fn handle_semantic_act_with_effects(
                 }
                 eng.clear_input_focus();
                 eng.split_stereo = true;
-                eng.status_msg = alloc::string::String::from("View: Split L / R channels");
+                eng.status_msg = String::from("View: Split L / R channels");
                 eng.status_ok = true;
                 (SemanticOutcome::Ok, SemanticEffect::PersistSession)
             }
@@ -949,14 +2017,14 @@ pub fn handle_semantic_act_with_effects(
         };
     }
 
-    // --- Waveform Viewport Document (always present) ---
+    // --- Waveform Canvas & Overview Minimap Slider (always present) ---
     if node_id == ID_WAVEFORM {
         return match action {
             SemanticAction::Focus => {
                 eng.clear_input_focus();
                 eng.focused_semantic_id = Some(ID_WAVEFORM);
                 eng.status_msg =
-                    alloc::string::String::from("Waveform focused — Space Play, Left/Right Seek");
+                    String::from("Waveform focused — Space Play, Left/Right Seek");
                 eng.status_ok = true;
                 (SemanticOutcome::Ok, SemanticEffect::None)
             }
@@ -969,14 +2037,49 @@ pub fn handle_semantic_act_with_effects(
                 eng.select_all();
                 (SemanticOutcome::Ok, SemanticEffect::None)
             }
+            SemanticAction::Scroll(arg) => {
+                eng.clear_input_focus();
+                eng.focused_semantic_id = Some(ID_WAVEFORM);
+                (handle_waveform_scroll(eng, arg), SemanticEffect::None)
+            }
+            SemanticAction::Adjust(arg) => {
+                eng.clear_input_focus();
+                eng.focused_semantic_id = Some(ID_WAVEFORM);
+                (handle_zoom_arg(eng, arg), SemanticEffect::None)
+            }
+            SemanticAction::Command(cmd) => {
+                eng.clear_input_focus();
+                eng.focused_semantic_id = Some(ID_WAVEFORM);
+                if eng.apply_waveform_spec(cmd) {
+                    (SemanticOutcome::Ok, SemanticEffect::None)
+                } else {
+                    execute_command(eng, cmd)
+                }
+            }
             SemanticAction::SetValue(spec) => {
                 eng.clear_input_focus();
                 eng.focused_semantic_id = Some(ID_WAVEFORM);
                 if eng.apply_waveform_spec(spec) {
                     (SemanticOutcome::Ok, SemanticEffect::None)
                 } else {
-                    (SemanticOutcome::Unsupported, SemanticEffect::None)
+                    execute_command(eng, spec)
                 }
+            }
+            _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
+        };
+    }
+
+    if node_id == ID_MINIMAP {
+        return match action {
+            SemanticAction::Adjust(arg) | SemanticAction::SetValue(arg) => {
+                (handle_minimap_adjust(eng, arg), SemanticEffect::None)
+            }
+            SemanticAction::Scroll(arg) => {
+                (handle_waveform_scroll(eng, arg), SemanticEffect::None)
+            }
+            SemanticAction::Focus => {
+                eng.focused_semantic_id = Some(ID_MINIMAP);
+                (SemanticOutcome::Ok, SemanticEffect::None)
             }
             _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
         };
@@ -988,7 +2091,6 @@ pub fn handle_semantic_act_with_effects(
         ID_TIMECODE
             | ID_VU_METER
             | ID_TRACK_INFO
-            | ID_MINIMAP
             | ID_SPECTRUM
             | ID_METRICS_PEAK_RMS
             | ID_METRICS_SELECTION
@@ -1046,6 +2148,20 @@ pub fn handle_semantic_act_with_effects(
                             (SemanticOutcome::Unsupported, SemanticEffect::None)
                         }
                     }
+                    SemanticAction::Adjust(arg) => {
+                        eng.clear_input_focus();
+                        eng.focused_semantic_id = Some(node_id);
+                        let Some(next) =
+                            parse_adjust_delta(arg, eng.synth.freq_hz as i32, 20, 55, 4000)
+                        else {
+                            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+                        };
+                        if eng.set_freq_from_str(&format!("{}", next)) {
+                            (SemanticOutcome::Ok, SemanticEffect::PersistSession)
+                        } else {
+                            (SemanticOutcome::Unsupported, SemanticEffect::None)
+                        }
+                    }
                     _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                 },
                 ID_FREQ_UP => match action {
@@ -1087,6 +2203,24 @@ pub fn handle_semantic_act_with_effects(
                             (SemanticOutcome::Unsupported, SemanticEffect::None)
                         }
                     }
+                    SemanticAction::Adjust(arg) => {
+                        eng.clear_input_focus();
+                        eng.focused_semantic_id = Some(node_id);
+                        let Some(next) = parse_adjust_delta(
+                            arg,
+                            eng.synth.duration_ms as i32,
+                            250,
+                            500,
+                            6000,
+                        ) else {
+                            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+                        };
+                        if eng.set_duration_from_str(&format!("{}ms", next)) {
+                            (SemanticOutcome::Ok, SemanticEffect::PersistSession)
+                        } else {
+                            (SemanticOutcome::Unsupported, SemanticEffect::None)
+                        }
+                    }
                     _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
                 },
                 ID_DUR_UP => match action {
@@ -1123,6 +2257,25 @@ pub fn handle_semantic_act_with_effects(
                         eng.clear_input_focus();
                         eng.focused_semantic_id = Some(node_id);
                         if eng.set_amp_from_str(val) {
+                            (SemanticOutcome::Ok, SemanticEffect::PersistSession)
+                        } else {
+                            (SemanticOutcome::Unsupported, SemanticEffect::None)
+                        }
+                    }
+                    SemanticAction::Adjust(arg) => {
+                        eng.clear_input_focus();
+                        eng.focused_semantic_id = Some(node_id);
+                        let clean = arg.trim().trim_end_matches('%').trim();
+                        let Some(next) = parse_adjust_delta(
+                            clean,
+                            eng.synth.amplitude_pct as i32,
+                            5,
+                            10,
+                            100,
+                        ) else {
+                            return (SemanticOutcome::Unsupported, SemanticEffect::None);
+                        };
+                        if eng.set_amp_from_str(&format!("{}", next)) {
                             (SemanticOutcome::Ok, SemanticEffect::PersistSession)
                         } else {
                             (SemanticOutcome::Unsupported, SemanticEffect::None)
@@ -1284,6 +2437,9 @@ pub fn handle_semantic_act_with_effects(
                 _ => (SemanticOutcome::Unsupported, SemanticEffect::None),
             },
             ID_FILE_LIST => match action {
+                SemanticAction::Scroll(arg) | SemanticAction::Adjust(arg) => {
+                    (handle_file_scroll(eng, arg), SemanticEffect::None)
+                }
                 SemanticAction::Focus => {
                     eng.clear_input_focus();
                     eng.focused_semantic_id = Some(node_id);
@@ -1430,15 +2586,25 @@ mod tests {
     use crate::engine::WavFileEntry;
     use crate::layout::{WIN_H, WIN_W};
     use alloc::{string::String, vec::Vec};
-    use app_semantic::{Role, ST_CHECKED, ST_FOCUSED, ST_SELECTED};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, CAP_COMMAND,
+        CAP_SET_VALUE, SCHEMA_JSON_MAX, ST_CHECKED, ST_FOCUSED, ST_SELECTED,
+    };
 
     #[test]
-    fn test_semantic_tree_valid_across_all_tabs_and_states() {
+    fn test_semantic_tree_valid_v3_across_all_tabs_and_states() {
         let mut eng = SoundLabEngine::new_demo();
 
         // Default state (Synth tab)
         let t_synth = build_semantic_tree(&eng);
-        t_synth.assert_valid(WIN_W as i32, WIN_H as i32);
+        t_synth.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+        let ctl = t_synth.find(NID_APP_CTL).expect("NID_APP_CTL must exist");
+        assert_eq!(ctl.role, Role::Command);
+        assert_eq!(ctl.label, "SoundLab Control");
+        assert_ne!(ctl.states & CAP_COMMAND, 0);
+        assert_ne!(ctl.states & CAP_SET_VALUE, 0);
+        assert_eq!(t_synth.find(ID_WAVEFORM).unwrap().role, Role::Canvas);
+        assert_eq!(t_synth.find(ID_MINIMAP).unwrap().role, Role::Slider);
         assert!(t_synth.len() >= 45 && t_synth.len() <= app_semantic::MAX_NODES);
         assert_eq!(t_synth.find(ID_TAB_SYNTH).unwrap().role, Role::Tab);
         assert_ne!(t_synth.find(ID_TAB_SYNTH).unwrap().states & ST_SELECTED, 0);
@@ -1450,7 +2616,7 @@ mod tests {
         // FX / Info tab
         eng.active_tab = SidebarTab::FxInfo;
         let t_fx = build_semantic_tree(&eng);
-        t_fx.assert_valid(WIN_W as i32, WIN_H as i32);
+        t_fx.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert!(t_fx.find(ID_FX_TELEMETRY).unwrap().value.contains("22050Hz"));
         assert!(t_fx.find(ID_DSP_BASE).is_some());
         assert!(t_fx.find(ID_BTN_GENERATE).is_none());
@@ -1458,7 +2624,8 @@ mod tests {
         // Files tab (empty)
         eng.active_tab = SidebarTab::Files;
         let t_files_empty = build_semantic_tree(&eng);
-        t_files_empty.assert_valid(WIN_W as i32, WIN_H as i32);
+        t_files_empty.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+        assert_eq!(t_files_empty.find(ID_FILE_LIST).unwrap().role, Role::ScrollArea);
         assert!(t_files_empty.find(ID_FILE_ROW_BASE).is_none());
         assert_eq!(
             t_files_empty.find(ID_FILENAME_INPUT).unwrap().value,
@@ -1476,8 +2643,12 @@ mod tests {
         eng.file_scroll = 2;
         eng.selected_file = Some(3);
         let t_files_full = build_semantic_tree(&eng);
-        t_files_full.assert_valid(WIN_W as i32, WIN_H as i32);
+        t_files_full.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert_eq!(t_files_full.find(ID_FILE_ROW_BASE).unwrap().label, "take_02.wav");
+        assert_eq!(
+            t_files_full.find(ID_FILE_ROW_BASE).unwrap().parent_id,
+            ID_FILE_LIST
+        );
         assert_ne!(
             t_files_full.find(ID_FILE_ROW_BASE + 1).unwrap().states & ST_SELECTED,
             0
@@ -1485,17 +2656,17 @@ mod tests {
 
         // Mono preset + zoomed + playing state
         eng.active_tab = SidebarTab::Synth;
-        eng.load_preset(1); // Mono 44.1kHz A440
+        eng.load_preset(1);
         eng.zoom_in(None);
         eng.toggle_play();
         let t_mono = build_semantic_tree(&eng);
-        t_mono.assert_valid(WIN_W as i32, WIN_H as i32);
+        t_mono.assert_valid_v3(WIN_W as i32, WIN_H as i32);
         assert_eq!(t_mono.find(ID_BTN_PLAY_PAUSE).unwrap().label, "Pause");
         assert!(t_mono.find(ID_TRACK_INFO).unwrap().value.contains("Mono"));
     }
 
     #[test]
-    fn test_semantic_act_invoke_select_toggle_set_value_focus_and_not_found() {
+    fn test_semantic_act_all_eight_actions_and_not_found() {
         let mut eng = SoundLabEngine::new_demo();
 
         // Unknown / invalid IDs -> NotFound
@@ -1531,23 +2702,47 @@ mod tests {
         );
         assert!(!eng.split_stereo);
 
-        // SetValue on Synth parameters (Frequency, Duration, Amplitude)
+        // SetValue & Adjust on Synth parameters (Frequency, Duration, Amplitude)
         assert_eq!(
             handle_semantic_act(&mut eng, ID_FREQ_INPUT, SemanticAction::SetValue("880 Hz")),
             SemanticOutcome::Ok
         );
         assert_eq!(eng.synth.freq_hz, 880);
         assert_eq!(
+            handle_semantic_act(&mut eng, ID_FREQ_INPUT, SemanticAction::Adjust("+40")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.synth.freq_hz, 920);
+        assert_eq!(
+            handle_semantic_act(&mut eng, ID_FREQ_INPUT, SemanticAction::SetValue("880 Hz")),
+            SemanticOutcome::Ok
+        );
+
+        assert_eq!(
             handle_semantic_act(&mut eng, ID_DUR_INPUT, SemanticAction::SetValue("3.5s")),
             SemanticOutcome::Ok
         );
         assert_eq!(eng.synth.duration_ms, 3500);
         assert_eq!(
+            handle_semantic_act(&mut eng, ID_DUR_INPUT, SemanticAction::Adjust("-500")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.synth.duration_ms, 3000);
+        assert_eq!(
+            handle_semantic_act(&mut eng, ID_DUR_INPUT, SemanticAction::SetValue("3.5s")),
+            SemanticOutcome::Ok
+        );
+
+        assert_eq!(
             handle_semantic_act(&mut eng, ID_AMP_INPUT, SemanticAction::SetValue("65%")),
             SemanticOutcome::Ok
         );
         assert_eq!(eng.synth.amplitude_pct, 65);
-        // Bad value -> Unsupported
+        assert_eq!(
+            handle_semantic_act(&mut eng, ID_AMP_INPUT, SemanticAction::Adjust("+10")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.synth.amplitude_pct, 75);
         assert_eq!(
             handle_semantic_act(&mut eng, ID_FREQ_INPUT, SemanticAction::SetValue("abc")),
             SemanticOutcome::Unsupported
@@ -1571,12 +2766,26 @@ mod tests {
         assert_eq!(eng.clip.sample_rate, 44_100);
         assert!(eng.clip_name.contains("880hz"));
 
-        // Waveform Viewport SetValue (select range) & Focus
+        // Waveform Viewport SetValue (select range), Adjust (zoom), Scroll (pan), & Focus
         assert_eq!(
             handle_semantic_act(&mut eng, ID_WAVEFORM, SemanticAction::SetValue("0.5s-1.5s")),
             SemanticOutcome::Ok
         );
         assert!(eng.selection_range().is_some());
+        assert_eq!(
+            handle_semantic_act(&mut eng, ID_WAVEFORM, SemanticAction::Adjust("+2")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.zoom_level, 2);
+        assert_eq!(
+            handle_semantic_act(&mut eng, ID_WAVEFORM, SemanticAction::Scroll("right")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut eng, ID_MINIMAP, SemanticAction::Adjust("50%")),
+            SemanticOutcome::Ok
+        );
+        assert!(eng.view_start > 0);
         assert_eq!(
             handle_semantic_act(&mut eng, ID_WAVEFORM, SemanticAction::Focus),
             SemanticOutcome::Ok
@@ -1614,7 +2823,7 @@ mod tests {
         );
         assert!(eng.status_msg.contains("Echo"));
 
-        // Switch to Files tab, Focus & SetValue on Export Filename, Select file row
+        // Switch to Files tab, Scroll file list, Focus & SetValue on Export Filename, Select file row
         assert_eq!(
             handle_semantic_act(&mut eng, ID_TAB_FILES, SemanticAction::Invoke),
             SemanticOutcome::Ok
@@ -1635,16 +2844,23 @@ mod tests {
         );
         assert_eq!(eng.export_name, "master_v2.wav");
 
-        eng.file_entries = Vec::from([WavFileEntry {
-            name: String::from("master_v2.wav"),
-            path: String::from("/home/.appdata/soundlab/master_v2.wav"),
-            size: 128_000,
-        }]);
+        eng.file_entries = (0..10)
+            .map(|i| WavFileEntry {
+                name: format!("master_v{i}.wav"),
+                path: format!("/home/.appdata/soundlab/master_v{i}.wav"),
+                size: 128_000,
+            })
+            .collect();
+        assert_eq!(
+            handle_semantic_act(&mut eng, ID_FILE_LIST, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.file_scroll, 1);
         assert_eq!(
             handle_semantic_act(&mut eng, ID_FILE_ROW_BASE, SemanticAction::Select),
             SemanticOutcome::Ok
         );
-        assert_eq!(eng.selected_file, Some(0));
+        assert_eq!(eng.selected_file, Some(1));
         let (out, eff) =
             handle_semantic_act_with_effects(&mut eng, ID_BTN_SAVE_WAV, SemanticAction::Invoke);
         assert_eq!(out, SemanticOutcome::Ok);
@@ -1662,6 +2878,186 @@ mod tests {
     }
 
     #[test]
+    fn test_app_ctl_commands_logger_and_schema_json() {
+        let mut eng = SoundLabEngine::new_demo();
+        assert!(eng.sem_log.entries().iter().any(|e| e.verb == "app.start"));
+
+        // SetValue fallback + full Command suite on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::SetValue("play on")),
+            SemanticOutcome::Ok
+        );
+        assert!(eng.playing);
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("stop")),
+            SemanticOutcome::Ok
+        );
+        assert!(!eng.playing);
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("loop off")),
+            SemanticOutcome::Ok
+        );
+        assert!(!eng.loop_enabled);
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("seek 1.0s")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(
+                &mut eng,
+                NID_APP_CTL,
+                SemanticAction::Command("select 0.25s-1.25s")
+            ),
+            SemanticOutcome::Ok
+        );
+        assert!(eng.selection_range().is_some());
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("zoom =2")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.zoom_level, 2);
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("pan right")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("edit fade_in")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("gain +3")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("normalize -1")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("fx lowpass")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("fx echo")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("edit trim")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("undo")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("redo")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("synth.wave saw")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.synth.shape, WaveShape::Saw);
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("synth.freq 660")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.synth.freq_hz, 660);
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("synth.dur 2.5s")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.synth.duration_ms, 2500);
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("synth.amp 80")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.synth.amplitude_pct, 80);
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("synth.rate 48000")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.synth.rate_index, 2);
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("synth.generate")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(eng.clip.sample_rate, 48_000);
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("preset 0")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("channels merged")),
+            SemanticOutcome::Ok
+        );
+        assert!(!eng.split_stereo);
+        let (o_exp, e_exp) = handle_semantic_act_with_effects(
+            &mut eng,
+            NID_APP_CTL,
+            SemanticAction::Command("export name=out_clip.wav"),
+        );
+        assert_eq!((o_exp, e_exp), (SemanticOutcome::Ok, SemanticEffect::SaveWav));
+        assert_eq!(eng.export_name, "out_clip.wav");
+
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("help")),
+            SemanticOutcome::Ok
+        );
+        assert!(eng.status_msg.contains("Commands:"));
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("schema")),
+            SemanticOutcome::Ok
+        );
+        assert!(eng.status_msg.contains("Schema v3"));
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("status")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut eng, NID_APP_CTL, SemanticAction::Command("bogus_cmd")),
+            SemanticOutcome::Unsupported
+        );
+
+        // dispatch_action_logged + bounded & redacted logger check
+        let pre = build_semantic_tree(&eng);
+        let mut outer = core::mem::replace(&mut eng.sem_log, SemanticLogger::new("soundlab"));
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            15,
+            Some(SemanticAction::SetValue("fx highpass")),
+            &mut outer,
+            3000,
+            Some(&pre),
+            |nid, act| handle_semantic_act(&mut eng, nid, act),
+        );
+        merge_semantic_log(&mut outer, &eng.sem_log);
+        eng.sem_log = outer;
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert!(eng.sem_log.entries().iter().any(|e| e.kind == LogKind::Cmd));
+        assert_logger_bounded_and_redacted(&mut eng.sem_log);
+
+        // schema_json valid, <= 8 KiB, contains every command verb, matches checked-in file
+        let fresh = SoundLabEngine::new_demo();
+        let json = schema_json(&fresh);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json too large: {} bytes",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"soundlab\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(json.contains(&needle), "missing verb {}", cmd.verb);
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&SoundLabEngine::new_demo())"
+        );
+    }
+
+    #[test]
     fn test_unique_interactive_labels_per_tab() {
         let mut eng = SoundLabEngine::new_demo();
         eng.file_entries = (0..5)
@@ -1675,7 +3071,7 @@ mod tests {
         for tab in [SidebarTab::Synth, SidebarTab::FxInfo, SidebarTab::Files] {
             eng.active_tab = tab;
             let tree = build_semantic_tree(&eng);
-            tree.assert_valid(WIN_W as i32, WIN_H as i32);
+            tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
             let mut seen_labels: Vec<String> = Vec::new();
             for n in tree.nodes() {
                 if (n.states & app_semantic::ST_INTERACTIVE) != 0 {
@@ -1696,7 +3092,7 @@ mod tests {
         let mut eng = SoundLabEngine::new_demo();
         let t0 = build_semantic_tree(&eng);
         let fp0 = t0.fingerprint();
-        assert_eq!(t0.len(), 56);
+        assert_eq!(t0.len(), 57);
 
         // Waveform seek via SetValue
         assert_eq!(
@@ -1707,14 +3103,14 @@ mod tests {
         assert_ne!(t1.fingerprint(), fp0);
         assert!(t1.find(ID_TIMECODE).unwrap().value.contains("00:01.2"));
 
-        // Switch to FX / Info tab via Invoke (also verifies semantic_act_hint "FX / Info")
+        // Switch to FX / Info tab via Invoke
         assert_eq!(
             handle_semantic_act(&mut eng, ID_TAB_FX_INFO, SemanticAction::Invoke),
             SemanticOutcome::Ok
         );
         let t2 = build_semantic_tree(&eng);
-        t2.assert_valid(WIN_W as i32, WIN_H as i32);
-        assert_eq!(t2.len(), 42);
+        t2.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+        assert_eq!(t2.len(), 43);
         assert!(t2.find(ID_STATUS).unwrap().value.contains("FX / Info"));
     }
 }

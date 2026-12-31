@@ -19,7 +19,12 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::Document::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -278,7 +283,7 @@ mod tests {
 
         // Tab 0: Layers & Style
         let tree0 = build_semantic_tree(&doc);
-        tree0.assert_valid(WIN_W, WIN_H);
+        tree0.assert_valid_v3(WIN_W, WIN_H);
         assert!(tree0.len() <= app_semantic::MAX_NODES);
 
         // Tab 1: Files
@@ -288,7 +293,7 @@ mod tests {
         );
         assert_eq!(doc.inspector_tab, InspectorTab::Files);
         let tree1 = build_semantic_tree(&doc);
-        tree1.assert_valid(WIN_W, WIN_H);
+        tree1.assert_valid_v3(WIN_W, WIN_H);
         assert!(tree1.len() <= app_semantic::MAX_NODES);
 
         // Switch back to Layers & Style and drive full vector creation & export via OP_SEMANTIC_ACT
@@ -385,8 +390,8 @@ mod tests {
         assert!(fs.read_file("/home/agent_art.png", 4 * 1024 * 1024).is_ok());
         assert!(fs.read_file("/home/agent_art.pdf", 4 * 1024 * 1024).is_ok());
 
-        // Final tree must remain 100% valid
-        build_semantic_tree(&doc).assert_valid(WIN_W, WIN_H);
+        // Final tree must remain 100% valid v3
+        build_semantic_tree(&doc).assert_valid_v3(WIN_W, WIN_H);
     }
 
     #[test]

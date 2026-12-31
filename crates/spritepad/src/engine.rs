@@ -4,6 +4,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use app_semantic::SemanticLogger;
 
 use crate::layout::MAX_FRAMES;
 use crate::presets::{self, opaque, PaletteKind, PresetKind, TRANSPARENT};
@@ -63,6 +64,25 @@ impl Tool {
             4 => Self::Line,
             5 => Self::Rect,
             _ => Self::Pencil,
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        let s = name.trim();
+        if s.eq_ignore_ascii_case("pencil") || s.eq_ignore_ascii_case("pen") || s.eq_ignore_ascii_case("b") {
+            Some(Self::Pencil)
+        } else if s.eq_ignore_ascii_case("eraser") || s.eq_ignore_ascii_case("erase") || s.eq_ignore_ascii_case("e") {
+            Some(Self::Eraser)
+        } else if s.eq_ignore_ascii_case("bucket") || s.eq_ignore_ascii_case("fill") || s.eq_ignore_ascii_case("g") {
+            Some(Self::Bucket)
+        } else if s.eq_ignore_ascii_case("eyedropper") || s.eq_ignore_ascii_case("picker") || s.eq_ignore_ascii_case("i") {
+            Some(Self::Eyedropper)
+        } else if s.eq_ignore_ascii_case("line") || s.eq_ignore_ascii_case("l") {
+            Some(Self::Line)
+        } else if s.eq_ignore_ascii_case("rect") || s.eq_ignore_ascii_case("rectangle") || s.eq_ignore_ascii_case("r") {
+            Some(Self::Rect)
+        } else {
+            None
         }
     }
 }
@@ -178,6 +198,7 @@ pub struct SpriteEngine {
     pub stroke_color: u32,
     pub stroke_active: bool,
     pub shape_drag: Option<ShapeDrag>,
+    pub sem_log: SemanticLogger,
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
 }
@@ -208,6 +229,7 @@ impl SpriteEngine {
             stroke_color: opaque(0xF472B6),
             stroke_active: false,
             shape_drag: None,
+            sem_log: SemanticLogger::new("spritepad"),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
@@ -321,6 +343,28 @@ impl SpriteEngine {
             self.status = String::from("Invalid hex color (expected #RRGGBB or #RGB)");
             false
         }
+    }
+
+    pub fn set_bg_hex(&mut self, input: &str) -> bool {
+        if let Some(color) = parse_hex_color(input) {
+            self.bg_color = color;
+            self.status = format!("Set BG color #{:06X}", color & 0x00FF_FFFF);
+            true
+        } else {
+            self.status = String::from("Invalid BG hex color (expected #RRGGBB or #RGB)");
+            false
+        }
+    }
+
+    pub fn set_zoom(&mut self, px: i32) {
+        let clamped = px.clamp(min_cell_px(self.width), max_cell_px(self.width));
+        self.cell_px = clamped;
+        self.status = format!("Zoom: {}px/cell", self.cell_px);
+    }
+
+    pub fn set_fps(&mut self, fps: u8) {
+        self.fps = fps.clamp(MIN_FPS, MAX_FPS);
+        self.status = format!("Animation speed: {} FPS", self.fps);
     }
 
     pub fn swap_colors(&mut self) {
@@ -960,6 +1004,43 @@ impl SpriteEngine {
         (sheet_w as u32, sheet_h as u32, pixels)
     }
 
+    /// Encodes all animation frames as a horizontal 32-bit RGBA PNG sprite sheet
+    /// preserving full per-pixel alpha transparency (stored DEFLATE, zero float).
+    pub fn export_spritesheet_png(&self) -> (u32, u32, Vec<u8>) {
+        let sheet_w = (self.width * self.frames.len()) as u32;
+        let sheet_h = self.height as u32;
+        let row_bytes = 1 + (sheet_w as usize) * 4;
+        let mut raw = Vec::with_capacity(row_bytes * (sheet_h as usize));
+        for y in 0..self.height {
+            raw.push(0u8); // PNG filter type 0 (None)
+            for frame in &self.frames {
+                for x in 0..self.width {
+                    let px = frame.get(x, y);
+                    let a = ((px >> 24) & 0xFF) as u8;
+                    let r = ((px >> 16) & 0xFF) as u8;
+                    let g = ((px >> 8) & 0xFF) as u8;
+                    let b = (px & 0xFF) as u8;
+                    raw.extend_from_slice(&[r, g, b, a]);
+                }
+            }
+        }
+        let zlib = zlib_stored(&raw);
+        let mut out = Vec::with_capacity(64 + zlib.len());
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&sheet_w.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&sheet_h.to_be_bytes());
+        ihdr[8] = 8; // bit depth
+        ihdr[9] = 6; // color type RGBA
+        ihdr[10] = 0;
+        ihdr[11] = 0;
+        ihdr[12] = 0;
+        write_png_chunk(&mut out, b"IHDR", &ihdr);
+        write_png_chunk(&mut out, b"IDAT", &zlib);
+        write_png_chunk(&mut out, b"IEND", &[]);
+        (sheet_w, sheet_h, out)
+    }
+
     /// Encodes all animation frames as a horizontal 24-bit Windows BMP sprite sheet.
     pub fn export_spritesheet_bmp(&self) -> Option<(u32, u32, Vec<u8>)> {
         let (w, h, pixels) = self.compose_spritesheet_rgb(0x0018_1E2B);
@@ -1083,6 +1164,67 @@ impl SpriteEngine {
         );
         true
     }
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65521;
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in data {
+        s1 = (s1 + b as u32) % MOD;
+        s2 = (s2 + s1) % MOD;
+    }
+    (s2 << 16) | s1
+}
+
+fn zlib_stored(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + 16);
+    out.push(0x78); // CMF: deflate, 32K window
+    out.push(0x01); // FLG: no dict, check bits
+    let mut off = 0usize;
+    if raw.is_empty() {
+        out.push(1);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    } else {
+        while off < raw.len() {
+            let chunk = (raw.len() - off).min(65535);
+            let is_final = off + chunk >= raw.len();
+            out.push(u8::from(is_final));
+            let len = chunk as u16;
+            let nlen = !len;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(&raw[off..off + chunk]);
+            off += chunk;
+        }
+    }
+    out.extend_from_slice(&adler32(raw).to_be_bytes());
+    out
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let crc = crc32_ieee(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
 }
 
 /// Parses `#RRGGBB`, `RRGGBB`, `#RGB`, `RGB`, or `0xRRGGBB` into an opaque `0xFFRRGGBB` pixel.
@@ -1380,6 +1522,14 @@ mod tests {
         assert_eq!((pw, ph), (64, 16));
         assert!(ppm.starts_with(b"P6\n64 16\n255\n"));
         assert_eq!(ppm.len(), b"P6\n64 16\n255\n".len() + 64 * 16 * 3);
+
+        let (nw, nh, png) = eng.export_spritesheet_png();
+        assert_eq!((nw, nh), (64, 16));
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes([png[16], png[17], png[18], png[19]]), 64);
+        assert_eq!(u32::from_be_bytes([png[20], png[21], png[22], png[23]]), 16);
+        assert!(png.ends_with(b"IEND\xAE\x42\x60\x82"));
     }
 
     #[test]

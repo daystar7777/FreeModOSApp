@@ -1,20 +1,28 @@
-//! OS-Native Semantic UI tree builder and `OP_SEMANTIC_ACT` dispatcher for WordStudio Pro.
+//! OS-Native Semantic Control v3 tree builder, command schema, and `OP_SEMANTIC_ACT`
+//! dispatcher for WordStudio Pro.
 //!
 //! Compiles identically on host (`cargo test`) and bare-metal FreeModOS (`x86_64-unknown-none`).
 
 use alloc::format;
 use alloc::string::String;
-use app_semantic::{sanitize_utf8, SemanticAction, SemanticOutcome, SemanticTree, VALUE_MAX};
+use alloc::vec::Vec;
+use app_semantic::{
+    format_schema_json, parse_adjust_delta, parse_command_line, parse_kv_arg, sanitize_utf8,
+    verb_eq, CommandSpec, Role, SemanticAction, SemanticLogger, SemanticOutcome, SemanticTree,
+    CAP_COMMAND, CAP_INVOKE, CAP_SCROLL, CAP_SELECT, CAP_SET_VALUE, CAP_TOGGLE, ST_ENABLED,
+    ST_FOCUSED, ST_INTERACTIVE, ST_SELECTED, ST_VISIBLE, VALUE_MAX,
+};
+pub use app_semantic::NID_APP_CTL;
 use gui_core::Rect;
 
 use crate::engine::{
     FocusTarget, Layout, PaperTheme, Ribbon1Btn, Ribbon2Btn, SidebarTab, WordStudioState,
     MAX_SIDEBAR_ROWS, PAPER_MARGIN_X, PAPER_OUTER_PAD_Y, PAPER_W,
 };
-use crate::model::{color_label, DocBlock, ParaStyle};
+use crate::model::{color_label, Align, DocBlock, ParaStyle, TEXT_COLORS};
 
 // ===========================================================================
-// Stable Semantic Node IDs
+// Stable Semantic Node IDs (NID_APP_CTL = 1 reserved; 10..=109 unique)
 // ===========================================================================
 
 // Ribbon Row 1 (10..=19)
@@ -62,18 +70,219 @@ pub const ID_BTN_FIND_CLOSE: u32 = 46;
 pub const ID_TAB_OUTLINE: u32 = 50;
 pub const ID_TAB_FILES: u32 = 51;
 pub const ID_BTN_REFRESH_FILES: u32 = 52;
+pub const ID_SIDEBAR_SCROLL: u32 = 53;
 pub const ID_OUTLINE_ITEM_BASE: u32 = 54; // 54..=65
 pub const ID_FILE_ITEM_BASE: u32 = 70; // 70..=81
 
-// Document, Active Block Editor, Status Bar (84..=91)
+// Document, Active Block Editor, Scroll Slider, Status Bar (84..=91)
 pub const ID_DOCUMENT: u32 = 84;
 pub const ID_ACTIVE_EDITOR: u32 = 85;
+pub const ID_SCROLL_SLIDER: u32 = 86;
 pub const ID_STATUS_LEFT: u32 = 90;
 pub const ID_STATUS_RIGHT: u32 = 91;
 
-// Visible viewport blocks (100..=109)
+// Visible non-active viewport blocks (100..=109)
 pub const ID_BLOCK_BASE: u32 = 100;
 pub const MAX_SEMANTIC_BLOCKS: usize = 10;
+
+/// Complete declarative Semantic Control v3 command catalog on `NID_APP_CTL` (`id=1`).
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        verb: "doc.new",
+        args: "",
+        summary: "Create a new blank document",
+    },
+    CommandSpec {
+        verb: "doc.open",
+        args: "<path>",
+        summary: "Open .docx, .md, or .txt document",
+    },
+    CommandSpec {
+        verb: "doc.title",
+        args: "<title>",
+        summary: "Set document title metadata",
+    },
+    CommandSpec {
+        verb: "doc.header",
+        args: "<text>",
+        summary: "Set page layout header text",
+    },
+    CommandSpec {
+        verb: "doc.footer",
+        args: "<text>",
+        summary: "Set page layout footer text",
+    },
+    CommandSpec {
+        verb: "path",
+        args: "<path>",
+        summary: "Set active file path",
+    },
+    CommandSpec {
+        verb: "save",
+        args: "[path]",
+        summary: "Save OOXML .docx document",
+    },
+    CommandSpec {
+        verb: "export",
+        args: "<docx|pdf|html|md>",
+        summary: "Export document as DOCX, PDF, HTML, or MD",
+    },
+    CommandSpec {
+        verb: "files.refresh",
+        args: "",
+        summary: "Refresh /home files list",
+    },
+    CommandSpec {
+        verb: "sidebar",
+        args: "<outline|files>",
+        summary: "Switch Outline or Files sidebar tab",
+    },
+    CommandSpec {
+        verb: "style",
+        args: "<normal|h1|h2|h3|bullet|numbered|quote|code>",
+        summary: "Apply paragraph or heading style",
+    },
+    CommandSpec {
+        verb: "format.bold",
+        args: "[on|off|toggle]",
+        summary: "Set or toggle bold text formatting",
+    },
+    CommandSpec {
+        verb: "format.italic",
+        args: "[on|off|toggle]",
+        summary: "Set or toggle italic text formatting",
+    },
+    CommandSpec {
+        verb: "format.underline",
+        args: "[on|off|toggle]",
+        summary: "Set or toggle underline formatting",
+    },
+    CommandSpec {
+        verb: "format.color",
+        args: "<auto|blue|red|green|violet|amber|next>",
+        summary: "Set or cycle text ink color",
+    },
+    CommandSpec {
+        verb: "align",
+        args: "<left|center|right|next>",
+        summary: "Set or cycle paragraph alignment",
+    },
+    CommandSpec {
+        verb: "block.select",
+        args: "<idx>",
+        summary: "Jump cursor to 0-based block index",
+    },
+    CommandSpec {
+        verb: "block.set",
+        args: "<text>",
+        summary: "Replace active paragraph or table cell text",
+    },
+    CommandSpec {
+        verb: "block.add",
+        args: "[style=<S>] <text>",
+        summary: "Insert styled paragraph after cursor",
+    },
+    CommandSpec {
+        verb: "block.delete",
+        args: "",
+        summary: "Delete active document block",
+    },
+    CommandSpec {
+        verb: "type",
+        args: "<text>",
+        summary: "Insert text at current cursor",
+    },
+    CommandSpec {
+        verb: "table.insert",
+        args: "[rows=<R> cols=<C>]",
+        summary: "Insert bordered table after cursor",
+    },
+    CommandSpec {
+        verb: "table.cell",
+        args: "r=<R> c=<C> [text=<T>]",
+        summary: "Select or edit active table cell",
+    },
+    CommandSpec {
+        verb: "table.add_row",
+        args: "",
+        summary: "Append row to active table",
+    },
+    CommandSpec {
+        verb: "table.add_col",
+        args: "",
+        summary: "Append column to active table",
+    },
+    CommandSpec {
+        verb: "table.del_row",
+        args: "",
+        summary: "Delete active row from table",
+    },
+    CommandSpec {
+        verb: "page.break",
+        args: "",
+        summary: "Insert explicit page break",
+    },
+    CommandSpec {
+        verb: "outline.jump",
+        args: "<idx|title>",
+        summary: "Jump to heading by outline index or title",
+    },
+    CommandSpec {
+        verb: "find",
+        args: "<query>",
+        summary: "Open Find bar and search document",
+    },
+    CommandSpec {
+        verb: "find.next",
+        args: "",
+        summary: "Jump to next search match",
+    },
+    CommandSpec {
+        verb: "replace",
+        args: "find=<A> with=<B> [all]",
+        summary: "Replace current or all matches",
+    },
+    CommandSpec {
+        verb: "find.close",
+        args: "",
+        summary: "Close Find and Replace bar",
+    },
+    CommandSpec {
+        verb: "undo",
+        args: "",
+        summary: "Undo last document change",
+    },
+    CommandSpec {
+        verb: "redo",
+        args: "",
+        summary: "Redo undone document change",
+    },
+    CommandSpec {
+        verb: "theme",
+        args: "<light|dark|toggle>",
+        summary: "Switch Paper Light or Studio Dark theme",
+    },
+    CommandSpec {
+        verb: "scroll",
+        args: "<up|down|top|bottom|+N|-N> [target=doc|sidebar]",
+        summary: "Scroll document canvas or sidebar",
+    },
+    CommandSpec {
+        verb: "help",
+        args: "",
+        summary: "Show WordStudio command summary",
+    },
+    CommandSpec {
+        verb: "schema",
+        args: "",
+        summary: "Report Semantic Control v3 schema metrics",
+    },
+    CommandSpec {
+        verb: "status",
+        args: "",
+        summary: "Refresh document, page, and log status",
+    },
+];
 
 /// Side effects requested by `handle_semantic_act` for the OS event loop (or test harness).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -81,8 +290,52 @@ pub struct SemanticEffects {
     pub refresh_home: bool,
     pub save_docx: bool,
     pub export_pdf: bool,
+    pub export_html: bool,
     pub export_md: bool,
     pub open_path: Option<String>,
+}
+
+/// Format compact Semantic Control v3 JSON schema (`<= 8 KiB`) for WordStudio Pro.
+pub fn schema_json(state: &WordStudioState) -> String {
+    let tree = build_semantic_tree(state);
+    format_schema_json("wordstudio", env!("CARGO_PKG_VERSION"), COMMANDS, &tree)
+}
+
+/// Merge inner domain log entries recorded during a semantic handler back into the main logger.
+pub fn merge_semantic_log(dst: &mut SemanticLogger, src: &SemanticLogger, act_id: u32) {
+    for e in src.entries() {
+        dst.record(
+            e.ts_ms,
+            e.node_id,
+            if e.act_id != 0 { e.act_id } else { act_id },
+            e.kind,
+            e.level,
+            e.actor,
+            e.sensitive,
+            e.no_coalesce,
+            &e.verb,
+            &e.target,
+            &e.detail,
+        );
+    }
+}
+
+fn push_toggle_btn(
+    tree: &mut SemanticTree,
+    id: u32,
+    rect: Rect,
+    label: &str,
+    enabled: bool,
+    selected: bool,
+) {
+    let mut st = ST_VISIBLE | ST_INTERACTIVE | CAP_INVOKE | CAP_TOGGLE;
+    if enabled {
+        st |= ST_ENABLED;
+    }
+    if selected {
+        st |= ST_SELECTED;
+    }
+    tree.push(id, Role::Button, st, rect, label, "");
 }
 
 fn document_summary(state: &WordStudioState) -> String {
@@ -114,12 +367,49 @@ fn document_summary(state: &WordStudioState) -> String {
     sanitize_utf8(&s, VALUE_MAX)
 }
 
+fn visible_other_blocks(state: &WordStudioState) -> Vec<(usize, Rect)> {
+    let vp = Layout::viewport_rect(state.find_bar_open);
+    let lay = state.layout();
+    let paper_x = Layout::paper_left(state.find_bar_open);
+    let content_x = paper_x + PAPER_MARGIN_X;
+    let content_w = PAPER_W - PAPER_MARGIN_X * 2;
+    let mut out = Vec::new();
+    for bl in &lay.blocks {
+        if out.len() >= MAX_SEMANTIC_BLOCKS {
+            break;
+        }
+        if bl.block_idx == state.cursor.block {
+            continue;
+        }
+        let top = vp.top + PAPER_OUTER_PAD_Y + bl.top - state.scroll_y;
+        let rect = Rect::from_xywh(content_x, top, content_w, bl.height).intersect(vp);
+        if rect.width() > 0 && rect.height() > 0 {
+            out.push((bl.block_idx, rect));
+        }
+    }
+    out
+}
+
 pub fn build_semantic_tree(state: &WordStudioState) -> SemanticTree {
     let mut tree = SemanticTree::new();
 
+    // 0. Root Command/Action Controller (`NID_APP_CTL = 1`, titlebar rect)
+    tree.app_control(
+        Layout::app_control_rect(),
+        "WordStudio Pro Control",
+        &document_summary(state),
+    );
+
     // 1. Ribbon Row 1: File & Actions + Path Textbox
-    tree.button(ID_BTN_NEW, Layout::ribbon1_btn(Ribbon1Btn::New), "New Document", true, false);
     tree.button(
+        ID_BTN_NEW,
+        Layout::ribbon1_btn(Ribbon1Btn::New),
+        "New Document",
+        true,
+        false,
+    );
+    push_toggle_btn(
+        &mut tree,
         ID_BTN_OPEN_HOME,
         Layout::ribbon1_btn(Ribbon1Btn::OpenHome),
         "Open /home Files",
@@ -161,14 +451,16 @@ pub fn build_semantic_tree(state: &WordStudioState) -> SemanticTree {
         state.can_redo(),
         false,
     );
-    tree.button(
+    push_toggle_btn(
+        &mut tree,
         ID_BTN_FIND,
         Layout::ribbon1_btn(Ribbon1Btn::Find),
         "Find and Replace",
         true,
         state.find_bar_open,
     );
-    tree.button(
+    push_toggle_btn(
+        &mut tree,
         ID_BTN_THEME,
         Layout::ribbon1_btn(Ribbon1Btn::Theme),
         match state.theme {
@@ -233,21 +525,24 @@ pub fn build_semantic_tree(state: &WordStudioState) -> SemanticTree {
         in_para,
         active_style == Some(ParaStyle::Code),
     );
-    tree.button(
+    push_toggle_btn(
+        &mut tree,
         ID_BTN_BOLD,
         Layout::ribbon2_btn(Ribbon2Btn::Bold),
         "Bold",
         in_para,
         state.typing_fmt.bold,
     );
-    tree.button(
+    push_toggle_btn(
+        &mut tree,
         ID_BTN_ITALIC,
         Layout::ribbon2_btn(Ribbon2Btn::Italic),
         "Italic",
         in_para,
         state.typing_fmt.italic,
     );
-    tree.button(
+    push_toggle_btn(
+        &mut tree,
         ID_BTN_UNDERLINE,
         Layout::ribbon2_btn(Ribbon2Btn::Underline),
         "Underline",
@@ -255,7 +550,8 @@ pub fn build_semantic_tree(state: &WordStudioState) -> SemanticTree {
         state.typing_fmt.underline,
     );
     let col_lbl = format!("Text Color: {}", color_label(state.typing_fmt.color_xrgb));
-    tree.button(
+    push_toggle_btn(
+        &mut tree,
         ID_BTN_COLOR,
         Layout::ribbon2_btn(Ribbon2Btn::Color),
         &col_lbl,
@@ -277,7 +573,8 @@ pub fn build_semantic_tree(state: &WordStudioState) -> SemanticTree {
         active_style == Some(ParaStyle::Numbered),
     );
     let align_lbl = format!("Align: {}", state.active_align().short_label());
-    tree.button(
+    push_toggle_btn(
+        &mut tree,
         ID_BTN_ALIGN,
         Layout::ribbon2_btn(Ribbon2Btn::Align),
         &align_lbl,
@@ -363,10 +660,16 @@ pub fn build_semantic_tree(state: &WordStudioState) -> SemanticTree {
             !state.find_matches.is_empty(),
             false,
         );
-        tree.button(ID_BTN_FIND_CLOSE, Layout::find_close_rect(), "Close Find Bar", true, false);
+        tree.button(
+            ID_BTN_FIND_CLOSE,
+            Layout::find_close_rect(),
+            "Close Find Bar",
+            true,
+            false,
+        );
     }
 
-    // 4. Left Sidebar: Outline / Files tabs + list entries
+    // 4. Left Sidebar: Outline / Files tabs + ScrollArea + list entries
     tree.tab(
         ID_TAB_OUTLINE,
         Layout::sidebar_tab_rect(SidebarTab::Outline, state.find_bar_open),
@@ -382,19 +685,25 @@ pub fn build_semantic_tree(state: &WordStudioState) -> SemanticTree {
         false,
     );
 
-    let sb = Layout::sidebar_rect(state.find_bar_open);
+    let sb_list = Layout::sidebar_list_rect(state.sidebar_tab, state.find_bar_open);
     match state.sidebar_tab {
         SidebarTab::Outline => {
             let outline = state.outline();
-            let vis = outline.len().saturating_sub(state.sidebar_scroll).min(MAX_SIDEBAR_ROWS);
+            let sb_val = format!("{} headings (scroll {})", outline.len(), state.sidebar_scroll);
+            tree.scrollarea(ID_SIDEBAR_SCROLL, sb_list, "Outline List", &sb_val);
+            let vis = outline
+                .len()
+                .saturating_sub(state.sidebar_scroll)
+                .min(MAX_SIDEBAR_ROWS);
             for slot in 0..vis {
                 let item = &outline[state.sidebar_scroll + slot];
                 let r = Layout::sidebar_row_rect(SidebarTab::Outline, state.find_bar_open, slot)
-                    .intersect(sb);
+                    .intersect(sb_list);
                 if r.width() > 0 && r.height() > 0 {
                     let lbl = format!("H{}: {}", item.level, item.title);
-                    tree.list_item(
+                    tree.list_item_in(
                         ID_OUTLINE_ITEM_BASE + slot as u32,
+                        ID_SIDEBAR_SCROLL,
                         r,
                         &lbl,
                         "",
@@ -411,6 +720,12 @@ pub fn build_semantic_tree(state: &WordStudioState) -> SemanticTree {
                 true,
                 false,
             );
+            let sb_val = format!(
+                "{} files (scroll {})",
+                state.home_files.len(),
+                state.sidebar_scroll
+            );
+            tree.scrollarea(ID_SIDEBAR_SCROLL, sb_list, "Home Files List", &sb_val);
             let vis = state
                 .home_files
                 .len()
@@ -419,10 +734,11 @@ pub fn build_semantic_tree(state: &WordStudioState) -> SemanticTree {
             for slot in 0..vis {
                 let f = &state.home_files[state.sidebar_scroll + slot];
                 let r = Layout::sidebar_row_rect(SidebarTab::Files, state.find_bar_open, slot)
-                    .intersect(sb);
+                    .intersect(sb_list);
                 if r.width() > 0 && r.height() > 0 {
-                    tree.list_item(
+                    tree.list_item_in(
                         ID_FILE_ITEM_BASE + slot as u32,
+                        ID_SIDEBAR_SCROLL,
                         r,
                         &f.name,
                         f.kind_badge,
@@ -433,15 +749,33 @@ pub fn build_semantic_tree(state: &WordStudioState) -> SemanticTree {
         }
     }
 
-    // 5. Center Document, Active Paragraph/Cell Editor, and Visible Blocks
+    // 5. Center Document (`Role::Document`), Scroll Slider (`Role::Slider`), Active Editor & Other Visible Blocks
     let vp = Layout::viewport_rect(state.find_bar_open);
     let summary = document_summary(state);
-    tree.document(
+    let mut doc_st =
+        ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_SET_VALUE | CAP_SCROLL | CAP_COMMAND;
+    if state.focus == FocusTarget::Editor {
+        doc_st |= ST_FOCUSED;
+    }
+    tree.push_child(
         ID_DOCUMENT,
+        0,
+        Role::Document,
+        doc_st,
         vp,
         "WordStudio Document",
         &summary,
-        state.focus == FocusTarget::Editor,
+    );
+
+    let max_s = state.max_scroll_y();
+    let scroll_val = format!("{}px / {}px", state.scroll_y, max_s);
+    tree.slider(
+        ID_SCROLL_SLIDER,
+        Layout::scrollbar_rect(state.find_bar_open),
+        "Document Scroll Position",
+        &scroll_val,
+        true,
+        false,
     );
 
     let lay = state.layout();
@@ -449,6 +783,8 @@ pub fn build_semantic_tree(state: &WordStudioState) -> SemanticTree {
     let content_x = paper_x + PAPER_MARGIN_X;
     let content_w = PAPER_W - PAPER_MARGIN_X * 2;
 
+    // Active block textbox inside ID_DOCUMENT; if active block is scrolled off-screen,
+    // anchor in the non-overlapping left desk margin strip inside vp.
     let active_rect = lay
         .blocks
         .get(state.cursor.block)
@@ -457,7 +793,10 @@ pub fn build_semantic_tree(state: &WordStudioState) -> SemanticTree {
             Rect::from_xywh(content_x, top, content_w, bl.height).intersect(vp)
         })
         .filter(|r| r.width() > 0 && r.height() > 0)
-        .unwrap_or_else(|| Rect::from_xywh(vp.left + 8, vp.top + 8, vp.width() - 16, 28));
+        .unwrap_or_else(|| {
+            let margin_w = (paper_x - vp.left - 4).max(16);
+            Rect::from_xywh(vp.left + 2, vp.top + 2, margin_w, 24)
+        });
 
     let editor_label = match state.active_block() {
         DocBlock::Paragraph(p) => format!("Active {} Block", p.style.short_label()),
@@ -469,47 +808,46 @@ pub fn build_semantic_tree(state: &WordStudioState) -> SemanticTree {
         DocBlock::PageBreak => String::from("Page Break"),
     };
     let active_val = state.active_text();
-    tree.textbox(
+    let mut act_st = ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_SET_VALUE | ST_SELECTED;
+    if state.focus == FocusTarget::Editor {
+        act_st |= ST_FOCUSED;
+    }
+    tree.push_child(
         ID_ACTIVE_EDITOR,
+        ID_DOCUMENT,
+        Role::Textbox,
+        act_st,
         active_rect,
         &editor_label,
         &active_val,
-        state.focus == FocusTarget::Editor,
     );
 
-    // Expose up to 10 visible blocks for direct semantic selection/editing
-    let mut emitted_blocks = 0usize;
-    for bl in &lay.blocks {
-        if emitted_blocks >= MAX_SEMANTIC_BLOCKS {
-            break;
-        }
-        let top = vp.top + PAPER_OUTER_PAD_Y + bl.top - state.scroll_y;
-        let rect = Rect::from_xywh(content_x, top, content_w, bl.height).intersect(vp);
-        if rect.width() <= 0 || rect.height() <= 0 {
-            continue;
-        }
-        let (lbl, val) = match &state.doc.blocks[bl.block_idx] {
+    // Expose up to 10 other visible blocks as non-overlapping children of ID_DOCUMENT
+    for (slot, (bidx, rect)) in visible_other_blocks(state).into_iter().enumerate() {
+        let (lbl, val) = match &state.doc.blocks[bidx] {
             DocBlock::Paragraph(p) => (
-                format!("Block {} ({})", bl.block_idx + 1, p.style.short_label()),
+                format!("Block {} ({})", bidx + 1, p.style.short_label()),
                 p.plain_text(),
             ),
             DocBlock::Table(t) => (
-                format!("Block {} (Table {}x{})", bl.block_idx + 1, t.row_count(), t.col_count()),
+                format!("Block {} (Table {}x{})", bidx + 1, t.row_count(), t.col_count()),
                 t.cell(0, 0).map(String::from).unwrap_or_default(),
             ),
             DocBlock::PageBreak => (
-                format!("Block {} (Page Break)", bl.block_idx + 1),
+                format!("Block {} (Page Break)", bidx + 1),
                 String::from("---"),
             ),
         };
-        tree.list_item(
-            ID_BLOCK_BASE + emitted_blocks as u32,
+        let st = ST_VISIBLE | ST_ENABLED | ST_INTERACTIVE | CAP_SELECT | CAP_INVOKE | CAP_SET_VALUE;
+        tree.push_child(
+            ID_BLOCK_BASE + slot as u32,
+            ID_DOCUMENT,
+            Role::ListItem,
+            st,
             rect,
             &lbl,
             &val,
-            state.cursor.block == bl.block_idx,
         );
-        emitted_blocks += 1;
     }
 
     // 6. Bottom Status Bar
@@ -537,6 +875,617 @@ pub fn build_semantic_tree(state: &WordStudioState) -> SemanticTree {
     tree
 }
 
+fn unquote_if_wrapped(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2 {
+        let b = t.as_bytes();
+        if (b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'') {
+            return &t[1..t.len() - 1];
+        }
+    }
+    t
+}
+
+fn parse_style(raw: &str) -> Option<ParaStyle> {
+    let s = raw.trim();
+    if verb_eq(s, "normal") || verb_eq(s, "body") || verb_eq(s, "p") {
+        Some(ParaStyle::Normal)
+    } else if verb_eq(s, "h1") || verb_eq(s, "heading1") {
+        Some(ParaStyle::Heading1)
+    } else if verb_eq(s, "h2") || verb_eq(s, "heading2") {
+        Some(ParaStyle::Heading2)
+    } else if verb_eq(s, "h3") || verb_eq(s, "heading3") {
+        Some(ParaStyle::Heading3)
+    } else if verb_eq(s, "bullet") || verb_eq(s, "ul") {
+        Some(ParaStyle::Bullet)
+    } else if verb_eq(s, "numbered") || verb_eq(s, "num") || verb_eq(s, "ol") {
+        Some(ParaStyle::Numbered)
+    } else if verb_eq(s, "quote") || verb_eq(s, "blockquote") {
+        Some(ParaStyle::Quote)
+    } else if verb_eq(s, "code") {
+        Some(ParaStyle::Code)
+    } else {
+        None
+    }
+}
+
+fn parse_color_arg(raw: &str) -> Option<Option<u32>> {
+    let s = raw.trim();
+    if verb_eq(s, "auto") || verb_eq(s, "default") || verb_eq(s, "none") {
+        Some(TEXT_COLORS[0])
+    } else if verb_eq(s, "blue") {
+        Some(TEXT_COLORS[1])
+    } else if verb_eq(s, "red") {
+        Some(TEXT_COLORS[2])
+    } else if verb_eq(s, "green") {
+        Some(TEXT_COLORS[3])
+    } else if verb_eq(s, "violet") || verb_eq(s, "purple") {
+        Some(TEXT_COLORS[4])
+    } else if verb_eq(s, "amber") || verb_eq(s, "orange") {
+        Some(TEXT_COLORS[5])
+    } else {
+        None
+    }
+}
+
+fn scroll_doc_dir(state: &mut WordStudioState, raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let max_s = state.max_scroll_y();
+    if verb_eq(s, "up") {
+        state.scroll_paper(-60);
+    } else if verb_eq(s, "down") {
+        state.scroll_paper(60);
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        state.page_move(true);
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        state.page_move(false);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") || verb_eq(s, "min") {
+        state.set_scroll_y(0);
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") || verb_eq(s, "max") {
+        state.set_scroll_y(max_s);
+    } else {
+        let clean = s.strip_suffix("px").unwrap_or(s).trim();
+        let Some(next) = parse_adjust_delta(clean, state.scroll_y, 60, 0, max_s) else {
+            return false;
+        };
+        state.set_scroll_y(next);
+    }
+    state.set_status(format!("Scroll {}px / {}px", state.scroll_y, max_s), false);
+    true
+}
+
+fn scroll_sidebar_dir(state: &mut WordStudioState, raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let total = match state.sidebar_tab {
+        SidebarTab::Outline => state.outline().len(),
+        SidebarTab::Files => state.home_files.len(),
+    };
+    let max_s = total.saturating_sub(1);
+    if verb_eq(s, "up") {
+        state.sidebar_scroll = state.sidebar_scroll.saturating_sub(1);
+    } else if verb_eq(s, "down") {
+        state.sidebar_scroll = (state.sidebar_scroll + 1).min(max_s);
+    } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+        state.sidebar_scroll = state.sidebar_scroll.saturating_sub(MAX_SIDEBAR_ROWS);
+    } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+        state.sidebar_scroll = (state.sidebar_scroll + MAX_SIDEBAR_ROWS).min(max_s);
+    } else if verb_eq(s, "top") || verb_eq(s, "home") || verb_eq(s, "min") {
+        state.sidebar_scroll = 0;
+    } else if verb_eq(s, "bottom") || verb_eq(s, "end") || verb_eq(s, "max") {
+        state.sidebar_scroll = max_s;
+    } else if let Some(next) = parse_adjust_delta(s, state.sidebar_scroll as i32, 1, 0, max_s as i32) {
+        state.sidebar_scroll = next.max(0) as usize;
+    } else {
+        return false;
+    }
+    true
+}
+
+/// Extract text payload for `block.add [style=<S>] <text>`.
+fn strip_leading_style_kv(args: &str) -> &str {
+    let t = args.trim();
+    if t.len() >= 6 && t[..6].eq_ignore_ascii_case("style=") {
+        let rest = &t[6..];
+        match rest.find(char::is_whitespace) {
+            Some(idx) => rest[idx..].trim_start(),
+            None => "",
+        }
+    } else {
+        t
+    }
+}
+
+/// Execute a Semantic Control v3 command string on `NID_APP_CTL` (`id=1`).
+pub fn handle_app_command(
+    state: &mut WordStudioState,
+    raw: &str,
+    effects: &mut SemanticEffects,
+) -> SemanticOutcome {
+    let (verb, args) = parse_command_line(raw);
+    if verb.is_empty() {
+        return SemanticOutcome::Unsupported;
+    }
+
+    if verb_eq(verb, "doc.new") {
+        state.new_document();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "doc.open") {
+        let path = unquote_if_wrapped(args);
+        if path.is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        effects.open_path = Some(String::from(path));
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "doc.title") {
+        let title = unquote_if_wrapped(args);
+        if title.is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        state.set_doc_title(title);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "doc.header") {
+        state.set_doc_header(unquote_if_wrapped(args));
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "doc.footer") {
+        state.set_doc_footer(unquote_if_wrapped(args));
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "path") {
+        let path = unquote_if_wrapped(args);
+        if path.is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        state.set_file_path(path);
+        state.set_status(format!("File path -> {}", state.file_path), false);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "save") {
+        let path = unquote_if_wrapped(args);
+        if !path.is_empty() {
+            state.set_file_path(path);
+        }
+        effects.save_docx = true;
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "export") {
+        let fmt = args.trim();
+        if verb_eq(fmt, "docx") {
+            effects.save_docx = true;
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(fmt, "pdf") {
+            effects.export_pdf = true;
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(fmt, "html") {
+            effects.export_html = true;
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(fmt, "md") || verb_eq(fmt, "markdown") {
+            effects.export_md = true;
+            return SemanticOutcome::Ok;
+        }
+        return SemanticOutcome::Unsupported;
+    }
+
+    if verb_eq(verb, "files.refresh") {
+        state.sidebar_tab = SidebarTab::Files;
+        state.sidebar_scroll = 0;
+        effects.refresh_home = true;
+        state.set_status("Refreshed /home document list", false);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "sidebar") {
+        let tab = args.trim();
+        if verb_eq(tab, "outline") {
+            state.sidebar_tab = SidebarTab::Outline;
+            state.sidebar_scroll = 0;
+            return SemanticOutcome::Ok;
+        }
+        if verb_eq(tab, "files") {
+            state.sidebar_tab = SidebarTab::Files;
+            state.sidebar_scroll = 0;
+            effects.refresh_home = true;
+            return SemanticOutcome::Ok;
+        }
+        return SemanticOutcome::Unsupported;
+    }
+
+    if verb_eq(verb, "style") {
+        let Some(st) = parse_style(args) else {
+            return SemanticOutcome::Unsupported;
+        };
+        return if state.set_para_style(st) {
+            SemanticOutcome::Ok
+        } else {
+            SemanticOutcome::Unsupported
+        };
+    }
+
+    if verb_eq(verb, "format.bold") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "toggle") {
+            state.toggle_bold();
+        } else if verb_eq(a, "on") || verb_eq(a, "true") || a == "1" {
+            state.set_bold(true);
+        } else if verb_eq(a, "off") || verb_eq(a, "false") || a == "0" {
+            state.set_bold(false);
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "format.italic") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "toggle") {
+            state.toggle_italic();
+        } else if verb_eq(a, "on") || verb_eq(a, "true") || a == "1" {
+            state.set_italic(true);
+        } else if verb_eq(a, "off") || verb_eq(a, "false") || a == "0" {
+            state.set_italic(false);
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "format.underline") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "toggle") {
+            state.toggle_underline();
+        } else if verb_eq(a, "on") || verb_eq(a, "true") || a == "1" {
+            state.set_underline(true);
+        } else if verb_eq(a, "off") || verb_eq(a, "false") || a == "0" {
+            state.set_underline(false);
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "format.color") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "next") {
+            state.cycle_text_color();
+            return SemanticOutcome::Ok;
+        }
+        let Some(col) = parse_color_arg(a) else {
+            return SemanticOutcome::Unsupported;
+        };
+        state.set_text_color(col);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "align") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "next") {
+            return if state.cycle_align() {
+                SemanticOutcome::Ok
+            } else {
+                SemanticOutcome::Unsupported
+            };
+        }
+        let align = if verb_eq(a, "left") {
+            Align::Left
+        } else if verb_eq(a, "center") {
+            Align::Center
+        } else if verb_eq(a, "right") {
+            Align::Right
+        } else {
+            return SemanticOutcome::Unsupported;
+        };
+        return if state.set_align(align) {
+            SemanticOutcome::Ok
+        } else {
+            SemanticOutcome::Unsupported
+        };
+    }
+
+    if verb_eq(verb, "block.select") {
+        let Ok(idx) = args.trim().parse::<usize>() else {
+            return SemanticOutcome::Unsupported;
+        };
+        if idx >= state.doc.blocks.len() {
+            return SemanticOutcome::NotFound;
+        }
+        state.jump_to_block(idx);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "block.set") {
+        let text = unquote_if_wrapped(args);
+        state.focus = FocusTarget::Editor;
+        state.set_active_block_text(text);
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "block.add") {
+        let style = match parse_kv_arg(args, "style") {
+            Some(s) => match parse_style(s) {
+                Some(ps) => ps,
+                None => return SemanticOutcome::Unsupported,
+            },
+            None => ParaStyle::Normal,
+        };
+        let text = unquote_if_wrapped(strip_leading_style_kv(args));
+        return if state.append_paragraph(style, text) {
+            SemanticOutcome::Ok
+        } else {
+            SemanticOutcome::Unsupported
+        };
+    }
+
+    if verb_eq(verb, "block.delete") {
+        state.delete_active_block();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "type") {
+        let text = unquote_if_wrapped(args);
+        if text.is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        state.focus = FocusTarget::Editor;
+        let unescaped = text.replace("\\n", "\n");
+        return if state.paste_text(&unescaped) {
+            SemanticOutcome::Ok
+        } else {
+            SemanticOutcome::Unsupported
+        };
+    }
+
+    if verb_eq(verb, "table.insert") {
+        let rows = match parse_kv_arg(args, "rows") {
+            Some(v) => match v.parse::<usize>() {
+                Ok(n) if n >= 1 => n,
+                _ => return SemanticOutcome::Unsupported,
+            },
+            None => 3,
+        };
+        let cols = match parse_kv_arg(args, "cols") {
+            Some(v) => match v.parse::<usize>() {
+                Ok(n) if n >= 1 => n,
+                _ => return SemanticOutcome::Unsupported,
+            },
+            None => 3,
+        };
+        return if state.insert_table(rows, cols) {
+            SemanticOutcome::Ok
+        } else {
+            SemanticOutcome::Unsupported
+        };
+    }
+
+    if verb_eq(verb, "table.cell") {
+        let Some(r_str) = parse_kv_arg(args, "r") else {
+            return SemanticOutcome::Unsupported;
+        };
+        let Some(c_str) = parse_kv_arg(args, "c") else {
+            return SemanticOutcome::Unsupported;
+        };
+        let (Ok(r), Ok(c)) = (r_str.parse::<usize>(), c_str.parse::<usize>()) else {
+            return SemanticOutcome::Unsupported;
+        };
+        let text = parse_kv_arg(args, "text");
+        return if state.select_table_cell(r, c, text) {
+            SemanticOutcome::Ok
+        } else {
+            SemanticOutcome::NotFound
+        };
+    }
+
+    if verb_eq(verb, "table.add_row") {
+        return if state.table_add_row() {
+            SemanticOutcome::Ok
+        } else {
+            SemanticOutcome::Unsupported
+        };
+    }
+
+    if verb_eq(verb, "table.add_col") {
+        return if state.table_add_col() {
+            SemanticOutcome::Ok
+        } else {
+            SemanticOutcome::Unsupported
+        };
+    }
+
+    if verb_eq(verb, "table.del_row") {
+        return if state.table_delete_row() {
+            SemanticOutcome::Ok
+        } else {
+            SemanticOutcome::Unsupported
+        };
+    }
+
+    if verb_eq(verb, "page.break") {
+        return if state.insert_page_break() {
+            SemanticOutcome::Ok
+        } else {
+            SemanticOutcome::Unsupported
+        };
+    }
+
+    if verb_eq(verb, "outline.jump") {
+        let q = unquote_if_wrapped(args);
+        if q.is_empty() {
+            return SemanticOutcome::Unsupported;
+        }
+        let outline = state.outline();
+        if let Ok(idx) = q.parse::<usize>() {
+            let Some(item) = outline.get(idx) else {
+                return SemanticOutcome::NotFound;
+            };
+            state.jump_to_block(item.block_idx);
+            state.set_status(format!("Jumped to {}", item.title), false);
+            return SemanticOutcome::Ok;
+        }
+        let low = q.to_ascii_lowercase();
+        if let Some(item) = outline
+            .iter()
+            .find(|o| o.title.to_ascii_lowercase().contains(&low))
+        {
+            state.jump_to_block(item.block_idx);
+            state.set_status(format!("Jumped to {}", item.title), false);
+            return SemanticOutcome::Ok;
+        }
+        return SemanticOutcome::NotFound;
+    }
+
+    if verb_eq(verb, "find") {
+        let q = unquote_if_wrapped(args);
+        state.open_find_bar(false);
+        state.set_find_query(q);
+        state.set_status(
+            format!("Find '{}' — {} match(es)", state.find_query, state.find_matches.len()),
+            false,
+        );
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "find.next") {
+        state.find_next();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "replace") {
+        let find_q = parse_kv_arg(args, "find");
+        let with_q = parse_kv_arg(args, "with");
+        if find_q.is_none() && with_q.is_none() && args.trim().is_empty() {
+            state.replace_current();
+            return SemanticOutcome::Ok;
+        }
+        if let Some(fq) = find_q {
+            state.open_find_bar(true);
+            state.set_find_query(fq);
+        }
+        if let Some(wq) = with_q {
+            state.set_replace_query(wq);
+        }
+        let do_all = args
+            .split_whitespace()
+            .any(|tok| verb_eq(tok, "all") || verb_eq(tok, "all=true"));
+        if do_all {
+            state.replace_all();
+        } else {
+            state.replace_current();
+        }
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "find.close") {
+        state.close_find_bar();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "undo") {
+        state.undo();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "redo") {
+        state.redo();
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "theme") {
+        let a = args.trim();
+        if a.is_empty() || verb_eq(a, "toggle") {
+            state.toggle_theme();
+        } else if verb_eq(a, "light") || verb_eq(a, "paper") {
+            state.set_theme(PaperTheme::PaperLight);
+        } else if verb_eq(a, "dark") || verb_eq(a, "studio") {
+            state.set_theme(PaperTheme::StudioDark);
+        } else {
+            return SemanticOutcome::Unsupported;
+        }
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "scroll") {
+        let target = parse_kv_arg(args, "target").unwrap_or("doc");
+        let dir = args
+            .split_whitespace()
+            .find(|tok| !tok.contains('='))
+            .unwrap_or("");
+        let ok = if verb_eq(target, "sidebar") {
+            scroll_sidebar_dir(state, dir)
+        } else if verb_eq(target, "doc") || verb_eq(target, "document") || verb_eq(target, "paper") {
+            scroll_doc_dir(state, dir)
+        } else {
+            false
+        };
+        return if ok {
+            SemanticOutcome::Ok
+        } else {
+            SemanticOutcome::Unsupported
+        };
+    }
+
+    if verb_eq(verb, "help") {
+        let verbs: Vec<&str> = COMMANDS.iter().take(10).map(|c| c.verb).collect();
+        state.set_status(
+            format!("Commands ({}): {} ...", COMMANDS.len(), verbs.join(", ")),
+            false,
+        );
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "schema") {
+        let s = schema_json(state);
+        state.set_status(
+            format!("Schema v3: {} cmds, {} bytes (<= 8192)", COMMANDS.len(), s.len()),
+            false,
+        );
+        return SemanticOutcome::Ok;
+    }
+
+    if verb_eq(verb, "status") {
+        let log_sum = state.sem_log.summary_text();
+        let msg = if log_sum.is_empty() {
+            format!(
+                "{} | {}w {}p {}t | {}",
+                state.doc.title,
+                state.doc.word_count(),
+                state.doc.page_count(),
+                state.doc.table_count(),
+                state.theme.label()
+            )
+        } else {
+            format!(
+                "{} | {}w {}p | {}",
+                state.doc.title,
+                state.doc.word_count(),
+                state.doc.page_count(),
+                log_sum
+            )
+        };
+        state.set_status(msg, false);
+        return SemanticOutcome::Ok;
+    }
+
+    SemanticOutcome::Unsupported
+}
+
 /// Dispatch an incoming `OP_SEMANTIC_ACT` directly onto `WordStudioState`.
 pub fn handle_semantic_act(
     state: &mut WordStudioState,
@@ -544,6 +1493,29 @@ pub fn handle_semantic_act(
     action: SemanticAction<'_>,
     effects: &mut SemanticEffects,
 ) -> SemanticOutcome {
+    // 0. Root Command/Action Controller (`NID_APP_CTL = 1`)
+    if node_id == NID_APP_CTL {
+        return match action {
+            SemanticAction::Command(cmd) | SemanticAction::SetValue(cmd) => {
+                handle_app_command(state, cmd, effects)
+            }
+            SemanticAction::Invoke | SemanticAction::Select | SemanticAction::Focus => {
+                handle_app_command(state, "status", effects)
+            }
+            SemanticAction::Toggle => {
+                state.toggle_theme();
+                SemanticOutcome::Ok
+            }
+            SemanticAction::Scroll(dir) | SemanticAction::Adjust(dir) => {
+                if scroll_doc_dir(state, dir) {
+                    SemanticOutcome::Ok
+                } else {
+                    SemanticOutcome::Unsupported
+                }
+            }
+        };
+    }
+
     match node_id {
         ID_BTN_NEW => match action {
             SemanticAction::Invoke => {
@@ -783,7 +1755,18 @@ pub fn handle_semantic_act(
             }
             _ => SemanticOutcome::Unsupported,
         },
-        ID_DOCUMENT | ID_ACTIVE_EDITOR => match action {
+        ID_SIDEBAR_SCROLL => match action {
+            SemanticAction::Scroll(dir) | SemanticAction::Adjust(dir) => {
+                if scroll_sidebar_dir(state, dir) {
+                    SemanticOutcome::Ok
+                } else {
+                    SemanticOutcome::Unsupported
+                }
+            }
+            SemanticAction::Focus => SemanticOutcome::Ok,
+            _ => SemanticOutcome::Unsupported,
+        },
+        ID_DOCUMENT => match action {
             SemanticAction::Focus | SemanticAction::Select => {
                 state.focus = FocusTarget::Editor;
                 SemanticOutcome::Ok
@@ -793,6 +1776,39 @@ pub fn handle_semantic_act(
                 state.set_active_block_text(v);
                 SemanticOutcome::Ok
             }
+            SemanticAction::Scroll(dir) | SemanticAction::Adjust(dir) => {
+                if scroll_doc_dir(state, dir) {
+                    SemanticOutcome::Ok
+                } else {
+                    SemanticOutcome::Unsupported
+                }
+            }
+            SemanticAction::Command(cmd) => handle_app_command(state, cmd, effects),
+            _ => SemanticOutcome::Unsupported,
+        },
+        ID_ACTIVE_EDITOR => match action {
+            SemanticAction::Focus | SemanticAction::Select => {
+                state.focus = FocusTarget::Editor;
+                SemanticOutcome::Ok
+            }
+            SemanticAction::SetValue(v) => {
+                state.focus = FocusTarget::Editor;
+                state.set_active_block_text(v);
+                SemanticOutcome::Ok
+            }
+            _ => SemanticOutcome::Unsupported,
+        },
+        ID_SCROLL_SLIDER => match action {
+            SemanticAction::Adjust(arg)
+            | SemanticAction::SetValue(arg)
+            | SemanticAction::Scroll(arg) => {
+                if scroll_doc_dir(state, arg) {
+                    SemanticOutcome::Ok
+                } else {
+                    SemanticOutcome::Unsupported
+                }
+            }
+            SemanticAction::Focus => SemanticOutcome::Ok,
             _ => SemanticOutcome::Unsupported,
         },
         id if (ID_OUTLINE_ITEM_BASE..ID_OUTLINE_ITEM_BASE + MAX_SIDEBAR_ROWS as u32).contains(&id)
@@ -807,6 +1823,13 @@ pub fn handle_semantic_act(
                 SemanticAction::Select | SemanticAction::Invoke | SemanticAction::Focus => {
                     state.jump_to_block(item.block_idx);
                     SemanticOutcome::Ok
+                }
+                SemanticAction::Scroll(dir) => {
+                    if scroll_sidebar_dir(state, dir) {
+                        SemanticOutcome::Ok
+                    } else {
+                        SemanticOutcome::Unsupported
+                    }
                 }
                 _ => SemanticOutcome::Unsupported,
             }
@@ -823,31 +1846,20 @@ pub fn handle_semantic_act(
                     effects.open_path = Some(entry.path.clone());
                     SemanticOutcome::Ok
                 }
+                SemanticAction::Scroll(dir) => {
+                    if scroll_sidebar_dir(state, dir) {
+                        SemanticOutcome::Ok
+                    } else {
+                        SemanticOutcome::Unsupported
+                    }
+                }
                 _ => SemanticOutcome::Unsupported,
             }
         }
         id if (ID_BLOCK_BASE..ID_BLOCK_BASE + MAX_SEMANTIC_BLOCKS as u32).contains(&id) => {
             let slot = (id - ID_BLOCK_BASE) as usize;
-            let vp = Layout::viewport_rect(state.find_bar_open);
-            let lay = state.layout();
-            let paper_x = Layout::paper_left(state.find_bar_open);
-            let content_x = paper_x + PAPER_MARGIN_X;
-            let content_w = PAPER_W - PAPER_MARGIN_X * 2;
-            let mut found_idx = None;
-            let mut seen = 0usize;
-            for bl in &lay.blocks {
-                let top = vp.top + PAPER_OUTER_PAD_Y + bl.top - state.scroll_y;
-                let rect = Rect::from_xywh(content_x, top, content_w, bl.height).intersect(vp);
-                if rect.width() <= 0 || rect.height() <= 0 {
-                    continue;
-                }
-                if seen == slot {
-                    found_idx = Some(bl.block_idx);
-                    break;
-                }
-                seen += 1;
-            }
-            let Some(bidx) = found_idx else {
+            let others = visible_other_blocks(state);
+            let Some(&(bidx, _)) = others.get(slot) else {
                 return SemanticOutcome::NotFound;
             };
             match action {
@@ -860,9 +1872,18 @@ pub fn handle_semantic_act(
                     state.set_active_block_text(val);
                     SemanticOutcome::Ok
                 }
+                SemanticAction::Scroll(dir) => {
+                    if scroll_doc_dir(state, dir) {
+                        SemanticOutcome::Ok
+                    } else {
+                        SemanticOutcome::Unsupported
+                    }
+                }
                 _ => SemanticOutcome::Unsupported,
             }
         }
+        ID_STATUS_LEFT | ID_STATUS_RIGHT => SemanticOutcome::Unsupported,
+        ID_LBL_MATCHES if state.find_bar_open => SemanticOutcome::Unsupported,
         _ => SemanticOutcome::NotFound,
     }
 }

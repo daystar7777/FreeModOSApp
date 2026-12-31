@@ -101,6 +101,19 @@ impl AspectRatio {
         }
     }
 
+    pub fn try_from_name(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("16:9") || t.eq_ignore_ascii_case("widescreen") || t == "0" {
+            Some(Self::Widescreen16x9)
+        } else if t.eq_ignore_ascii_case("2.39:1") || t.eq_ignore_ascii_case("2.39") || t.eq_ignore_ascii_case("scope") || t == "1" {
+            Some(Self::Cinema239)
+        } else if t.eq_ignore_ascii_case("9:16") || t.eq_ignore_ascii_case("vertical") || t == "2" {
+            Some(Self::Vertical9x16)
+        } else {
+            None
+        }
+    }
+
     pub const fn from_index(i: usize) -> Self {
         match i {
             1 => Self::Cinema239,
@@ -191,6 +204,27 @@ impl Tool {
         }
     }
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        let s = name.trim();
+        if s.eq_ignore_ascii_case("pencil") || s.eq_ignore_ascii_case("b") {
+            Some(Self::Pencil)
+        } else if s.eq_ignore_ascii_case("marker") || s.eq_ignore_ascii_case("wash") || s.eq_ignore_ascii_case("m") {
+            Some(Self::Marker)
+        } else if s.eq_ignore_ascii_case("line") || s.eq_ignore_ascii_case("l") {
+            Some(Self::Line)
+        } else if s.eq_ignore_ascii_case("rect") || s.eq_ignore_ascii_case("rectangle") || s.eq_ignore_ascii_case("r") {
+            Some(Self::Rect)
+        } else if s.eq_ignore_ascii_case("ellipse") || s.eq_ignore_ascii_case("circle") || s.eq_ignore_ascii_case("c") {
+            Some(Self::Ellipse)
+        } else if s.eq_ignore_ascii_case("arrow") || s.eq_ignore_ascii_case("camera_arrow") || s.eq_ignore_ascii_case("camarrow") || s.eq_ignore_ascii_case("a") {
+            Some(Self::CameraArrow)
+        } else if s.eq_ignore_ascii_case("eraser") || s.eq_ignore_ascii_case("erase") || s.eq_ignore_ascii_case("e") {
+            Some(Self::Eraser)
+        } else {
+            None
+        }
+    }
+
     pub const fn to_stroke_kind(self) -> StrokeKind {
         match self {
             Self::Pencil => StrokeKind::Pencil,
@@ -247,6 +281,23 @@ impl ShotType {
             "ECU" => Self::Ecu,
             "OTS" => Self::Ots,
             _ => Self::Ws,
+        }
+    }
+
+    pub fn try_from_name(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("ws") || t.eq_ignore_ascii_case("wide") {
+            Some(Self::Ws)
+        } else if t.eq_ignore_ascii_case("ms") || t.eq_ignore_ascii_case("medium") {
+            Some(Self::Ms)
+        } else if t.eq_ignore_ascii_case("cu") || t.eq_ignore_ascii_case("closeup") || t.eq_ignore_ascii_case("close_up") {
+            Some(Self::Cu)
+        } else if t.eq_ignore_ascii_case("ecu") {
+            Some(Self::Ecu)
+        } else if t.eq_ignore_ascii_case("ots") {
+            Some(Self::Ots)
+        } else {
+            None
         }
     }
 
@@ -311,6 +362,25 @@ impl CameraMove {
             "ZOOM IN" | "ZOOMIN" | "ZOOM_IN" => Self::ZoomIn,
             "DOLLY" => Self::Dolly,
             _ => Self::Static,
+        }
+    }
+
+    pub fn try_from_name(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("static") || t.eq_ignore_ascii_case("none") {
+            Some(Self::Static)
+        } else if t.eq_ignore_ascii_case("pan_l") || t.eq_ignore_ascii_case("panl") || t.eq_ignore_ascii_case("pan l") {
+            Some(Self::PanL)
+        } else if t.eq_ignore_ascii_case("pan_r") || t.eq_ignore_ascii_case("panr") || t.eq_ignore_ascii_case("pan r") {
+            Some(Self::PanR)
+        } else if t.eq_ignore_ascii_case("tilt_up") || t.eq_ignore_ascii_case("tiltup") || t.eq_ignore_ascii_case("tilt up") {
+            Some(Self::TiltUp)
+        } else if t.eq_ignore_ascii_case("zoom_in") || t.eq_ignore_ascii_case("zoomin") || t.eq_ignore_ascii_case("zoom in") {
+            Some(Self::ZoomIn)
+        } else if t.eq_ignore_ascii_case("dolly") {
+            Some(Self::Dolly)
+        } else {
+            None
         }
     }
 

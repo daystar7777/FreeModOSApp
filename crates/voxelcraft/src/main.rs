@@ -21,7 +21,12 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::VoxelDocument::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -377,7 +382,7 @@ mod tests {
         let mut doc = VoxelDocument::new();
         let mut fs = MemoryFs::new();
         let tree = build_semantic_tree(&doc);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
 
         let total_nodes = tree.len();
         let interactive_nodes = tree

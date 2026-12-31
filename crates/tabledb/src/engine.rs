@@ -14,6 +14,17 @@ use crate::{
     sql::{export_result_csv, Database, QueryResult, Table, Value},
 };
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::{
+    contains_secret_pattern, LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL,
+};
+
+pub fn is_sensitive_sql(sql: &str) -> bool {
+    if contains_secret_pattern(sql) {
+        return true;
+    }
+    let lower: String = sql.chars().map(|c| c.to_ascii_lowercase()).collect();
+    lower.contains("identified by") || lower.contains("set password")
+}
 
 pub const APPDATA_DIR: &str = "/home/.appdata/tabledb";
 pub const WORKSPACE_DB_PATH: &str = "/home/.appdata/tabledb/workspace.db";
@@ -140,6 +151,9 @@ pub struct TableDbState {
     pub mysql_packets_tx: u64,
     pub mysql_queries: u64,
     pub mysql_logs: Vec<WireLogEntry>,
+
+    pub sem_log: SemanticLogger,
+    clock_ms: u64,
 }
 
 impl TableDbState {
@@ -163,6 +177,20 @@ impl TableDbState {
         let caret = default_sql.len();
         let tables_n = server.db.tables.len();
         let total_rows = server.db.total_rows();
+        let mut sem_log = SemanticLogger::new("tabledb");
+        sem_log.record(
+            0,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "tabledb",
+            &format!("{tables_n} tables ({total_rows} rows), 2 sessions"),
+        );
         Self {
             layout: Layout::compute(),
             server,
@@ -197,7 +225,17 @@ impl TableDbState {
             mysql_packets_tx: 0,
             mysql_queries: 0,
             mysql_logs: Vec::new(),
+            sem_log,
+            clock_ms: 0,
         }
+    }
+
+    pub fn set_clock_ms(&mut self, ts_ms: u64) {
+        self.clock_ms = ts_ms;
+    }
+
+    pub fn clock_ms(&self) -> u64 {
+        self.clock_ms
     }
 
     pub fn visible_db(&self) -> &Database {
@@ -394,7 +432,13 @@ impl TableDbState {
     }
 
     pub fn run_sql_with_elapsed(&mut self, elapsed_us: u64) -> bool {
+        self.run_sql_with_actor(elapsed_us, LogActor::App)
+    }
+
+    pub fn run_sql_with_actor(&mut self, elapsed_us: u64, actor: LogActor) -> bool {
         let query = self.sql_query.clone();
+        let ts = self.clock_ms;
+        let sensitive = is_sensitive_sql(&query);
         self.file_picker_open = false;
         match self.server.execute_in_session(self.active_session_id, &query) {
             Ok(mut res) => {
@@ -415,6 +459,24 @@ impl TableDbState {
                     "[Conn #{}] {} ({})",
                     self.active_session_id, res.message, self.exec_status
                 );
+                let detail = if sensitive {
+                    String::from("[REDACTED]")
+                } else {
+                    format!("{} ({} rows)", res.message, res.rows.len())
+                };
+                self.sem_log.record(
+                    ts,
+                    NID_APP_CTL,
+                    0,
+                    LogKind::Cmd,
+                    LogLevel::Action,
+                    actor,
+                    sensitive,
+                    false,
+                    "sql.exec",
+                    &format!("conn#{}", self.active_session_id),
+                    &detail,
+                );
                 self.result = res;
                 self.selected_row = 0;
                 self.scroll_row = 0;
@@ -424,13 +486,122 @@ impl TableDbState {
             }
             Err(err) => {
                 self.exec_status = format!("ERR {}", err.code);
-                self.set_status(
-                    StatusTone::Error,
-                    format!("[Conn #{}] MySQL {} ({}): {}", self.active_session_id, err.code, err.sql_state, err.message),
+                let err_msg = format!(
+                    "[Conn #{}] MySQL {} ({}): {}",
+                    self.active_session_id, err.code, err.sql_state, err.message
                 );
+                self.sem_log.log_error(
+                    ts,
+                    NID_APP_CTL,
+                    "sql.error",
+                    &format!("ERR {}", err.code),
+                    if sensitive { "[REDACTED]" } else { &err.message },
+                );
+                self.set_status(StatusTone::Error, err_msg);
                 false
             }
         }
+    }
+
+    pub fn select_table_by_name(&mut self, name: &str) -> bool {
+        let needle = name.trim();
+        if let Some(idx) = self
+            .visible_db()
+            .tables
+            .iter()
+            .position(|t| t.name.eq_ignore_ascii_case(needle))
+        {
+            self.select_table(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn start_mysql_server(&mut self, port: Option<u16>) {
+        if let Some(p) = port {
+            self.mysql_port = p;
+        }
+        self.pending_effect = Some(AppEffect::StartMysqlServer(self.mysql_port));
+        self.set_status(
+            StatusTone::Info,
+            format!("Starting TCP MySQL :{} server...", self.mysql_port),
+        );
+    }
+
+    pub fn stop_mysql_server(&mut self) {
+        self.pending_effect = Some(AppEffect::StopMysqlServer);
+        self.set_status(StatusTone::Info, "Stopping TCP MySQL :3306 server...");
+    }
+
+    pub fn scroll_grid_dir(&mut self, dir: &str) -> bool {
+        let d = dir.trim();
+        if d.is_empty() {
+            return false;
+        }
+        let cap = self.visible_grid_capacity().max(1);
+        let max_scroll = self.result.rows.len().saturating_sub(cap);
+        if d.eq_ignore_ascii_case("up") || d.eq_ignore_ascii_case("prev") {
+            self.scroll_grid(-3);
+            return true;
+        }
+        if d.eq_ignore_ascii_case("down") || d.eq_ignore_ascii_case("next") {
+            self.scroll_grid(3);
+            return true;
+        }
+        if d.eq_ignore_ascii_case("page_up") {
+            self.scroll_grid(-(cap as i32));
+            return true;
+        }
+        if d.eq_ignore_ascii_case("page_down") {
+            self.scroll_grid(cap as i32);
+            return true;
+        }
+        if d.eq_ignore_ascii_case("top") || d.eq_ignore_ascii_case("home") || d.eq_ignore_ascii_case("min") {
+            self.scroll_row = 0;
+            return true;
+        }
+        if d.eq_ignore_ascii_case("bottom") || d.eq_ignore_ascii_case("end") || d.eq_ignore_ascii_case("max") {
+            self.scroll_row = max_scroll;
+            return true;
+        }
+        let parsed = d.strip_prefix('+').unwrap_or(d).parse::<i32>().ok();
+        if let Some(delta) = parsed {
+            self.scroll_grid(delta);
+            return true;
+        }
+        false
+    }
+
+    pub fn scroll_tables_dir(&mut self, dir: &str) -> bool {
+        let d = dir.trim();
+        let total = self.visible_db().tables.len();
+        let max_scroll = total.saturating_sub(crate::layout::VISIBLE_TABLES);
+        if d.eq_ignore_ascii_case("up") || d.eq_ignore_ascii_case("prev") {
+            self.table_scroll = self.table_scroll.saturating_sub(1);
+            return true;
+        }
+        if d.eq_ignore_ascii_case("down") || d.eq_ignore_ascii_case("next") {
+            self.table_scroll = (self.table_scroll + 1).min(max_scroll);
+            return true;
+        }
+        if d.eq_ignore_ascii_case("top") || d.eq_ignore_ascii_case("min") {
+            self.table_scroll = 0;
+            return true;
+        }
+        if d.eq_ignore_ascii_case("bottom") || d.eq_ignore_ascii_case("max") {
+            self.table_scroll = max_scroll;
+            return true;
+        }
+        if let Ok(delta) = d.strip_prefix('+').unwrap_or(d).parse::<i32>() {
+            if delta < 0 {
+                self.table_scroll = self.table_scroll.saturating_sub((-delta) as usize);
+            } else {
+                self.table_scroll = (self.table_scroll + delta as usize).min(max_scroll);
+            }
+            return true;
+        }
+        false
     }
 
     pub fn add_quick_row(&mut self) -> bool {

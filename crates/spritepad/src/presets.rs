@@ -44,6 +44,19 @@ impl PaletteKind {
         }
     }
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        let s = name.trim();
+        if s.eq_ignore_ascii_case("studio") || s == "0" {
+            Some(Self::Studio)
+        } else if s.eq_ignore_ascii_case("pico") || s.eq_ignore_ascii_case("pico8") || s == "1" {
+            Some(Self::Pico)
+        } else if s.eq_ignore_ascii_case("pastel") || s == "2" {
+            Some(Self::Pastel)
+        } else {
+            None
+        }
+    }
+
     /// 24 carefully balanced pixel-art swatches (6 cols x 4 rows).
     pub const fn colors(self) -> [u32; 24] {
         match self {
@@ -96,6 +109,19 @@ impl PresetKind {
             Self::Knight => "Knight Walk",
             Self::Slime => "Emerald Slime",
             Self::Ship => "Starfighter",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        let s = name.trim();
+        if s.eq_ignore_ascii_case("knight") || s == "0" {
+            Some(Self::Knight)
+        } else if s.eq_ignore_ascii_case("slime") || s == "1" {
+            Some(Self::Slime)
+        } else if s.eq_ignore_ascii_case("ship") || s.eq_ignore_ascii_case("starfighter") || s == "2" {
+            Some(Self::Ship)
+        } else {
+            None
         }
     }
 }

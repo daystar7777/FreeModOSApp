@@ -21,7 +21,12 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::StencilDoc::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -246,10 +251,10 @@ mod tests {
         }
         assert_eq!(doc.items.len(), base_count + 16);
 
-        // Reset to starter and validate Semantic UI across all 3 tabs
+        // Reset to starter and validate Semantic UI v3 across all 3 tabs
         doc.load_botanical_starter();
         let tree0 = build_semantic_tree(&doc);
-        tree0.assert_valid(WIN_W, WIN_H);
+        tree0.assert_valid_v3(WIN_W, WIN_H);
         let interactive_cnt = tree0
             .nodes()
             .iter()
@@ -296,14 +301,14 @@ mod tests {
         // Check Trace & Export tabs semantic trees too
         assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_OPEN_IMAGE, SemanticAction::Invoke), SemanticOutcome::Ok);
         assert_eq!(doc.inspector_tab, InspectorTab::Trace);
-        build_semantic_tree(&doc).assert_valid(WIN_W, WIN_H);
+        build_semantic_tree(&doc).assert_valid_v3(WIN_W, WIN_H);
         assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_TRACE_DEMO, SemanticAction::Invoke), SemanticOutcome::Ok);
 
         assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_TAB_EXPORT, SemanticAction::Select), SemanticOutcome::Ok);
-        build_semantic_tree(&doc).assert_valid(WIN_W, WIN_H);
+        build_semantic_tree(&doc).assert_valid_v3(WIN_W, WIN_H);
         assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_TAB_TRACE, SemanticAction::Select), SemanticOutcome::Ok);
         assert_eq!(handle_semantic_act(&mut doc, &mut fs, NID_TAB_STENCIL, SemanticAction::Select), SemanticOutcome::Ok);
-        build_semantic_tree(&doc).assert_valid(WIN_W, WIN_H);
+        build_semantic_tree(&doc).assert_valid_v3(WIN_W, WIN_H);
     }
 
     #[test]
@@ -519,5 +524,178 @@ mod tests {
         }
         let lit_pixels = buf.chunks_exact(4).filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0).count();
         assert!(lit_pixels > 5_000, "full Botanical Badge mat render should paint >5000 pixels, got {lit_pixels}");
+    }
+
+    #[test]
+    fn semantic_v3_commands_scroll_adjust_logger_and_schema_contract() {
+        use crate::semantic::{
+            schema_json, COMMANDS, NID_APP_CTL, NID_BRIDGE_W_SLIDER, NID_CUTTING_MAT,
+            NID_OBJECTS_LIST, NID_TRACE_THR_SLIDER,
+        };
+        use app_semantic::{
+            assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role,
+            SemanticLogger, SCHEMA_JSON_MAX,
+        };
+
+        let mut doc = StencilDoc::new();
+        let mut fs = MemoryFs::new();
+
+        // 1. Validate Semantic Control v3 invariants + roles + parent_id
+        let tree = build_semantic_tree(&doc);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+        assert_eq!(tree.find(NID_APP_CTL).unwrap().label, "StencilStudio Control");
+        assert_eq!(tree.find(NID_CUTTING_MAT).unwrap().role, Role::Canvas);
+        assert_eq!(tree.find(NID_BRIDGE_W_SLIDER).unwrap().role, Role::Slider);
+        assert_eq!(tree.find(NID_OBJECTS_LIST).unwrap().role, Role::ScrollArea);
+        assert_eq!(
+            tree.find(crate::semantic::NID_OBJECT_ROW_BASE).unwrap().parent_id,
+            NID_OBJECTS_LIST
+        );
+
+        // 2. NID_APP_CTL SetValue fallback + Command suite
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("auto_bridge")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.report.floating_islands.len(), 0);
+
+        for cmd in [
+            "tool rect",
+            "add rect x=100 y=100 w=40 h=30",
+            "add circle x=180 y=120 r=20",
+            "add bridge x=150 y=150 w=30 h=6 angle=45",
+            "select 0",
+            "move dx=5 dy=-5",
+            "rotate 30",
+            "scale 1.2",
+            "dup",
+            "layer score",
+            "layer.vis bridge off",
+            "layer.vis bridge on",
+            "islands",
+            "bridge.width +3",
+            "bridge.width =6",
+            "mirror on",
+            "mirror off",
+            "reg_marks off",
+            "weeding_box off",
+            "snap off",
+            "units in",
+            "units mm",
+            "mat 200",
+            "mat 300",
+            "text STENCIL",
+            "objects.scroll down",
+            "objects.scroll top",
+            "tab trace",
+            "trace threshold=160",
+            "trace invert=on",
+            "trace demo",
+            "tab export",
+            "path /home/v3_test",
+            "export svg",
+            "export dxf",
+            "export gcode",
+            "export pdf",
+            "export all",
+            "tab stencil",
+            "bridge.clear",
+            "delete",
+            "undo",
+            "redo",
+            "new",
+            "demo",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "expected Ok for command {:?}",
+                cmd
+            );
+        }
+        assert!(fs.read_file("/home/v3_test.svg", 1024 * 1024).is_ok());
+        assert!(fs.read_file("/home/v3_test.dxf", 1024 * 1024).is_ok());
+        assert!(fs.read_file("/home/v3_test.gcode", 1024 * 1024).is_ok());
+        assert!(fs.read_file("/home/v3_test.pdf", 2 * 1024 * 1024).is_ok());
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "bogus", "tool plasma", "layer gold", "mat 9999", "export png"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+
+        // 3. Scroll & Adjust on visual controls
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_OBJECTS_LIST, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.obj_scroll > 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_OBJECTS_LIST, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.obj_scroll, 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_BRIDGE_W_SLIDER, SemanticAction::Adjust("=9")),
+            SemanticOutcome::Ok
+        );
+        assert!((doc.bridge_width_mm - 9.0).abs() < 0.01);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_TRACE_THR_SLIDER, SemanticAction::Adjust("+16")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CUTTING_MAT, SemanticAction::Adjust("inc")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CUTTING_MAT, SemanticAction::Command("islands")),
+            SemanticOutcome::Ok
+        );
+
+        // 4. Bounded Semantic Log v1 + dispatch_action_logged
+        let mut logger = SemanticLogger::new("stencilstudio");
+        let snap = build_semantic_tree(&doc);
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            19,
+            Some(SemanticAction::SetValue("status")),
+            &mut logger,
+            2000,
+            Some(&snap),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().target, "StencilStudio Control");
+        assert_logger_bounded_and_redacted(&mut logger);
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+
+        // 5. Schema JSON valid, <= 8 KiB, contains all verbs, matches checked-in artifact
+        let fresh = StencilDoc::new();
+        let json = schema_json(&fresh);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"stencilstudio\""));
+        for c in COMMANDS {
+            assert!(
+                json.contains(&format!("\"verb\":\"{}\"", c.verb)),
+                "schema_json missing verb {}",
+                c.verb
+            );
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(disk, json, "checked-in semantic.schema.json must match schema_json(&StencilDoc::new())");
     }
 }

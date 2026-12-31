@@ -3,12 +3,15 @@
 
 #![cfg_attr(not(target_os = "none"), allow(dead_code))]
 
-use crate::layout_tm::TreemapLayout;
-use crate::scanner::{format_bytes, format_pct, DiskTree, ExtStat};
+use crate::layout_tm::{TreemapLayout, MAX_TREEMAP_DEPTH};
+use crate::scanner::{format_bytes, format_pct, format_permille, DiskTree, ExtStat};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use app_semantic::{
+    parse_adjust_delta, verb_eq, LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL,
+};
 
 pub const WIN_X: i32 = 92;
 pub const WIN_Y: i32 = 48;
@@ -44,6 +47,14 @@ impl ViewTab {
         }
     }
 
+    pub const fn slug(self) -> &'static str {
+        match self {
+            ViewTab::TreemapTree => "treemap",
+            ViewTab::LargestFiles => "largest",
+            ViewTab::Extensions => "extensions",
+        }
+    }
+
     pub const fn next(self) -> Self {
         match self {
             ViewTab::TreemapTree => ViewTab::LargestFiles,
@@ -61,6 +72,78 @@ impl ViewTab {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortMode {
+    SizeDesc,
+    SizeAsc,
+    NameAsc,
+    FilesDesc,
+}
+
+impl SortMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SortMode::SizeDesc => "size_desc",
+            SortMode::SizeAsc => "size_asc",
+            SortMode::NameAsc => "name",
+            SortMode::FilesDesc => "files",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if verb_eq(t, "size_desc") || verb_eq(t, "size") || verb_eq(t, "desc") {
+            Some(SortMode::SizeDesc)
+        } else if verb_eq(t, "size_asc") || verb_eq(t, "asc") {
+            Some(SortMode::SizeAsc)
+        } else if verb_eq(t, "name") || verb_eq(t, "name_asc") || verb_eq(t, "alpha") {
+            Some(SortMode::NameAsc)
+        } else if verb_eq(t, "files") || verb_eq(t, "files_desc") || verb_eq(t, "count") {
+            Some(SortMode::FilesDesc)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Csv,
+    Json,
+    Text,
+}
+
+impl ExportFormat {
+    pub const fn ext(self) -> &'static str {
+        match self {
+            ExportFormat::Csv => "csv",
+            ExportFormat::Json => "json",
+            ExportFormat::Text => "txt",
+        }
+    }
+
+    pub const fn path(self) -> &'static str {
+        match self {
+            ExportFormat::Csv => "/home/treemap_report.csv",
+            ExportFormat::Json => "/home/treemap_report.json",
+            ExportFormat::Text => "/home/treemap_report.txt",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.is_empty() || verb_eq(t, "json") {
+            Some(ExportFormat::Json)
+        } else if verb_eq(t, "csv") {
+            Some(ExportFormat::Csv)
+        } else if verb_eq(t, "text") || verb_eq(t, "txt") {
+            Some(ExportFormat::Text)
+        } else {
+            None
+        }
+    }
+}
+
 /// Deterministic layout geometry shared by renderer, hit-testing, and OS-native semantic tree.
 pub mod layout {
     use super::{ViewTab, TITLEBAR_H, WIN_H, WIN_W};
@@ -68,6 +151,9 @@ pub mod layout {
 
     pub const W: i32 = WIN_W as i32;
     pub const H: i32 = WIN_H as i32;
+
+    /// Reserved non-overlapping titlebar rect for root `NID_APP_CTL` (`Role::Command`).
+    pub const APP_CTL: Rect = Rect::from_xywh(0, 0, W, TITLEBAR_H);
 
     pub const TOOLBAR: Rect = Rect::new(1, TITLEBAR_H, W - 1, 68);
     pub const BTN_RESCAN: Rect = Rect::from_xywh(10, 38, 96, 24);
@@ -198,6 +284,7 @@ pub enum AppAction {
     None,
     Redraw,
     Rescan,
+    ExportReport(ExportFormat),
 }
 
 pub struct AppState {
@@ -210,7 +297,11 @@ pub struct AppState {
     pub view: ViewTab,
     pub show_labels: bool,
     pub show_cushion: bool,
+    pub sort_mode: SortMode,
+    pub max_depth: u8,
     pub ext_filter: Option<String>,
+    pub min_size_filter: u64,
+    pub search_filter: String,
     pub expanded: Vec<bool>,
     pub tree_rows: Vec<TreeRow>,
     pub ext_stats: Vec<ExtStat>,
@@ -220,7 +311,10 @@ pub struct AppState {
     pub ext_scroll: usize,
     pub largest_scroll: usize,
     pub status_override: Option<String>,
+    pub last_export: String,
     pub scan_count: u32,
+    pub sem_log: SemanticLogger,
+    pub clock_ms: u64,
 }
 
 impl AppState {
@@ -236,7 +330,11 @@ impl AppState {
             view: ViewTab::TreemapTree,
             show_labels: true,
             show_cushion: true,
+            sort_mode: SortMode::SizeDesc,
+            max_depth: MAX_TREEMAP_DEPTH,
             ext_filter: None,
+            min_size_filter: 0,
+            search_filter: String::new(),
             expanded: vec![false; node_count],
             tree_rows: Vec::new(),
             ext_stats: Vec::new(),
@@ -246,7 +344,10 @@ impl AppState {
             ext_scroll: 0,
             largest_scroll: 0,
             status_override: None,
+            last_export: String::new(),
             scan_count: 1,
+            sem_log: SemanticLogger::new("treemap"),
+            clock_ms: 0,
         };
         state.init_default_expansion();
         state.rebuild_derived();
@@ -255,6 +356,28 @@ impl AppState {
             state.selected_id = first_child;
         }
         state
+    }
+
+    #[inline]
+    pub fn set_clock_ms(&mut self, ts_ms: u64) {
+        self.clock_ms = ts_ms;
+    }
+
+    pub fn log_lifecycle(&mut self, ts_ms: u64, actor: LogActor, verb: &str, detail: &str) {
+        self.clock_ms = ts_ms;
+        self.sem_log.record(
+            ts_ms,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            actor,
+            false,
+            true,
+            verb,
+            "treemap",
+            detail,
+        );
     }
 
     fn init_default_expansion(&mut self) {
@@ -305,8 +428,64 @@ impl AppState {
     pub fn rebuild_derived(&mut self) {
         self.rebuild_tree_rows();
         self.ext_stats = self.tree.compute_ext_stats(self.root_id);
-        self.largest_files = self.tree.compute_largest_files(self.root_id, MAX_LARGEST_FILES);
-        self.treemap = TreemapLayout::compute(&self.tree, self.root_id, layout::TREEMAP_CANVAS);
+        match self.sort_mode {
+            SortMode::SizeDesc => {}
+            SortMode::SizeAsc => self
+                .ext_stats
+                .sort_by(|a, b| a.total_size.cmp(&b.total_size).then_with(|| a.ext.cmp(&b.ext))),
+            SortMode::NameAsc => self.ext_stats.sort_by(|a, b| a.ext.cmp(&b.ext)),
+            SortMode::FilesDesc => self
+                .ext_stats
+                .sort_by(|a, b| b.file_count.cmp(&a.file_count).then_with(|| b.total_size.cmp(&a.total_size))),
+        }
+
+        let mut files = self.tree.compute_largest_files(self.root_id, MAX_LARGEST_FILES);
+        let q = self.search_filter.trim().to_ascii_lowercase();
+        let min_sz = self.min_size_filter;
+        let ext_f = self.ext_filter.clone();
+        if min_sz > 0 || !q.is_empty() || ext_f.is_some() {
+            files.retain(|&nid| {
+                let Some(n) = self.tree.get(nid) else {
+                    return false;
+                };
+                if n.own_size < min_sz {
+                    return false;
+                }
+                if let Some(ref ef) = ext_f {
+                    if !n.ext.eq_ignore_ascii_case(ef) {
+                        return false;
+                    }
+                }
+                if !q.is_empty()
+                    && !n.name.to_ascii_lowercase().contains(&q)
+                    && !n.path.to_ascii_lowercase().contains(&q)
+                {
+                    return false;
+                }
+                true
+            });
+        }
+        match self.sort_mode {
+            SortMode::SizeDesc | SortMode::FilesDesc => {}
+            SortMode::SizeAsc => files.sort_by(|&a, &b| {
+                let na = &self.tree.nodes[a];
+                let nb = &self.tree.nodes[b];
+                na.own_size.cmp(&nb.own_size).then_with(|| na.name.cmp(&nb.name))
+            }),
+            SortMode::NameAsc => files.sort_by(|&a, &b| {
+                let na = &self.tree.nodes[a];
+                let nb = &self.tree.nodes[b];
+                na.name.cmp(&nb.name).then_with(|| nb.own_size.cmp(&na.own_size))
+            }),
+        }
+        self.largest_files = files;
+
+        self.treemap = TreemapLayout::compute_with_depth(
+            &self.tree,
+            self.root_id,
+            layout::TREEMAP_CANVAS,
+            self.max_depth,
+        );
         // Clear extension filter if that extension no longer exists under the new root.
         if let Some(ref f) = self.ext_filter {
             if !self.ext_stats.iter().any(|s| s.ext == *f) {
@@ -340,7 +519,26 @@ impl AppState {
             });
 
             if is_expanded && has_children {
-                for &cid in node.children.iter().rev() {
+                let mut children = node.children.clone();
+                match self.sort_mode {
+                    SortMode::SizeDesc => {}
+                    SortMode::SizeAsc => children.sort_by(|&a, &b| {
+                        let na = &self.tree.nodes[a];
+                        let nb = &self.tree.nodes[b];
+                        na.total_size.cmp(&nb.total_size).then_with(|| na.name.cmp(&nb.name))
+                    }),
+                    SortMode::NameAsc => children.sort_by(|&a, &b| {
+                        let na = &self.tree.nodes[a];
+                        let nb = &self.tree.nodes[b];
+                        na.name.cmp(&nb.name)
+                    }),
+                    SortMode::FilesDesc => children.sort_by(|&a, &b| {
+                        let na = &self.tree.nodes[a];
+                        let nb = &self.tree.nodes[b];
+                        nb.file_count.cmp(&na.file_count).then_with(|| nb.total_size.cmp(&na.total_size))
+                    }),
+                }
+                for cid in children.into_iter().rev() {
                     stack.push((cid, rel_depth.saturating_add(1)));
                 }
             }
@@ -536,6 +734,256 @@ impl AppState {
         } else {
             self.ext_filter = Some(String::from(ext));
             self.status_override = Some(format!("Highlighting extension {}", ext));
+        }
+        self.rebuild_derived();
+    }
+
+    pub fn set_sort_mode(&mut self, mode: SortMode) {
+        self.sort_mode = mode;
+        self.rebuild_derived();
+        self.status_override = Some(format!("Sorted by {}", mode.as_str()));
+    }
+
+    pub fn set_min_size_filter(&mut self, bytes: u64) {
+        self.min_size_filter = bytes;
+        self.largest_scroll = 0;
+        self.rebuild_derived();
+        self.status_override = if bytes == 0 {
+            Some(String::from("Cleared minimum size filter"))
+        } else {
+            Some(format!(
+                "Min size >= {} ({} files)",
+                format_bytes(bytes),
+                self.largest_files.len()
+            ))
+        };
+    }
+
+    pub fn set_search_filter(&mut self, query: &str) {
+        self.search_filter = String::from(query.trim());
+        self.largest_scroll = 0;
+        self.rebuild_derived();
+        self.status_override = if self.search_filter.is_empty() {
+            Some(String::from("Cleared search filter"))
+        } else {
+            Some(format!(
+                "Search '{}' matched {} files",
+                self.search_filter,
+                self.largest_files.len()
+            ))
+        };
+    }
+
+    pub fn clear_filters(&mut self) {
+        self.ext_filter = None;
+        self.min_size_filter = 0;
+        self.search_filter.clear();
+        self.rebuild_derived();
+        self.status_override = Some(String::from("Cleared all filters"));
+    }
+
+    pub fn set_max_depth(&mut self, depth: u8) {
+        self.max_depth = depth.clamp(1, 6);
+        self.treemap = TreemapLayout::compute_with_depth(
+            &self.tree,
+            self.root_id,
+            layout::TREEMAP_CANVAS,
+            self.max_depth,
+        );
+        self.status_override = Some(format!(
+            "Treemap depth {} ({} tiles)",
+            self.max_depth,
+            self.treemap.tiles.len()
+        ));
+    }
+
+    pub fn zoom_in(&mut self) -> bool {
+        if self.drill_down(self.selected_id) {
+            return true;
+        }
+        if self.max_depth < 6 {
+            self.set_max_depth(self.max_depth + 1);
+            return true;
+        }
+        false
+    }
+
+    pub fn zoom_out(&mut self) -> bool {
+        if self.up_folder() {
+            return true;
+        }
+        if self.max_depth > 1 {
+            self.set_max_depth(self.max_depth - 1);
+            return true;
+        }
+        false
+    }
+
+    pub fn find_node_by_query(&self, query: &str) -> Option<usize> {
+        let q = query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        if let Some(id) = self.tree.nodes.iter().position(|n| n.path == q) {
+            return Some(id);
+        }
+        let low = q.to_ascii_lowercase();
+        if let Some(id) = self
+            .tree
+            .nodes
+            .iter()
+            .position(|n| self.tree.is_descendant_of(self.node_index_of(n), self.root_id) && n.name.eq_ignore_ascii_case(q))
+        {
+            return Some(id);
+        }
+        self.tree
+            .nodes
+            .iter()
+            .enumerate()
+            .find(|(_, n)| {
+                n.name.to_ascii_lowercase().contains(&low)
+                    || n.path.to_ascii_lowercase().contains(&low)
+            })
+            .map(|(i, _)| i)
+    }
+
+    fn node_index_of(&self, node: &crate::scanner::FsNode) -> usize {
+        self.tree
+            .nodes
+            .iter()
+            .position(|n| n.path == node.path)
+            .unwrap_or(0)
+    }
+
+    pub fn scroll_list_pane(&mut self, pane: &str, raw: &str) -> bool {
+        let s = raw.trim();
+        if s.is_empty() {
+            return false;
+        }
+        let (scroll_ref, max_s, page) = match pane {
+            "tree" => (
+                &mut self.tree_scroll,
+                self.tree_rows.len().saturating_sub(VISIBLE_TREE_ROWS),
+                VISIBLE_TREE_ROWS,
+            ),
+            "ext" => {
+                let vis = if self.view == ViewTab::Extensions {
+                    VISIBLE_EXT_ROWS_FULL
+                } else {
+                    VISIBLE_EXT_ROWS_SPLIT
+                };
+                (&mut self.ext_scroll, self.ext_stats.len().saturating_sub(vis), vis)
+            }
+            "largest" => (
+                &mut self.largest_scroll,
+                self.largest_files.len().saturating_sub(VISIBLE_LARGEST_ROWS),
+                VISIBLE_LARGEST_ROWS,
+            ),
+            _ => return false,
+        };
+        let next = if verb_eq(s, "up") {
+            scroll_ref.saturating_sub(1)
+        } else if verb_eq(s, "down") {
+            (*scroll_ref + 1).min(max_s)
+        } else if verb_eq(s, "page_up") || verb_eq(s, "pageup") {
+            scroll_ref.saturating_sub(page)
+        } else if verb_eq(s, "page_down") || verb_eq(s, "pagedown") {
+            (*scroll_ref + page).min(max_s)
+        } else if verb_eq(s, "top") || verb_eq(s, "home") {
+            0
+        } else if verb_eq(s, "bottom") || verb_eq(s, "end") {
+            max_s
+        } else if let Some(v) = parse_adjust_delta(s, *scroll_ref as i32, 1, 0, max_s as i32) {
+            v.max(0) as usize
+        } else {
+            return false;
+        };
+        *scroll_ref = next;
+        true
+    }
+
+    /// Generate a disk usage summary report (`csv`, `json`, or `txt`) for the active root.
+    pub fn export_report(&self, fmt: ExportFormat) -> String {
+        let root = self.tree.get(self.root_id).unwrap_or_else(|| self.tree.root());
+        match fmt {
+            ExportFormat::Csv => {
+                let mut out = String::from("kind,name,path,bytes,share\n");
+                out.push_str(&format!(
+                    "root,{},{},{},100.0%\n",
+                    root.name, root.path, root.total_size
+                ));
+                for &nid in self.largest_files.iter().take(20) {
+                    if let Some(n) = self.tree.get(nid) {
+                        out.push_str(&format!(
+                            "file,{},{},{},{}\n",
+                            n.name,
+                            n.path,
+                            n.own_size,
+                            format_pct(n.own_size, root.total_size)
+                        ));
+                    }
+                }
+                out
+            }
+            ExportFormat::Json => {
+                let mut out = format!(
+                    "{{\"root\":\"{}\",\"bytes\":{},\"files\":{},\"dirs\":{},\"sort\":\"{}\",\"depth\":{},\"extensions\":[",
+                    root.path,
+                    root.total_size,
+                    root.file_count,
+                    root.dir_count,
+                    self.sort_mode.as_str(),
+                    self.max_depth
+                );
+                for (i, e) in self.ext_stats.iter().take(12).enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&format!(
+                        "{{\"ext\":\"{}\",\"files\":{},\"bytes\":{},\"share\":\"{}\"}}",
+                        e.ext,
+                        e.file_count,
+                        e.total_size,
+                        format_permille(e.permille, e.total_size > 0)
+                    ));
+                }
+                out.push_str("],\"largest\":[");
+                for (i, &nid) in self.largest_files.iter().take(12).enumerate() {
+                    if let Some(n) = self.tree.get(nid) {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        out.push_str(&format!(
+                            "{{\"name\":\"{}\",\"path\":\"{}\",\"bytes\":{}}}",
+                            n.name, n.path, n.own_size
+                        ));
+                    }
+                }
+                out.push_str("]}\n");
+                out
+            }
+            ExportFormat::Text => {
+                let mut out = format!(
+                    "TreeMap Disk Report: {}\nTotal: {} ({} files, {} folders)\nSort: {} | Depth: {}\n",
+                    root.path,
+                    format_bytes(root.total_size),
+                    root.file_count,
+                    root.dir_count,
+                    self.sort_mode.as_str(),
+                    self.max_depth
+                );
+                for (i, &nid) in self.largest_files.iter().take(15).enumerate() {
+                    if let Some(n) = self.tree.get(nid) {
+                        out.push_str(&format!(
+                            "  #{:02} {:>10}  {}\n",
+                            i + 1,
+                            format_bytes(n.own_size),
+                            n.path
+                        ));
+                    }
+                }
+                out
+            }
         }
     }
 

@@ -20,12 +20,20 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = model::VaultDoc::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use alloc::{string::String, vec::Vec};
-    use app_semantic::{Role, SemanticAction, SemanticOutcome, ST_INTERACTIVE, ST_SECRET};
+    use alloc::{format, string::String, vec::Vec};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, Role, SemanticAction, SemanticOutcome, CAP_COMMAND,
+        CAP_SCROLL, CAP_SET_VALUE, SCHEMA_JSON_MAX, ST_INTERACTIVE, ST_SECRET,
+    };
     use studio_io::{FsBackend, MemoryFs};
 
     use crate::crypto::{
@@ -42,7 +50,8 @@ mod tests {
     };
     use crate::qr::{encode_qr, format_info_bits_l, rs_compute_remainder, version_info_bits};
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_ACCOUNT_BASE, NID_ADD_ACCOUNT, NID_CAT_CLOUD,
+        build_semantic_tree, dispatch_logged, handle_semantic_act, schema_json, COMMANDS,
+        NID_ACCOUNT_BASE, NID_ACCOUNT_LIST, NID_ADD_ACCOUNT, NID_APP_CTL, NID_CAT_CLOUD,
         NID_COPY_CODE, NID_COUNTER_OR_NEXT, NID_DEL_ACCOUNT, NID_DUP_ACCOUNT, NID_EDIT_ACCOUNT,
         NID_EDIT_ISSUER, NID_EDIT_SECRET, NID_EXPORT_JSON, NID_GEN_SEED, NID_IMPORT_URI,
         NID_LOAD_VAULT, NID_LOCK_UNLOCK, NID_PASS_INPUT, NID_REDO, NID_SAVE_VAULT,
@@ -302,9 +311,9 @@ mod tests {
         );
         assert_eq!(out2, SemanticOutcome::Ok);
 
-        // Check unlocked semantic tree invariants + ZERO leaks
+        // Check unlocked semantic tree v3 invariants + ZERO leaks
         let tree = build_semantic_tree(&doc);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
 
         let pass_node = tree.find(NID_PASS_INPUT).unwrap();
         assert_eq!(pass_node.role, Role::Password);
@@ -360,7 +369,7 @@ mod tests {
         assert!(doc.form_secret_input.is_empty());
 
         let locked_tree = build_semantic_tree(&doc);
-        locked_tree.assert_valid(WIN_W, WIN_H);
+        locked_tree.assert_valid_v3(WIN_W, WIN_H);
         assert!(locked_tree.find(NID_ACCOUNT_BASE).is_none());
         assert!(locked_tree.find(NID_SHOW_QR).is_none());
         assert!(locked_tree.find(NID_UNLOCK_MAIN).is_some());
@@ -395,7 +404,7 @@ mod tests {
         let mut fs = MemoryFs::new();
 
         let tree = build_semantic_tree(&doc);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
         let interactive_count = tree
             .nodes()
             .iter()
@@ -405,12 +414,15 @@ mod tests {
             (35..=80).contains(&interactive_count),
             "interactive controls {interactive_count} outside 35..=80"
         );
-        assert!(tree.len() <= 96);
+        assert!(tree.len() <= 120);
 
-        // Strictly non-overlapping semantic rects across ALL nodes
+        // Strictly non-overlapping semantic rects across ALL non-parent-child pairs
         let nodes = tree.nodes();
         for i in 0..nodes.len() {
             for j in (i + 1)..nodes.len() {
+                if nodes[i].parent_id == nodes[j].id || nodes[j].parent_id == nodes[i].id {
+                    continue;
+                }
                 let inter = nodes[i].rect.intersect(nodes[j].rect);
                 assert!(
                     inter.is_empty(),
@@ -565,8 +577,19 @@ mod tests {
             .iter()
             .filter(|n| (n.states & ST_INTERACTIVE) != 0)
             .count();
-        assert_eq!(tree.len(), 52);
-        assert_eq!(interactive, 49);
+        assert_eq!(tree.len(), 54);
+        assert_eq!(interactive, 51);
+        assert_eq!(tree.find(NID_APP_CTL).unwrap().role, Role::Command);
+        assert_ne!(
+            tree.find(NID_APP_CTL).unwrap().states & (CAP_COMMAND | CAP_SET_VALUE),
+            0
+        );
+        assert_eq!(tree.find(NID_ACCOUNT_LIST).unwrap().role, Role::ScrollArea);
+        assert_ne!(tree.find(NID_ACCOUNT_LIST).unwrap().states & CAP_SCROLL, 0);
+        assert_eq!(
+            tree.find(NID_ACCOUNT_BASE).unwrap().parent_id,
+            NID_ACCOUNT_LIST
+        );
 
         let orig_code = doc.selected_account().unwrap().raw_code(doc.unix_secs);
         let _ = handle_semantic_act(
@@ -590,5 +613,328 @@ mod tests {
             orig_code,
             "updating metadata with empty secret box must preserve existing seed"
         );
+    }
+
+    #[test]
+    fn v3_commands_verify_and_sentinel_secret_zero_leak_in_tree_and_logs() {
+        let mut doc = VaultDoc::new();
+        let mut fs = MemoryFs::new();
+
+        const SENTINEL_B32: &str = "JBSWY3DPEHPK3PXP";
+        const SENTINEL_PASS: &str = "SuperSecretMasterPass!";
+        const SENTINEL_RECOVERY: &str = "RCV-9988-7766-ABCD";
+        let sentinels = [SENTINEL_B32, SENTINEL_PASS, SENTINEL_RECOVERY, "otpauth://"];
+
+        // 1. Inject sentinels through Role::Password inputs AND NID_APP_CTL commands!
+        let (o, _) = dispatch_logged(
+            &mut doc,
+            &mut fs,
+            NID_PASS_INPUT,
+            1,
+            Some(SemanticAction::SetValue(SENTINEL_PASS)),
+            100,
+            10,
+        );
+        assert_eq!(o, SemanticOutcome::Ok);
+        let (o, _) = dispatch_logged(
+            &mut doc,
+            &mut fs,
+            NID_EDIT_SECRET,
+            2,
+            Some(SemanticAction::SetValue(SENTINEL_B32)),
+            200,
+            11,
+        );
+        assert_eq!(o, SemanticOutcome::Ok);
+
+        // Lock & unlock with sentinel passphrase via NID_APP_CTL Command + SetValue fallback
+        let (o, _) = dispatch_logged(
+            &mut doc,
+            &mut fs,
+            NID_APP_CTL,
+            3,
+            Some(SemanticAction::Command("lock SuperSecretMasterPass!")),
+            300,
+            12,
+        );
+        assert_eq!(o, SemanticOutcome::Ok);
+        assert!(doc.locked);
+        build_semantic_tree(&doc).assert_valid_v3(WIN_W, WIN_H);
+
+        let (o, _) = dispatch_logged(
+            &mut doc,
+            &mut fs,
+            NID_APP_CTL,
+            4,
+            Some(SemanticAction::SetValue("unlock SuperSecretMasterPass!")),
+            400,
+            13,
+        );
+        assert_eq!(o, SemanticOutcome::Ok);
+        assert!(!doc.locked);
+
+        // Import otpauth:// URI containing sentinel Base32 secret via NID_APP_CTL
+        let uri_cmd = format!(
+            "import otpauth://totp/SentinelBank:sec@fmos.dev?secret={SENTINEL_B32}&algorithm=SHA1&digits=6&period=30"
+        );
+        let (o, _) = dispatch_logged(
+            &mut doc,
+            &mut fs,
+            NID_APP_CTL,
+            5,
+            Some(SemanticAction::Command(&uri_cmd)),
+            1000,
+            14,
+        );
+        assert_eq!(o, SemanticOutcome::Ok);
+        assert_eq!(doc.selected_account().unwrap().issuer, "SentinelBank");
+
+        // Add account with explicit Base32 secret via NID_APP_CTL
+        let add_cmd = format!(
+            "account.add issuer=KeyVault account=ops@kv.io secret={SENTINEL_B32} type=totp algo=sha256 digits=8 period=30 cat=work"
+        );
+        let (o, _) = dispatch_logged(
+            &mut doc,
+            &mut fs,
+            NID_APP_CTL,
+            6,
+            Some(SemanticAction::Command(&add_cmd)),
+            1600,
+            15,
+        );
+        assert_eq!(o, SemanticOutcome::Ok);
+        assert_eq!(doc.selected_account().unwrap().issuer, "KeyVault");
+
+        // Verify valid and invalid TOTP codes via NID_APP_CTL
+        let live_code = doc.selected_account().unwrap().raw_code(doc.unix_secs);
+        let verify_ok_cmd = format!("verify {live_code} window=1");
+        let (o, _) = dispatch_logged(
+            &mut doc,
+            &mut fs,
+            NID_APP_CTL,
+            7,
+            Some(SemanticAction::Command(&verify_ok_cmd)),
+            2200,
+            16,
+        );
+        assert_eq!(o, SemanticOutcome::Ok);
+        assert!(doc.status.contains("MATCH"));
+
+        let (o, _) = dispatch_logged(
+            &mut doc,
+            &mut fs,
+            NID_APP_CTL,
+            8,
+            Some(SemanticAction::Command("verify 00000000")),
+            2800,
+            17,
+        );
+        assert_eq!(o, SemanticOutcome::Ok);
+        assert!(doc.status.contains("NO MATCH"));
+
+        // Exercise remaining domain commands & all 8 SemanticAction variants
+        for (idx, cmd) in [
+            "search github",
+            "search.clear",
+            "filter cloud",
+            "filter all",
+            "select 0",
+            "scroll down",
+            "scroll top",
+            "copy",
+            "clock.live on",
+            "clock.live off",
+            "clock.step +30",
+            "hotp.next",
+            "qr show",
+            "qr hide",
+            "account.update issuer=\"GitHub Pro\" cat=work",
+            "account.dup",
+            "account.del",
+            "undo",
+            "redo",
+            "seed.gen",
+            "account.new",
+            "vault.save",
+            "vault.load",
+            "export.redacted",
+            "help",
+            "schema",
+            "status",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (out, _) = dispatch_logged(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                20 + idx as u32,
+                Some(SemanticAction::Command(cmd)),
+                3500 + (idx as u64) * 600,
+                20 + idx as u64,
+            );
+            assert_eq!(out, SemanticOutcome::Ok, "totpguard command failed: {cmd}");
+        }
+
+        // Scroll & Adjust on NID_ACCOUNT_LIST and NID_STEP_30S
+        let (o, _) = dispatch_logged(
+            &mut doc,
+            &mut fs,
+            NID_ACCOUNT_LIST,
+            90,
+            Some(SemanticAction::Scroll("down")),
+            25_000,
+            90,
+        );
+        assert_eq!(o, SemanticOutcome::Ok);
+        let (o, _) = dispatch_logged(
+            &mut doc,
+            &mut fs,
+            NID_STEP_30S,
+            91,
+            Some(SemanticAction::Adjust("+15")),
+            25_600,
+            91,
+        );
+        assert_eq!(o, SemanticOutcome::Ok);
+
+        // Even a bogus command containing a recovery key / passphrase / Base32 seed MUST redact!
+        let bogus_sec = format!("bogus_cmd recovery={SENTINEL_RECOVERY} {SENTINEL_B32}");
+        let (o, _) = dispatch_logged(
+            &mut doc,
+            &mut fs,
+            NID_APP_CTL,
+            92,
+            Some(SemanticAction::Command(&bogus_sec)),
+            26_200,
+            92,
+        );
+        assert_eq!(o, SemanticOutcome::Unsupported);
+
+        // Verify ZERO leaks across semantic tree, status bar, schema JSON, AND every log entry!
+        let tree = build_semantic_tree(&doc);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+        let schema = schema_json(&doc);
+        let log_summary = doc.sem_log.summary_text();
+
+        for s in sentinels {
+            assert!(!doc.status.contains(s), "LEAK in doc.status: {s}");
+            assert!(!schema.contains(s), "LEAK in schema_json: {s}");
+            assert!(!log_summary.contains(s), "LEAK in sem_log.summary_text: {s}");
+            for node in tree.nodes() {
+                assert!(
+                    !node.label.contains(s) && !node.value.contains(s),
+                    "LEAK in semantic node {}: {s}",
+                    node.id
+                );
+            }
+            for entry in doc.sem_log.entries() {
+                assert!(
+                    !entry.verb.contains(s)
+                        && !entry.target.contains(s)
+                        && !entry.detail.contains(s),
+                    "LEAK in sem_log entry {:?}: {s}",
+                    entry
+                );
+            }
+        }
+
+        // Verify strict boundedness (<= 64), 500ms coalescing, and generic secret redaction
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+    }
+
+    #[test]
+    fn schema_json_valid_bounded_zero_secret_and_matches_artifact() {
+        fn validate_json(s: &str) -> Result<(), String> {
+            struct P<'a> { b: &'a [u8], i: usize }
+            impl<'a> P<'a> {
+                fn ws(&mut self) { while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t') { self.i += 1; } }
+                fn peek(&self) -> Option<u8> { self.b.get(self.i).copied() }
+                fn val(&mut self) -> Result<(), String> {
+                    self.ws();
+                    match self.peek() {
+                        Some(b'{') => self.obj(),
+                        Some(b'[') => self.arr(),
+                        Some(b'"') => self.str(),
+                        Some(b'0'..=b'9' | b'-') => self.num(),
+                        Some(b't') if self.b[self.i..].starts_with(b"true") => { self.i += 4; Ok(()) }
+                        Some(b'f') if self.b[self.i..].starts_with(b"false") => { self.i += 5; Ok(()) }
+                        Some(b'n') if self.b[self.i..].starts_with(b"null") => { self.i += 4; Ok(()) }
+                        o => Err(format!("unexpected {:?} at {}", o, self.i)),
+                    }
+                }
+                fn obj(&mut self) -> Result<(), String> {
+                    self.i += 1; self.ws();
+                    if self.peek() == Some(b'}') { self.i += 1; return Ok(()); }
+                    loop {
+                        self.ws(); self.str()?; self.ws();
+                        if self.peek() != Some(b':') { return Err(format!("expected ':' at {}", self.i)); }
+                        self.i += 1; self.val()?; self.ws();
+                        match self.peek() {
+                            Some(b',') => self.i += 1,
+                            Some(b'}') => { self.i += 1; return Ok(()); }
+                            o => return Err(format!("expected ',' or '}}' at {}: {:?}", self.i, o)),
+                        }
+                    }
+                }
+                fn arr(&mut self) -> Result<(), String> {
+                    self.i += 1; self.ws();
+                    if self.peek() == Some(b']') { self.i += 1; return Ok(()); }
+                    loop {
+                        self.val()?; self.ws();
+                        match self.peek() {
+                            Some(b',') => self.i += 1,
+                            Some(b']') => { self.i += 1; return Ok(()); }
+                            o => return Err(format!("expected ',' or ']' at {}: {:?}", self.i, o)),
+                        }
+                    }
+                }
+                fn str(&mut self) -> Result<(), String> {
+                    if self.peek() != Some(b'"') { return Err(format!("expected '\"' at {}", self.i)); }
+                    self.i += 1;
+                    while self.i < self.b.len() {
+                        match self.b[self.i] {
+                            b'"' => { self.i += 1; return Ok(()); }
+                            b'\\' => self.i += 2,
+                            c if c < 0x20 => return Err(format!("control char {} at {}", c, self.i)),
+                            _ => self.i += 1,
+                        }
+                    }
+                    Err(String::from("unterminated string"))
+                }
+                fn num(&mut self) -> Result<(), String> {
+                    if self.peek() == Some(b'-') { self.i += 1; }
+                    let s = self.i;
+                    while self.i < self.b.len() && self.b[self.i].is_ascii_digit() { self.i += 1; }
+                    if self.i == s { return Err(format!("bad number at {}", self.i)); }
+                    Ok(())
+                }
+            }
+            let mut p = P { b: s.as_bytes(), i: 0 };
+            p.val()?; p.ws();
+            if p.i != p.b.len() { return Err(format!("trailing bytes at {}", p.i)); }
+            Ok(())
+        }
+
+        let doc = VaultDoc::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "totpguard schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        validate_json(&json).expect("totpguard schema_json must be valid JSON");
+        assert!(json.contains("\"app_id\":\"totpguard\""));
+        assert!(!json.contains("JBSWY3DPEHPK3PXP"));
+        assert!(!json.contains("otpauth://"));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(json.contains(&needle), "missing command verb {}", cmd.verb);
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        validate_json(disk).expect("checked-in semantic.schema.json must be valid JSON");
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(disk, json, "checked-in semantic.schema.json must match schema_json(&VaultDoc::new())");
     }
 }

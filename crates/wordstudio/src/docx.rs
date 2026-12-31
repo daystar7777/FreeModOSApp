@@ -1290,6 +1290,156 @@ pub fn export_markdown(doc: &Document) -> String {
     out
 }
 
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn format_runs_html(runs: &[TextRun]) -> String {
+    let mut out = String::new();
+    for r in runs {
+        let mut chunk = escape_html(&r.text);
+        if chunk.is_empty() {
+            continue;
+        }
+        if r.underline {
+            chunk = format!("<u>{chunk}</u>");
+        }
+        if r.italic {
+            chunk = format!("<em>{chunk}</em>");
+        }
+        if r.bold {
+            chunk = format!("<strong>{chunk}</strong>");
+        }
+        if let Some(c) = r.color_xrgb {
+            chunk = format!("<span style=\"color:#{:06X}\">{chunk}</span>", c & 0x00FF_FFFF);
+        }
+        out.push_str(&chunk);
+    }
+    out
+}
+
+/// Export a `Document` to standalone UTF-8 HTML5 (`.html`).
+pub fn export_html(doc: &Document) -> String {
+    let mut out = String::with_capacity(2048);
+    out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>");
+    out.push_str(&escape_html(&doc.title));
+    out.push_str(
+        "</title>\n<style>body{font-family:system-ui,sans-serif;max-width:760px;margin:2rem auto;padding:0 1.5rem;color:#171f2e;line-height:1.6}header,footer{font-size:12px;color:#64748b;border-bottom:1px solid #cbd5e1;padding-bottom:6px;margin-bottom:18px}footer{border-bottom:none;border-top:1px solid #cbd5e1;padding-top:8px;margin-top:24px}h1{color:#1d4ed8}h2{color:#1e40af}blockquote{border-left:4px solid #3b82f6;background:#f1f5f9;margin:12px 0;padding:8px 14px}pre{background:#f1f5f9;border:1px solid #cbd5e1;padding:10px 14px;overflow-x:auto}table{border-collapse:collapse;width:100%;margin:14px 0}th,td{border:1px solid #94a3b8;padding:6px 10px;text-align:left}th{background:#e2e8f0}hr.page-break{border:none;border-top:2px dashed #94a3b8;margin:24px 0}</style>\n</head>\n<body>\n",
+    );
+    if !doc.header_text.trim().is_empty() {
+        out.push_str("<header>");
+        out.push_str(&escape_html(&doc.header_text));
+        out.push_str("</header>\n");
+    }
+
+    let mut list_tag: Option<&'static str> = None;
+    let mut in_code = false;
+
+    for block in &doc.blocks {
+        let is_code = matches!(block, DocBlock::Paragraph(p) if p.style == ParaStyle::Code);
+        if in_code && !is_code {
+            out.push_str("</code></pre>\n");
+            in_code = false;
+        }
+        let next_list = match block {
+            DocBlock::Paragraph(p) if p.style == ParaStyle::Bullet => Some("ul"),
+            DocBlock::Paragraph(p) if p.style == ParaStyle::Numbered => Some("ol"),
+            _ => None,
+        };
+        if list_tag != next_list {
+            if let Some(tag) = list_tag {
+                out.push_str(&format!("</{tag}>\n"));
+            }
+            if let Some(tag) = next_list {
+                out.push_str(&format!("<{tag}>\n"));
+            }
+            list_tag = next_list;
+        }
+
+        match block {
+            DocBlock::Paragraph(p) => {
+                let align_attr = match p.align {
+                    Align::Left => "",
+                    Align::Center => " style=\"text-align:center\"",
+                    Align::Right => " style=\"text-align:right\"",
+                };
+                match p.style {
+                    ParaStyle::Heading1 => {
+                        out.push_str(&format!("<h1{align_attr}>{}</h1>\n", format_runs_html(&p.runs)));
+                    }
+                    ParaStyle::Heading2 => {
+                        out.push_str(&format!("<h2{align_attr}>{}</h2>\n", format_runs_html(&p.runs)));
+                    }
+                    ParaStyle::Heading3 => {
+                        out.push_str(&format!("<h3{align_attr}>{}</h3>\n", format_runs_html(&p.runs)));
+                    }
+                    ParaStyle::Bullet | ParaStyle::Numbered => {
+                        out.push_str(&format!("<li{align_attr}>{}</li>\n", format_runs_html(&p.runs)));
+                    }
+                    ParaStyle::Quote => {
+                        out.push_str(&format!(
+                            "<blockquote{align_attr}>{}</blockquote>\n",
+                            format_runs_html(&p.runs)
+                        ));
+                    }
+                    ParaStyle::Code => {
+                        if !in_code {
+                            out.push_str("<pre><code>");
+                            in_code = true;
+                        }
+                        out.push_str(&escape_html(&p.plain_text()));
+                        out.push('\n');
+                    }
+                    ParaStyle::Normal => {
+                        out.push_str(&format!("<p{align_attr}>{}</p>\n", format_runs_html(&p.runs)));
+                    }
+                }
+            }
+            DocBlock::Table(tbl) => {
+                out.push_str("<table>\n");
+                let cols = tbl.col_count().max(1);
+                for (r_idx, row) in tbl.rows.iter().enumerate() {
+                    let cell_tag = if tbl.header_row && r_idx == 0 { "th" } else { "td" };
+                    out.push_str("<tr>");
+                    for c_idx in 0..cols {
+                        let cell = row.get(c_idx).map(|s| s.as_str()).unwrap_or("");
+                        out.push_str(&format!("<{cell_tag}>{}</{cell_tag}>", escape_html(cell)));
+                    }
+                    out.push_str("</tr>\n");
+                }
+                out.push_str("</table>\n");
+            }
+            DocBlock::PageBreak => {
+                out.push_str("<hr class=\"page-break\">\n");
+            }
+        }
+    }
+
+    if in_code {
+        out.push_str("</code></pre>\n");
+    }
+    if let Some(tag) = list_tag {
+        out.push_str(&format!("</{tag}>\n"));
+    }
+    if !doc.footer_text.trim().is_empty() {
+        out.push_str("<footer>");
+        out.push_str(&escape_html(&doc.footer_text));
+        out.push_str("</footer>\n");
+    }
+    out.push_str("</body>\n</html>\n");
+    out
+}
+
 fn parse_inline_markdown(s: &str) -> Vec<TextRun> {
     let mut runs: Vec<TextRun> = Vec::new();
     let bytes = s.as_bytes();

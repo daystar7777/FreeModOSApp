@@ -6,11 +6,13 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::Rect;
 use studio_io::FsBackend;
 
 use crate::docx::{
-    export_markdown, export_pdf, parse_docx, parse_markdown, parse_plain_text, write_docx,
+    export_html, export_markdown, export_pdf, parse_docx, parse_markdown, parse_plain_text,
+    write_docx,
 };
 #[cfg(not(target_os = "none"))]
 use crate::docx::export_plain_text;
@@ -224,6 +226,10 @@ struct UndoSnapshot {
 pub struct Layout;
 
 impl Layout {
+    pub fn app_control_rect() -> Rect {
+        Rect::from_xywh(0, 0, WIN_W as i32, RIBBON1_TOP)
+    }
+
     pub fn ribbon1_bar() -> Rect {
         Rect::from_xywh(1, RIBBON1_TOP, WIN_W as i32 - 2, RIBBON1_H)
     }
@@ -343,6 +349,11 @@ impl Layout {
             SidebarTab::Outline => base,
             SidebarTab::Files => base + 28,
         }
+    }
+
+    pub fn sidebar_list_rect(tab: SidebarTab, find_open: bool) -> Rect {
+        let top = Self::sidebar_list_top(tab, find_open);
+        Rect::new(4, top, SIDEBAR_W - 2, STATUSBAR_TOP - 2)
     }
 
     pub fn sidebar_row_rect(tab: SidebarTab, find_open: bool, slot: usize) -> Rect {
@@ -701,6 +712,7 @@ pub struct WordStudioState {
     pub scroll_y: i32,
     pub status_msg: String,
     pub status_is_err: bool,
+    pub sem_log: SemanticLogger,
 
     undo_stack: Vec<UndoSnapshot>,
     redo_stack: Vec<UndoSnapshot>,
@@ -708,6 +720,20 @@ pub struct WordStudioState {
 
 impl WordStudioState {
     pub fn new() -> Self {
+        let mut sem_log = SemanticLogger::new("wordstudio");
+        sem_log.record(
+            0,
+            0,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            false,
+            "app.start",
+            "wordstudio",
+            "WordStudio Pro started",
+        );
         let mut st = Self {
             doc: Document::starter(),
             cursor: DocCursor::default(),
@@ -728,6 +754,7 @@ impl WordStudioState {
             scroll_y: 0,
             status_msg: String::from("Ready — starter specification loaded"),
             status_is_err: false,
+            sem_log,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
@@ -904,8 +931,35 @@ impl WordStudioState {
     }
 
     pub fn toggle_theme(&mut self) {
-        self.theme = self.theme.toggle();
+        self.set_theme(self.theme.toggle());
+    }
+
+    pub fn set_theme(&mut self, theme: PaperTheme) {
+        self.theme = theme;
         self.set_status(format!("Theme switched to {}", self.theme.label()), false);
+    }
+
+    pub fn set_doc_title(&mut self, title: &str) {
+        let clean = title.trim();
+        if !clean.is_empty() {
+            self.push_undo();
+            self.doc.title = String::from(&clean[..clamp_char_boundary(clean, MAX_INPUT_BYTES)]);
+            self.set_status(format!("Document title -> {}", self.doc.title), false);
+        }
+    }
+
+    pub fn set_doc_header(&mut self, header: &str) {
+        let clean = header.trim();
+        self.push_undo();
+        self.doc.header_text = String::from(&clean[..clamp_char_boundary(clean, MAX_INPUT_BYTES)]);
+        self.set_status(format!("Header updated: {}", self.doc.header_text), false);
+    }
+
+    pub fn set_doc_footer(&mut self, footer: &str) {
+        let clean = footer.trim();
+        self.push_undo();
+        self.doc.footer_text = String::from(&clean[..clamp_char_boundary(clean, MAX_INPUT_BYTES)]);
+        self.set_status(format!("Footer updated: {}", self.doc.footer_text), false);
     }
 
     pub fn set_file_path(&mut self, path: &str) {
@@ -931,6 +985,8 @@ impl WordStudioState {
                     "TXT"
                 } else if low.ends_with(".pdf") {
                     "PDF"
+                } else if low.ends_with(".html") || low.ends_with(".htm") {
+                    "HTML"
                 } else {
                     continue;
                 };
@@ -1011,6 +1067,8 @@ impl WordStudioState {
             .or_else(|| base.strip_suffix(".DOCX"))
             .or_else(|| base.strip_suffix(".pdf"))
             .or_else(|| base.strip_suffix(".PDF"))
+            .or_else(|| base.strip_suffix(".html"))
+            .or_else(|| base.strip_suffix(".HTML"))
             .or_else(|| base.strip_suffix(".md"))
             .or_else(|| base.strip_suffix(".MD"))
             .or_else(|| base.strip_suffix(".txt"))
@@ -1048,6 +1106,22 @@ impl WordStudioState {
             }
             Err(e) => {
                 self.set_status(format!("Export PDF failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn export_html_file<F: FsBackend>(&mut self, fs: &mut F) -> bool {
+        let target = self.derive_path_with_ext("html");
+        let html = export_html(&self.doc);
+        match fs.write_file(&target, html.as_bytes()) {
+            Ok(()) => {
+                self.refresh_home_files(fs);
+                self.set_status(format!("Exported HTML {target} ({} B)", html.len()), false);
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Export HTML failed: {e}"), true);
                 false
             }
         }
@@ -1756,10 +1830,19 @@ impl WordStudioState {
         }
     }
 
-    pub fn scroll_paper(&mut self, delta_px: i32) {
+    pub fn max_scroll_y(&self) -> i32 {
         let lay = self.layout();
         let vp_h = Layout::viewport_rect(self.find_bar_open).height();
-        let max_scroll = (lay.total_height + PAPER_OUTER_PAD_Y * 2 - vp_h).max(0);
+        (lay.total_height + PAPER_OUTER_PAD_Y * 2 - vp_h).max(0)
+    }
+
+    pub fn set_scroll_y(&mut self, y: i32) {
+        let max_scroll = self.max_scroll_y();
+        self.scroll_y = y.clamp(0, max_scroll);
+    }
+
+    pub fn scroll_paper(&mut self, delta_px: i32) {
+        let max_scroll = self.max_scroll_y();
         self.scroll_y = (self.scroll_y + delta_px).clamp(0, max_scroll);
     }
 
@@ -1907,6 +1990,150 @@ impl WordStudioState {
         }
         self.typing_fmt.underline = next;
         self.set_status(if next { "Underline ON" } else { "Underline OFF" }, false);
+        true
+    }
+
+    pub fn set_bold(&mut self, on: bool) -> bool {
+        self.clamp_cursor();
+        self.typing_fmt.bold = on;
+        if !self.should_toggle_typing_only() && self.doc.blocks[self.cursor.block].as_para().is_some() {
+            let sel = self.selection_range();
+            self.push_undo();
+            if let Some(p) = self.doc.blocks[self.cursor.block].as_para_mut() {
+                p.apply_format(sel, |r| r.bold = on);
+            }
+        }
+        self.set_status(if on { "Bold ON" } else { "Bold OFF" }, false);
+        true
+    }
+
+    pub fn set_italic(&mut self, on: bool) -> bool {
+        self.clamp_cursor();
+        self.typing_fmt.italic = on;
+        if !self.should_toggle_typing_only() && self.doc.blocks[self.cursor.block].as_para().is_some() {
+            let sel = self.selection_range();
+            self.push_undo();
+            if let Some(p) = self.doc.blocks[self.cursor.block].as_para_mut() {
+                p.apply_format(sel, |r| r.italic = on);
+            }
+        }
+        self.set_status(if on { "Italic ON" } else { "Italic OFF" }, false);
+        true
+    }
+
+    pub fn set_underline(&mut self, on: bool) -> bool {
+        self.clamp_cursor();
+        self.typing_fmt.underline = on;
+        if !self.should_toggle_typing_only() && self.doc.blocks[self.cursor.block].as_para().is_some() {
+            let sel = self.selection_range();
+            self.push_undo();
+            if let Some(p) = self.doc.blocks[self.cursor.block].as_para_mut() {
+                p.apply_format(sel, |r| r.underline = on);
+            }
+        }
+        self.set_status(if on { "Underline ON" } else { "Underline OFF" }, false);
+        true
+    }
+
+    pub fn set_text_color(&mut self, color: Option<u32>) -> bool {
+        self.clamp_cursor();
+        self.typing_fmt.color_xrgb = color;
+        if !self.should_toggle_typing_only() && self.doc.blocks[self.cursor.block].as_para().is_some() {
+            let sel = self.selection_range();
+            self.push_undo();
+            if let Some(p) = self.doc.blocks[self.cursor.block].as_para_mut() {
+                p.apply_format(sel, |r| r.color_xrgb = color);
+            }
+        }
+        self.set_status(format!("Text ink: {}", color_label(color)), false);
+        true
+    }
+
+    pub fn set_align(&mut self, align: Align) -> bool {
+        self.clamp_cursor();
+        if self.doc.blocks[self.cursor.block].as_para().is_none() {
+            return false;
+        }
+        self.push_undo();
+        if let Some(p) = self.doc.blocks[self.cursor.block].as_para_mut() {
+            p.align = align;
+        }
+        self.set_status(format!("Alignment: {}", align.short_label()), false);
+        true
+    }
+
+    pub fn append_paragraph(&mut self, style: ParaStyle, text: &str) -> bool {
+        self.clamp_cursor();
+        if self.doc.blocks.len() >= MAX_BLOCKS {
+            self.set_status("Maximum block limit reached", true);
+            return false;
+        }
+        self.push_undo();
+        let idx = self.cursor.block + 1;
+        let para = Paragraph::plain(style, text);
+        let len = para.byte_len();
+        self.doc.blocks.insert(idx, DocBlock::Paragraph(para));
+        self.cursor = DocCursor {
+            block: idx,
+            offset: len,
+            cell_row: 0,
+            cell_col: 0,
+        };
+        self.sel_anchor = None;
+        self.focus = FocusTarget::Editor;
+        self.sync_typing_fmt();
+        self.recompute_matches();
+        self.ensure_cursor_visible();
+        self.set_status(format!("Added {} block", style.label()), false);
+        true
+    }
+
+    pub fn delete_active_block(&mut self) -> bool {
+        self.clamp_cursor();
+        self.push_undo();
+        if self.doc.blocks.len() <= 1 {
+            self.doc.blocks[0] = DocBlock::Paragraph(Paragraph::empty(ParaStyle::Normal));
+            self.cursor = DocCursor::default();
+        } else {
+            self.doc.blocks.remove(self.cursor.block);
+            self.cursor.block = self.cursor.block.min(self.doc.blocks.len() - 1);
+            self.cursor.offset = 0;
+            self.cursor.cell_row = 0;
+            self.cursor.cell_col = 0;
+        }
+        self.sel_anchor = None;
+        self.sync_typing_fmt();
+        self.recompute_matches();
+        self.ensure_cursor_visible();
+        self.set_status("Deleted active block", false);
+        true
+    }
+
+    pub fn select_table_cell(&mut self, row: usize, col: usize, text: Option<&str>) -> bool {
+        self.clamp_cursor();
+        let Some((rows, cols)) = self
+            .doc
+            .blocks[self.cursor.block]
+            .as_table()
+            .map(|t| (t.row_count(), t.col_count()))
+        else {
+            self.set_status("Place cursor inside a table first", false);
+            return false;
+        };
+        if row >= rows || col >= cols {
+            return false;
+        }
+        self.cursor.cell_row = row;
+        self.cursor.cell_col = col;
+        self.focus = FocusTarget::Editor;
+        if let Some(val) = text {
+            self.set_active_block_text(val);
+            self.set_status(format!("Updated cell R{}C{}", row + 1, col + 1), false);
+        } else if let Some(t) = self.doc.blocks[self.cursor.block].as_table() {
+            self.cursor.offset = t.cell(row, col).map(|s| s.len()).unwrap_or(0);
+            self.set_status(format!("Selected cell R{}C{}", row + 1, col + 1), false);
+        }
+        self.ensure_cursor_visible();
         true
     }
 

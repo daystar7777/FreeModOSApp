@@ -207,6 +207,10 @@ pub enum HitTarget {
 
 // --- Structural Regions ---
 
+pub fn app_control_rect() -> Rect {
+    Rect::from_xywh(0, 0, WIN_W as i32, TITLEBAR_H)
+}
+
 pub fn toolbar_rect() -> Rect {
     Rect::new(1, TOOLBAR_Y, MAIN_RIGHT, SUBBAR_Y)
 }

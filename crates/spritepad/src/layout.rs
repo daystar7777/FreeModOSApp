@@ -8,6 +8,9 @@ pub const WIN_W: u32 = 840;
 pub const WIN_H: u32 = 560;
 pub const TITLEBAR_H: i32 = 32;
 
+// Root Command/Action Controller rect (in titlebar, zero overlap with controls below)
+pub const APP_CONTROL_RECT: Rect = Rect::from_xywh(0, 0, WIN_W as i32, TITLEBAR_H);
+
 // Major panel rects
 pub const TOOLBAR_RECT: Rect = Rect::from_xywh(8, 36, 824, 32);
 pub const LEFT_PANEL_RECT: Rect = Rect::from_xywh(8, 74, 156, 358);
@@ -15,6 +18,7 @@ pub const CANVAS_PANEL_RECT: Rect = Rect::from_xywh(172, 74, 440, 358);
 pub const PREVIEW_PANEL_RECT: Rect = Rect::from_xywh(620, 74, 212, 130);
 pub const PALETTE_PANEL_RECT: Rect = Rect::from_xywh(620, 212, 212, 220);
 pub const TIMELINE_PANEL_RECT: Rect = Rect::from_xywh(8, 440, 824, 90);
+pub const TIMELINE_FRAMES_RECT: Rect = Rect::from_xywh(144, 447, 678, 76);
 pub const STATUS_BAR_RECT: Rect = Rect::from_xywh(8, 534, 824, 22);
 
 // Canvas inner drawing viewport & header strip

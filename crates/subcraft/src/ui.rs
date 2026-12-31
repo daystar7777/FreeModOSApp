@@ -4,6 +4,7 @@
 //! preview, integer PCM waveform timeline, and zero-overflow text measurement.
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -33,6 +34,10 @@ use crate::semantic;
 
 const PLAYBACK_STEP_MS: u32 = 33;
 const PLAYBACK_STEP_NS: u64 = 33_000_000;
+
+fn clock_ms() -> u64 {
+    syscall::clock_ns() / 1_000_000
+}
 
 #[inline]
 fn c(rgb: u32) -> Color {
@@ -141,8 +146,10 @@ pub struct App {
 impl App {
     pub fn new() -> Self {
         let now = syscall::clock_ns();
+        let mut doc = SubDocument::new();
+        doc.set_clock_ms(now / 1_000_000);
         Self {
-            doc: SubDocument::new(),
+            doc,
             fs: NativeFs::new(),
             font: Font8x16::embedded(),
             ime: FieldIme::default(),
@@ -153,6 +160,33 @@ impl App {
             next_tick_ns: now.saturating_add(PLAYBACK_STEP_NS),
             semantic_hash: 0,
         }
+    }
+
+    fn sync_clock(&mut self) -> u64 {
+        let ts = clock_ms();
+        self.doc.set_clock_ms(ts);
+        ts
+    }
+
+    fn flush_sem_log(&mut self, client: &mut GuiClient, win: &ShmWindow) {
+        let _ = self.doc.sem_log.flush_to_os(client, win.wid);
+    }
+
+    fn log_shutdown(&mut self, reason: &str) {
+        let ts = self.sync_clock();
+        self.doc.sem_log.record(
+            ts,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.stop",
+            "subcraft",
+            reason,
+        );
     }
 
     fn flush_ime(&mut self) {
@@ -199,20 +233,24 @@ impl App {
     }
 
     fn handle_ui_click(&mut self, target: UiTarget, px: i32) {
+        let ts = self.sync_clock();
         match target {
             UiTarget::CueTextInput => {
                 self.set_focus(FocusField::CueText);
                 self.doc.status = String::from("Editing cue text (Shift+Enter=newline, Enter=done)");
+                self.doc.sem_log.log_human(ts, semantic::NID_CUE_TEXT_INPUT, "focus", "Cue Text", "editing");
                 return;
             }
             UiTarget::SearchInput => {
                 self.set_focus(FocusField::Search);
                 self.doc.status = String::from("Typing search filter...");
+                self.doc.sem_log.log_human(ts, semantic::NID_SEARCH_INPUT, "focus", "Search Cues", "editing");
                 return;
             }
             UiTarget::PathInput => {
                 self.set_focus(FocusField::FilePath);
                 self.doc.status = String::from("Editing file path — press Enter to save");
+                self.doc.sem_log.log_human(ts, semantic::NID_PATH_INPUT, "focus", "File Path", "editing");
                 return;
             }
             _ => {
@@ -221,94 +259,182 @@ impl App {
         }
 
         match target {
-            UiTarget::NewProj => self.doc.new_blank_project(),
+            UiTarget::NewProj => {
+                self.doc.new_blank_project();
+                self.doc.sem_log.log_human(ts, semantic::NID_NEW, "click", "New Project", "created");
+            }
             UiTarget::SaveProj => {
                 if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
                     self.doc.status = format!("Save failed: {e}");
                 }
+                self.doc.sem_log.log_human(ts, semantic::NID_SAVE, "click", "Save", &self.doc.file_path.clone());
             }
             UiTarget::LoadProj => {
                 if let Err(e) = self.doc.load_from_fs(&self.fs) {
                     self.doc.status = format!("Load failed: {e}");
                 }
+                self.doc.sem_log.log_human(ts, semantic::NID_LOAD, "click", "Load", &self.doc.file_path.clone());
             }
             UiTarget::ExportSrt => {
                 if let Err(e) = self.doc.export_srt_to_fs(&mut self.fs) {
                     self.doc.status = format!("SRT export failed: {e}");
                 }
+                self.doc.sem_log.log_human(ts, semantic::NID_EXPORT_SRT, "click", "Export SRT", "triggered");
             }
             UiTarget::ExportAss => {
                 if let Err(e) = self.doc.export_ass_to_fs(&mut self.fs) {
                     self.doc.status = format!("ASS export failed: {e}");
                 }
+                self.doc.sem_log.log_human(ts, semantic::NID_EXPORT_ASS, "click", "Export ASS", "triggered");
             }
             UiTarget::ExportVtt => {
                 if let Err(e) = self.doc.export_vtt_to_fs(&mut self.fs) {
                     self.doc.status = format!("VTT export failed: {e}");
                 }
+                self.doc.sem_log.log_human(ts, semantic::NID_EXPORT_VTT, "click", "Export VTT", "triggered");
             }
             UiTarget::ExportFfmpeg => {
                 if let Err(e) = self.doc.export_ffmpeg_to_fs(&mut self.fs) {
                     self.doc.status = format!("FFmpeg script failed: {e}");
                 }
+                self.doc.sem_log.log_human(ts, semantic::NID_EXPORT_FFMPEG, "click", "Export FFmpeg", "triggered");
             }
             UiTarget::Undo => {
                 self.doc.undo();
+                self.doc.sem_log.log_human(ts, semantic::NID_UNDO, "click", "Undo", "ok");
             }
             UiTarget::Redo => {
                 self.doc.redo();
+                self.doc.sem_log.log_human(ts, semantic::NID_REDO, "click", "Redo", "ok");
             }
-            UiTarget::ShiftMinus => self.doc.shift_all(-500),
-            UiTarget::ShiftPlus => self.doc.shift_all(500),
-            UiTarget::Aspect16x9 => self.doc.set_aspect(AspectMode::Wide16x9),
-            UiTarget::Aspect9x16 => self.doc.set_aspect(AspectMode::Shorts9x16),
-            UiTarget::ToggleBox => self.doc.toggle_box(),
-            UiTarget::ToggleKaraoke => self.doc.toggle_karaoke(),
+            UiTarget::ShiftMinus => {
+                self.doc.shift_all(-500);
+                self.doc.sem_log.log_human(ts, semantic::NID_SHIFT_MINUS, "click", "Shift", "-500ms");
+            }
+            UiTarget::ShiftPlus => {
+                self.doc.shift_all(500);
+                self.doc.sem_log.log_human(ts, semantic::NID_SHIFT_PLUS, "click", "Shift", "+500ms");
+            }
+            UiTarget::Aspect16x9 => {
+                self.doc.set_aspect(AspectMode::Wide16x9);
+                self.doc.sem_log.log_human(ts, semantic::NID_ASPECT_16_9, "select", "Aspect", "16:9");
+            }
+            UiTarget::Aspect9x16 => {
+                self.doc.set_aspect(AspectMode::Shorts9x16);
+                self.doc.sem_log.log_human(ts, semantic::NID_ASPECT_9_16, "select", "Aspect", "9:16");
+            }
+            UiTarget::ToggleBox => {
+                self.doc.toggle_box();
+                self.doc.sem_log.log_human(ts, semantic::NID_TOGGLE_BOX, "toggle", "Backdrop Box", if self.doc.show_box { "on" } else { "off" });
+            }
+            UiTarget::ToggleKaraoke => {
+                self.doc.toggle_karaoke();
+                self.doc.sem_log.log_human(ts, semantic::NID_TOGGLE_KARAOKE, "toggle", "Karaoke", if self.doc.karaoke_active { "on" } else { "off" });
+            }
             UiTarget::PlayPause | UiTarget::StagePreview => {
                 self.doc.toggle_play();
                 if self.doc.playing {
                     self.reset_playback_timer();
                 }
+                self.doc.sem_log.log_human(ts, semantic::NID_PLAY_PAUSE, "toggle", "Playback", if self.doc.playing { "play" } else { "pause" });
             }
-            UiTarget::ClearSearch => self.doc.clear_search(),
-            UiTarget::ReloadDemo => self.doc.reload_showcase(),
-            UiTarget::AddCue => self.doc.add_cue(),
-            UiTarget::DupCue => self.doc.duplicate_cue(),
-            UiTarget::DelCue => self.doc.delete_cue(),
+            UiTarget::ClearSearch => {
+                self.doc.clear_search();
+                self.doc.sem_log.log_human(ts, semantic::NID_CLEAR_SEARCH, "click", "Clear Search", "ok");
+            }
+            UiTarget::ReloadDemo => {
+                self.doc.reload_showcase();
+                self.doc.sem_log.log_human(ts, semantic::NID_RELOAD_DEMO, "click", "Reload Demo", "ok");
+            }
+            UiTarget::AddCue => {
+                self.doc.add_cue();
+                self.doc.sem_log.log_human(ts, semantic::NID_ADD_CUE, "click", "Add Cue", &format!("total={}", self.doc.cues.len()));
+            }
+            UiTarget::DupCue => {
+                self.doc.duplicate_cue();
+                self.doc.sem_log.log_human(ts, semantic::NID_DUP_CUE, "click", "Duplicate Cue", &format!("total={}", self.doc.cues.len()));
+            }
+            UiTarget::DelCue => {
+                self.doc.delete_cue();
+                self.doc.sem_log.log_human(ts, semantic::NID_DEL_CUE, "click", "Delete Cue", &format!("total={}", self.doc.cues.len()));
+            }
             UiTarget::SplitCue => {
                 self.doc.split_cue();
+                self.doc.sem_log.log_human(ts, semantic::NID_SPLIT_CUE, "click", "Split Cue", &format!("total={}", self.doc.cues.len()));
             }
             UiTarget::MergeCue => {
                 self.doc.merge_with_next();
+                self.doc.sem_log.log_human(ts, semantic::NID_MERGE_CUE, "click", "Merge Cue", &format!("total={}", self.doc.cues.len()));
             }
-            UiTarget::ScrollUp => self.doc.scroll_list(-2),
-            UiTarget::ScrollDown => self.doc.scroll_list(2),
+            UiTarget::ScrollUp => {
+                self.doc.scroll_list(-2);
+                self.doc.sem_log.log_human(ts, semantic::NID_SCROLL_UP, "scroll", "Cue List", "up");
+            }
+            UiTarget::ScrollDown => {
+                self.doc.scroll_list(2);
+                self.doc.sem_log.log_human(ts, semantic::NID_SCROLL_DOWN, "scroll", "Cue List", "down");
+            }
             UiTarget::CueRow(vis_row) => {
                 let visible = self.doc.visible_filtered_slice();
                 if let Some(&cue_idx) = visible.get(vis_row) {
                     self.doc.select_cue(cue_idx);
+                    self.doc.sem_log.log_human(ts, semantic::NID_CUE_ROW_BASE + vis_row as u32, "select", "Cue", &format!("#{}", cue_idx + 1));
                 }
             }
             UiTarget::Align(idx) => {
                 if let Some(&a) = AlignMode::ALL.get(idx) {
                     self.doc.set_align(a);
+                    self.doc.sem_log.log_human(ts, semantic::NID_ALIGN_BASE + idx as u32, "select", "Align", a.label());
                 }
             }
             UiTarget::Preset(idx) => {
-                self.doc.set_preset(StylePreset::from_index(idx));
+                let preset = StylePreset::from_index(idx);
+                self.doc.set_preset(preset);
+                self.doc.sem_log.log_human(ts, semantic::NID_PRESET_BASE + idx as u32, "select", "Preset", preset.spec().short_name);
             }
-            UiTarget::StartMinus => self.doc.nudge_start(-100),
-            UiTarget::StartPlus => self.doc.nudge_start(100),
-            UiTarget::EndMinus => self.doc.nudge_end(-100),
-            UiTarget::EndPlus => self.doc.nudge_end(100),
-            UiTarget::SeekStart => self.doc.seek_start(),
-            UiTarget::PrevCue => self.doc.prev_cue(),
-            UiTarget::NextCue => self.doc.next_cue(),
-            UiTarget::SeekEnd => self.doc.seek_end(),
-            UiTarget::ZoomOut => self.doc.adjust_timeline_zoom(-1),
-            UiTarget::ZoomIn => self.doc.adjust_timeline_zoom(1),
+            UiTarget::StartMinus => {
+                self.doc.nudge_start(-100);
+                self.doc.sem_log.log_human(ts, semantic::NID_START_MINUS, "adjust", "Cue Start", "-100ms");
+            }
+            UiTarget::StartPlus => {
+                self.doc.nudge_start(100);
+                self.doc.sem_log.log_human(ts, semantic::NID_START_PLUS, "adjust", "Cue Start", "+100ms");
+            }
+            UiTarget::EndMinus => {
+                self.doc.nudge_end(-100);
+                self.doc.sem_log.log_human(ts, semantic::NID_END_MINUS, "adjust", "Cue End", "-100ms");
+            }
+            UiTarget::EndPlus => {
+                self.doc.nudge_end(100);
+                self.doc.sem_log.log_human(ts, semantic::NID_END_PLUS, "adjust", "Cue End", "+100ms");
+            }
+            UiTarget::SeekStart => {
+                self.doc.seek_start();
+                self.doc.sem_log.log_human(ts, semantic::NID_SEEK_START, "click", "Seek Start", "0ms");
+            }
+            UiTarget::PrevCue => {
+                self.doc.prev_cue();
+                self.doc.sem_log.log_human(ts, semantic::NID_PREV_CUE, "click", "Prev Cue", &format!("#{}", self.doc.selected_cue + 1));
+            }
+            UiTarget::NextCue => {
+                self.doc.next_cue();
+                self.doc.sem_log.log_human(ts, semantic::NID_NEXT_CUE, "click", "Next Cue", &format!("#{}", self.doc.selected_cue + 1));
+            }
+            UiTarget::SeekEnd => {
+                self.doc.seek_end();
+                self.doc.sem_log.log_human(ts, semantic::NID_SEEK_END, "click", "Seek End", &format!("#{}", self.doc.selected_cue + 1));
+            }
+            UiTarget::ZoomOut => {
+                self.doc.adjust_timeline_zoom(-1);
+                self.doc.sem_log.log_human(ts, semantic::NID_ZOOM_OUT, "adjust", "Timeline Zoom", &format!("{}%", self.doc.timeline_zoom * 100));
+            }
+            UiTarget::ZoomIn => {
+                self.doc.adjust_timeline_zoom(1);
+                self.doc.sem_log.log_human(ts, semantic::NID_ZOOM_IN, "adjust", "Timeline Zoom", &format!("{}%", self.doc.timeline_zoom * 100));
+            }
             UiTarget::TimelineCueBlock(cue_idx) => {
                 self.doc.select_cue(cue_idx);
+                self.doc.sem_log.log_human(ts, semantic::NID_TIMELINE, "select", "Timeline Cue", &format!("#{}", cue_idx + 1));
             }
             UiTarget::WaveformScrub => {
                 let (vs, vd) = self.doc.timeline_window();
@@ -316,12 +442,14 @@ impl App {
                 self.doc.seek_ms(ms);
                 self.doc.status = format!("Playhead: {}", format_srt_time(self.doc.playhead_ms));
                 self.scrubbing = true;
+                self.doc.sem_log.log_human(ts, semantic::NID_TIMELINE, "scrub", "Timeline", &format_srt_time(self.doc.playhead_ms));
             }
             UiTarget::CueTextInput | UiTarget::SearchInput | UiTarget::PathInput => {}
         }
     }
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
+        let ts = self.sync_clock();
         let ctrl = (mods & MOD_CTRL) != 0;
         let shift = (mods & MOD_SHIFT) != 0;
 
@@ -331,17 +459,26 @@ impl App {
                 match b.to_ascii_lowercase() {
                     b'z' => {
                         self.flush_ime();
-                        return self.doc.undo();
+                        let ok = self.doc.undo();
+                        if ok {
+                            self.doc.sem_log.log_human(ts, semantic::NID_UNDO, "shortcut", "Ctrl+Z", "undo");
+                        }
+                        return ok;
                     }
                     b'y' => {
                         self.flush_ime();
-                        return self.doc.redo();
+                        let ok = self.doc.redo();
+                        if ok {
+                            self.doc.sem_log.log_human(ts, semantic::NID_REDO, "shortcut", "Ctrl+Y", "redo");
+                        }
+                        return ok;
                     }
                     b's' => {
                         self.flush_ime();
                         if let Err(e) = self.doc.save_project_to_fs(&mut self.fs) {
                             self.doc.status = format!("Save failed: {e}");
                         }
+                        self.doc.sem_log.log_human(ts, semantic::NID_SAVE, "shortcut", "Ctrl+S", &self.doc.file_path.clone());
                         return true;
                     }
                     b'e' => {
@@ -349,6 +486,7 @@ impl App {
                         if let Err(e) = self.doc.export_srt_to_fs(&mut self.fs) {
                             self.doc.status = format!("SRT export failed: {e}");
                         }
+                        self.doc.sem_log.log_human(ts, semantic::NID_EXPORT_SRT, "shortcut", "Ctrl+E", "export_srt");
                         return true;
                     }
                     _ => {}
@@ -474,6 +612,15 @@ impl App {
                         }
                         FocusField::None => false,
                     };
+                    if accepted {
+                        let (nid, fld) = match self.doc.focus {
+                            FocusField::CueText => (semantic::NID_CUE_TEXT_INPUT, "Cue Text"),
+                            FocusField::Search => (semantic::NID_SEARCH_INPUT, "Search Cues"),
+                            FocusField::FilePath => (semantic::NID_PATH_INPUT, "File Path"),
+                            FocusField::None => (NID_APP_CTL, "none"),
+                        };
+                        self.doc.sem_log.log_human(ts, nid, "edit", fld, "typing");
+                    }
                     return accepted;
                 }
             }
@@ -486,31 +633,38 @@ impl App {
                 if self.doc.playing {
                     self.reset_playback_timer();
                 }
+                self.doc.sem_log.log_human(ts, semantic::NID_PLAY_PAUSE, "shortcut", "Space", if self.doc.playing { "play" } else { "pause" });
                 return true;
             }
             VK_UP => {
                 self.doc.prev_cue();
+                self.doc.sem_log.log_human(ts, semantic::NID_PREV_CUE, "shortcut", "Up", &format!("#{}", self.doc.selected_cue + 1));
                 return true;
             }
             VK_DOWN => {
                 self.doc.next_cue();
+                self.doc.sem_log.log_human(ts, semantic::NID_NEXT_CUE, "shortcut", "Down", &format!("#{}", self.doc.selected_cue + 1));
                 return true;
             }
             VK_LEFT => {
                 self.doc.seek_ms(self.doc.playhead_ms.saturating_sub(500));
+                self.doc.sem_log.log_human(ts, semantic::NID_TIMELINE, "shortcut", "Left", "-500ms");
                 return true;
             }
             VK_RIGHT => {
                 self.doc.seek_ms(self.doc.playhead_ms.saturating_add(500));
+                self.doc.sem_log.log_human(ts, semantic::NID_TIMELINE, "shortcut", "Right", "+500ms");
                 return true;
             }
             VK_DELETE => {
                 self.doc.delete_cue();
+                self.doc.sem_log.log_human(ts, semantic::NID_DEL_CUE, "shortcut", "Delete", "cue");
                 return true;
             }
             VK_ESCAPE => {
                 self.doc.playing = false;
                 self.doc.clear_search();
+                self.doc.sem_log.log_human(ts, NID_APP_CTL, "shortcut", "Esc", "pause/clear");
                 return true;
             }
             _ => {}
@@ -520,18 +674,22 @@ impl App {
             match b.to_ascii_lowercase() {
                 b'1' => {
                     self.doc.set_preset(StylePreset::ShortsBoldPop);
+                    self.doc.sem_log.log_human(ts, semantic::NID_PRESET_BASE, "shortcut", "Preset 1", "Shorts Pop");
                     return true;
                 }
                 b'2' => {
                     self.doc.set_preset(StylePreset::NetflixClean);
+                    self.doc.sem_log.log_human(ts, semantic::NID_PRESET_BASE + 1, "shortcut", "Preset 2", "Netflix");
                     return true;
                 }
                 b'3' => {
                     self.doc.set_preset(StylePreset::CinemaYellow);
+                    self.doc.sem_log.log_human(ts, semantic::NID_PRESET_BASE + 2, "shortcut", "Preset 3", "Cinema");
                     return true;
                 }
                 b'4' => {
                     self.doc.set_preset(StylePreset::KaraokeCyan);
+                    self.doc.sem_log.log_human(ts, semantic::NID_PRESET_BASE + 3, "shortcut", "Preset 4", "Karaoke");
                     return true;
                 }
                 b'a' => {
@@ -541,30 +699,37 @@ impl App {
                         AspectMode::Wide16x9
                     };
                     self.doc.set_aspect(next);
+                    self.doc.sem_log.log_human(ts, semantic::NID_ASPECT_16_9, "shortcut", "Aspect", next.label());
                     return true;
                 }
                 b'k' => {
                     self.doc.toggle_karaoke();
+                    self.doc.sem_log.log_human(ts, semantic::NID_TOGGLE_KARAOKE, "shortcut", "Karaoke", if self.doc.karaoke_active { "on" } else { "off" });
                     return true;
                 }
                 b'b' => {
                     self.doc.toggle_box();
+                    self.doc.sem_log.log_human(ts, semantic::NID_TOGGLE_BOX, "shortcut", "Backdrop Box", if self.doc.show_box { "on" } else { "off" });
                     return true;
                 }
                 b'[' => {
                     self.doc.shift_all(-500);
+                    self.doc.sem_log.log_human(ts, semantic::NID_SHIFT_MINUS, "shortcut", "Shift", "-500ms");
                     return true;
                 }
                 b']' => {
                     self.doc.shift_all(500);
+                    self.doc.sem_log.log_human(ts, semantic::NID_SHIFT_PLUS, "shortcut", "Shift", "+500ms");
                     return true;
                 }
                 b',' => {
                     self.doc.prev_cue();
+                    self.doc.sem_log.log_human(ts, semantic::NID_PREV_CUE, "shortcut", "Prev Cue", &format!("#{}", self.doc.selected_cue + 1));
                     return true;
                 }
                 b'.' => {
                     self.doc.next_cue();
+                    self.doc.sem_log.log_human(ts, semantic::NID_NEXT_CUE, "shortcut", "Next Cue", &format!("#{}", self.doc.selected_cue + 1));
                     return true;
                 }
                 _ => {}
@@ -1405,7 +1570,7 @@ impl App {
 
         self.draw_pill(surf, layout::zoom_out_rect(), "Z-", false, self.doc.timeline_zoom > MIN_TIMELINE_ZOOM, self.hover == Some(UiTarget::ZoomOut), p);
         let zoom_s = format!("{}%", self.doc.timeline_zoom * 100);
-        let zlbl_r = Rect::from_xywh(386, 428, 42, 22);
+        let zlbl_r = layout::zoom_label_rect();
         let zw = fonts::text_width(Weight::Bold, 12, &zoom_s);
         fonts::draw_text(
             surf,
@@ -1613,6 +1778,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed state guarantees minimal bare-metal 64 KiB user stack usage
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    app.flush_sem_log(&mut client, &win);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1627,6 +1793,8 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_shutdown("close_request");
+                    app.flush_sem_log(&mut client, &win);
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1640,21 +1808,34 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_shutdown("alt_f4");
+                        app.flush_sem_log(&mut client, &win);
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
                     if app.handle_key(k.vk, k.modifiers, k.input) {
+                        app.flush_sem_log(&mut client, &win);
                         redraw = true;
                         user_interaction = true;
                     }
                 }
                 UiEvent::SemanticAct(act) => {
+                    let ts = app.sync_clock();
                     let was_playing = app.doc.playing;
                     app.flush_ime();
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let tree_snap = semantic::build_semantic_tree(&app.doc);
+                    let act_id = act.act_id;
+                    let mut log_for_dispatch = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("subcraft"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log_for_dispatch,
+                        ts,
+                        Some(&tree_snap),
                         |nid, action| {
                             let app_ref = &mut *app;
                             semantic::handle_semantic_act(
@@ -1665,6 +1846,24 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             )
                         },
                     );
+                    let inner_logs =
+                        core::mem::replace(&mut app.doc.sem_log, log_for_dispatch);
+                    for e in inner_logs.entries() {
+                        app.doc.sem_log.record(
+                            e.ts_ms,
+                            e.node_id,
+                            if e.act_id != 0 { e.act_id } else { act_id },
+                            e.kind,
+                            e.level,
+                            e.actor,
+                            e.sensitive,
+                            e.no_coalesce,
+                            &e.verb,
+                            &e.target,
+                            &e.detail,
+                        );
+                    }
+                    app.flush_sem_log(&mut client, &win);
                     if mutated {
                         if app.doc.playing && !was_playing {
                             app.reset_playback_timer();
@@ -1677,6 +1876,8 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_shutdown("close_button");
+                                app.flush_sem_log(&mut client, &win);
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1690,6 +1891,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                                 layout::hit_ui(p.x, p.y, vis.len(), &app.doc.cues, vs, vd)
                             {
                                 app.handle_ui_click(target, p.x);
+                                app.flush_sem_log(&mut client, &win);
                                 redraw = true;
                                 user_interaction = true;
                             } else {
@@ -1728,29 +1930,47 @@ pub fn run_main(_args: &[u8]) -> i32 {
                         app.win_drag = None;
                         if app.scrubbing {
                             app.scrubbing = false;
+                            let ts = app.sync_clock();
+                            app.doc.sem_log.log_human(
+                                ts,
+                                semantic::NID_TIMELINE,
+                                "scrub_end",
+                                "Timeline",
+                                &format_srt_time(app.doc.playhead_ms),
+                            );
+                            app.flush_sem_log(&mut client, &win);
                             user_interaction = true;
                             redraw = true;
                         }
                         let _ = client.set_cursor(app.cursor_for_pos(p.x, p.y));
                     }
                     POINTER_KIND_WHEEL => {
+                        let ts = app.sync_clock();
                         if CUE_PANEL_RECT.contains_point(p.x, p.y) {
                             if p.wheel > 0 {
                                 app.doc.scroll_list(-1);
+                                app.doc.sem_log.log_human(ts, semantic::NID_CUE_LIST, "scroll", "Cue List", "wheel_up");
+                                app.flush_sem_log(&mut client, &win);
                                 redraw = true;
                                 user_interaction = true;
                             } else if p.wheel < 0 {
                                 app.doc.scroll_list(1);
+                                app.doc.sem_log.log_human(ts, semantic::NID_CUE_LIST, "scroll", "Cue List", "wheel_down");
+                                app.flush_sem_log(&mut client, &win);
                                 redraw = true;
                                 user_interaction = true;
                             }
                         } else if TIMELINE_RECT.contains_point(p.x, p.y) {
                             if p.wheel > 0 {
                                 app.doc.adjust_timeline_zoom(1);
+                                app.doc.sem_log.log_human(ts, semantic::NID_ZOOM_SLIDER, "adjust", "Timeline Zoom", &format!("{}%", app.doc.timeline_zoom * 100));
+                                app.flush_sem_log(&mut client, &win);
                                 redraw = true;
                                 user_interaction = true;
                             } else if p.wheel < 0 {
                                 app.doc.adjust_timeline_zoom(-1);
+                                app.doc.sem_log.log_human(ts, semantic::NID_ZOOM_SLIDER, "adjust", "Timeline Zoom", &format!("{}%", app.doc.timeline_zoom * 100));
+                                app.flush_sem_log(&mut client, &win);
                                 redraw = true;
                                 user_interaction = true;
                             }

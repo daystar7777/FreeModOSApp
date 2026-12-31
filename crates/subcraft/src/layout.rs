@@ -80,6 +80,8 @@ pub enum UiTarget {
 // Top Toolbar (`y = 37..63`, `h = 26`, strictly inside `0..880`)
 // ============================================================================
 
+pub fn app_control_rect() -> Rect { Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H) }
+
 pub fn new_btn_rect() -> Rect { Rect::from_xywh(8, 37, 40, 26) }
 pub fn save_btn_rect() -> Rect { Rect::from_xywh(52, 37, 44, 26) }
 pub fn load_btn_rect() -> Rect { Rect::from_xywh(100, 37, 44, 26) }
@@ -119,6 +121,8 @@ pub fn scroll_up_rect() -> Rect { Rect::from_xywh(324, 106, 26, 24) }
 pub fn scroll_down_rect() -> Rect { Rect::from_xywh(354, 106, 26, 24) }
 
 pub fn cue_header_rect() -> Rect { Rect::from_xywh(8, 134, 372, 18) }
+
+pub fn cue_list_rect() -> Rect { Rect::from_xywh(8, 155, 372, 261) }
 
 pub fn cue_row_rect(vis_row: usize) -> Rect {
     Rect::from_xywh(8, 155 + (vis_row as i32) * 33, 372, 30)
@@ -183,6 +187,7 @@ pub fn next_cue_rect() -> Rect { Rect::from_xywh(276, 428, 32, 22) }
 pub fn seek_end_rect() -> Rect { Rect::from_xywh(312, 428, 32, 22) }
 
 pub fn zoom_out_rect() -> Rect { Rect::from_xywh(354, 428, 30, 22) }
+pub fn zoom_label_rect() -> Rect { Rect::from_xywh(386, 428, 42, 22) }
 pub fn zoom_in_rect() -> Rect { Rect::from_xywh(430, 428, 30, 22) }
 
 pub fn ruler_rect() -> Rect { Rect::from_xywh(10, 454, 860, 16) }

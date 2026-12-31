@@ -550,12 +550,15 @@ fn semantic_ui_all_five_tabs_and_file_picker_invariants() {
         );
         let tree = build_semantic_tree(&state);
         assert!(tree.len() <= 96, "tab {tab_node} exceeded 96 nodes: {}", tree.len());
-        tree.assert_valid(WIN_W as i32, WIN_H as i32);
+        tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
 
-        // Verify pairwise non-overlapping rects for all interactive buttons/tabs/inputs
+        // Verify pairwise non-overlapping rects for all non-parent-child interactive controls
         let nodes = tree.nodes();
         for i in 0..nodes.len() {
             for j in (i + 1)..nodes.len() {
+                if nodes[i].parent_id == nodes[j].id || nodes[j].parent_id == nodes[i].id {
+                    continue;
+                }
                 if (nodes[i].states & app_semantic::ST_INTERACTIVE) != 0
                     && (nodes[j].states & app_semantic::ST_INTERACTIVE) != 0
                 {
@@ -601,8 +604,179 @@ fn semantic_ui_all_five_tabs_and_file_picker_invariants() {
     state.toggle_file_picker();
     let fp_tree = build_semantic_tree(&state);
     assert!(fp_tree.len() <= 96);
-    fp_tree.assert_valid(WIN_W as i32, WIN_H as i32);
+    fp_tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
     assert_eq!(state.mode, ViewMode::ExecuteSql);
+}
+
+#[test]
+fn semantic_v3_commands_fallback_scroll_adjust_and_logger_contract() {
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role,
+        SemanticLogger, SemanticOutcome, NID_APP_CTL, SCHEMA_JSON_MAX,
+    };
+    use tabledb::engine::AppEffect;
+    use tabledb::semantic::{
+        build_semantic_tree_for_dispatch, schema_json, COMMANDS, NODE_MAIN_SCROLL,
+        NODE_TABLES_LIST, NODE_TABLE_ITEM_BASE,
+    };
+
+    let files = vec![DiscoveredFile {
+        name: String::from("sample.db"),
+        path: String::from("/home/.appdata/tabledb/sample.db"),
+        size: 12288,
+        kind: DiscoveredKind::Sqlite3,
+    }];
+    let mut state = TableDbState::new(files);
+    assert!(!state.sem_log.is_empty(), "startup app.start must be logged");
+
+    let tree = build_semantic_tree(&state);
+    tree.assert_valid_v3(WIN_W as i32, WIN_H as i32);
+    assert_eq!(tree.find(NID_APP_CTL).unwrap().role, Role::Command);
+    assert_eq!(tree.find(NODE_TABLES_LIST).unwrap().role, Role::ScrollArea);
+    assert_eq!(tree.find(NODE_MAIN_SCROLL).unwrap().role, Role::ScrollArea);
+    assert_eq!(tree.find(NODE_TABLE_ITEM_BASE).unwrap().parent_id, NODE_TABLES_LIST);
+
+    // Exercise NID_APP_CTL commands across all features
+    for cmd in [
+        "tab sql",
+        "sql SELECT COUNT(*) AS n FROM apps",
+        "sql.set SELECT * FROM apps",
+        "sql.clear",
+        "preset 0",
+        "tab browse",
+        "table.select apps",
+        "table.select 0",
+        "row.select 1",
+        "row.add",
+        "row.delete",
+        "scroll down",
+        "scroll top",
+        "tab locks",
+        "session.new",
+        "session.select 1",
+        "tx.begin",
+        "tx.rollback",
+        "tx.begin",
+        "tx.commit",
+        "locks.demo",
+        "session.kill",
+        "tab mysql",
+        "mysql.start 3307",
+        "mysql.stop",
+        "mysql.toggle",
+        "mysql.selftest",
+        "tab schema",
+        "db.save",
+        "wal.checkpoint",
+        "export.csv",
+        "export.sql",
+        "files.open",
+        "files.rescan",
+        "files.open 0",
+        "files.close",
+        "help",
+        "schema",
+        "status",
+    ] {
+        assert_eq!(
+            handle_semantic_act(&mut state, NID_APP_CTL, SemanticAction::Command(cmd)),
+            SemanticOutcome::Ok,
+            "command {:?} should succeed",
+            cmd
+        );
+    }
+
+    // Verify specific effects triggered by commands
+    assert_eq!(
+        handle_semantic_act(&mut state, NID_APP_CTL, SemanticAction::Command("mysql.start 3306")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.take_effect(), Some(AppEffect::StartMysqlServer(3306)));
+    assert_eq!(
+        handle_semantic_act(&mut state, NID_APP_CTL, SemanticAction::Command("wal.checkpoint")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.take_effect(), Some(AppEffect::CheckpointWal));
+
+    // SetValue fallback on NID_APP_CTL via dispatch_action_logged
+    let snap = build_semantic_tree(&state);
+    let mut log = std::mem::replace(&mut state.sem_log, SemanticLogger::new("tabledb"));
+    let out = dispatch_action_logged(
+        NID_APP_CTL,
+        15,
+        Some(SemanticAction::SetValue("tab browse")),
+        &mut log,
+        2000,
+        Some(&snap),
+        |nid, act| handle_semantic_act(&mut state, nid, act),
+    );
+    assert_eq!(out, SemanticOutcome::Ok);
+    assert_eq!(state.mode, ViewMode::BrowseData);
+    assert_eq!(log.last().unwrap().kind, LogKind::Cmd);
+    assert_eq!(log.last().unwrap().target, "TableDB Control");
+
+    // Secret SQL must be redacted in dispatch_action_logged
+    let secret_sql = "sql CREATE USER 'u' IDENTIFIED BY 'top-secret-pw-999'";
+    let sec_tree = build_semantic_tree_for_dispatch(&state, NID_APP_CTL, secret_sql);
+    let _ = dispatch_action_logged(
+        NID_APP_CTL,
+        16,
+        Some(SemanticAction::Command(secret_sql)),
+        &mut log,
+        2100,
+        Some(&sec_tree),
+        |nid, act| handle_semantic_act(&mut state, nid, act),
+    );
+    assert!(log.last().unwrap().sensitive);
+    assert_eq!(log.last().unwrap().detail, "[REDACTED]");
+
+    // Scroll, Adjust, Focus actions
+    assert_eq!(
+        handle_semantic_act(&mut state, NODE_MAIN_SCROLL, SemanticAction::Scroll("down")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, NODE_MAIN_SCROLL, SemanticAction::Adjust("top")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, NODE_TABLES_LIST, SemanticAction::Scroll("down")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, NODE_INPUT_SQL, SemanticAction::Focus),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.focus, tabledb::layout::FocusTarget::SqlEditor);
+
+    // Malformed commands return Unsupported cleanly
+    for bad in ["", "bogus_cmd", "tab nope", "preset 99", "table.select nonexistent", "session.select 999"] {
+        assert_eq!(
+            handle_semantic_act(&mut state, NID_APP_CTL, SemanticAction::Command(bad)),
+            SemanticOutcome::Unsupported,
+            "expected Unsupported for {:?}",
+            bad
+        );
+    }
+
+    // Bounded & redacted logger invariant
+    assert_logger_bounded_and_redacted(&mut log);
+
+    // Schema JSON bounded, valid & synced with checked-in semantic.schema.json
+    let fresh = TableDbState::new(Vec::new());
+    let json = schema_json(&fresh);
+    assert!(json.len() <= SCHEMA_JSON_MAX, "schema exceeded 8 KiB: {}", json.len());
+    assert!(json.contains("\"app_id\":\"tabledb\""));
+    for cmd in COMMANDS {
+        assert!(
+            json.contains(&format!("\"verb\":\"{}\"", cmd.verb)),
+            "schema missing verb {}",
+            cmd.verb
+        );
+    }
+    let disk = include_str!("../semantic.schema.json").trim();
+    assert!(disk.len() <= SCHEMA_JSON_MAX);
+    assert_eq!(disk, json, "checked-in semantic.schema.json must match schema_json()");
 }
 
 #[test]

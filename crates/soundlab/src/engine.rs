@@ -10,6 +10,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 
 use crate::layout::{BrowseDir, DspEffect, EditAction, SidebarTab, WaveShape};
 
@@ -1049,6 +1050,9 @@ pub struct SoundLabEngine {
     // Status feedback
     pub status_msg: String,
     pub status_ok: bool,
+
+    // Bounded Semantic Log v1
+    pub sem_log: SemanticLogger,
 }
 
 impl SoundLabEngine {
@@ -1057,6 +1061,20 @@ impl SoundLabEngine {
         let frames = clip.frames();
         let sel_a = (frames * 3) / 16; // ~0.60s
         let sel_b = (frames * 11) / 16; // ~2.20s
+        let mut sem_log = SemanticLogger::new("soundlab");
+        sem_log.record(
+            0,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "soundlab",
+            &format!("preset=0 rate={} frames={}", clip.sample_rate, frames),
+        );
         let mut eng = Self {
             clip,
             clip_name: name,
@@ -1091,6 +1109,7 @@ impl SoundLabEngine {
                 "Ready — Loaded Synth Arpeggio (Stereo 22050 Hz, 3.20s)",
             ),
             status_ok: true,
+            sem_log,
         };
         eng.refresh_analysis();
         eng
@@ -1231,6 +1250,37 @@ impl SoundLabEngine {
         self.view_start = 0;
         self.clamp_view();
         self.status_msg = String::from("Zoom reset to 1x (Fit All)");
+        self.status_ok = true;
+    }
+
+    pub fn set_zoom_level(&mut self, level: u8) {
+        let clamped = level.min(5);
+        let anchor = self.playhead;
+        let old_len = self.view_len().max(1);
+        let rel_num = anchor.saturating_sub(self.view_start);
+        self.zoom_level = clamped;
+        let new_len = self.view_len();
+        let new_off = (rel_num as u64 * new_len as u64 / old_len as u64) as usize;
+        self.view_start = anchor.saturating_sub(new_off);
+        self.clamp_view();
+        self.status_msg = format!("Zoom {}x", self.zoom_factor());
+        self.status_ok = true;
+    }
+
+    pub fn pan_view_frames(&mut self, delta: isize) {
+        let total = self.clip.frames();
+        let vlen = self.view_len();
+        let max_start = total.saturating_sub(vlen);
+        if delta < 0 {
+            self.view_start = self.view_start.saturating_sub(delta.unsigned_abs());
+        } else {
+            self.view_start = self.view_start.saturating_add(delta as usize).min(max_start);
+        }
+        self.clamp_view();
+        self.status_msg = format!(
+            "Viewport at {}",
+            format_short_sec(self.clip.frame_to_ms(self.view_start))
+        );
         self.status_ok = true;
     }
 

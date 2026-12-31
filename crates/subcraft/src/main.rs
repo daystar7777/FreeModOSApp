@@ -20,12 +20,20 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--schema") {
+        let doc = engine::SubDocument::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use alloc::{collections::BTreeSet, string::String};
-    use app_semantic::{SemanticAction, SemanticOutcome, ST_INTERACTIVE};
+    use alloc::{collections::BTreeSet, format, string::String};
+    use app_semantic::{
+        assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+        SemanticOutcome, NID_APP_CTL, SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    };
     use studio_io::{FsBackend, MemoryFs};
 
     use crate::engine::{
@@ -42,12 +50,13 @@ mod tests {
         waveform_energy_at, AlignMode, AspectMode, CpsLevel, Cue, StylePreset,
     };
     use crate::semantic::{
-        build_semantic_tree, handle_semantic_act, NID_ADD_CUE, NID_ALIGN_BASE, NID_ASPECT_9_16,
-        NID_CLEAR_SEARCH, NID_CUE_ROW_BASE, NID_CUE_TEXT_INPUT, NID_DEL_CUE, NID_DUP_CUE,
-        NID_END_PLUS, NID_EXPORT_ASS, NID_EXPORT_FFMPEG, NID_EXPORT_SRT, NID_EXPORT_VTT, NID_LOAD,
-        NID_MERGE_CUE, NID_PATH_INPUT, NID_PLAY_PAUSE, NID_PRESET_BASE, NID_REDO, NID_SAVE,
-        NID_SEARCH_INPUT, NID_SHIFT_MINUS, NID_SHIFT_PLUS, NID_SPLIT_CUE, NID_START_MINUS,
-        NID_TIMELINE, NID_TOGGLE_BOX, NID_TOGGLE_KARAOKE, NID_UNDO,
+        build_semantic_tree, handle_semantic_act, schema_json, COMMANDS, NID_ADD_CUE,
+        NID_ALIGN_BASE, NID_ASPECT_9_16, NID_CLEAR_SEARCH, NID_CUE_LIST, NID_CUE_ROW_BASE,
+        NID_CUE_TEXT_INPUT, NID_DEL_CUE, NID_DUP_CUE, NID_END_PLUS, NID_EXPORT_ASS,
+        NID_EXPORT_FFMPEG, NID_EXPORT_SRT, NID_EXPORT_VTT, NID_LOAD, NID_MERGE_CUE, NID_PATH_INPUT,
+        NID_PLAY_PAUSE, NID_PRESET_BASE, NID_REDO, NID_SAVE, NID_SEARCH_INPUT, NID_SHIFT_MINUS,
+        NID_SHIFT_PLUS, NID_SPLIT_CUE, NID_STAGE_PREVIEW, NID_START_MINUS, NID_TIMELINE,
+        NID_TOGGLE_BOX, NID_TOGGLE_KARAOKE, NID_UNDO, NID_ZOOM_SLIDER,
     };
 
     #[test]
@@ -433,19 +442,28 @@ mod tests {
         );
         assert!(doc.playing);
 
-        // Tree remains completely valid after all mutations
+        // Tree remains completely valid under strict v3 invariants after all mutations
         let tree_after = build_semantic_tree(&doc);
-        tree_after.assert_valid(WIN_W, WIN_H);
+        tree_after.assert_valid_v3(WIN_W, WIN_H);
     }
 
     #[test]
     fn all_semantic_rects_are_strictly_pairwise_non_overlapping() {
         let doc = SubDocument::new();
         let tree = build_semantic_tree(&doc);
+        tree.assert_valid_v3(WIN_W, WIN_H);
         let nodes = tree.nodes();
-        assert_eq!(nodes.len(), 57, "expected exact 57 semantic nodes (55 interactive + 2 labels) on showcase");
+        assert_eq!(
+            nodes.len(),
+            60,
+            "expected exact 60 semantic nodes (NID_APP_CTL + NID_CUE_LIST + NID_ZOOM_SLIDER + 55 controls + 2 labels)"
+        );
         for i in 0..nodes.len() {
             for j in (i + 1)..nodes.len() {
+                // Skip parent-child hierarchy (ScrollArea NID_CUE_LIST encloses its cue row ListItems)
+                if nodes[i].parent_id == nodes[j].id || nodes[j].parent_id == nodes[i].id {
+                    continue;
+                }
                 let a = nodes[i].rect;
                 let b = nodes[j].rect;
                 let inter = a.intersect(b);
@@ -456,6 +474,195 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn semantic_v3_commands_set_value_fallback_scroll_and_adjust() {
+        let mut doc = SubDocument::new();
+        let mut fs = MemoryFs::new();
+
+        let tree = build_semantic_tree(&doc);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+        assert_eq!(tree.find(NID_APP_CTL).unwrap().role, Role::Command);
+        assert_eq!(tree.find(NID_CUE_LIST).unwrap().role, Role::ScrollArea);
+        assert_eq!(tree.find(NID_STAGE_PREVIEW).unwrap().role, Role::Canvas);
+        assert_eq!(tree.find(NID_ZOOM_SLIDER).unwrap().role, Role::Slider);
+        assert_eq!(tree.find(NID_TIMELINE).unwrap().role, Role::Slider);
+        assert_eq!(tree.find(NID_CUE_ROW_BASE).unwrap().parent_id, NID_CUE_LIST);
+
+        // Command surface on NID_APP_CTL
+        for cmd in [
+            "stage.aspect 9:16",
+            "stage.preset karaoke",
+            "stage.align top",
+            "stage.box off",
+            "stage.karaoke off",
+            "cue.select 1",
+            "cue.select next",
+            "cue.text Line1\\nLine2",
+            "cue.speaker Director",
+            "cue.nudge_start +100",
+            "cue.nudge_end -100",
+            "cue.shift +500",
+            "cue.shift -500",
+            "cue.add",
+            "cue.duplicate",
+            "cue.split",
+            "cue.merge",
+            "cue.delete",
+            "search SubCraft",
+            "search clear",
+            "scroll down",
+            "scroll top",
+            "play on",
+            "play off",
+            "seek 12500",
+            "seek +500",
+            "seek start",
+            "seek end",
+            "zoom +1",
+            "zoom max",
+            "zoom min",
+            "project.path /home/cmd_test.sub.json",
+            "project.save",
+            "project.load",
+            "export.srt",
+            "export.ass",
+            "export.vtt",
+            "export.ffmpeg",
+            "undo",
+            "redo",
+            "project.new",
+            "project.demo",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "command {:?} should succeed",
+                cmd
+            );
+        }
+
+        // SetValue fallback on NID_APP_CTL
+        assert_eq!(
+            handle_semantic_act(
+                &mut doc,
+                &mut fs,
+                NID_APP_CTL,
+                SemanticAction::SetValue("stage.aspect 9:16"),
+            ),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.aspect, AspectMode::Shorts9x16);
+
+        // Scroll & Adjust & Focus actions
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CUE_LIST, SemanticAction::Scroll("down")),
+            SemanticOutcome::Ok
+        );
+        assert!(doc.list_scroll > 0);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CUE_LIST, SemanticAction::Scroll("top")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.list_scroll, 0);
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_ZOOM_SLIDER, SemanticAction::Adjust("+2")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.timeline_zoom, 3);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_ZOOM_SLIDER, SemanticAction::Adjust("min")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.timeline_zoom, 1);
+
+        let before_ph = doc.playhead_ms;
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_TIMELINE, SemanticAction::Adjust("+500")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.playhead_ms, before_ph + 500);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_TIMELINE, SemanticAction::Scroll("left")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.playhead_ms, before_ph);
+
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CUE_TEXT_INPUT, SemanticAction::Focus),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.focus, crate::model::FocusField::CueText);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_STAGE_PREVIEW, SemanticAction::Focus),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.focus, crate::model::FocusField::None);
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "bogus_verb", "cue.select 999", "stage.aspect 4:3", "stage.preset 99", "zoom bogus"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+
+        build_semantic_tree(&doc).assert_valid_v3(WIN_W, WIN_H);
+    }
+
+    #[test]
+    fn semantic_logger_bounded_redacted_and_dispatch_logged() {
+        let mut doc = SubDocument::new();
+        let mut fs = MemoryFs::new();
+        assert!(!doc.sem_log.is_empty(), "startup app.start event must be logged");
+
+        let tree = build_semantic_tree(&doc);
+        let mut log = core::mem::replace(&mut doc.sem_log, app_semantic::SemanticLogger::new("subcraft"));
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            7,
+            Some(SemanticAction::SetValue("stage.preset cinema")),
+            &mut log,
+            1000,
+            Some(&tree),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(doc.preset, StylePreset::CinemaYellow);
+        assert_eq!(log.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(log.last().unwrap().verb, "command");
+        assert_eq!(log.last().unwrap().target, "SubCraft Control");
+
+        assert_logger_bounded_and_redacted(&mut log);
+    }
+
+    #[test]
+    fn semantic_schema_json_valid_bounded_and_synced() {
+        let doc = SubDocument::new();
+        let json = schema_json(&doc);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"subcraft\""));
+        for cmd in COMMANDS {
+            let needle = format!("\"verb\":\"{}\"", cmd.verb);
+            assert!(json.contains(&needle), "schema missing verb {}", cmd.verb);
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&SubDocument::new())"
+        );
     }
 
     #[test]

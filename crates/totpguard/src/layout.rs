@@ -18,6 +18,16 @@ pub const CENTER_COL_RECT: Rect = Rect::from_xywh(296, 68, 312, 486);
 pub const RIGHT_COL_RECT: Rect = Rect::from_xywh(608, 68, WIN_W - 608, 486);
 pub const STATUS_RECT: Rect = Rect::from_xywh(0, WIN_H - 26, WIN_W, 26);
 
+/// Reserved non-overlapping titlebar rect for root `NID_APP_CTL` (`Role::Command`).
+pub fn app_control_rect() -> Rect {
+    Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H)
+}
+
+/// Scrollable account vault list container enclosing `account_row_rect(0..6)`.
+pub fn account_list_rect() -> Rect {
+    Rect::from_xywh(8, 136, 280, 370)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiTarget {
     // Top Toolbar

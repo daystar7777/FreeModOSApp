@@ -2,6 +2,7 @@
 //! live island/bridge warning overlay, keyboard/pointer controller, and OS event loop.
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::{Color, Font8x16, PixelFormat, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -9,6 +10,7 @@ use uitk::{
     fonts::{self, Weight},
     theme, vk_to_ascii, widgets, GuiClient, ShmWindow, UiEvent,
 };
+use userlib::syscall;
 use winproto::{
     CLIENT_FLAG_NONE, CURSOR_ARROW, CURSOR_CROSS, CURSOR_HAND, CURSOR_IBEAM, CURSOR_SIZEALL,
     KEY_FLAG_DOWN, MK_LBUTTON, MOD_CTRL, POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP,
@@ -25,7 +27,23 @@ use crate::layout::{
 use crate::raster::{
     ceil_f32_i32, draw_aa_segment, draw_polyline, fill_polygon_alpha, floor_f32_i32, round_f32_i32,
 };
-use crate::semantic;
+use crate::semantic::{
+    self, NID_APP_CTL, NID_AUTO_BRIDGE_ALL, NID_BRIDGE_W_DOWN, NID_BRIDGE_W_UP, NID_CLEAR_BRIDGES,
+    NID_CUTTING_MAT, NID_DEL, NID_DUP, NID_EXPORT_DXF, NID_EXPORT_FILE_ROW_BASE, NID_EXPORT_GCODE,
+    NID_EXPORT_PDF, NID_EXPORT_SVG, NID_EXPORT_TAB_ALL, NID_EXPORT_TAB_REFRESH,
+    NID_IMAGE_FILE_ROW_BASE, NID_IMAGE_PATH, NID_LAYER_VIS_BASE, NID_LOAD_DEMO, NID_MAT_200,
+    NID_MAT_300, NID_MIRROR_VINYL, NID_NEW_MAT, NID_OBJECTS_LIST, NID_OBJECT_ROW_BASE,
+    NID_OBJ_SCROLL_DOWN, NID_OBJ_SCROLL_UP, NID_OPEN_IMAGE, NID_OP_LAYER_BASE, NID_OUTPUT_PATH,
+    NID_QUICK_ADD, NID_REDO, NID_REG_MARKS, NID_ROT15, NID_RUN_ISLAND_CHECK, NID_SCALE_DOWN,
+    NID_SCALE_UP, NID_SNAP_GRID, NID_TAB_EXPORT, NID_TAB_STENCIL, NID_TAB_TRACE, NID_TEXT_INPUT,
+    NID_TOOL_BASE, NID_TRACE_DEMO, NID_TRACE_INVERT, NID_TRACE_LOAD, NID_TRACE_THR_DOWN,
+    NID_TRACE_THR_UP, NID_UNDO, NID_UNITS_TOGGLE, NID_WEEDING_BOX,
+};
+
+#[inline]
+fn now_ms() -> u64 {
+    syscall::clock_ns() / 1_000_000
+}
 
 #[inline]
 fn c(rgb: u32) -> Color {
@@ -116,9 +134,28 @@ pub struct App {
 
 impl App {
     pub fn new() -> Self {
+        let ts = now_ms();
         let mut doc = StencilDoc::new();
         let fs = NativeFs::new();
         doc.refresh_home_files(&fs);
+        let detail = format!(
+            "{} objs {} islands",
+            doc.items.len(),
+            doc.report.floating_islands.len()
+        );
+        doc.sem_log.record(
+            ts,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "stencilstudio",
+            &detail,
+        );
         Self {
             doc,
             fs,
@@ -131,43 +168,89 @@ impl App {
         }
     }
 
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc.sem_log.record(
+            now_ms(),
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::Human,
+            false,
+            true,
+            "app.exit",
+            "stencilstudio",
+            reason,
+        );
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
+    }
+
     fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
         let tree = semantic::build_semantic_tree(&self.doc);
         tree.commit_if_changed(client, win, &mut self.semantic_hash);
     }
 
     fn handle_ui_click(&mut self, target: UiTarget) {
+        let ts = now_ms();
         match target {
-            UiTarget::NewMat => self.doc.new_blank_mat(),
-            UiTarget::LoadDemo => self.doc.load_botanical_starter(),
+            UiTarget::NewMat => {
+                self.doc.new_blank_mat();
+                self.doc.sem_log.log_human(ts, NID_NEW_MAT, "new", "Cutting Mat", "blank");
+            }
+            UiTarget::LoadDemo => {
+                self.doc.load_botanical_starter();
+                self.doc.sem_log.log_human(ts, NID_LOAD_DEMO, "demo", "Botanical Badge", "loaded");
+            }
             UiTarget::OpenImage => {
                 self.doc.inspector_tab = InspectorTab::Trace;
                 self.doc.refresh_home_files(&self.fs);
                 self.doc.status = format!("Trace tab: {} image(s) in /home", self.doc.home_images.len());
+                self.doc.sem_log.log_human(ts, NID_OPEN_IMAGE, "tab", "Image Trace", "open");
             }
             UiTarget::ExportSvg | UiTarget::ExportTabSvg => {
-                if let Err(e) = self.doc.export_svg_to_fs(&mut self.fs) {
-                    self.doc.status = format!("Export SVG failed: {e}");
+                match self.doc.export_svg_to_fs(&mut self.fs) {
+                    Ok(p) => self.doc.sem_log.log_file(ts, LogActor::Human, "export.svg", &p, "ok"),
+                    Err(e) => {
+                        self.doc.status = format!("Export SVG failed: {e}");
+                        self.doc.sem_log.log_error(ts, NID_EXPORT_SVG, "export.svg", &self.doc.base_path(), &e);
+                    }
                 }
             }
             UiTarget::ExportDxf | UiTarget::ExportTabDxf => {
-                if let Err(e) = self.doc.export_dxf_to_fs(&mut self.fs) {
-                    self.doc.status = format!("Export DXF failed: {e}");
+                match self.doc.export_dxf_to_fs(&mut self.fs) {
+                    Ok(p) => self.doc.sem_log.log_file(ts, LogActor::Human, "export.dxf", &p, "ok"),
+                    Err(e) => {
+                        self.doc.status = format!("Export DXF failed: {e}");
+                        self.doc.sem_log.log_error(ts, NID_EXPORT_DXF, "export.dxf", &self.doc.base_path(), &e);
+                    }
                 }
             }
             UiTarget::ExportGcode | UiTarget::ExportTabGcode => {
-                if let Err(e) = self.doc.export_gcode_to_fs(&mut self.fs) {
-                    self.doc.status = format!("Export G-Code failed: {e}");
+                match self.doc.export_gcode_to_fs(&mut self.fs) {
+                    Ok(p) => self.doc.sem_log.log_file(ts, LogActor::Human, "export.gcode", &p, "ok"),
+                    Err(e) => {
+                        self.doc.status = format!("Export G-Code failed: {e}");
+                        self.doc.sem_log.log_error(ts, NID_EXPORT_GCODE, "export.gcode", &self.doc.base_path(), &e);
+                    }
                 }
             }
             UiTarget::ExportPdf | UiTarget::ExportTabPdf => {
-                if let Err(e) = self.doc.export_pdf_to_fs(&mut self.fs) {
-                    self.doc.status = format!("Export PDF failed: {e}");
+                match self.doc.export_pdf_to_fs(&mut self.fs) {
+                    Ok(p) => self.doc.sem_log.log_file(ts, LogActor::Human, "export.pdf", &p, "ok"),
+                    Err(e) => {
+                        self.doc.status = format!("Export PDF failed: {e}");
+                        self.doc.sem_log.log_error(ts, NID_EXPORT_PDF, "export.pdf", &self.doc.base_path(), &e);
+                    }
                 }
             }
             UiTarget::ExportTabAll => {
-                if let Err(e) = self.doc.export_all_to_fs(&mut self.fs) {
-                    self.doc.status = format!("Export All failed: {e}");
+                let base = self.doc.base_path();
+                match self.doc.export_all_to_fs(&mut self.fs) {
+                    Ok(()) => self.doc.sem_log.log_file(ts, LogActor::Human, "export.all", &base, "4 formats"),
+                    Err(e) => {
+                        self.doc.status = format!("Export All failed: {e}");
+                        self.doc.sem_log.log_error(ts, NID_EXPORT_TAB_ALL, "export.all", &base, &e);
+                    }
                 }
             }
             UiTarget::ExportTabRefresh | UiTarget::TraceRefresh => {
@@ -177,18 +260,36 @@ impl App {
                     self.doc.home_images.len(),
                     self.doc.home_exports.len()
                 );
+                self.doc.sem_log.log_human(ts, NID_EXPORT_TAB_REFRESH, "refresh", "/home", "files");
             }
-            UiTarget::Undo => { self.doc.undo(); }
-            UiTarget::Redo => { self.doc.redo(); }
-            UiTarget::Dup => { self.doc.duplicate_selected(); }
-            UiTarget::Del => { self.doc.delete_selected(); }
+            UiTarget::Undo => {
+                self.doc.undo();
+                self.doc.sem_log.log_human(ts, NID_UNDO, "undo", "Mat", &self.doc.status.clone());
+            }
+            UiTarget::Redo => {
+                self.doc.redo();
+                self.doc.sem_log.log_human(ts, NID_REDO, "redo", "Mat", &self.doc.status.clone());
+            }
+            UiTarget::Dup => {
+                self.doc.duplicate_selected();
+                self.doc.sem_log.log_human(ts, NID_DUP, "dup", "Item", &self.doc.status.clone());
+            }
+            UiTarget::Del => {
+                self.doc.delete_selected();
+                self.doc.sem_log.log_human(ts, NID_DEL, "delete", "Item", &self.doc.status.clone());
+            }
             UiTarget::RunIslandCheck | UiTarget::InspCheckIslands => {
-                self.doc.run_island_check();
+                let n = self.doc.run_island_check();
+                self.doc.sem_log.log_human(ts, NID_RUN_ISLAND_CHECK, "islands", "Checker", &format!("{} floating", n));
             }
             UiTarget::AutoBridgeAll | UiTarget::InspAutoBridge => {
-                self.doc.auto_bridge_all();
+                let n = self.doc.auto_bridge_all();
+                self.doc.sem_log.log_human(ts, NID_AUTO_BRIDGE_ALL, "auto_bridge", "Bridges", &format!("+{} bars", n));
             }
-            UiTarget::MirrorVinyl => self.doc.mirror_horizontal(),
+            UiTarget::MirrorVinyl => {
+                self.doc.mirror_horizontal();
+                self.doc.sem_log.log_human(ts, NID_MIRROR_VINYL, "mirror", "HTV", if self.doc.mirrored_htv { "on" } else { "off" });
+            }
             UiTarget::RegMarks => {
                 self.doc.registration_marks = !self.doc.registration_marks;
                 self.doc.status = String::from(if self.doc.registration_marks {
@@ -196,6 +297,7 @@ impl App {
                 } else {
                     "Registration Marks OFF"
                 });
+                self.doc.sem_log.log_human(ts, NID_REG_MARKS, "reg_marks", "Mat", if self.doc.registration_marks { "on" } else { "off" });
             }
             UiTarget::WeedingBox => {
                 self.doc.weeding_box = !self.doc.weeding_box;
@@ -205,6 +307,7 @@ impl App {
                 } else {
                     "Weeding Box OFF"
                 });
+                self.doc.sem_log.log_human(ts, NID_WEEDING_BOX, "weeding_box", "Mat", if self.doc.weeding_box { "on" } else { "off" });
             }
             UiTarget::SnapGrid => {
                 self.doc.snap_grid = !self.doc.snap_grid;
@@ -213,6 +316,7 @@ impl App {
                 } else {
                     "Grid Snap OFF"
                 });
+                self.doc.sem_log.log_human(ts, NID_SNAP_GRID, "snap", "Mat", if self.doc.snap_grid { "on" } else { "off" });
             }
             UiTarget::UnitsToggle => {
                 self.doc.units = match self.doc.units {
@@ -220,71 +324,132 @@ impl App {
                     UnitMode::Inch => UnitMode::Mm,
                 };
                 self.doc.status = format!("Units: {}", self.doc.units.suffix());
+                self.doc.sem_log.log_human(ts, NID_UNITS_TOGGLE, "units", "Mat", self.doc.units.suffix());
             }
-            UiTarget::Rot15 => { self.doc.rotate_selected(15.0); }
+            UiTarget::Rot15 => {
+                self.doc.rotate_selected(15.0);
+                self.doc.sem_log.log_human(ts, NID_ROT15, "rotate", "Item", "+15deg");
+            }
             UiTarget::Tool(i) => {
                 self.doc.tool = Tool::from_index(i);
                 self.doc.focus = FocusField::None;
                 self.doc.status = format!("Tool: {}", self.doc.tool.name());
+                self.doc.sem_log.log_human(ts, NID_TOOL_BASE + (i as u32), "tool", self.doc.tool.name(), "select");
             }
             UiTarget::QuickAdd => {
                 let t = self.doc.tool;
-                self.doc.add_quick_item(t);
+                let id = self.doc.add_quick_item(t);
+                self.doc.sem_log.log_human(ts, NID_QUICK_ADD, "add", t.short_label(), &format!("id={}", id));
             }
-            UiTarget::ScaleDown => { self.doc.scale_selected(0.85); }
-            UiTarget::ScaleUp => { self.doc.scale_selected(1.15); }
-            UiTarget::OpLayerSelect(i) => self.doc.set_active_layer(OpLayer::from_index(i)),
-            UiTarget::BridgeWDown => self.doc.adjust_bridge_width(-1.0),
-            UiTarget::BridgeWUp => self.doc.adjust_bridge_width(1.0),
-            UiTarget::Mat300 => self.doc.set_mat_size(300.0),
-            UiTarget::Mat200 => self.doc.set_mat_size(200.0),
-            UiTarget::ClearBridges => { self.doc.clear_all_bridges(); }
-            UiTarget::TabStencil => { self.doc.inspector_tab = InspectorTab::Stencil; }
+            UiTarget::ScaleDown => {
+                self.doc.scale_selected(0.85);
+                self.doc.sem_log.log_human(ts, NID_SCALE_DOWN, "scale", "Item", "0.85x");
+            }
+            UiTarget::ScaleUp => {
+                self.doc.scale_selected(1.15);
+                self.doc.sem_log.log_human(ts, NID_SCALE_UP, "scale", "Item", "1.15x");
+            }
+            UiTarget::OpLayerSelect(i) => {
+                let layer = OpLayer::from_index(i);
+                self.doc.set_active_layer(layer);
+                self.doc.sem_log.log_human(ts, NID_OP_LAYER_BASE + (i as u32), "layer", layer.name(), "select");
+            }
+            UiTarget::BridgeWDown => {
+                self.doc.adjust_bridge_width(-1.0);
+                self.doc.sem_log.log_human(ts, NID_BRIDGE_W_DOWN, "bridge.width", "Bridges", &format!("{:.0}mm", self.doc.bridge_width_mm));
+            }
+            UiTarget::BridgeWUp => {
+                self.doc.adjust_bridge_width(1.0);
+                self.doc.sem_log.log_human(ts, NID_BRIDGE_W_UP, "bridge.width", "Bridges", &format!("{:.0}mm", self.doc.bridge_width_mm));
+            }
+            UiTarget::Mat300 => {
+                self.doc.set_mat_size(300.0);
+                self.doc.sem_log.log_human(ts, NID_MAT_300, "mat", "Size", "300mm");
+            }
+            UiTarget::Mat200 => {
+                self.doc.set_mat_size(200.0);
+                self.doc.sem_log.log_human(ts, NID_MAT_200, "mat", "Size", "200mm");
+            }
+            UiTarget::ClearBridges => {
+                let n = self.doc.clear_all_bridges();
+                self.doc.sem_log.log_human(ts, NID_CLEAR_BRIDGES, "bridge.clear", "Bridges", &format!("removed {}", n));
+            }
+            UiTarget::TabStencil => {
+                self.doc.inspector_tab = InspectorTab::Stencil;
+                self.doc.sem_log.log_human(ts, NID_TAB_STENCIL, "tab", "Stencil", "select");
+            }
             UiTarget::TabTrace => {
                 self.doc.inspector_tab = InspectorTab::Trace;
                 self.doc.refresh_home_files(&self.fs);
+                self.doc.sem_log.log_human(ts, NID_TAB_TRACE, "tab", "Trace", "select");
             }
             UiTarget::TabExport => {
                 self.doc.inspector_tab = InspectorTab::Export;
                 self.doc.refresh_home_files(&self.fs);
+                self.doc.sem_log.log_human(ts, NID_TAB_EXPORT, "tab", "Export", "select");
             }
-            UiTarget::LayerVis(i) => self.doc.toggle_layer_visible(OpLayer::from_index(i)),
-            UiTarget::ObjScrollUp => { self.doc.scroll_objects(-3); }
-            UiTarget::ObjScrollDown => { self.doc.scroll_objects(3); }
+            UiTarget::LayerVis(i) => {
+                let layer = OpLayer::from_index(i);
+                self.doc.toggle_layer_visible(layer);
+                let v = if self.doc.layer_visible[i] { "on" } else { "off" };
+                self.doc.sem_log.log_human(ts, NID_LAYER_VIS_BASE + (i as u32), "layer.vis", layer.name(), v);
+            }
+            UiTarget::ObjScrollUp => {
+                self.doc.scroll_objects(-3);
+                self.doc.sem_log.log_human(ts, NID_OBJ_SCROLL_UP, "scroll", "Objects List", &format!("offset={}", self.doc.obj_scroll));
+            }
+            UiTarget::ObjScrollDown => {
+                self.doc.scroll_objects(3);
+                self.doc.sem_log.log_human(ts, NID_OBJ_SCROLL_DOWN, "scroll", "Objects List", &format!("offset={}", self.doc.obj_scroll));
+            }
             UiTarget::ObjectRow(row) => {
                 if let Some(id) = semantic::item_id_for_row(&self.doc, row) {
                     self.doc.selected = Some(id);
                     if let Some(it) = self.doc.selected_item() {
-                        self.doc.status = format!("Selected {} [{}]", it.name, it.layer.short());
+                        let name = it.name.clone();
+                        self.doc.status = format!("Selected {} [{}]", name, it.layer.short());
+                        self.doc.sem_log.log_human(ts, NID_OBJECT_ROW_BASE + (row as u32), "select", &name, &format!("id={}", id));
                     }
                 }
             }
             UiTarget::TextInput => {
                 self.doc.focus = FocusField::TextInput;
                 self.doc.status = String::from("Type Stencil Letter or Engrave Text, Enter to apply");
+                self.doc.sem_log.log_human(ts, NID_TEXT_INPUT, "focus", "Text Input", "edit");
             }
             UiTarget::OutputPathInput => {
                 self.doc.focus = FocusField::OutputPath;
                 self.doc.status = String::from("Edit export base path — press Enter to save SVG");
+                self.doc.sem_log.log_human(ts, NID_OUTPUT_PATH, "focus", "Output Path", "edit");
             }
             UiTarget::ImagePathInput => {
                 self.doc.focus = FocusField::ImagePath;
                 self.doc.status = String::from("Edit image path (.png/.bmp/.ppm) — Enter to trace");
+                self.doc.sem_log.log_human(ts, NID_IMAGE_PATH, "focus", "Image Path", "edit");
             }
             UiTarget::TraceLoad => {
                 let p = self.doc.image_path.clone();
-                if let Err(e) = self.doc.load_and_trace_image(&self.fs, &p) {
-                    self.doc.status = format!("Trace failed: {e}");
+                match self.doc.load_and_trace_image(&self.fs, &p) {
+                    Ok(n) => self.doc.sem_log.log_file(ts, LogActor::Human, "trace.load", &p, &format!("{} contours", n)),
+                    Err(e) => {
+                        self.doc.status = format!("Trace failed: {e}");
+                        self.doc.sem_log.log_error(ts, NID_TRACE_LOAD, "trace.load", &p, &e);
+                    }
                 }
             }
-            UiTarget::TraceDemo => { self.doc.run_demo_trace(); }
+            UiTarget::TraceDemo => {
+                let n = self.doc.run_demo_trace();
+                self.doc.sem_log.log_human(ts, NID_TRACE_DEMO, "trace.demo", "Demo Trace", &format!("{} contours", n));
+            }
             UiTarget::TraceThrDown => {
                 self.doc.trace_threshold = self.doc.trace_threshold.saturating_sub(16).max(16);
                 self.doc.status = format!("Trace threshold: {}", self.doc.trace_threshold);
+                self.doc.sem_log.log_human(ts, NID_TRACE_THR_DOWN, "trace.thr", "Threshold", &format!("{}", self.doc.trace_threshold));
             }
             UiTarget::TraceThrUp => {
                 self.doc.trace_threshold = self.doc.trace_threshold.saturating_add(16).min(240);
                 self.doc.status = format!("Trace threshold: {}", self.doc.trace_threshold);
+                self.doc.sem_log.log_human(ts, NID_TRACE_THR_UP, "trace.thr", "Threshold", &format!("{}", self.doc.trace_threshold));
             }
             UiTarget::TraceInvert => {
                 self.doc.trace_invert = !self.doc.trace_invert;
@@ -293,11 +458,16 @@ impl App {
                 } else {
                     "Trace Mask: Normal"
                 });
+                self.doc.sem_log.log_human(ts, NID_TRACE_INVERT, "trace.invert", "Mask", if self.doc.trace_invert { "on" } else { "off" });
             }
             UiTarget::ImageFileRow(row) => {
                 if let Some(path) = self.doc.home_images.get(row).cloned() {
-                    if let Err(e) = self.doc.load_and_trace_image(&self.fs, &path) {
-                        self.doc.status = format!("Trace failed: {e}");
+                    match self.doc.load_and_trace_image(&self.fs, &path) {
+                        Ok(n) => self.doc.sem_log.log_file(ts, LogActor::Human, "trace.load", &path, &format!("{} contours", n)),
+                        Err(e) => {
+                            self.doc.status = format!("Trace failed: {e}");
+                            self.doc.sem_log.log_error(ts, NID_IMAGE_FILE_ROW_BASE + (row as u32), "trace.load", &path, &e);
+                        }
                     }
                 }
             }
@@ -305,6 +475,7 @@ impl App {
                 if let Some(path) = self.doc.home_exports.get(row).cloned() {
                     self.doc.output_base_path = path.clone();
                     self.doc.status = format!("Base path set from {path}");
+                    self.doc.sem_log.log_human(ts, NID_EXPORT_FILE_ROW_BASE + (row as u32), "select", "Export File", &path);
                 }
             }
             UiTarget::Viewport => {}
@@ -312,6 +483,7 @@ impl App {
     }
 
     fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
+        let ts = now_ms();
         let ctrl = (mods & MOD_CTRL) != 0;
 
         // Textbox editing mode
@@ -324,17 +496,29 @@ impl App {
                 VK_RETURN => {
                     match self.doc.focus {
                         FocusField::OutputPath => {
-                            if let Err(e) = self.doc.export_svg_to_fs(&mut self.fs) {
-                                self.doc.status = format!("Save SVG failed: {e}");
+                            match self.doc.export_svg_to_fs(&mut self.fs) {
+                                Ok(p) => self.doc.sem_log.log_file(ts, LogActor::Human, "export.svg", &p, "ok"),
+                                Err(e) => {
+                                    self.doc.status = format!("Save SVG failed: {e}");
+                                    self.doc.sem_log.log_error(ts, NID_OUTPUT_PATH, "export.svg", &self.doc.base_path(), &e);
+                                }
                             }
                         }
                         FocusField::ImagePath => {
                             let p = self.doc.image_path.clone();
-                            if let Err(e) = self.doc.load_and_trace_image(&self.fs, &p) {
-                                self.doc.status = format!("Trace failed: {e}");
+                            match self.doc.load_and_trace_image(&self.fs, &p) {
+                                Ok(n) => self.doc.sem_log.log_file(ts, LogActor::Human, "trace.load", &p, &format!("{} contours", n)),
+                                Err(e) => {
+                                    self.doc.status = format!("Trace failed: {e}");
+                                    self.doc.sem_log.log_error(ts, NID_IMAGE_PATH, "trace.load", &p, &e);
+                                }
                             }
                         }
-                        FocusField::TextInput | FocusField::None => {}
+                        FocusField::TextInput => {
+                            let txt = String::from(self.doc.selected_text_or_draft());
+                            self.doc.sem_log.log_human(ts, NID_TEXT_INPUT, "text.commit", "Stencil Text", &txt);
+                        }
+                        FocusField::None => {}
                     }
                     self.doc.focus = FocusField::None;
                     return true;
@@ -390,18 +574,45 @@ impl App {
         if ctrl {
             if let Some(b) = vk_to_ascii(vk, 0) {
                 match b.to_ascii_lowercase() {
-                    b'z' => return self.doc.undo(),
-                    b'y' => return self.doc.redo(),
-                    b'd' => return self.doc.duplicate_selected(),
+                    b'z' => {
+                        let ok = self.doc.undo();
+                        if ok {
+                            self.doc.sem_log.log_human(ts, NID_UNDO, "key.undo", "Mat", &self.doc.status.clone());
+                        }
+                        return ok;
+                    }
+                    b'y' => {
+                        let ok = self.doc.redo();
+                        if ok {
+                            self.doc.sem_log.log_human(ts, NID_REDO, "key.redo", "Mat", &self.doc.status.clone());
+                        }
+                        return ok;
+                    }
+                    b'd' => {
+                        let ok = self.doc.duplicate_selected();
+                        if ok {
+                            self.doc.sem_log.log_human(ts, NID_DUP, "key.dup", "Item", &self.doc.status.clone());
+                        }
+                        return ok;
+                    }
                     b's' => {
-                        if let Err(e) = self.doc.export_svg_to_fs(&mut self.fs) {
-                            self.doc.status = format!("Save SVG failed: {e}");
+                        match self.doc.export_svg_to_fs(&mut self.fs) {
+                            Ok(p) => self.doc.sem_log.log_file(ts, LogActor::Human, "export.svg", &p, "ctrl+s"),
+                            Err(e) => {
+                                self.doc.status = format!("Save SVG failed: {e}");
+                                self.doc.sem_log.log_error(ts, NID_EXPORT_SVG, "export.svg", &self.doc.base_path(), &e);
+                            }
                         }
                         return true;
                     }
                     b'e' => {
-                        if let Err(e) = self.doc.export_all_to_fs(&mut self.fs) {
-                            self.doc.status = format!("Export All failed: {e}");
+                        let base = self.doc.base_path();
+                        match self.doc.export_all_to_fs(&mut self.fs) {
+                            Ok(()) => self.doc.sem_log.log_file(ts, LogActor::Human, "export.all", &base, "ctrl+e"),
+                            Err(e) => {
+                                self.doc.status = format!("Export All failed: {e}");
+                                self.doc.sem_log.log_error(ts, NID_EXPORT_TAB_ALL, "export.all", &base, &e);
+                            }
                         }
                         return true;
                     }
@@ -414,42 +625,67 @@ impl App {
         // Canvas & Stencil shortcuts
         let step = if self.doc.snap_grid { self.doc.units.grid_step_mm() } else { 2.0 };
         match vk {
-            VK_DELETE | VK_BACK => return self.doc.delete_selected(),
+            VK_DELETE | VK_BACK => {
+                let ok = self.doc.delete_selected();
+                if ok {
+                    self.doc.sem_log.log_human(ts, NID_DEL, "key.delete", "Item", &self.doc.status.clone());
+                }
+                return ok;
+            }
             VK_ESCAPE => {
                 self.doc.selected = None;
                 self.doc.drag = None;
+                self.doc.sem_log.log_human(ts, NID_CUTTING_MAT, "key.escape", "Mat", "deselect");
                 return true;
             }
-            VK_LEFT => return self.doc.nudge_selected(-step, 0.0),
-            VK_RIGHT => return self.doc.nudge_selected(step, 0.0),
-            VK_UP => return self.doc.nudge_selected(0.0, -step),
-            VK_DOWN => return self.doc.nudge_selected(0.0, step),
+            VK_LEFT => {
+                let ok = self.doc.nudge_selected(-step, 0.0);
+                if ok { self.doc.sem_log.log_human(ts, NID_CUTTING_MAT, "key.nudge", "Item", "left"); }
+                return ok;
+            }
+            VK_RIGHT => {
+                let ok = self.doc.nudge_selected(step, 0.0);
+                if ok { self.doc.sem_log.log_human(ts, NID_CUTTING_MAT, "key.nudge", "Item", "right"); }
+                return ok;
+            }
+            VK_UP => {
+                let ok = self.doc.nudge_selected(0.0, -step);
+                if ok { self.doc.sem_log.log_human(ts, NID_CUTTING_MAT, "key.nudge", "Item", "up"); }
+                return ok;
+            }
+            VK_DOWN => {
+                let ok = self.doc.nudge_selected(0.0, step);
+                if ok { self.doc.sem_log.log_human(ts, NID_CUTTING_MAT, "key.nudge", "Item", "down"); }
+                return ok;
+            }
             _ => {}
         }
 
         if let Some(b) = vk_to_ascii(vk, 0) {
             match b.to_ascii_lowercase() {
-                b'v' => { self.doc.tool = Tool::Select; self.doc.status = String::from("Tool: Select / Move"); return true; }
-                b'b' => { self.doc.tool = Tool::Bridge; self.doc.status = String::from("Tool: Add Bridge (drag across island gap)"); return true; }
-                b'r' => { self.doc.tool = Tool::Rect; self.doc.status = String::from("Tool: Add Rect"); return true; }
-                b'c' => { self.doc.tool = Tool::Circle; self.doc.status = String::from("Tool: Add Circle"); return true; }
-                b's' => { self.doc.tool = Tool::Star; self.doc.status = String::from("Tool: Add Star"); return true; }
-                b'h' => { self.doc.tool = Tool::Hex; self.doc.status = String::from("Tool: Add Hex"); return true; }
-                b'o' => { self.doc.tool = Tool::Ring; self.doc.status = String::from("Tool: Add Ring"); return true; }
-                b't' => { self.doc.tool = Tool::StencilLetter; self.doc.status = String::from("Tool: Add Stencil-Letter"); return true; }
-                b'l' => { self.doc.tool = Tool::ScoreLine; self.doc.status = String::from("Tool: Add Fold Line"); return true; }
-                b'e' => { self.doc.tool = Tool::EngraveText; self.doc.status = String::from("Tool: Add Engrave Text"); return true; }
-                b'm' => { self.doc.mirror_horizontal(); return true; }
-                b'i' => { self.doc.run_island_check(); return true; }
-                b'a' => { self.doc.auto_bridge_all(); return true; }
+                b'v' => { self.doc.tool = Tool::Select; self.doc.status = String::from("Tool: Select / Move"); self.doc.sem_log.log_human(ts, NID_TOOL_BASE, "key.tool", "Select", "v"); return true; }
+                b'b' => { self.doc.tool = Tool::Bridge; self.doc.status = String::from("Tool: Add Bridge (drag across island gap)"); self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 1, "key.tool", "Bridge", "b"); return true; }
+                b'r' => { self.doc.tool = Tool::Rect; self.doc.status = String::from("Tool: Add Rect"); self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 2, "key.tool", "Rect", "r"); return true; }
+                b'c' => { self.doc.tool = Tool::Circle; self.doc.status = String::from("Tool: Add Circle"); self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 3, "key.tool", "Circle", "c"); return true; }
+                b's' => { self.doc.tool = Tool::Star; self.doc.status = String::from("Tool: Add Star"); self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 4, "key.tool", "Star", "s"); return true; }
+                b'h' => { self.doc.tool = Tool::Hex; self.doc.status = String::from("Tool: Add Hex"); self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 5, "key.tool", "Hex", "h"); return true; }
+                b'o' => { self.doc.tool = Tool::Ring; self.doc.status = String::from("Tool: Add Ring"); self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 6, "key.tool", "Ring", "o"); return true; }
+                b't' => { self.doc.tool = Tool::StencilLetter; self.doc.status = String::from("Tool: Add Stencil-Letter"); self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 7, "key.tool", "Letter", "t"); return true; }
+                b'l' => { self.doc.tool = Tool::ScoreLine; self.doc.status = String::from("Tool: Add Fold Line"); self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 8, "key.tool", "Line", "l"); return true; }
+                b'e' => { self.doc.tool = Tool::EngraveText; self.doc.status = String::from("Tool: Add Engrave Text"); self.doc.sem_log.log_human(ts, NID_TOOL_BASE + 9, "key.tool", "Text", "e"); return true; }
+                b'm' => { self.doc.mirror_horizontal(); self.doc.sem_log.log_human(ts, NID_MIRROR_VINYL, "key.mirror", "HTV", if self.doc.mirrored_htv { "on" } else { "off" }); return true; }
+                b'i' => { let n = self.doc.run_island_check(); self.doc.sem_log.log_human(ts, NID_RUN_ISLAND_CHECK, "key.islands", "Checker", &format!("{} floating", n)); return true; }
+                b'a' => { let n = self.doc.auto_bridge_all(); self.doc.sem_log.log_human(ts, NID_AUTO_BRIDGE_ALL, "key.auto_bridge", "Bridges", &format!("+{} bars", n)); return true; }
                 b'g' => {
                     self.doc.snap_grid = !self.doc.snap_grid;
                     self.doc.status = String::from(if self.doc.snap_grid { "Grid Snap ON" } else { "Grid Snap OFF" });
+                    self.doc.sem_log.log_human(ts, NID_SNAP_GRID, "key.snap", "Mat", if self.doc.snap_grid { "on" } else { "off" });
                     return true;
                 }
                 b'u' => {
                     self.doc.units = match self.doc.units { UnitMode::Mm => UnitMode::Inch, UnitMode::Inch => UnitMode::Mm };
                     self.doc.status = format!("Units: {}", self.doc.units.suffix());
+                    self.doc.sem_log.log_human(ts, NID_UNITS_TOGGLE, "key.units", "Mat", self.doc.units.suffix());
                     return true;
                 }
                 _ => {}
@@ -1239,6 +1475,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
 
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1252,6 +1489,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1269,66 +1507,65 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
                     redraw |= app.handle_key(k.vk, k.modifiers, k.input);
                 }
                 UiEvent::SemanticAct(act) => {
-                    if act.wid != win.wid {
-                        let _ = client.reply_semantic_act(
-                            act.act_id,
-                            act.wid,
-                            winproto::SEM_ACT_STATUS_NOT_FOUND,
-                            winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
+                    let ts = now_ms();
+                    let act_id = act.act_id;
+                    let pre_tree = semantic::build_semantic_tree(&app.doc);
+                    let app_ref = &mut *app;
+                    let mut log_for_dispatch = core::mem::replace(
+                        &mut app_ref.doc.sem_log,
+                        SemanticLogger::new("stencilstudio"),
+                    );
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
+                        act,
+                        &win,
+                        &mut client,
+                        &mut log_for_dispatch,
+                        ts,
+                        Some(&pre_tree),
+                        |nid, action| {
+                            semantic::handle_semantic_act(
+                                &mut app_ref.doc,
+                                &mut app_ref.fs,
+                                nid,
+                                action,
+                            )
+                        },
+                    );
+                    let inner_logs =
+                        core::mem::replace(&mut app_ref.doc.sem_log, log_for_dispatch);
+                    for e in inner_logs.entries() {
+                        app_ref.doc.sem_log.record(
+                            if e.ts_ms != 0 { e.ts_ms } else { ts },
+                            e.node_id,
+                            if e.act_id != 0 { e.act_id } else { act_id },
+                            e.kind,
+                            e.level,
+                            e.actor,
+                            e.sensitive,
+                            e.no_coalesce,
+                            &e.verb,
+                            &e.target,
+                            &e.detail,
                         );
-                    } else {
-                        let arg_len = (act.arg_len as usize).min(act.arg.len());
-                        let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
-                        let parsed = match act.action {
-                            winproto::SEM_ACT_INVOKE => Some(app_semantic::SemanticAction::Invoke),
-                            winproto::SEM_ACT_SET_VALUE => Some(app_semantic::SemanticAction::SetValue(arg_str)),
-                            winproto::SEM_ACT_TOGGLE => Some(app_semantic::SemanticAction::Toggle),
-                            winproto::SEM_ACT_SELECT => Some(app_semantic::SemanticAction::Select),
-                            winproto::SEM_ACT_FOCUS => Some(app_semantic::SemanticAction::Focus),
-                            _ => None,
-                        };
-                        let outcome = match parsed {
-                            Some(a) => {
-                                let app_ref = &mut *app;
-                                semantic::handle_semantic_act(&mut app_ref.doc, &mut app_ref.fs, act.node_id, a)
-                            }
-                            None => app_semantic::SemanticOutcome::Unsupported,
-                        };
-                        let (status, flags, mutated) = match outcome {
-                            app_semantic::SemanticOutcome::Ok => (
-                                winproto::SEM_ACT_STATUS_OK,
-                                winproto::SEM_ACT_RES_WIN32_NATIVE,
-                                true,
-                            ),
-                            app_semantic::SemanticOutcome::Unsupported => (
-                                winproto::SEM_ACT_STATUS_UNSUPPORTED,
-                                winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
-                                false,
-                            ),
-                            app_semantic::SemanticOutcome::NotFound => (
-                                winproto::SEM_ACT_STATUS_NOT_FOUND,
-                                winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
-                                false,
-                            ),
-                        };
-                        if mutated {
-                            app.draw(&mut client, &mut win);
-                            last_win_pos = (win.x, win.y);
-                            redraw = false;
-                        }
-                        let _ = client.reply_semantic_act(act.act_id, act.wid, status, flags);
+                    }
+                    if mutated {
+                        app.draw(&mut client, &mut win);
+                        last_win_pos = (win.x, win.y);
+                        redraw = false;
                     }
                 }
                 UiEvent::Pointer(p) => match p.kind {
                     POINTER_KIND_DOWN => {
                         if p.buttons & MK_LBUTTON != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1396,7 +1633,17 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_UP => {
                         app.win_drag = None;
                         if app.doc.drag.is_some() {
-                            redraw |= app.doc.finish_mat_drag();
+                            if app.doc.finish_mat_drag() {
+                                let status = app.doc.status.clone();
+                                app.doc.sem_log.log_human(
+                                    now_ms(),
+                                    NID_CUTTING_MAT,
+                                    "mat.commit",
+                                    "Cutting Mat",
+                                    &status,
+                                );
+                                redraw = true;
+                            }
                         }
                         let _ = client.set_cursor(app.cursor_for_pos(p.x, p.y));
                     }
@@ -1405,7 +1652,17 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             && layout::object_list_rect().contains_point(p.x, p.y)
                             && p.wheel != 0
                         {
-                            redraw |= app.doc.scroll_objects(if p.wheel > 0 { -1 } else { 1 });
+                            if app.doc.scroll_objects(if p.wheel > 0 { -1 } else { 1 }) {
+                                let off = format!("offset={}", app.doc.obj_scroll);
+                                app.doc.sem_log.log_human(
+                                    now_ms(),
+                                    NID_OBJECTS_LIST,
+                                    "wheel.scroll",
+                                    "Objects List",
+                                    &off,
+                                );
+                                redraw = true;
+                            }
                         }
                     }
                     _ => {}
@@ -1420,6 +1677,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             app.publish_semantic(&mut client, &win);
             last_win_pos = (win.x, win.y);
         }
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() || client.wait_forever().is_err() {
             return 0;

@@ -23,10 +23,11 @@ mod ui;
 mod app {
     use alloc::format;
 
-    use app_semantic::{is_alt_f4, SemanticAction, SemanticOutcome};
+    use app_semantic::{is_alt_f4, LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
     use gui_core::Font8x16;
     use studio_io::NativeFs;
     use uitk::{vk_to_ascii, GuiClient, UiEvent};
+    use userlib::syscall;
     use winproto::{
         CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MK_RBUTTON, MK_SHIFT, MOD_ALT, MOD_CTRL,
         POINTER_KIND_DOWN, POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK,
@@ -37,8 +38,33 @@ mod app {
         hit_test, layout, AppState, FocusArea, Hit, ALBEDO_SWATCHES, WIN_H, WIN_W, WIN_X, WIN_Y,
     };
     use crate::pbr::Channel;
-    use crate::semantic::{build_semantic_tree, handle_semantic_act};
+    use crate::semantic::{
+        build_semantic_tree, handle_semantic_act, NID_BRUSH_SLIDER, NID_CANVAS_2D,
+        NID_EXPORT_PREFIX, NID_VIEWPORT_3D,
+    };
     use crate::ui::draw_app;
+
+    fn clock_ms() -> u64 {
+        syscall::clock_ns() / 1_000_000
+    }
+
+    fn log_shutdown(state: &mut AppState, reason: &str) {
+        let ts = clock_ms();
+        state.set_clock_ms(ts);
+        state.sem_log.record(
+            ts,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.stop",
+            "texturestudio",
+            reason,
+        );
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum DragMode {
@@ -49,6 +75,8 @@ mod app {
     }
 
     fn handle_click(state: &mut AppState, hit: Hit, fs: &mut NativeFs) -> bool {
+        let ts = clock_ms();
+        state.set_clock_ms(ts);
         if hit != Hit::PrefixBox {
             if state.focus == FocusArea::PrefixBox {
                 state.focus = FocusArea::Canvas2D;
@@ -125,10 +153,15 @@ mod app {
             Hit::SharpenAlbedo => state.sharpen_albedo(),
             Hit::ShiftWrapHalf => state.shift_wrap_half(),
         }
+        state
+            .sem_log
+            .log_human(ts, NID_APP_CTL, "click", &format!("{hit:?}"), "ok");
         true
     }
 
     fn handle_key(state: &mut AppState, vk: u16, mods: u32, fs: &mut NativeFs) -> bool {
+        let ts = clock_ms();
+        state.set_clock_ms(ts);
         if (mods & MOD_ALT) != 0 {
             return false;
         }
@@ -137,15 +170,28 @@ mod app {
                 return false;
             };
             match ch.to_ascii_lowercase() {
-                b'z' => { state.undo(); return true; }
-                b'y' => { state.redo(); return true; }
+                b'z' => {
+                    state.undo();
+                    state.sem_log.log_human(ts, NID_APP_CTL, "shortcut", "Ctrl+Z", "undo");
+                    return true;
+                }
+                b'y' => {
+                    state.redo();
+                    state.sem_log.log_human(ts, NID_APP_CTL, "shortcut", "Ctrl+Y", "redo");
+                    return true;
+                }
                 b'e' | b's' => {
                     if let Err(e) = state.export_full_pack(fs) {
                         state.status = format!("Export failed: {}", e);
                     }
+                    state.sem_log.log_human(ts, NID_APP_CTL, "shortcut", "Ctrl+S", "export_pack");
                     return true;
                 }
-                b'r' => { state.reset_starter(); return true; }
+                b'r' => {
+                    state.reset_starter();
+                    state.sem_log.log_human(ts, NID_APP_CTL, "shortcut", "Ctrl+R", "reset_starter");
+                    return true;
+                }
                 _ => return false,
             }
         }
@@ -154,15 +200,18 @@ mod app {
             match vk {
                 VK_ESCAPE | VK_RETURN => {
                     state.focus = FocusArea::Canvas2D;
+                    state.sem_log.log_human(ts, NID_EXPORT_PREFIX, "edit_done", "Export Prefix", &state.export_prefix.clone());
                     return true;
                 }
                 VK_BACK => {
                     state.pop_prefix_char();
+                    state.sem_log.log_human(ts, NID_EXPORT_PREFIX, "edit", "Export Prefix", "backspace");
                     return true;
                 }
                 _ => {
                     if let Some(b) = vk_to_ascii(vk, mods) {
                         state.push_prefix_char(b as char);
+                        state.sem_log.log_human(ts, NID_EXPORT_PREFIX, "edit", "Export Prefix", "typing");
                         return true;
                     }
                     return false;
@@ -190,6 +239,9 @@ mod app {
             b'l' => state.rotate_light(20, 0),
             _ => return false,
         }
+        state
+            .sem_log
+            .log_human(ts, NID_APP_CTL, "shortcut", &format!("{}", ch as char), "ok");
         true
     }
 
@@ -215,6 +267,7 @@ mod app {
         let l = layout();
         let mut fs = NativeFs::new();
         let mut state = AppState::new();
+        state.set_clock_ms(clock_ms());
 
         let mut hovered: Option<Hit> = None;
         let mut drag: Option<DragMode> = None;
@@ -223,6 +276,7 @@ mod app {
 
         draw_app(&mut client, &mut win, &font, &state, &l, hovered);
         build_semantic_tree(&state, &l).commit_if_changed(&mut client, &win, &mut semantic_hash);
+        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -235,6 +289,8 @@ mod app {
                 match ev {
                     UiEvent::Disconnected => return 0,
                     UiEvent::CloseRequest(_) => {
+                        log_shutdown(&mut state, "close_request");
+                        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -249,73 +305,72 @@ mod app {
                         }
                     }
                     UiEvent::SemanticAct(act) => {
-                        if act.wid != win.wid {
-                            let _ = client.reply_semantic_act(
-                                act.act_id,
-                                act.wid,
-                                winproto::SEM_ACT_STATUS_NOT_FOUND,
-                                winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
+                        let ts = clock_ms();
+                        state.set_clock_ms(ts);
+                        let tree_snap = build_semantic_tree(&state, &l);
+                        let act_id = act.act_id;
+                        let mut log_for_dispatch = core::mem::replace(
+                            &mut state.sem_log,
+                            SemanticLogger::new("texturestudio"),
+                        );
+                        let mutated = app_semantic::dispatch_semantic_act_logged(
+                            act,
+                            &win,
+                            &mut client,
+                            &mut log_for_dispatch,
+                            ts,
+                            Some(&tree_snap),
+                            |nid, action| handle_semantic_act(&mut state, &l, &mut fs, nid, action),
+                        );
+                        let inner_logs =
+                            core::mem::replace(&mut state.sem_log, log_for_dispatch);
+                        for e in inner_logs.entries() {
+                            state.sem_log.record(
+                                e.ts_ms,
+                                e.node_id,
+                                if e.act_id != 0 { e.act_id } else { act_id },
+                                e.kind,
+                                e.level,
+                                e.actor,
+                                e.sensitive,
+                                e.no_coalesce,
+                                &e.verb,
+                                &e.target,
+                                &e.detail,
                             );
-                        } else {
-                            let arg_len = (act.arg_len as usize).min(act.arg.len());
-                            let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
-                            let parsed = match act.action {
-                                winproto::SEM_ACT_INVOKE => Some(SemanticAction::Invoke),
-                                winproto::SEM_ACT_SET_VALUE => Some(SemanticAction::SetValue(arg_str)),
-                                winproto::SEM_ACT_TOGGLE => Some(SemanticAction::Toggle),
-                                winproto::SEM_ACT_SELECT => Some(SemanticAction::Select),
-                                winproto::SEM_ACT_FOCUS => Some(SemanticAction::Focus),
-                                _ => None,
-                            };
-                            let outcome = match parsed {
-                                Some(a) => handle_semantic_act(&mut state, &l, &mut fs, act.node_id, a),
-                                None => SemanticOutcome::Unsupported,
-                            };
-                            let (status, flags, mutated) = match outcome {
-                                SemanticOutcome::Ok => (
-                                    winproto::SEM_ACT_STATUS_OK,
-                                    winproto::SEM_ACT_RES_WIN32_NATIVE,
-                                    true,
-                                ),
-                                SemanticOutcome::Unsupported => (
-                                    winproto::SEM_ACT_STATUS_UNSUPPORTED,
-                                    winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
-                                    false,
-                                ),
-                                SemanticOutcome::NotFound => (
-                                    winproto::SEM_ACT_STATUS_NOT_FOUND,
-                                    winproto::SEM_ACT_RES_FALLBACK_RECOMMENDED,
-                                    false,
-                                ),
-                            };
-                            if mutated {
-                                state.flush_preview_3d();
-                                draw_app(&mut client, &mut win, &font, &state, &l, hovered);
-                                last_win_pos = (win.x, win.y);
-                                build_semantic_tree(&state, &l).commit_if_changed(
-                                    &mut client,
-                                    &win,
-                                    &mut semantic_hash,
-                                );
-                            }
-                            let _ = client.reply_semantic_act(act.act_id, act.wid, status, flags);
+                        }
+                        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
+                        if mutated {
+                            state.flush_preview_3d();
+                            draw_app(&mut client, &mut win, &font, &state, &l, hovered);
+                            last_win_pos = (win.x, win.y);
+                            build_semantic_tree(&state, &l).commit_if_changed(
+                                &mut client,
+                                &win,
+                                &mut semantic_hash,
+                            );
                         }
                     }
                     UiEvent::Key(k) if k.flags & KEY_FLAG_DOWN != 0 => {
                         if is_alt_f4(k.vk, k.modifiers) {
+                            log_shutdown(&mut state, "alt_f4");
+                            let _ = state.sem_log.flush_to_os(&mut client, win.wid);
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
                         if k.vk == VK_ESCAPE && drag.is_some() {
                             drag = None;
                             redraw = true;
-                        } else {
-                            redraw |= handle_key(&mut state, k.vk, k.modifiers, &mut fs);
+                        } else if handle_key(&mut state, k.vk, k.modifiers, &mut fs) {
+                            let _ = state.sem_log.flush_to_os(&mut client, win.wid);
+                            redraw = true;
                         }
                     }
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if (p.buttons & (MK_LBUTTON | MK_RBUTTON)) != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                log_shutdown(&mut state, "close_button");
+                                let _ = state.sem_log.flush_to_os(&mut client, win.wid);
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -334,16 +389,29 @@ mod app {
                                     Hit::Canvas2D if (p.buttons & MK_LBUTTON) != 0 => {
                                         state.focus = FocusArea::Canvas2D;
                                         if let Some((u, v)) = state.screen_to_uv(p.x, p.y, l.canvas_2d) {
+                                            let ts = clock_ms();
+                                            state.set_clock_ms(ts);
                                             state.maps.push_undo();
                                             state.paint_stroke(u, v, u, v);
                                             state.hover_uv = Some((u as usize, v as usize));
+                                            state.sem_log.log_human(
+                                                ts,
+                                                NID_CANVAS_2D,
+                                                "paint",
+                                                "Canvas 2D",
+                                                &format!("({u},{v})"),
+                                            );
+                                            let _ = state.sem_log.flush_to_os(&mut client, win.wid);
                                             drag = Some(DragMode::Paint2D(u, v));
                                             redraw = true;
                                         }
                                     }
                                     other if (p.buttons & MK_LBUTTON) != 0 => {
                                         drag = None;
-                                        redraw |= handle_click(&mut state, other, &mut fs);
+                                        if handle_click(&mut state, other, &mut fs) {
+                                            let _ = state.sem_log.flush_to_os(&mut client, win.wid);
+                                            redraw = true;
+                                        }
                                     }
                                     _ => {}
                                 }
@@ -404,14 +472,38 @@ mod app {
                             }
                         }
                         POINTER_KIND_UP => {
-                            drag = None;
+                            if let Some(d) = drag.take() {
+                                let ts = clock_ms();
+                                state.set_clock_ms(ts);
+                                match d {
+                                    DragMode::Orbit3D(_, _) => {
+                                        state.sem_log.log_human(ts, NID_VIEWPORT_3D, "orbit", "Viewport 3D", &format!("{},{}", state.cam.yaw_deg, state.cam.pitch_deg));
+                                        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
+                                    }
+                                    DragMode::Light3D(_, _) => {
+                                        state.sem_log.log_human(ts, NID_VIEWPORT_3D, "light", "Viewport 3D", &format!("az={}", state.cam.light_azim_deg));
+                                        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
+                                    }
+                                    DragMode::Paint2D(u, v) => {
+                                        state.sem_log.log_human(ts, NID_CANVAS_2D, "stroke_end", "Canvas 2D", &format!("({u},{v})"));
+                                        let _ = state.sem_log.flush_to_os(&mut client, win.wid);
+                                    }
+                                    DragMode::Window(_, _) => {}
+                                }
+                            }
                         }
                         POINTER_KIND_WHEEL => {
+                            let ts = clock_ms();
+                            state.set_clock_ms(ts);
                             if l.canvas_2d.contains_point(p.x, p.y) {
                                 state.adjust_brush_size(if p.wheel > 0 { 2 } else { -2 });
+                                state.sem_log.log_human(ts, NID_BRUSH_SLIDER, "adjust", "Brush Size", &format!("{}px", state.brush_size));
+                                let _ = state.sem_log.flush_to_os(&mut client, win.wid);
                                 redraw = true;
                             } else if l.viewport_3d.contains_point(p.x, p.y) {
                                 state.rotate_light(if p.wheel > 0 { 15 } else { -15 }, 0);
+                                state.sem_log.log_human(ts, NID_VIEWPORT_3D, "scroll", "Key Light", &format!("az={}", state.cam.light_azim_deg));
+                                let _ = state.sem_log.flush_to_os(&mut client, win.wid);
                                 redraw = true;
                             }
                         }
@@ -443,7 +535,13 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--schema") {
+        let l = engine::layout();
+        let st = engine::AppState::new();
+        println!("{}", semantic::schema_json(&st, &l));
+    }
+}
 
 #[cfg(all(test, not(target_os = "none")))]
 mod tests;

@@ -3,6 +3,7 @@
 //! and industry format I/O via `studio_io::FsBackend`.
 
 use alloc::{format, string::String, vec, vec::Vec};
+use app_semantic::SemanticLogger;
 use studio_io::{FsBackend, RgbaImage};
 
 use crate::export::{
@@ -57,6 +58,7 @@ pub struct StoryboardDocument {
     pub cursor_pos: (i16, i16),
 
     pub active_stroke: Option<Stroke>,
+    pub sem_log: SemanticLogger,
     undo_stack: Vec<UndoSnapshot>,
     redo_stack: Vec<UndoSnapshot>,
 }
@@ -90,6 +92,7 @@ impl StoryboardDocument {
             dirty: false,
             cursor_pos: (192, 108),
             active_stroke: None,
+            sem_log: SemanticLogger::new("storyboard"),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -506,6 +509,15 @@ impl StoryboardDocument {
         } else {
             let w: u16 = s.parse().ok()?;
             Some(w.saturating_mul(10).clamp(MIN_DURATION_DS, MAX_DURATION_DS))
+        }
+    }
+
+    pub fn set_title(&mut self, title: &str) {
+        let clean: String = title.trim().chars().take(64).collect();
+        if !clean.is_empty() && self.title != clean {
+            self.push_undo();
+            self.title = clean;
+            self.status = format!("Sequence title: {}", self.title);
         }
     }
 

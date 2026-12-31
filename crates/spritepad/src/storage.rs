@@ -7,6 +7,7 @@ use userlib::{io, syscall};
 
 pub const APP_DIR: &str = "/home/.appdata/spritepad";
 pub const PROJECT_PATH: &str = "/home/.appdata/spritepad/project.spr";
+pub const PNG_PATH: &str = "/home/.appdata/spritepad/spritesheet.png";
 pub const BMP_PATH: &str = "/home/.appdata/spritepad/spritesheet.bmp";
 pub const PPM_PATH: &str = "/home/.appdata/spritepad/spritesheet.ppm";
 

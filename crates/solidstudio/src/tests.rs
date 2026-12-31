@@ -4,7 +4,11 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use app_semantic::{Role, SemanticAction, SemanticOutcome, ST_INTERACTIVE, ST_SELECTED};
+use app_semantic::{
+    assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role, SemanticAction,
+    SemanticLogger, SemanticOutcome, CAP_COMMAND, CAP_SET_VALUE, SCHEMA_JSON_MAX, ST_INTERACTIVE,
+    ST_SELECTED,
+};
 use studio_io::{decode_image, encode_png, FsBackend, MemoryFs};
 
 use crate::engine::{layout, AppState, InspectorTab, WIN_H, WIN_W};
@@ -16,10 +20,11 @@ use crate::model::{
 };
 use crate::render3d::{CameraPreset, OrbitCamera, ShadingMode, ViewportRenderer, VIEWPORT_H, VIEWPORT_W};
 use crate::semantic::{
-    build_semantic_tree, handle_semantic_act, NID_CAM_FRONT, NID_CAM_TOP, NID_EXP_ASC_STL,
-    NID_EXP_BIN_STL, NID_EXP_OBJ, NID_EXP_PNG, NID_FILENAME, NID_IMP_OBJ, NID_IMP_STL,
-    NID_MATERIAL_BASE, NID_ORBIT_RIGHT, NID_PARAM_INC_BASE, NID_PART_ARRAY, NID_PART_DELETE,
-    NID_PART_DUP, NID_PART_MIRROR_X, NID_PRIM_BASE, NID_REDO, NID_SHADE_BASE, NID_TAB_FILES,
+    build_semantic_tree, handle_semantic_act, merge_semantic_log, schema_json, COMMANDS,
+    NID_APP_CTL, NID_CAM_FRONT, NID_CAM_TOP, NID_EXP_ASC_STL, NID_EXP_BIN_STL, NID_EXP_OBJ,
+    NID_EXP_PNG, NID_FILENAME, NID_IMP_OBJ, NID_IMP_STL, NID_MATERIAL_BASE, NID_ORBIT_RIGHT,
+    NID_PARAM_INC_BASE, NID_PART_ARRAY, NID_PART_DELETE, NID_PART_DUP, NID_PART_ITEM_BASE,
+    NID_PART_LIST, NID_PART_MIRROR_X, NID_PRIM_BASE, NID_REDO, NID_SHADE_BASE, NID_TAB_FILES,
     NID_TAB_PARAMS, NID_UNDO, NID_VIEWPORT,
 };
 
@@ -294,9 +299,9 @@ fn semantic_ui_tree_invariants_and_full_agentic_workflow() {
     let mut fs = MemoryFs::new();
     let mut state = AppState::new();
 
-    // 1. Validate Parameters tab semantic tree (>38 interactive controls, <=96 total)
+    // 1. Validate Parameters tab semantic tree v3 (>50 interactive controls, <=96 total)
     let tree = build_semantic_tree(&state, &l);
-    tree.assert_valid(WIN_W, WIN_H);
+    tree.assert_valid_v3(WIN_W, WIN_H);
     assert!(tree.len() <= 96, "tree too large: {}", tree.len());
     let interactive_count = tree.nodes().iter().filter(|n| (n.states & ST_INTERACTIVE) != 0).count();
     assert!(
@@ -304,7 +309,17 @@ fn semantic_ui_tree_invariants_and_full_agentic_workflow() {
         "expected >= 50 interactive controls, got {}",
         interactive_count
     );
-    assert_eq!(tree.find(NID_VIEWPORT).unwrap().role, Role::Document);
+    let ctl = tree.find(NID_APP_CTL).expect("NID_APP_CTL must exist");
+    assert_eq!(ctl.role, Role::Command);
+    assert_eq!(ctl.label, "SolidStudio Control");
+    assert_ne!(ctl.states & CAP_COMMAND, 0);
+    assert_ne!(ctl.states & CAP_SET_VALUE, 0);
+    assert_eq!(tree.find(NID_VIEWPORT).unwrap().role, Role::Canvas);
+    assert_eq!(tree.find(NID_PART_LIST).unwrap().role, Role::ScrollArea);
+    assert_eq!(
+        tree.find(NID_PART_ITEM_BASE).unwrap().parent_id,
+        NID_PART_LIST
+    );
     assert_eq!(tree.find(NID_FILENAME).unwrap().role, Role::Textbox);
 
     // 2. Add Box, Cylinder, Sphere, Cone, Torus, Tube via semantic IDs
@@ -370,13 +385,256 @@ fn semantic_ui_tree_invariants_and_full_agentic_workflow() {
     assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_IMP_OBJ, SemanticAction::Invoke), SemanticOutcome::Ok);
     assert!(state.scene.parts.len() > before_imp + 1);
 
-    // 6. Switch to Files tab and validate semantic tree
+    // 6. Switch to Files tab and validate semantic tree v3
     assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_TAB_FILES, SemanticAction::Select), SemanticOutcome::Ok);
     assert_eq!(state.inspector_tab, InspectorTab::Files);
     let files_tree = build_semantic_tree(&state, &l);
-    files_tree.assert_valid(WIN_W, WIN_H);
+    files_tree.assert_valid_v3(WIN_W, WIN_H);
     assert_ne!(files_tree.find(NID_TAB_FILES).unwrap().states & ST_SELECTED, 0);
     assert_eq!(handle_semantic_act(&mut state, &l, &mut fs, NID_TAB_PARAMS, SemanticAction::Select), SemanticOutcome::Ok);
+}
+
+#[test]
+fn semantic_v3_commands_scroll_adjust_logger_and_schema_json() {
+    let l = layout();
+    let mut fs = MemoryFs::new();
+    let mut state = AppState::new();
+
+    // Verify startup lifecycle log
+    assert!(state.sem_log.entries().iter().any(|e| e.verb == "app.start"));
+
+    // NID_APP_CTL Command + SetValue fallback covering CAD modeling, transforms, camera, export/import
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::SetValue("add torus")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.scene.parts.len(), 8);
+
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("move x=12 y=25 z=-8")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.scene.selected().unwrap().pos, [12.0, 25.0, -8.0]);
+
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("rotate x=15 y=45 z=30")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.scene.selected().unwrap().rot_deg, [15.0, 45.0, 30.0]);
+
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("scale a=30 b=8")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.scene.selected().unwrap().dim_a, 30.0);
+
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("param x +10")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.scene.selected().unwrap().pos[0], 22.0);
+
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("material brass")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.scene.selected().unwrap().material().short, "Brass");
+
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("visibility off")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert!(!state.scene.selected().unwrap().visible);
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("visibility on")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert!(state.scene.selected().unwrap().visible);
+
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("camera top")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("orbit dyaw=20 dpitch=-10")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("zoom =150")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.camera.distance as i32, 150);
+
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("shade xray")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.shading, ShadingMode::XRay);
+
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("export stl name=cmd_part")
+        ),
+        SemanticOutcome::Ok
+    );
+    assert!(fs.read_file("/home/cmd_part.stl", 8 * 1024 * 1024).is_ok());
+
+    assert_eq!(
+        handle_semantic_act(
+            &mut state,
+            &l,
+            &mut fs,
+            NID_APP_CTL,
+            SemanticAction::Command("import stl")
+        ),
+        SemanticOutcome::Ok
+    );
+
+    // Scroll & Adjust on NID_VIEWPORT, NID_PART_LIST, and NID_PARAM_INC_BASE
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_VIEWPORT, SemanticAction::Scroll("right")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_VIEWPORT, SemanticAction::Adjust("-20")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(state.camera.distance as i32, 130);
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_PART_LIST, SemanticAction::Scroll("down")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_PARAM_INC_BASE, SemanticAction::Adjust("+5")),
+        SemanticOutcome::Ok
+    );
+
+    // help, schema, status & invalid command rejection
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("help")),
+        SemanticOutcome::Ok
+    );
+    assert!(state.status.contains("Commands:"));
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("schema")),
+        SemanticOutcome::Ok
+    );
+    assert!(state.status.contains("Schema v3"));
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("status")),
+        SemanticOutcome::Ok
+    );
+    assert_eq!(
+        handle_semantic_act(&mut state, &l, &mut fs, NID_APP_CTL, SemanticAction::Command("unknown_cmd")),
+        SemanticOutcome::Unsupported
+    );
+
+    // dispatch_action_logged + bounded/redacted logger contract
+    let pre = build_semantic_tree(&state, &l);
+    let mut outer = core::mem::replace(&mut state.sem_log, SemanticLogger::new("solidstudio"));
+    let out = dispatch_action_logged(
+        NID_APP_CTL,
+        99,
+        Some(SemanticAction::SetValue("scene.demo")),
+        &mut outer,
+        2000,
+        Some(&pre),
+        |nid, act| handle_semantic_act(&mut state, &l, &mut fs, nid, act),
+    );
+    merge_semantic_log(&mut outer, &state.sem_log);
+    state.sem_log = outer;
+    assert_eq!(out, SemanticOutcome::Ok);
+    assert!(state.sem_log.entries().iter().any(|e| e.kind == LogKind::Cmd));
+    assert_logger_bounded_and_redacted(&mut state.sem_log);
+
+    // schema_json valid, <= 8 KiB, contains every command verb, and matches checked-in file
+    let fresh = AppState::new();
+    let json = schema_json(&fresh, &l);
+    assert!(json.len() <= SCHEMA_JSON_MAX, "schema_json too large: {}", json.len());
+    assert!(json.contains("\"app_id\":\"solidstudio\""));
+    for cmd in COMMANDS {
+        let needle = format!("\"verb\":\"{}\"", cmd.verb);
+        assert!(json.contains(&needle), "missing verb {}", cmd.verb);
+    }
+    let disk = include_str!("../semantic.schema.json").trim();
+    assert!(disk.len() <= SCHEMA_JSON_MAX);
+    assert_eq!(disk, json, "checked-in semantic.schema.json must match schema_json()");
 }
 
 #[test]

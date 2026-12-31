@@ -5,6 +5,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use gui_core::Rect;
 use studio_io::{encode_png, FsBackend};
 
@@ -91,6 +92,7 @@ pub enum Hit {
 
 #[derive(Debug, Clone)]
 pub struct Layout {
+    pub app_control: Rect,
     // Row 1: Action & I/O Toolbar
     pub toolbar: Rect,
     pub btn_new: Rect,
@@ -158,6 +160,7 @@ pub struct Layout {
 }
 
 pub fn layout() -> Layout {
+    let app_control = Rect::from_xywh(0, 0, WIN_W, 32);
     // Row 1: Main Toolbar (y = 36..68, x = 8..892)
     let toolbar = Rect::new(8, 36, 892, 68);
     let y1 = 40;
@@ -269,6 +272,7 @@ pub fn layout() -> Layout {
     let status_bar = Rect::new(8, 570, 892, 594);
 
     Layout {
+        app_control,
         toolbar,
         btn_new,
         btn_demo,
@@ -418,6 +422,7 @@ pub struct AppState {
     pub filename: String,
     pub home_files: Vec<HomeFileEntry>,
     pub status: String,
+    pub sem_log: SemanticLogger,
 }
 
 impl AppState {
@@ -431,6 +436,20 @@ impl AppState {
         let status = format!(
             "Ready — Mechanical Flange Assembly ({} parts, {} tris)",
             mass.visible_parts, mass.triangle_count
+        );
+        let mut sem_log = SemanticLogger::new("solidstudio");
+        sem_log.record(
+            0,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "solidstudio",
+            &format!("parts={} tris={}", mass.visible_parts, mass.triangle_count),
         );
         Self {
             scene,
@@ -446,6 +465,7 @@ impl AppState {
             filename: String::from("flange_gear"),
             home_files: Vec::new(),
             status,
+            sem_log,
         }
     }
 
@@ -516,6 +536,8 @@ impl AppState {
             self.status = format!("Added {} ({} tris total)", nm, self.mass.triangle_count);
         } else {
             self.status = String::from("Part limit reached (32 parts max)");
+            self.sem_log
+                .log_error(0, 20, "part.add", kind.label(), "part limit reached (32)");
         }
     }
 
@@ -542,14 +564,21 @@ impl AppState {
     }
 
     pub fn polar_array_selected(&mut self) {
-        let added = self.scene.polar_array_selected(4);
+        self.polar_array_selected_count(4);
+    }
+
+    pub fn polar_array_selected_count(&mut self, count: usize) -> usize {
+        let added = self.scene.polar_array_selected(count);
         if added > 0 {
             self.ensure_selected_visible();
             self.rebuild_and_render();
-            self.status = format!("Polar Array 4x: added {} parts", added);
+            self.status = format!("Polar Array {}x: added {} parts", count.clamp(2, 8), added);
         } else {
             self.status = String::from("Unable to create polar array (no selection or limit)");
+            self.sem_log
+                .log_error(0, 62, "part.array", "Polar Array", "no selection or limit");
         }
+        added
     }
 
     pub fn delete_selected(&mut self) {
@@ -608,6 +637,19 @@ impl AppState {
                 let v = p.param_value(field);
                 self.status = format!("{}: {} = {}", p.name, field.short_name(), fmt_1dp(v));
             }
+        }
+    }
+
+    pub fn set_param(&mut self, field: ParamField, value: f32) -> bool {
+        if self.scene.set_selected_param(field, value) {
+            self.rebuild_and_render();
+            if let Some(p) = self.scene.selected() {
+                let v = p.param_value(field);
+                self.status = format!("{}: {} = {}", p.name, field.short_name(), fmt_1dp(v));
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -742,10 +784,21 @@ impl AppState {
     pub fn export_stl_binary(&mut self, fs: &mut impl FsBackend) -> Result<String, String> {
         let path = self.resolved_path(".stl");
         let bytes = write_stl_binary(&self.meshes);
-        fs.write_file(&path, &bytes)?;
+        if let Err(e) = fs.write_file(&path, &bytes) {
+            self.sem_log
+                .log_error(0, 14, "export.stl_bin", &path, &e);
+            return Err(e);
+        }
         let tris = self.mass.triangle_count;
         self.refresh_home_files(fs);
         self.status = format!("Exported Binary STL {} ({} tris, {} B)", path, tris, bytes.len());
+        self.sem_log.log_file(
+            0,
+            LogActor::App,
+            "export.stl_bin",
+            &path,
+            &format!("{} tris {}B", tris, bytes.len()),
+        );
         Ok(path)
     }
 
@@ -753,27 +806,51 @@ impl AppState {
         let path = self.resolved_path("_ascii.stl");
         let stem = strip_known_ext(self.filename.trim());
         let bytes = write_stl_ascii(&self.meshes, if stem.is_empty() { "SolidStudio" } else { stem });
-        fs.write_file(&path, &bytes)?;
+        if let Err(e) = fs.write_file(&path, &bytes) {
+            self.sem_log
+                .log_error(0, 15, "export.stl_ascii", &path, &e);
+            return Err(e);
+        }
         let tris = self.mass.triangle_count;
         self.refresh_home_files(fs);
         self.status = format!("Exported ASCII STL {} ({} tris, {} B)", path, tris, bytes.len());
+        self.sem_log.log_file(
+            0,
+            LogActor::App,
+            "export.stl_ascii",
+            &path,
+            &format!("{} tris {}B", tris, bytes.len()),
+        );
         Ok(path)
     }
 
     pub fn export_obj(&mut self, fs: &mut impl FsBackend) -> Result<String, String> {
         let path = self.resolved_path(".obj");
         let bytes = write_obj(&self.meshes);
-        fs.write_file(&path, &bytes)?;
+        if let Err(e) = fs.write_file(&path, &bytes) {
+            self.sem_log.log_error(0, 16, "export.obj", &path, &e);
+            return Err(e);
+        }
         let tris = self.mass.triangle_count;
         self.refresh_home_files(fs);
         self.status = format!("Exported OBJ {} ({} parts, {} tris)", path, self.meshes.len(), tris);
+        self.sem_log.log_file(
+            0,
+            LogActor::App,
+            "export.obj",
+            &path,
+            &format!("{} parts {} tris", self.meshes.len(), tris),
+        );
         Ok(path)
     }
 
     pub fn export_png(&mut self, fs: &mut impl FsBackend) -> Result<String, String> {
         let path = self.resolved_path(".png");
         let bytes = encode_png(&self.renderer.image);
-        fs.write_file(&path, &bytes)?;
+        if let Err(e) = fs.write_file(&path, &bytes) {
+            self.sem_log.log_error(0, 17, "export.png", &path, &e);
+            return Err(e);
+        }
         self.refresh_home_files(fs);
         self.status = format!(
             "Exported PNG {} ({}x{}, {} KiB)",
@@ -781,6 +858,13 @@ impl AppState {
             self.renderer.width,
             self.renderer.height,
             ((bytes.len() + 512) / 1024).max(1)
+        );
+        self.sem_log.log_file(
+            0,
+            LogActor::App,
+            "export.png",
+            &path,
+            &format!("{}x{} {}B", self.renderer.width, self.renderer.height, bytes.len()),
         );
         Ok(path)
     }
@@ -797,12 +881,24 @@ impl AppState {
 
     pub fn open_cad_path(&mut self, path: &str, fs: &impl FsBackend) -> Result<usize, String> {
         const MAX_CAD_BYTES: usize = 8 * 1024 * 1024;
-        let bytes = fs.read_file(path, MAX_CAD_BYTES)?;
+        let bytes = match fs.read_file(path, MAX_CAD_BYTES) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(0, 18, "import.read", path, &e);
+                return Err(e);
+            }
+        };
         let fname = path.rsplit('/').next().unwrap_or(path);
         let low = fname.to_ascii_lowercase();
 
         if low.ends_with(".obj") {
-            let groups = read_obj(&bytes)?;
+            let groups = match read_obj(&bytes) {
+                Ok(g) => g,
+                Err(e) => {
+                    self.sem_log.log_error(0, 19, "import.obj", path, &e);
+                    return Err(e);
+                }
+            };
             let mut total_tris = 0usize;
             let mut added = 0usize;
             for (gname, tris) in groups {
@@ -814,21 +910,43 @@ impl AppState {
             self.ensure_selected_visible();
             self.rebuild_and_render();
             self.status = format!("Imported OBJ {} ({} objs, {} tris)", fname, added, total_tris);
+            self.sem_log.log_file(
+                0,
+                LogActor::App,
+                "import.obj",
+                path,
+                &format!("{} objs {} tris", added, total_tris),
+            );
             Ok(total_tris)
         } else {
-            let (sname, tris) = read_stl(&bytes)?;
+            let (sname, tris) = match read_stl(&bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.sem_log.log_error(0, 18, "import.stl", path, &e);
+                    return Err(e);
+                }
+            };
             let count = tris.len();
             let part_name = if sname == "Imported_STL" {
                 String::from(strip_known_ext(fname))
             } else {
                 sname
             };
-            self.scene
-                .add_imported_mesh(part_name, tris)
-                .ok_or_else(|| String::from("Part limit reached (32 max)"))?;
+            if self.scene.add_imported_mesh(part_name, tris).is_none() {
+                let err = String::from("Part limit reached (32 max)");
+                self.sem_log.log_error(0, 18, "import.stl", path, &err);
+                return Err(err);
+            }
             self.ensure_selected_visible();
             self.rebuild_and_render();
             self.status = format!("Imported STL {} ({} tris)", fname, count);
+            self.sem_log.log_file(
+                0,
+                LogActor::App,
+                "import.stl",
+                path,
+                &format!("{} tris", count),
+            );
             Ok(count)
         }
     }

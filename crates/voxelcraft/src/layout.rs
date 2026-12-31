@@ -70,8 +70,10 @@ pub enum UiTarget {
 }
 
 // ============================================================================
-// Top Toolbar (`y = 37..63`, `h = 26`, strictly inside `0..880`)
+// Root App Control & Top Toolbar (`y = 37..63`, `h = 26`, strictly inside `0..880`)
 // ============================================================================
+
+pub fn app_control_rect() -> Rect { Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H) }
 
 pub fn save_btn_rect() -> Rect { Rect::from_xywh(6, 37, 42, 26) }
 pub fn load_btn_rect() -> Rect { Rect::from_xywh(51, 37, 42, 26) }

@@ -4,6 +4,7 @@
 //! 100% pure integer (`#![deny(clippy::float_arithmetic)]`), heap-backed.
 
 use alloc::{format, string::String, vec, vec::Vec};
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 use studio_io::{decode_image, encode_png, parent_dir, FsBackend};
 
 use crate::formats::{
@@ -54,6 +55,8 @@ pub struct TileDoc {
     pub last_export: String,
     pub status: String,
     pub dirty: bool,
+    pub sem_log: SemanticLogger,
+    pub clock_ms: u64,
     undo_stack: Vec<MapData>,
     redo_stack: Vec<MapData>,
 }
@@ -83,9 +86,33 @@ impl TileDoc {
             last_export: String::from("Ready"),
             status: String::from("24x16 Fantasy Dungeon-Village Showcase ready"),
             dirty: false,
+            sem_log: SemanticLogger::new("tileforge"),
+            clock_ms: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
+    }
+
+    #[inline]
+    pub fn set_clock_ms(&mut self, ts_ms: u64) {
+        self.clock_ms = ts_ms;
+    }
+
+    pub fn log_lifecycle(&mut self, ts_ms: u64, actor: LogActor, verb: &str, detail: &str) {
+        self.clock_ms = ts_ms;
+        self.sem_log.record(
+            ts_ms,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            actor,
+            false,
+            true,
+            verb,
+            "tileforge",
+            detail,
+        );
     }
 
     pub fn can_undo(&self) -> bool {
@@ -271,6 +298,11 @@ impl TileDoc {
         let step = 16 * self.zoom;
         self.pan_x += dx_tiles * step;
         self.pan_y += dy_tiles * step;
+    }
+
+    pub fn reset_pan(&mut self) {
+        self.pan_x = 0;
+        self.pan_y = 0;
     }
 
     pub fn clear_active_layer(&mut self) {
@@ -692,10 +724,20 @@ impl TileDoc {
             zoom: self.zoom,
         };
         let json = export_project_json(&proj);
-        fs.write_file(&path, json.as_bytes())?;
+        if let Err(e) = fs.write_file(&path, json.as_bytes()) {
+            self.sem_log.log_error(self.clock_ms, 0, "file.save", &path, &e);
+            return Err(e);
+        }
         self.dirty = false;
         self.last_export = format!("Saved {}", path);
         self.status = format!("Saved project to {path} ({}B)", json.len());
+        self.sem_log.log_file(
+            self.clock_ms,
+            LogActor::App,
+            "file.save",
+            &path,
+            &format!("{}B {}x{}", json.len(), self.map.width, self.map.height),
+        );
         Ok(())
     }
 
@@ -705,9 +747,28 @@ impl TileDoc {
         } else {
             self.file_path.clone()
         };
-        let bytes = fs.read_file(&path, 1024 * 1024)?;
-        let text = core::str::from_utf8(&bytes).map_err(|_| String::from("Invalid UTF-8"))?;
-        let proj = import_project_json(text)?;
+        let bytes = match fs.read_file(&path, 1024 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(self.clock_ms, 0, "file.load", &path, &e);
+                return Err(e);
+            }
+        };
+        let text = match core::str::from_utf8(&bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                let e = String::from("Invalid UTF-8");
+                self.sem_log.log_error(self.clock_ms, 0, "file.load", &path, &e);
+                return Err(e);
+            }
+        };
+        let proj = match import_project_json(text) {
+            Ok(p) => p,
+            Err(e) => {
+                self.sem_log.log_error(self.clock_ms, 0, "file.load", &path, &e);
+                return Err(e);
+            }
+        };
         self.push_undo();
         self.map = proj.map;
         self.layer_visible = proj.layer_visible;
@@ -724,15 +785,32 @@ impl TileDoc {
             self.map.height,
             self.map.entities.len()
         );
+        self.sem_log.log_file(
+            self.clock_ms,
+            LogActor::App,
+            "file.load",
+            &path,
+            &format!("{}x{} {} ents", self.map.width, self.map.height, self.map.entities.len()),
+        );
         Ok(())
     }
 
     pub fn export_tmx_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<String, String> {
         let path = self.path_in_dir("level.tmx");
         let xml = export_tmx(&self.map, self.layer_visible);
-        fs.write_file(&path, xml.as_bytes())?;
+        if let Err(e) = fs.write_file(&path, xml.as_bytes()) {
+            self.sem_log.log_error(self.clock_ms, 0, "export.tmx", &path, &e);
+            return Err(e);
+        }
         self.last_export = format!("TMX ({}B)", xml.len());
         self.status = format!("Exported Tiled XML to {path} ({}B)", xml.len());
+        self.sem_log.log_file(
+            self.clock_ms,
+            LogActor::App,
+            "export.tmx",
+            &path,
+            &format!("{}B", xml.len()),
+        );
         Ok(path)
     }
 
@@ -742,9 +820,28 @@ impl TileDoc {
         } else {
             self.path_in_dir("level.tmx")
         };
-        let bytes = fs.read_file(&path, 1024 * 1024)?;
-        let xml = core::str::from_utf8(&bytes).map_err(|_| String::from("TMX invalid UTF-8"))?;
-        let res = import_tmx(xml)?;
+        let bytes = match fs.read_file(&path, 1024 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(self.clock_ms, 0, "import.tmx", &path, &e);
+                return Err(e);
+            }
+        };
+        let xml = match core::str::from_utf8(&bytes) {
+            Ok(x) => x,
+            Err(_) => {
+                let e = String::from("TMX invalid UTF-8");
+                self.sem_log.log_error(self.clock_ms, 0, "import.tmx", &path, &e);
+                return Err(e);
+            }
+        };
+        let res = match import_tmx(xml) {
+            Ok(r) => r,
+            Err(e) => {
+                self.sem_log.log_error(self.clock_ms, 0, "import.tmx", &path, &e);
+                return Err(e);
+            }
+        };
         self.push_undo();
         self.map = res.map;
         self.layer_visible = res.layer_visible;
@@ -758,15 +855,32 @@ impl TileDoc {
             self.map.height,
             self.map.entities.len()
         );
+        self.sem_log.log_file(
+            self.clock_ms,
+            LogActor::App,
+            "import.tmx",
+            &path,
+            &format!("{}x{} {} ents", self.map.width, self.map.height, self.map.entities.len()),
+        );
         Ok(())
     }
 
     pub fn export_ldtk_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<String, String> {
         let path = self.path_in_dir("level.ldtk");
         let json = export_ldtk_json(&self.map, self.layer_visible);
-        fs.write_file(&path, json.as_bytes())?;
+        if let Err(e) = fs.write_file(&path, json.as_bytes()) {
+            self.sem_log.log_error(self.clock_ms, 0, "export.ldtk", &path, &e);
+            return Err(e);
+        }
         self.last_export = format!("LDtk ({}B)", json.len());
         self.status = format!("Exported LDtk JSON to {path} ({}B)", json.len());
+        self.sem_log.log_file(
+            self.clock_ms,
+            LogActor::App,
+            "export.ldtk",
+            &path,
+            &format!("{}B", json.len()),
+        );
         Ok(path)
     }
 
@@ -778,7 +892,10 @@ impl TileDoc {
             self.collision_overlay,
         );
         let png = encode_png(&img);
-        fs.write_file(&path, &png)?;
+        if let Err(e) = fs.write_file(&path, &png) {
+            self.sem_log.log_error(self.clock_ms, 0, "export.png", &path, &e);
+            return Err(e);
+        }
         self.last_export = format!("Map PNG {}x{}", img.width, img.height);
         self.status = format!(
             "Exported flattened PNG {path} ({}x{}, {}B)",
@@ -786,15 +903,32 @@ impl TileDoc {
             img.height,
             png.len()
         );
+        self.sem_log.log_file(
+            self.clock_ms,
+            LogActor::App,
+            "export.png",
+            &path,
+            &format!("{}x{} {}B", img.width, img.height, png.len()),
+        );
         Ok(path)
     }
 
     pub fn export_tileset_png_to_fs(&mut self, fs: &mut dyn FsBackend) -> Result<String, String> {
         let path = self.path_in_dir("tileset.png");
         let png = self.tileset.encode_tileset_png();
-        fs.write_file(&path, &png)?;
+        if let Err(e) = fs.write_file(&path, &png) {
+            self.sem_log.log_error(self.clock_ms, 0, "export.tileset", &path, &e);
+            return Err(e);
+        }
         self.last_export = format!("Tileset PNG ({}B)", png.len());
         self.status = format!("Exported 24-tile PNG to {path} ({}B)", png.len());
+        self.sem_log.log_file(
+            self.clock_ms,
+            LogActor::App,
+            "export.tileset",
+            &path,
+            &format!("{}B", png.len()),
+        );
         Ok(path)
     }
 
@@ -804,16 +938,37 @@ impl TileDoc {
         } else {
             self.path_in_dir("tileset.png")
         };
-        let bytes = fs.read_file(&path, 4 * 1024 * 1024)?;
-        let img = decode_image(&bytes)?;
+        let bytes = match fs.read_file(&path, 4 * 1024 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sem_log.log_error(self.clock_ms, 0, "import.tileset", &path, &e);
+                return Err(e);
+            }
+        };
+        let img = match decode_image(&bytes) {
+            Ok(im) => im,
+            Err(e) => {
+                self.sem_log.log_error(self.clock_ms, 0, "import.tileset", &path, &e);
+                return Err(e);
+            }
+        };
         let count = self.tileset.import_from_image(&img);
         if count == 0 {
-            return Err(String::from("Image smaller than 16x16"));
+            let e = String::from("Image smaller than 16x16");
+            self.sem_log.log_error(self.clock_ms, 0, "import.tileset", &path, &e);
+            return Err(e);
         }
         self.last_export = format!("Imp {count} tiles");
         self.status = format!(
             "Imported {count} tiles (16x16) from {path} ({}x{})",
             img.width, img.height
+        );
+        self.sem_log.log_file(
+            self.clock_ms,
+            LogActor::App,
+            "import.tileset",
+            &path,
+            &format!("{count} tiles {}x{}", img.width, img.height),
         );
         Ok(count)
     }

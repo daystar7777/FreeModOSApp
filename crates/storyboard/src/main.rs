@@ -20,7 +20,12 @@ mod ui;
 userlib::entry!(ui::run_main);
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let doc = engine::StoryboardDocument::new();
+        println!("{}", semantic::schema_json(&doc));
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -365,7 +370,7 @@ mod tests {
         let mut fs = MemoryFs::new();
 
         let tree = build_semantic_tree(&doc);
-        tree.assert_valid(WIN_W, WIN_H);
+        tree.assert_valid_v3(WIN_W, WIN_H);
 
         let total_nodes = tree.len();
         let interactive_nodes = tree
@@ -514,7 +519,7 @@ mod tests {
 
         // Tree remains valid after all mutations
         let after_tree = build_semantic_tree(&doc);
-        after_tree.assert_valid(WIN_W, WIN_H);
+        after_tree.assert_valid_v3(WIN_W, WIN_H);
     }
 
     #[test]
@@ -569,13 +574,180 @@ mod tests {
         }
         assert_eq!(doc.boards.len(), 12);
         let tree = build_semantic_tree(&doc);
-        tree.assert_valid(WIN_W, WIN_H);
-        assert_eq!(tree.len(), 70);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+        assert_eq!(tree.len(), 72);
         let interactive = tree
             .nodes()
             .iter()
             .filter(|n| (n.states & ST_INTERACTIVE) != 0)
             .count();
-        assert_eq!(interactive, 69);
+        assert_eq!(interactive, 71);
+    }
+
+    #[test]
+    fn semantic_v3_commands_scroll_adjust_logger_and_schema_contract() {
+        use crate::semantic::{schema_json, COMMANDS, NID_APP_CTL, NID_BOARD_STRIP};
+        use app_semantic::{
+            assert_logger_bounded_and_redacted, dispatch_action_logged, LogKind, Role,
+            SemanticLogger, SCHEMA_JSON_MAX,
+        };
+
+        let mut doc = StoryboardDocument::new();
+        let mut fs = MemoryFs::new();
+
+        // 1. Validate Semantic Control v3 invariants + roles + parent_id
+        let tree = build_semantic_tree(&doc);
+        tree.assert_valid_v3(WIN_W, WIN_H);
+        assert_eq!(tree.find(NID_APP_CTL).unwrap().label, "StoryBoard Pro Control");
+        assert_eq!(tree.find(NID_CANVAS).unwrap().role, Role::Canvas);
+        assert_eq!(tree.find(NID_DUR_VAL).unwrap().role, Role::Slider);
+        assert_eq!(tree.find(NID_BOARD_STRIP).unwrap().role, Role::ScrollArea);
+        assert_eq!(tree.find(NID_BOARD_CARD_BASE).unwrap().parent_id, NID_BOARD_STRIP);
+
+        // 2. NID_APP_CTL SetValue fallback + full Command suite
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::SetValue("title Ep02 - Eclipse")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.title, "Ep02 - Eclipse");
+
+        for cmd in [
+            "tool arrow",
+            "brush 8",
+            "brush dec",
+            "ink red",
+            "draw arrow 20 120 300 60",
+            "draw rect 40 40 160 120",
+            "grid off",
+            "grid on",
+            "onion on",
+            "aspect 2.39:1",
+            "shot ecu",
+            "camera zoom_in",
+            "duration 3.5s",
+            "duration +5",
+            "action Tracking crane pushes toward beacon.",
+            "dialogue MIRA: Signal locked.",
+            "board add",
+            "board dup",
+            "board left",
+            "board right",
+            "board select 0",
+            "board del",
+            "strip.scroll right",
+            "strip.scroll home",
+            "play on",
+            "play off",
+            "loop off",
+            "loop on",
+            "path /home/v3_board.sboard.json",
+            "save",
+            "export pdf",
+            "export gif",
+            "export edl",
+            "export sheet",
+            "export all",
+            "clear",
+            "undo",
+            "redo",
+            "new",
+            "load",
+            "demo",
+            "help",
+            "schema",
+            "status",
+        ] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(cmd)),
+                SemanticOutcome::Ok,
+                "expected Ok for command {:?}",
+                cmd
+            );
+        }
+        assert!(fs.read_file("/home/v3_board.sboard.json", 2 * 1024 * 1024).is_ok());
+        assert!(fs.read_file(DEFAULT_PDF_PATH, 4 * 1024 * 1024).is_ok());
+        assert!(fs.read_file(DEFAULT_GIF_PATH, 4 * 1024 * 1024).is_ok());
+        assert!(fs.read_file(DEFAULT_EDL_PATH, 1024 * 1024).is_ok());
+        assert!(fs.read_file(DEFAULT_SHEET_PATH, 4 * 1024 * 1024).is_ok());
+
+        // Malformed commands return Unsupported cleanly
+        for bad in ["", "bogus", "tool laser", "aspect 4:3", "shot overhead", "export mp4"] {
+            assert_eq!(
+                handle_semantic_act(&mut doc, &mut fs, NID_APP_CTL, SemanticAction::Command(bad)),
+                SemanticOutcome::Unsupported,
+                "expected Unsupported for {:?}",
+                bad
+            );
+        }
+
+        // 3. Scroll & Adjust on visual controls
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_DUR_VAL, SemanticAction::Adjust("+10")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.current().duration_ds, 35);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_DUR_VAL, SemanticAction::Adjust("min")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.current().duration_ds, 5);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_BOARD_STRIP, SemanticAction::Scroll("end")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(doc.current_board, doc.boards.len() - 1);
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CANVAS, SemanticAction::Scroll("prev")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CANVAS, SemanticAction::Adjust("inc")),
+            SemanticOutcome::Ok
+        );
+        assert_eq!(
+            handle_semantic_act(&mut doc, &mut fs, NID_CANVAS, SemanticAction::Command("line 10 10 120 80")),
+            SemanticOutcome::Ok
+        );
+
+        // 4. Bounded Semantic Log v1 + dispatch_action_logged
+        let mut logger = SemanticLogger::new("storyboard");
+        let snap = build_semantic_tree(&doc);
+        let out = dispatch_action_logged(
+            NID_APP_CTL,
+            33,
+            Some(SemanticAction::SetValue("status")),
+            &mut logger,
+            3000,
+            Some(&snap),
+            |nid, act| handle_semantic_act(&mut doc, &mut fs, nid, act),
+        );
+        assert_eq!(out, SemanticOutcome::Ok);
+        assert_eq!(logger.last().unwrap().kind, LogKind::Cmd);
+        assert_eq!(logger.last().unwrap().target, "StoryBoard Pro Control");
+        assert_logger_bounded_and_redacted(&mut logger);
+        assert_logger_bounded_and_redacted(&mut doc.sem_log);
+
+        // 5. Schema JSON valid, <= 8 KiB, contains all verbs, matches checked-in artifact
+        let fresh = StoryboardDocument::new();
+        let json = schema_json(&fresh);
+        assert!(
+            json.len() <= SCHEMA_JSON_MAX,
+            "schema_json exceeded 8 KiB: {} bytes",
+            json.len()
+        );
+        assert!(json.contains("\"app_id\":\"storyboard\""));
+        for c in COMMANDS {
+            assert!(
+                json.contains(&format!("\"verb\":\"{}\"", c.verb)),
+                "schema_json missing verb {}",
+                c.verb
+            );
+        }
+        let disk = include_str!("../semantic.schema.json").trim();
+        assert!(disk.len() <= SCHEMA_JSON_MAX);
+        assert_eq!(
+            disk, json,
+            "checked-in semantic.schema.json must match schema_json(&StoryboardDocument::new())"
+        );
     }
 }

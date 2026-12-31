@@ -126,6 +126,10 @@ pub enum HitTarget {
 // Top Toolbar Geometry
 // ============================================================================
 
+pub const fn app_control_rect() -> Rect {
+    Rect::from_xywh(0, 0, WIN_W as i32, TITLEBAR_H)
+}
+
 pub const fn toolbar_rect() -> Rect {
     Rect::new(1, TOOLBAR_Y, (WIN_W as i32) - 1, TOOLBAR_Y + TOOLBAR_H)
 }
@@ -181,6 +185,14 @@ pub const fn search_input_rect() -> Rect {
     Rect::from_xywh(14, 84, 168, 26)
 }
 
+pub const fn search_input_semantic_rect(has_clear: bool) -> Rect {
+    if has_clear {
+        Rect::from_xywh(14, 84, 146, 26)
+    } else {
+        search_input_rect()
+    }
+}
+
 pub const fn search_clear_rect() -> Rect {
     Rect::from_xywh(162, 86, 18, 22)
 }
@@ -189,12 +201,20 @@ pub const fn notes_header_rect() -> Rect {
     Rect::new(14, 114, 182, 132)
 }
 
+pub const fn notes_list_rect() -> Rect {
+    Rect::from_xywh(14, 134, 168, (SIDEBAR_VISIBLE_NOTES as i32) * 30 - 3)
+}
+
 pub const fn note_row_rect(row: usize) -> Rect {
     Rect::from_xywh(14, 134 + (row as i32) * 30, 168, 27)
 }
 
 pub const fn tag_clear_rect() -> Rect {
     Rect::from_xywh(136, 381, 46, 17)
+}
+
+pub const fn tags_list_rect() -> Rect {
+    Rect::from_xywh(14, 400, 168, 4 * 24 - 4)
 }
 
 pub const fn tag_pill_rect(idx: usize) -> Rect {
@@ -254,6 +274,24 @@ pub const fn editor_text_rect(mode: ViewMode) -> Rect {
     }
 }
 
+pub const fn editor_doc_rect(mode: ViewMode) -> Rect {
+    let pane = editor_pane_rect(mode);
+    if pane.is_empty() {
+        Rect::EMPTY
+    } else {
+        Rect::new(pane.left, pane.top, pane.right - 8, pane.bottom)
+    }
+}
+
+pub const fn editor_scrollbar_rect(mode: ViewMode) -> Rect {
+    let pane = editor_pane_rect(mode);
+    if pane.is_empty() {
+        Rect::EMPTY
+    } else {
+        Rect::new(pane.right - 6, pane.top + 20, pane.right - 1, pane.bottom - 2)
+    }
+}
+
 pub const fn preview_pane_rect(mode: ViewMode) -> Rect {
     match mode {
         ViewMode::Split => Rect::new(430, 116, 658, 534),
@@ -268,6 +306,24 @@ pub const fn preview_body_rect(mode: ViewMode) -> Rect {
         Rect::EMPTY
     } else {
         Rect::new(pane.left + 4, pane.top + 20, pane.right - 4, pane.bottom - 6)
+    }
+}
+
+pub const fn preview_scroll_rect(mode: ViewMode) -> Rect {
+    let pane = preview_pane_rect(mode);
+    if pane.is_empty() {
+        Rect::EMPTY
+    } else {
+        Rect::new(pane.left, pane.top, pane.right - 8, pane.bottom)
+    }
+}
+
+pub const fn preview_scrollbar_rect(mode: ViewMode) -> Rect {
+    let pane = preview_pane_rect(mode);
+    if pane.is_empty() {
+        Rect::EMPTY
+    } else {
+        Rect::new(pane.right - 6, pane.top + 20, pane.right - 1, pane.bottom - 2)
     }
 }
 
@@ -300,12 +356,39 @@ pub const fn inspector_rect() -> Rect {
     Rect::new(666, CONTENT_TOP, 832, CONTENT_BOT)
 }
 
+pub const fn backlinks_list_rect() -> Rect {
+    Rect::from_xywh(
+        672,
+        101,
+        154,
+        (INSPECTOR_VISIBLE_BACKLINKS as i32) * 24 - 2,
+    )
+}
+
 pub const fn backlink_row_rect(row: usize) -> Rect {
     Rect::from_xywh(672, 101 + (row as i32) * 24, 154, 22)
 }
 
+pub const fn outgoing_list_rect() -> Rect {
+    Rect::from_xywh(
+        672,
+        247,
+        154,
+        (INSPECTOR_VISIBLE_OUTGOING as i32) * 24 - 2,
+    )
+}
+
 pub const fn outgoing_row_rect(row: usize) -> Rect {
     Rect::from_xywh(672, 247 + (row as i32) * 24, 154, 22)
+}
+
+pub const fn outline_list_rect() -> Rect {
+    Rect::from_xywh(
+        672,
+        393,
+        154,
+        (INSPECTOR_VISIBLE_OUTLINE as i32) * 21 - 2,
+    )
 }
 
 pub const fn outline_row_rect(row: usize) -> Rect {

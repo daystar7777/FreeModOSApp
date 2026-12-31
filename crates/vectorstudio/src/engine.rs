@@ -2,6 +2,7 @@
 //! alignment, transforms, Undo/Redo, and FsBackend `.svg`/`.png`/`.pdf` I/O.
 
 use alloc::{format, string::String, vec, vec::Vec};
+use app_semantic::SemanticLogger;
 
 use studio_io::{encode_png, FsBackend};
 
@@ -251,6 +252,7 @@ pub struct Document {
     pub drag: Option<DragState>,
     pub shape_scroll: usize,
     pub artboard_rev: u64,
+    pub sem_log: SemanticLogger,
 
     undo_stack: Vec<DocSnapshot>,
     redo_stack: Vec<DocSnapshot>,
@@ -291,6 +293,7 @@ impl Document {
             drag: None,
             shape_scroll: 0,
             artboard_rev: 1,
+            sem_log: SemanticLogger::new("vectorstudio"),
 
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -816,13 +819,53 @@ impl Document {
     // ========================================================================
 
     pub fn add_layer(&mut self) {
+        self.add_layer_named(None);
+    }
+
+    pub fn add_layer_named(&mut self, custom_name: Option<&str>) {
         self.push_undo();
         let id = self.alloc_id();
-        let name = format!("Layer {}", self.layers.len() + 1);
+        let name = match custom_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(n) => String::from(n),
+            None => format!("Layer {}", self.layers.len() + 1),
+        };
         self.layers.push(VectorLayer::new(id, name.clone()));
         self.active_layer = self.layers.len() - 1;
         self.shape_scroll = 0;
         self.status = format!("Added {name}");
+    }
+
+    pub fn delete_layer(&mut self, idx: usize) -> bool {
+        if self.layers.len() <= 1 || idx >= self.layers.len() {
+            return false;
+        }
+        self.push_undo();
+        let removed = self.layers.remove(idx);
+        if self.active_layer >= self.layers.len() {
+            self.active_layer = self.layers.len() - 1;
+        }
+        if let Some(sid) = self.selected {
+            if self.find_shape_pos(sid).is_none() {
+                self.selected = self.layers[self.active_layer].shapes.last().map(|s| s.id);
+            }
+        }
+        self.clamp_shape_scroll();
+        self.status = format!("Deleted layer '{}'", removed.name);
+        true
+    }
+
+    pub fn set_layer_visible(&mut self, idx: usize, visible: bool) -> bool {
+        if idx >= self.layers.len() {
+            return false;
+        }
+        if self.layers[idx].visible != visible {
+            self.push_undo();
+            self.layers[idx].visible = visible;
+        }
+        let vis = if visible { "shown" } else { "hidden" };
+        let name = self.layers[idx].name.clone();
+        self.status = format!("Layer '{name}' {vis}");
+        true
     }
 
     pub fn select_layer(&mut self, idx: usize) {
@@ -883,7 +926,11 @@ impl Document {
     }
 
     pub fn toggle_gradient(&mut self) {
-        self.use_gradient = !self.use_gradient;
+        self.set_gradient_enabled(!self.use_gradient);
+    }
+
+    pub fn set_gradient_enabled(&mut self, enabled: bool) {
+        self.use_gradient = enabled;
         let use_grad = self.use_gradient;
         let col = swatch_color(self.fill_idx);
         let pair = gradient_pair_color(self.fill_idx);
@@ -907,7 +954,11 @@ impl Document {
     }
 
     pub fn step_gradient_angle(&mut self) {
-        self.gradient_angle = normalize_angle(self.gradient_angle + 45.0);
+        self.set_gradient_angle(self.gradient_angle + 45.0);
+    }
+
+    pub fn set_gradient_angle(&mut self, deg: f32) {
+        self.gradient_angle = normalize_angle(deg);
         let ang = self.gradient_angle;
         if self.selected.is_some() {
             self.push_undo();
@@ -921,7 +972,11 @@ impl Document {
     }
 
     pub fn adjust_stroke_width(&mut self, delta: f32) {
-        self.stroke_width = (self.stroke_width + delta).clamp(0.0, 16.0);
+        self.set_stroke_width(self.stroke_width + delta);
+    }
+
+    pub fn set_stroke_width(&mut self, width: f32) {
+        self.stroke_width = width.clamp(0.0, 16.0);
         let sw = self.stroke_width;
         if self.selected.is_some() {
             self.push_undo();
@@ -933,7 +988,11 @@ impl Document {
     }
 
     pub fn adjust_opacity(&mut self, delta: i32) {
-        self.opacity = ((self.opacity as i32) + delta).clamp(10, 100) as u8;
+        self.set_opacity(((self.opacity as i32) + delta).clamp(10, 100) as u8);
+    }
+
+    pub fn set_opacity(&mut self, opacity: u8) {
+        self.opacity = opacity.clamp(10, 100);
         let op = self.opacity;
         if self.selected.is_some() {
             self.push_undo();
@@ -1029,6 +1088,144 @@ impl Document {
             return true;
         }
         false
+    }
+
+    pub fn set_selected_rotation(&mut self, deg: f32) -> bool {
+        if self.selected.is_none() {
+            return false;
+        }
+        self.push_undo();
+        if let Some(sh) = self.selected_shape_mut() {
+            sh.style.rotation_deg = normalize_angle(deg);
+            let d = sh.style.rotation_deg as i32;
+            self.status = format!("Rotation set to {} deg", d);
+            return true;
+        }
+        false
+    }
+
+    pub fn draw_rect_shape(&mut self, x: f32, y: f32, w: f32, h: f32, rx: f32) -> u32 {
+        self.push_undo();
+        let id = self.alloc_id();
+        let kind = ShapeKind::Rect {
+            x,
+            y,
+            w: w.max(4.0),
+            h: h.max(4.0),
+            rx: rx.max(0.0),
+        };
+        let name = format!("{} {}", kind.type_name(), id);
+        let sh = Shape {
+            id,
+            name: name.clone(),
+            kind,
+            style: self.current_style(),
+        };
+        self.push_shape_to_active_layer(sh);
+        self.select_shape(Some(id));
+        self.status = format!("Created {name}");
+        id
+    }
+
+    pub fn draw_ellipse_shape(&mut self, cx: f32, cy: f32, rx: f32, ry: f32) -> u32 {
+        self.push_undo();
+        let id = self.alloc_id();
+        let kind = ShapeKind::Ellipse {
+            cx,
+            cy,
+            rx: rx.max(3.0),
+            ry: ry.max(3.0),
+        };
+        let name = format!("{} {}", kind.type_name(), id);
+        let sh = Shape {
+            id,
+            name: name.clone(),
+            kind,
+            style: self.current_style(),
+        };
+        self.push_shape_to_active_layer(sh);
+        self.select_shape(Some(id));
+        self.status = format!("Created {name}");
+        id
+    }
+
+    pub fn draw_polygon_shape(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        sides: u8,
+        inner_ratio: f32,
+    ) -> u32 {
+        self.push_undo();
+        let id = self.alloc_id();
+        let kind = ShapeKind::Polygon {
+            cx,
+            cy,
+            r: r.max(6.0),
+            sides: sides.clamp(3, 12),
+            inner_ratio: inner_ratio.clamp(0.15, 1.0),
+        };
+        let name = format!("{} {}", kind.type_name(), id);
+        let sh = Shape {
+            id,
+            name: name.clone(),
+            kind,
+            style: self.current_style(),
+        };
+        self.push_shape_to_active_layer(sh);
+        self.select_shape(Some(id));
+        self.status = format!("Created {name}");
+        id
+    }
+
+    pub fn draw_line_shape(
+        &mut self,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        arrow_end: bool,
+    ) -> u32 {
+        self.push_undo();
+        let id = self.alloc_id();
+        let mut style = self.current_style();
+        style.fill = FillStyle::None;
+        if style.stroke_width < 1.5 {
+            style.stroke_width = 2.5;
+        }
+        let kind = ShapeKind::Line {
+            x1,
+            y1,
+            x2,
+            y2,
+            arrow_end,
+        };
+        let name = format!("{} {}", kind.type_name(), id);
+        let sh = Shape {
+            id,
+            name: name.clone(),
+            kind,
+            style,
+        };
+        self.push_shape_to_active_layer(sh);
+        self.select_shape(Some(id));
+        self.status = format!("Created {name}");
+        id
+    }
+
+    pub fn add_pen_anchor(
+        &mut self,
+        x: f32,
+        y: f32,
+        in_dx: f32,
+        in_dy: f32,
+        out_dx: f32,
+        out_dy: f32,
+    ) {
+        self.pen_draft
+            .push(BezierAnchor::with_handles(x, y, in_dx, in_dy, out_dx, out_dy));
+        self.status = format!("Pen anchor {} added ({},{})", self.pen_draft.len(), x as i32, y as i32);
     }
 
     pub fn scale_selected(&mut self, factor: f32) -> bool {

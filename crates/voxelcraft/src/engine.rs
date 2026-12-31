@@ -3,6 +3,7 @@
 #![deny(clippy::float_arithmetic)]
 
 use alloc::{format, string::String, vec::Vec};
+use app_semantic::SemanticLogger;
 use studio_io::{encode_png, parent_dir, FsBackend};
 
 use crate::formats::{
@@ -65,6 +66,7 @@ pub struct VoxelDocument {
     pub dirty: bool,
     pub status: String,
     pub last_io_summary: String,
+    pub sem_log: SemanticLogger,
 }
 
 impl VoxelDocument {
@@ -105,6 +107,7 @@ impl VoxelDocument {
                 "Fantasy Watchtower Island ready ({vox_count} voxels) — Click 3D view to sculpt"
             ),
             last_io_summary: String::from("Ready: .vox / .obj+.mtl / PNG / JSON"),
+            sem_log: SemanticLogger::new("voxelcraft"),
         };
         doc.ensure_rendered();
         doc

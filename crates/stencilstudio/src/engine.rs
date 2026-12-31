@@ -3,6 +3,7 @@
 //! cut telemetry, and `/home` filesystem integration (`no_std + alloc`).
 
 use alloc::{format, string::String, vec, vec::Vec};
+use app_semantic::SemanticLogger;
 use studio_io::{decode_image, FsBackend};
 
 use crate::export;
@@ -85,6 +86,21 @@ impl OpLayer {
         }
     }
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        let s = name.trim();
+        if s.eq_ignore_ascii_case("cut") || s == "0" {
+            Some(Self::Cut)
+        } else if s.eq_ignore_ascii_case("score") || s.eq_ignore_ascii_case("scr") || s == "1" {
+            Some(Self::Score)
+        } else if s.eq_ignore_ascii_case("engrave") || s.eq_ignore_ascii_case("eng") || s == "2" {
+            Some(Self::Engrave)
+        } else if s.eq_ignore_ascii_case("bridge") || s.eq_ignore_ascii_case("brg") || s == "3" {
+            Some(Self::Bridge)
+        } else {
+            None
+        }
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::Cut => "Cut",
@@ -158,6 +174,33 @@ impl Tool {
         }
     }
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        let s = name.trim();
+        if s.eq_ignore_ascii_case("select") || s.eq_ignore_ascii_case("sel") {
+            Some(Self::Select)
+        } else if s.eq_ignore_ascii_case("bridge") || s.eq_ignore_ascii_case("brdg") {
+            Some(Self::Bridge)
+        } else if s.eq_ignore_ascii_case("rect") || s.eq_ignore_ascii_case("rectangle") {
+            Some(Self::Rect)
+        } else if s.eq_ignore_ascii_case("circle") || s.eq_ignore_ascii_case("circ") {
+            Some(Self::Circle)
+        } else if s.eq_ignore_ascii_case("star") {
+            Some(Self::Star)
+        } else if s.eq_ignore_ascii_case("hex") || s.eq_ignore_ascii_case("hexagon") {
+            Some(Self::Hex)
+        } else if s.eq_ignore_ascii_case("ring") {
+            Some(Self::Ring)
+        } else if s.eq_ignore_ascii_case("letter") || s.eq_ignore_ascii_case("stencil_letter") {
+            Some(Self::StencilLetter)
+        } else if s.eq_ignore_ascii_case("line") || s.eq_ignore_ascii_case("score_line") || s.eq_ignore_ascii_case("fold") {
+            Some(Self::ScoreLine)
+        } else if s.eq_ignore_ascii_case("text") || s.eq_ignore_ascii_case("engrave_text") {
+            Some(Self::EngraveText)
+        } else {
+            None
+        }
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::Select => "Select / Move",
@@ -209,6 +252,21 @@ pub enum InspectorTab {
     Stencil,
     Trace,
     Export,
+}
+
+impl InspectorTab {
+    pub fn from_name(name: &str) -> Option<Self> {
+        let s = name.trim();
+        if s.eq_ignore_ascii_case("stencil") || s.eq_ignore_ascii_case("islands") || s == "0" {
+            Some(Self::Stencil)
+        } else if s.eq_ignore_ascii_case("trace") || s.eq_ignore_ascii_case("image") || s == "1" {
+            Some(Self::Trace)
+        } else if s.eq_ignore_ascii_case("export") || s.eq_ignore_ascii_case("plotter") || s == "2" {
+            Some(Self::Export)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -655,6 +713,7 @@ pub struct StencilDoc {
     pub dirty: bool,
     pub status: String,
     pub mat_rev: u64,
+    pub sem_log: SemanticLogger,
 
     cached_weeding_box: Option<BBox>,
     cached_toolpaths: [Vec<(Vec<Pt>, bool)>; 3],
@@ -702,6 +761,7 @@ impl StencilDoc {
             dirty: false,
             status: String::new(),
             mat_rev: 1,
+            sem_log: SemanticLogger::new("stencilstudio"),
 
             cached_weeding_box: None,
             cached_toolpaths: [Vec::new(), Vec::new(), Vec::new()],
@@ -1718,7 +1778,11 @@ impl StencilDoc {
     }
 
     pub fn adjust_bridge_width(&mut self, delta: f32) {
-        self.bridge_width_mm = (self.bridge_width_mm + delta).clamp(2.0, 16.0);
+        self.set_bridge_width(self.bridge_width_mm + delta);
+    }
+
+    pub fn set_bridge_width(&mut self, width_mm: f32) {
+        self.bridge_width_mm = width_mm.clamp(2.0, 16.0);
         // If a Bridge is selected, update its width live too!
         let is_bridge = self
             .selected_item()
@@ -1735,6 +1799,191 @@ impl StencilDoc {
             self.recompute_analysis();
         }
         self.status = format!("Bridge Width: {}", self.units.format_len(self.bridge_width_mm));
+    }
+
+    /// Add a parametric shape at explicit millimeter coordinates (used by Semantic Control v3 `add` command).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_parametric_item(
+        &mut self,
+        tool: Tool,
+        cx: f32,
+        cy: f32,
+        w: Option<f32>,
+        h: Option<f32>,
+        r: Option<f32>,
+        angle_deg: f32,
+        text: Option<&str>,
+    ) -> u32 {
+        if self.items.len() >= MAX_ITEMS {
+            self.status = String::from("Item limit reached (128)");
+            return 0;
+        }
+        self.push_undo();
+        let id = self.alloc_id();
+        let px = cx.clamp(10.0, self.mat_w_mm - 10.0);
+        let py = cy.clamp(10.0, self.mat_h_mm - 10.0);
+        let layer = self.default_draw_layer();
+        let item = match tool {
+            Tool::Bridge => StencilItem {
+                id,
+                name: format!("Bridge #{id}"),
+                layer: OpLayer::Bridge,
+                kind: StencilKind::Bridge {
+                    cx: px,
+                    cy: py,
+                    length: w.unwrap_or(36.0).clamp(6.0, 200.0),
+                    width: h.unwrap_or(self.bridge_width_mm).clamp(2.0, 20.0),
+                    angle_deg,
+                },
+                rotation_deg: 0.0,
+                mirrored: false,
+            },
+            Tool::Rect | Tool::Select => StencilItem {
+                id,
+                name: format!("Rect #{id}"),
+                layer,
+                kind: StencilKind::Rect {
+                    cx: px,
+                    cy: py,
+                    w: w.unwrap_or(68.0).clamp(6.0, 280.0),
+                    h: h.unwrap_or(48.0).clamp(6.0, 280.0),
+                    r: r.unwrap_or(4.0).clamp(0.0, 40.0),
+                },
+                rotation_deg: angle_deg,
+                mirrored: false,
+            },
+            Tool::Circle => StencilItem {
+                id,
+                name: format!("Circle #{id}"),
+                layer,
+                kind: StencilKind::Circle {
+                    cx: px,
+                    cy: py,
+                    r: r.or(w.map(|v| v * 0.5)).unwrap_or(26.0).clamp(4.0, 140.0),
+                },
+                rotation_deg: angle_deg,
+                mirrored: false,
+            },
+            Tool::Star => {
+                let ro = r.unwrap_or(28.0).clamp(6.0, 140.0);
+                StencilItem {
+                    id,
+                    name: format!("Star #{id}"),
+                    layer,
+                    kind: StencilKind::Star {
+                        cx: px,
+                        cy: py,
+                        r_outer: ro,
+                        r_inner: ro * 0.44,
+                        points: 5,
+                    },
+                    rotation_deg: angle_deg,
+                    mirrored: false,
+                }
+            }
+            Tool::Hex => StencilItem {
+                id,
+                name: format!("Hex #{id}"),
+                layer,
+                kind: StencilKind::Hex {
+                    cx: px,
+                    cy: py,
+                    r: r.unwrap_or(30.0).clamp(6.0, 140.0),
+                    sides: 6,
+                },
+                rotation_deg: angle_deg,
+                mirrored: false,
+            },
+            Tool::Ring => {
+                let ro = r.unwrap_or(36.0).clamp(10.0, 140.0);
+                StencilItem {
+                    id,
+                    name: format!("Ring #{id}"),
+                    layer: OpLayer::Cut,
+                    kind: StencilKind::Ring {
+                        cx: px,
+                        cy: py,
+                        r_outer: ro,
+                        r_inner: (ro * 0.52).max(4.0),
+                    },
+                    rotation_deg: angle_deg,
+                    mirrored: false,
+                }
+            }
+            Tool::StencilLetter => {
+                let ch = text
+                    .and_then(|t| t.trim().chars().next())
+                    .or_else(|| self.text_draft.chars().next())
+                    .unwrap_or('O')
+                    .to_ascii_uppercase();
+                StencilItem {
+                    id,
+                    name: format!("Letter '{ch}' #{id}"),
+                    layer: OpLayer::Cut,
+                    kind: StencilKind::StencilLetter {
+                        cx: px,
+                        cy: py,
+                        size: h.or(r).unwrap_or(54.0).clamp(16.0, 160.0),
+                        ch,
+                    },
+                    rotation_deg: angle_deg,
+                    mirrored: false,
+                }
+            }
+            Tool::ScoreLine => {
+                let half = w.unwrap_or(100.0).clamp(8.0, 280.0) * 0.5;
+                StencilItem {
+                    id,
+                    name: format!("Fold Line #{id}"),
+                    layer: OpLayer::Score,
+                    kind: StencilKind::Line {
+                        x1: (px - half).max(4.0),
+                        y1: py,
+                        x2: (px + half).min(self.mat_w_mm - 4.0),
+                        y2: py,
+                    },
+                    rotation_deg: angle_deg,
+                    mirrored: false,
+                }
+            }
+            Tool::EngraveText => {
+                let txt = text
+                    .map(|t| t.trim())
+                    .filter(|t| !t.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| {
+                        if self.text_draft.trim().is_empty() {
+                            String::from("STENCIL")
+                        } else {
+                            self.text_draft.clone()
+                        }
+                    });
+                StencilItem {
+                    id,
+                    name: format!("Engrave: {txt}"),
+                    layer: OpLayer::Engrave,
+                    kind: StencilKind::EngraveText {
+                        cx: px,
+                        cy: py,
+                        size: h.unwrap_or(14.0).clamp(6.0, 60.0),
+                        text: txt,
+                    },
+                    rotation_deg: angle_deg,
+                    mirrored: false,
+                }
+            }
+        };
+        let label = item.name.clone();
+        self.layer_visible[item.layer.index()] = true;
+        self.items.push(item);
+        self.selected = Some(id);
+        self.recompute_analysis();
+        self.status = format!(
+            "Added {} ({} floating islands)",
+            label,
+            self.report.floating_islands.len()
+        );
+        id
     }
 
     pub fn selected_text_or_draft(&self) -> &str {

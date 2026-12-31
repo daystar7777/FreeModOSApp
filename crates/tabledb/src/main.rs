@@ -17,6 +17,7 @@ extern crate alloc;
 mod bare_metal {
     use abi::FD_STDOUT;
     use alloc::{boxed::Box, format, string::String, vec::Vec};
+    use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
     use gui_core::Font8x16;
     use tabledb::{
         cli::{
@@ -34,7 +35,10 @@ mod bare_metal {
             parse_handshake_v10, pop_packet, try_decode_server_reply, MysqlReply, WireLogEntry,
         },
         net_os::{run_mysql_tcp_query, TcpMysqlListener, DEFAULT_MYSQL_PORT},
-        semantic::{build_semantic_tree, handle_semantic_act},
+        semantic::{
+            build_semantic_tree, build_semantic_tree_for_dispatch, handle_semantic_act,
+            NODE_BTN_RUN_SQL, NODE_INPUT_SQL, NODE_MAIN_SCROLL,
+        },
         sql::format_bytes,
         ui::{self, RenderOverlay},
     };
@@ -57,6 +61,10 @@ mod bare_metal {
 
     fn write_stdout(s: &str) {
         let _ = io::write_all(FD_STDOUT, s.as_bytes());
+    }
+
+    fn clock_ms() -> u64 {
+        1_798_290_000_000u64.saturating_add(syscall::clock_ns() / 1_000_000)
     }
 
     pub fn entry_main(raw_args: &[u8]) -> i32 {
@@ -419,10 +427,20 @@ mod bare_metal {
             fs_os::seed_sample_db();
             let discovered = fs_os::scan_home_db_files();
             let mut state = TableDbState::new(discovered);
+            let ts = clock_ms();
+            state.set_clock_ms(ts);
             // If a persisted workspace.db already exists, load it cleanly on boot!
             if let Some(bytes) = fs_os::read_file_bytes(WORKSPACE_DB_PATH) {
                 if tabledb::sqlite_fmt::is_sqlite3_bytes(&bytes) {
-                    let _ = state.load_sqlite_file_bytes("workspace.db", WORKSPACE_DB_PATH, &bytes);
+                    if state.load_sqlite_file_bytes("workspace.db", WORKSPACE_DB_PATH, &bytes) {
+                        state.sem_log.log_file(
+                            ts,
+                            LogActor::App,
+                            "db.load",
+                            WORKSPACE_DB_PATH,
+                            &format!("{} bytes", bytes.len()),
+                        );
+                    }
                     let wp = wal_path_for_db(WORKSPACE_DB_PATH);
                     if let Some(wal_bytes) = fs_os::read_file_bytes(&wp) {
                         if let Ok(rec) = state.server.recover_from_wal_bytes(&wal_bytes) {
@@ -431,6 +449,13 @@ mod bare_metal {
                                 state.set_status(
                                     StatusTone::Ok,
                                     format!("Recovered workspace.db + {} CRC32C WAL frame(s)", rec.frames.len()),
+                                );
+                                state.sem_log.log_file(
+                                    ts,
+                                    LogActor::App,
+                                    "wal.recover",
+                                    &wp,
+                                    &format!("{} frames", rec.frames.len()),
                                 );
                             }
                         }
@@ -452,9 +477,32 @@ mod bare_metal {
             tree.commit_if_changed(client, win, &mut self.semantic_hash);
         }
 
+        fn flush_sem_log(&mut self, client: &mut GuiClient, win: &ShmWindow) {
+            let _ = self.state.sem_log.flush_to_os(client, win.wid);
+        }
+
+        fn log_shutdown(&mut self, reason: &str) {
+            let ts = clock_ms();
+            self.state.set_clock_ms(ts);
+            self.state.sem_log.record(
+                ts,
+                NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::App,
+                false,
+                true,
+                "app.stop",
+                "tabledb",
+                reason,
+            );
+        }
+
         fn run_sql_timed(&mut self) {
+            self.state.set_clock_ms(clock_ms());
             let t0 = syscall::clock_ns();
-            let _ = self.state.run_sql_with_elapsed(0);
+            let _ = self.state.run_sql_with_actor(0, LogActor::Human);
             let elapsed_us = syscall::clock_ns().saturating_sub(t0) / 1000;
             self.state.result.elapsed_us = elapsed_us;
             if self.state.status_tone != StatusTone::Error {
@@ -465,8 +513,22 @@ mod bare_metal {
 
         fn sync_wal_if_dirty(&mut self) {
             if self.state.server.dirty_for_sqlite_flush {
+                let ts = clock_ms();
                 let wp = wal_path_for_db(&self.state.active_db_path);
-                let _ = fs_os::write_file_bytes(&wp, &self.state.server.wal.buffer);
+                match fs_os::write_file_bytes(&wp, &self.state.server.wal.buffer) {
+                    Ok(_) => {
+                        self.state.sem_log.log_file(
+                            ts,
+                            LogActor::App,
+                            "wal.flush",
+                            &wp,
+                            &format!("{} bytes", self.state.server.wal.buffer.len()),
+                        );
+                    }
+                    Err(e) => {
+                        self.state.sem_log.log_error(ts, 0, "wal.flush", &wp, &e);
+                    }
+                }
             }
         }
 
@@ -474,7 +536,23 @@ mod bare_metal {
             let Some(ref mut listener) = self.mysql_listener else {
                 return false;
             };
+            let ts = clock_ms();
+            self.state.set_clock_ms(ts);
             let logs = listener.poll_once(&mut self.state.server);
+            for l in &logs {
+                if l.is_error {
+                    self.state
+                        .sem_log
+                        .log_error(ts, 0, "mysql.err", &l.peer, &l.summary);
+                } else {
+                    self.state.sem_log.log_net(
+                        ts,
+                        "mysql.query",
+                        &l.peer,
+                        &format!("#{} {}", l.session_id, l.summary),
+                    );
+                }
+            }
             let changed = !logs.is_empty()
                 || self.state.mysql_tcp_clients != listener.conns.len()
                 || self.state.mysql_packets_rx != listener.total_packets_rx
@@ -493,6 +571,8 @@ mod bare_metal {
             let Some(eff) = self.state.take_effect() else {
                 return;
             };
+            let ts = clock_ms();
+            self.state.set_clock_ms(ts);
             let storage = OsStorage;
             match eff {
                 AppEffect::SaveSqliteDb => {
@@ -505,8 +585,18 @@ mod bare_metal {
                                 StatusTone::Ok,
                                 format!("Saved SQLite3 B-tree ({}) to {path} & checkpointed WAL", format_bytes(bytes as u64)),
                             );
+                            self.state.sem_log.log_file(
+                                ts,
+                                LogActor::App,
+                                "db.save",
+                                &path,
+                                &format!("{} bytes", bytes),
+                            );
                         }
-                        Err(e) => self.state.set_status(StatusTone::Error, format!("Save .db failed: {e}")),
+                        Err(e) => {
+                            self.state.sem_log.log_error(ts, 0, "db.save", &path, &e);
+                            self.state.set_status(StatusTone::Error, format!("Save .db failed: {e}"));
+                        }
                     }
                 }
                 AppEffect::CheckpointWal => {
@@ -519,8 +609,18 @@ mod bare_metal {
                                 StatusTone::Ok,
                                 format!("Checkpointed {frames} WAL frame(s) -> {path} ({})", format_bytes(bytes as u64)),
                             );
+                            self.state.sem_log.log_file(
+                                ts,
+                                LogActor::App,
+                                "wal.checkpoint",
+                                &path,
+                                &format!("{frames} frames -> {} bytes", bytes),
+                            );
                         }
-                        Err(e) => self.state.set_status(StatusTone::Error, format!("Checkpoint failed: {e}")),
+                        Err(e) => {
+                            self.state.sem_log.log_error(ts, 0, "wal.checkpoint", &path, &e);
+                            self.state.set_status(StatusTone::Error, format!("Checkpoint failed: {e}"));
+                        }
                     }
                 }
                 AppEffect::ExportCsv => {
@@ -537,8 +637,18 @@ mod bare_metal {
                                     format_bytes(bytes as u64)
                                 ),
                             );
+                            self.state.sem_log.log_file(
+                                ts,
+                                LogActor::App,
+                                "export.csv",
+                                EXPORT_CSV_PATH,
+                                &format!("{} rows, {} bytes", self.state.result.rows.len(), bytes),
+                            );
                         }
-                        Err(e) => self.state.set_status(StatusTone::Error, format!("Export CSV failed: {e}")),
+                        Err(e) => {
+                            self.state.sem_log.log_error(ts, 0, "export.csv", EXPORT_CSV_PATH, &e);
+                            self.state.set_status(StatusTone::Error, format!("Export CSV failed: {e}"));
+                        }
                     }
                 }
                 AppEffect::ExportSqlDump => {
@@ -550,8 +660,18 @@ mod bare_metal {
                                 StatusTone::Ok,
                                 format!("Exported MySQL/SQLite dump ({}) to {EXPORT_SQL_PATH}", format_bytes(bytes as u64)),
                             );
+                            self.state.sem_log.log_file(
+                                ts,
+                                LogActor::App,
+                                "export.sql",
+                                EXPORT_SQL_PATH,
+                                &format!("{} bytes", bytes),
+                            );
                         }
-                        Err(e) => self.state.set_status(StatusTone::Error, format!("Export SQL failed: {e}")),
+                        Err(e) => {
+                            self.state.sem_log.log_error(ts, 0, "export.sql", EXPORT_SQL_PATH, &e);
+                            self.state.set_status(StatusTone::Error, format!("Export SQL failed: {e}"));
+                        }
                     }
                 }
                 AppEffect::ScanHomeFiles => {
@@ -561,22 +681,34 @@ mod bare_metal {
                         StatusTone::Info,
                         format!("Found {} database/CSV file(s) in /home.", self.state.discovered_files.len()),
                     );
+                    self.state.sem_log.log_file(
+                        ts,
+                        LogActor::App,
+                        "files.scan",
+                        "/home",
+                        &format!("{} files", self.state.discovered_files.len()),
+                    );
                 }
                 AppEffect::OpenDiscoveredFile(idx) => {
                     let Some(entry) = self.state.discovered_files.get(idx).cloned() else {
                         return;
                     };
                     let Some(bytes) = fs_os::read_file_bytes(&entry.path) else {
+                        self.state.sem_log.log_error(ts, 0, "file.open", &entry.path, "read failed");
                         self.state.set_status(StatusTone::Error, format!("Could not read {}.", entry.path));
                         return;
                     };
                     match entry.kind {
                         DiscoveredKind::Sqlite3 => {
-                            let _ = self.state.load_sqlite_file_bytes(&entry.name, &entry.path, &bytes);
+                            if self.state.load_sqlite_file_bytes(&entry.name, &entry.path, &bytes) {
+                                self.state.sem_log.log_file(ts, LogActor::App, "db.open", &entry.path, &format!("{} bytes", bytes.len()));
+                            }
                         }
                         DiscoveredKind::Csv | DiscoveredKind::Tsv => {
                             let text = String::from_utf8_lossy(&bytes).into_owned();
-                            let _ = self.state.load_delimited_file_text(&entry.name, &text);
+                            if self.state.load_delimited_file_text(&entry.name, &text) {
+                                self.state.sem_log.log_file(ts, LogActor::App, "csv.import", &entry.path, &format!("{} bytes", bytes.len()));
+                            }
                         }
                     }
                 }
@@ -586,24 +718,27 @@ mod bare_metal {
                     }
                     match TcpMysqlListener::start([127, 0, 0, 1], port) {
                         Ok(listener) => {
-                            self.state.mysql_bind_addr = listener.bind_label();
+                            let bind_lbl = listener.bind_label();
+                            self.state.mysql_bind_addr = bind_lbl.clone();
                             self.state.mysql_port = listener.bound_port;
                             self.state.mysql_running = true;
                             self.state.exec_status = format!(":{} ONLINE", listener.bound_port);
                             self.state.push_wire_logs(alloc::vec![WireLogEntry {
                                 session_id: 0,
-                                peer: listener.bind_label(),
+                                peer: bind_lbl.clone(),
                                 summary: String::from("LISTENING MySQL Wire Protocol v10 (8.0.39-TableDB)"),
                                 is_error: false,
                             }]);
                             self.state.set_status(
                                 StatusTone::Ok,
-                                format!("MySQL v10 Server ONLINE on tcp://{}", listener.bind_label()),
+                                format!("MySQL v10 Server ONLINE on tcp://{bind_lbl}"),
                             );
+                            self.state.sem_log.log_net(ts, "mysql.start", &bind_lbl, "listening");
                             self.mysql_listener = Some(listener);
                         }
                         Err(e) => {
                             self.state.mysql_running = false;
+                            self.state.sem_log.log_error(ts, 0, "mysql.start", &format!(":{port}"), &e);
                             self.state.set_status(StatusTone::Error, format!("Start MySQL :3306 failed: {e}"));
                         }
                     }
@@ -616,6 +751,7 @@ mod bare_metal {
                     self.state.mysql_tcp_clients = 0;
                     self.state.exec_status = String::from(":3306 OFF");
                     self.state.set_status(StatusTone::Info, "MySQL :3306 Server stopped.");
+                    self.state.sem_log.log_net(ts, "mysql.stop", &self.state.mysql_bind_addr.clone(), "stopped");
                 }
                 AppEffect::RunMysqlSelfTest => {
                     // Start server automatically if stopped, then execute live TCP loopback probe!
@@ -643,12 +779,15 @@ mod bare_metal {
                                 }]);
                                 self.state.exec_status = String::from("TCP :3306 PASS");
                                 self.state.set_status(StatusTone::Ok, format!("Live TCP Self-Test PASS: {summary}"));
+                                self.state.sem_log.log_net(ts, "mysql.selftest", &format!("127.0.0.1:{port}"), "PASS");
                             }
                             Err(e) => {
+                                self.state.sem_log.log_error(ts, 0, "mysql.selftest", &format!("127.0.0.1:{port}"), &e);
                                 self.state.set_status(StatusTone::Error, format!("TCP Self-Test failed: {e}"));
                             }
                         }
                     } else {
+                        self.state.sem_log.log_error(ts, 0, "mysql.selftest", ":3306", "bind failed");
                         self.state.set_status(StatusTone::Error, "Cannot bind TCP listener on netsrv");
                     }
                 }
@@ -685,6 +824,8 @@ mod bare_metal {
         }
 
         fn handle_key(&mut self, vk: u16, mods: u32, input: u32) -> bool {
+            let ts = clock_ms();
+            self.state.set_clock_ms(ts);
             let ctrl = (mods & MOD_CTRL) != 0;
             let alt = (mods & MOD_ALT) != 0;
 
@@ -692,22 +833,27 @@ mod bare_metal {
                 match vk {
                     0x31 => {
                         self.state.set_mode(ViewMode::BrowseData);
+                        self.state.sem_log.log_human(ts, tabledb::semantic::NODE_TAB_BROWSE, "shortcut", "Alt+1", "browse");
                         return true;
                     }
                     0x32 => {
                         self.state.set_mode(ViewMode::ExecuteSql);
+                        self.state.sem_log.log_human(ts, tabledb::semantic::NODE_TAB_SQL, "shortcut", "Alt+2", "sql");
                         return true;
                     }
                     0x33 => {
                         self.state.set_mode(ViewMode::SessionsLocks);
+                        self.state.sem_log.log_human(ts, tabledb::semantic::NODE_TAB_LOCKS, "shortcut", "Alt+3", "locks");
                         return true;
                     }
                     0x34 => {
                         self.state.set_mode(ViewMode::MysqlServer);
+                        self.state.sem_log.log_human(ts, tabledb::semantic::NODE_TAB_MYSQL, "shortcut", "Alt+4", "mysql");
                         return true;
                     }
                     0x35 => {
                         self.state.set_mode(ViewMode::TableSchema);
+                        self.state.sem_log.log_human(ts, tabledb::semantic::NODE_TAB_SCHEMA, "shortcut", "Alt+5", "schema");
                         return true;
                     }
                     _ => {}
@@ -716,6 +862,7 @@ mod bare_metal {
 
             if vk == VK_F2 {
                 self.state.focus = FocusTarget::SqlEditor;
+                self.state.sem_log.log_human(ts, NODE_INPUT_SQL, "focus", "SQL Editor", "F2");
                 return true;
             }
             if vk == VK_ESCAPE {
@@ -724,6 +871,7 @@ mod bare_metal {
                 } else {
                     self.state.focus = FocusTarget::Grid;
                 }
+                self.state.sem_log.log_human(ts, NID_APP_CTL, "shortcut", "Esc", "focus_grid");
                 return true;
             }
             if vk == VK_TAB {
@@ -739,22 +887,27 @@ mod bare_metal {
                 match vk {
                     VK_RETURN => {
                         self.run_sql_timed();
+                        self.state.sem_log.log_human(ts, NODE_BTN_RUN_SQL, "shortcut", "Ctrl+Enter", "run_sql");
                         return true;
                     }
                     VK_S => {
                         self.state.request_save_db();
+                        self.state.sem_log.log_human(ts, tabledb::semantic::NODE_BTN_SAVE_DB, "shortcut", "Ctrl+S", "save_db");
                         return true;
                     }
                     VK_O => {
                         self.state.toggle_file_picker();
+                        self.state.sem_log.log_human(ts, tabledb::semantic::NODE_BTN_OPEN_DB, "shortcut", "Ctrl+O", "file_picker");
                         return true;
                     }
                     VK_E => {
                         self.state.request_export_csv();
+                        self.state.sem_log.log_human(ts, tabledb::semantic::NODE_BTN_EXPORT_CSV, "shortcut", "Ctrl+E", "export_csv");
                         return true;
                     }
                     VK_L => {
                         self.state.clear_sql();
+                        self.state.sem_log.log_human(ts, tabledb::semantic::NODE_BTN_CLEAR_SQL, "shortcut", "Ctrl+L", "clear_sql");
                         return true;
                     }
                     VK_C => {
@@ -771,6 +924,7 @@ mod bare_metal {
                         if !copy_text.is_empty() {
                             let _ = clipboard::session_set_text(&copy_text);
                             self.state.set_status(StatusTone::Ok, "Copied to clipboard.");
+                            self.state.sem_log.log_human(ts, NID_APP_CTL, "shortcut", "Ctrl+C", "copied");
                         }
                         return true;
                     }
@@ -779,6 +933,7 @@ mod bare_metal {
                             if !clip.is_empty() {
                                 self.state.focus = FocusTarget::SqlEditor;
                                 self.state.insert_sql_str(&clip);
+                                self.state.sem_log.log_human(ts, NODE_INPUT_SQL, "paste", "SQL Editor", "clipboard");
                             }
                         }
                         return true;
@@ -799,10 +954,12 @@ mod bare_metal {
                     }
                     VK_BACK => {
                         self.state.backspace_sql();
+                        self.state.sem_log.log_human(ts, NODE_INPUT_SQL, "edit", "SQL Editor", "backspace");
                         return true;
                     }
                     VK_DELETE => {
                         self.state.delete_sql_forward();
+                        self.state.sem_log.log_human(ts, NODE_INPUT_SQL, "edit", "SQL Editor", "delete");
                         return true;
                     }
                     VK_LEFT => {
@@ -828,6 +985,7 @@ mod bare_metal {
                         {
                             if ch >= ' ' && self.state.sql_query.len() < SQL_MAX_BYTES {
                                 self.state.insert_sql_char(ch);
+                                self.state.sem_log.log_human(ts, NODE_INPUT_SQL, "edit", "SQL Editor", "typing");
                                 return true;
                             }
                         }
@@ -837,33 +995,40 @@ mod bare_metal {
                 match vk {
                     VK_UP => {
                         self.state.move_row_selection(-1);
+                        self.state.sem_log.log_human(ts, NODE_MAIN_SCROLL, "navigate", "Grid", "up");
                         return true;
                     }
                     VK_DOWN => {
                         self.state.move_row_selection(1);
+                        self.state.sem_log.log_human(ts, NODE_MAIN_SCROLL, "navigate", "Grid", "down");
                         return true;
                     }
                     VK_PRIOR => {
                         self.state.move_row_selection(-6);
+                        self.state.sem_log.log_human(ts, NODE_MAIN_SCROLL, "scroll", "Grid", "page_up");
                         return true;
                     }
                     VK_NEXT => {
                         self.state.move_row_selection(6);
+                        self.state.sem_log.log_human(ts, NODE_MAIN_SCROLL, "scroll", "Grid", "page_down");
                         return true;
                     }
                     VK_HOME => {
                         self.state.selected_row = 0;
                         self.state.ensure_selected_visible();
+                        self.state.sem_log.log_human(ts, NODE_MAIN_SCROLL, "scroll", "Grid", "top");
                         return true;
                     }
                     VK_END => {
                         let last = self.state.result.rows.len().saturating_sub(1);
                         self.state.selected_row = last;
                         self.state.ensure_selected_visible();
+                        self.state.sem_log.log_human(ts, NODE_MAIN_SCROLL, "scroll", "Grid", "bottom");
                         return true;
                     }
                     VK_DELETE if self.state.mode == ViewMode::BrowseData => {
                         let _ = self.state.delete_selected_row();
+                        self.state.sem_log.log_human(ts, tabledb::semantic::NODE_BTN_DELETE_ROW, "shortcut", "Delete", "row");
                         return true;
                     }
                     _ => {}
@@ -893,11 +1058,13 @@ mod bare_metal {
 
         let font = Font8x16::embedded();
         let mut app = App::new();
+        app.flush_sem_log(&mut client, &win);
         let mut dirty = true;
         let mut last_pos = (win.x, win.y);
 
         loop {
             if app.poll_mysql_server() {
+                app.flush_sem_log(&mut client, &win);
                 dirty = true;
             }
 
@@ -917,6 +1084,8 @@ mod bare_metal {
                         if let Some(listener) = app.mysql_listener.take() {
                             listener.stop(&mut app.state.server);
                         }
+                        app.log_shutdown("close_request");
+                        app.flush_sem_log(&mut client, &win);
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -927,31 +1096,66 @@ mod bare_metal {
                         dirty = true;
                     }
                     UiEvent::SemanticAct(act) => {
+                        let ts = clock_ms();
+                        app.state.set_clock_ms(ts);
                         let nid_captured = act.node_id;
-                        let mutated = app_semantic::dispatch_semantic_act(
+                        let act_id = act.act_id;
+                        let arg_len = (act.arg_len as usize).min(act.arg.len());
+                        let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
+                        let tree_snap =
+                            build_semantic_tree_for_dispatch(&app.state, act.node_id, arg_str);
+                        let mut log_for_dispatch = core::mem::replace(
+                            &mut app.state.sem_log,
+                            SemanticLogger::new("tabledb"),
+                        );
+                        let mutated = app_semantic::dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut log_for_dispatch,
+                            ts,
+                            Some(&tree_snap),
                             |nid, action| handle_semantic_act(&mut app.state, nid, action),
                         );
+                        let inner_logs =
+                            core::mem::replace(&mut app.state.sem_log, log_for_dispatch);
+                        for e in inner_logs.entries() {
+                            app.state.sem_log.record(
+                                e.ts_ms,
+                                e.node_id,
+                                if e.act_id != 0 { e.act_id } else { act_id },
+                                e.kind,
+                                e.level,
+                                e.actor,
+                                e.sensitive,
+                                e.no_coalesce,
+                                &e.verb,
+                                &e.target,
+                                &e.detail,
+                            );
+                        }
                         if mutated {
-                            if nid_captured == tabledb::semantic::NODE_BTN_RUN_SQL {
+                            if nid_captured == NODE_BTN_RUN_SQL || nid_captured == NID_APP_CTL {
                                 app.sync_wal_if_dirty();
                             }
                             app.flush_effect();
                             dirty = true;
                         }
+                        app.flush_sem_log(&mut client, &win);
                     }
                     UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
                             if let Some(listener) = app.mysql_listener.take() {
                                 listener.stop(&mut app.state.server);
                             }
+                            app.log_shutdown("alt_f4");
+                            app.flush_sem_log(&mut client, &win);
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
                         if app.handle_key(k.vk, k.modifiers, k.input) {
                             app.flush_effect();
+                            app.flush_sem_log(&mut client, &win);
                             dirty = true;
                         }
                     }
@@ -961,6 +1165,8 @@ mod bare_metal {
                                 if let Some(listener) = app.mysql_listener.take() {
                                     listener.stop(&mut app.state.server);
                                 }
+                                app.log_shutdown("close_button");
+                                app.flush_sem_log(&mut client, &win);
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -989,20 +1195,40 @@ mod bare_metal {
                             app.drag = None;
                             if let Some(pr) = app.pressed.take() {
                                 if app.hit_at(p.x, p.y) == Some(pr) {
+                                    let ts = clock_ms();
+                                    app.state.set_clock_ms(ts);
                                     if pr == Hit::BtnRunSql {
                                         app.run_sql_timed();
                                     } else {
                                         app.state.activate_hit(pr);
+                                        app.state.sem_log.log_human(
+                                            ts,
+                                            NID_APP_CTL,
+                                            "click",
+                                            &format!("{pr:?}"),
+                                            "ok",
+                                        );
                                         app.sync_wal_if_dirty();
                                     }
                                     app.flush_effect();
+                                    app.flush_sem_log(&mut client, &win);
                                 }
                                 dirty = true;
                             }
                         }
                         POINTER_KIND_WHEEL => {
                             if p.wheel != 0 {
+                                let ts = clock_ms();
+                                app.state.set_clock_ms(ts);
                                 app.state.scroll_grid(if p.wheel > 0 { -2 } else { 2 });
+                                app.state.sem_log.log_human(
+                                    ts,
+                                    NODE_MAIN_SCROLL,
+                                    "scroll",
+                                    "Grid",
+                                    if p.wheel > 0 { "wheel_up" } else { "wheel_down" },
+                                );
+                                app.flush_sem_log(&mut client, &win);
                                 dirty = true;
                             }
                         }

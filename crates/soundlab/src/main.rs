@@ -14,6 +14,10 @@ mod storage;
 #[cfg(target_os = "none")]
 mod app {
     use alloc::{format, string::String};
+    use app_semantic::{
+        dispatch_semantic_act_logged, LogActor, LogKind, LogLevel, SemanticLogger,
+        SemanticOutcome, NID_APP_CTL,
+    };
     use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
     use uitk::{fonts, vk_to_ascii, widgets, GuiClient, ShmWindow, UiEvent};
     use userlib::syscall;
@@ -76,6 +80,11 @@ mod app {
     const BTN_HOVER: Color = Color::rgb(38, 54, 82);
     const BTN_DISABLED: Color = Color::rgb(20, 28, 44);
 
+    #[inline]
+    fn now_ms() -> u64 {
+        syscall::clock_ns() / 1_000_000
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum DragMode {
         Window { ox: i32, oy: i32 },
@@ -98,8 +107,25 @@ mod app {
         fn new() -> Self {
             storage::ensure_appdata_dir();
             let mut eng = SoundLabEngine::new_demo();
+            let ts = now_ms();
             if let Some(saved) = storage::load_session_text() {
-                let _ = eng.deserialize_session(&saved);
+                if eng.deserialize_session(&saved) {
+                    eng.sem_log.log_file(
+                        ts,
+                        LogActor::App,
+                        "session.load",
+                        storage::SESSION_PATH,
+                        "restored",
+                    );
+                } else {
+                    eng.sem_log.log_error(
+                        ts,
+                        0,
+                        "session.load",
+                        storage::SESSION_PATH,
+                        "invalid session config",
+                    );
+                }
             }
             eng.file_entries = storage::list_wav_files(eng.browse_dir.path());
             Self {
@@ -111,6 +137,23 @@ mod app {
                 semantic_hash: 0,
                 last_win_pos: (WIN_X, WIN_Y),
             }
+        }
+
+        fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+            self.eng.sem_log.record(
+                now_ms(),
+                NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::Human,
+                false,
+                true,
+                "app.exit",
+                "soundlab",
+                reason,
+            );
+            let _ = self.eng.sem_log.flush_to_os(client, wid);
         }
 
         fn publish_semantic(&mut self, client: &mut GuiClient, win: &ShmWindow) {
@@ -130,13 +173,13 @@ mod app {
                 }
                 SemanticEffect::PersistSession => self.persist_session(),
                 SemanticEffect::RefreshFiles => self.refresh_files(),
-                SemanticEffect::SaveWav => self.save_wav(),
+                SemanticEffect::SaveWav => self.save_wav(LogActor::Agent),
                 SemanticEffect::QuickExport => {
                     self.eng.browse_dir = BrowseDir::AppData;
-                    self.save_wav();
+                    self.save_wav(LogActor::Agent);
                 }
-                SemanticEffect::LoadSelectedFile => self.load_selected_file(),
-                SemanticEffect::DeleteSelectedFile => self.delete_selected_file(),
+                SemanticEffect::LoadSelectedFile => self.load_selected_file(LogActor::Agent),
+                SemanticEffect::DeleteSelectedFile => self.delete_selected_file(LogActor::Agent),
             }
         }
 
@@ -209,7 +252,8 @@ mod app {
             self.eng.status_ok = true;
         }
 
-        fn save_wav(&mut self) {
+        fn save_wav(&mut self, actor: LogActor) {
+            let ts = now_ms();
             let path = self.eng.formatted_export_path();
             match storage::save_wav_file(&path, &self.eng.clip) {
                 Ok(bytes) => {
@@ -217,17 +261,28 @@ mod app {
                     self.eng.status_msg =
                         format!("Saved {path} ({})", format_file_size(bytes as u64));
                     self.eng.status_ok = true;
+                    self.eng.sem_log.log_file(
+                        ts,
+                        actor,
+                        "wav.save",
+                        &path,
+                        &format!("{}B {}f", bytes, self.eng.clip.frames()),
+                    );
                     self.persist_session();
                     self.eng.file_entries = storage::list_wav_files(self.eng.browse_dir.path());
                 }
                 Err(msg) => {
                     self.eng.status_msg = format!("Save failed: {msg}");
                     self.eng.status_ok = false;
+                    self.eng
+                        .sem_log
+                        .log_error(ts, semantic::ID_BTN_SAVE_WAV, "wav.save", &path, msg);
                 }
             }
         }
 
-        fn load_selected_file(&mut self) {
+        fn load_selected_file(&mut self, actor: LogActor) {
+            let ts = now_ms();
             let Some(idx) = self.eng.selected_file else {
                 self.eng.status_msg = String::from("Select a .wav file in the list first");
                 self.eng.status_ok = false;
@@ -238,19 +293,31 @@ mod app {
             };
             match storage::load_wav_file(&entry.path) {
                 Ok(clip) => {
+                    let frames = clip.frames();
                     self.close_audio();
                     self.eng.load_clip(clip, &entry.name);
-                    self.eng.export_name = entry.name;
+                    self.eng.export_name = entry.name.clone();
+                    self.eng.sem_log.log_file(
+                        ts,
+                        actor,
+                        "wav.load",
+                        &entry.path,
+                        &format!("{}f", frames),
+                    );
                     self.persist_session();
                 }
                 Err(msg) => {
                     self.eng.status_msg = format!("Open {}: {msg}", entry.name);
                     self.eng.status_ok = false;
+                    self.eng
+                        .sem_log
+                        .log_error(ts, semantic::ID_BTN_FILE_LOAD, "wav.load", &entry.path, msg);
                 }
             }
         }
 
-        fn delete_selected_file(&mut self) {
+        fn delete_selected_file(&mut self, actor: LogActor) {
+            let ts = now_ms();
             let Some(idx) = self.eng.selected_file else {
                 self.eng.status_msg = String::from("Select a file in AppData to delete");
                 self.eng.status_ok = false;
@@ -263,16 +330,33 @@ mod app {
                 self.eng.status_msg =
                     String::from("Delete only allowed inside AppData (/home/.appdata/soundlab)");
                 self.eng.status_ok = false;
+                self.eng.sem_log.log_error(
+                    ts,
+                    semantic::ID_BTN_FILE_DELETE,
+                    "wav.delete",
+                    &entry.path,
+                    "outside appdata",
+                );
                 return;
             }
             if storage::delete_appdata_wav(&entry.path) {
                 self.eng.status_msg = format!("Deleted {}", entry.name);
                 self.eng.status_ok = true;
+                self.eng
+                    .sem_log
+                    .log_file(ts, actor, "wav.delete", &entry.path, "deleted");
                 self.eng.file_entries = storage::list_wav_files(self.eng.browse_dir.path());
                 self.eng.selected_file = None;
             } else {
                 self.eng.status_msg = format!("Could not delete {}", entry.name);
                 self.eng.status_ok = false;
+                self.eng.sem_log.log_error(
+                    ts,
+                    semantic::ID_BTN_FILE_DELETE,
+                    "wav.delete",
+                    &entry.path,
+                    "unlink failed",
+                );
             }
         }
 
@@ -447,7 +531,7 @@ mod app {
                 }
                 HitTarget::QuickExport => {
                     self.eng.browse_dir = BrowseDir::AppData;
-                    self.save_wav();
+                    self.save_wav(LogActor::Human);
                     true
                 }
                 HitTarget::Browse(dir) => {
@@ -472,7 +556,7 @@ mod app {
                     let idx = self.eng.file_scroll + vis_row;
                     if idx < self.eng.file_entries.len() {
                         if self.eng.selected_file == Some(idx) {
-                            self.load_selected_file();
+                            self.load_selected_file(LogActor::Human);
                         } else {
                             self.eng.selected_file = Some(idx);
                             let name = self.eng.file_entries[idx].name.clone();
@@ -485,11 +569,11 @@ mod app {
                     true
                 }
                 HitTarget::FileLoad => {
-                    self.load_selected_file();
+                    self.load_selected_file(LogActor::Human);
                     true
                 }
                 HitTarget::FileDelete => {
-                    self.delete_selected_file();
+                    self.delete_selected_file(LogActor::Human);
                     true
                 }
                 HitTarget::FilenameInput => {
@@ -498,7 +582,7 @@ mod app {
                     true
                 }
                 HitTarget::SaveWav => {
-                    self.save_wav();
+                    self.save_wav(LogActor::Human);
                     true
                 }
                 HitTarget::ToggleChannelView => {
@@ -681,7 +765,7 @@ mod app {
                 } else {
                     self.eng.clear_input_focus();
                 }
-                self.save_wav();
+                self.save_wav(LogActor::Human);
                 return true;
             }
 
@@ -702,7 +786,7 @@ mod app {
                     VK_RETURN => {
                         if kind == FocusedInput::Filename {
                             self.eng.clear_input_focus();
-                            self.save_wav();
+                            self.save_wav(LogActor::Human);
                         } else if self.eng.commit_param_input() {
                             self.persist_session();
                         }
@@ -859,7 +943,7 @@ mod app {
                 VK_RETURN => {
                     if self.eng.active_tab == SidebarTab::Files && self.eng.selected_file.is_some()
                     {
-                        self.load_selected_file();
+                        self.load_selected_file(LogActor::Human);
                         true
                     } else {
                         false
@@ -2465,6 +2549,7 @@ mod app {
         let mut app = SoundLabApp::new();
         app.draw(&mut client, &mut win, &font);
         app.publish_semantic(&mut client, &win);
+        let _ = app.eng.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = app.tick_playback();
@@ -2481,6 +2566,7 @@ mod app {
                     }
                     UiEvent::CloseRequest(_) => {
                         app.persist_session();
+                        app.log_exit(&mut client, win.wid, "close_request");
                         app.close_audio();
                         let _ = client.destroy_window(win.wid);
                         return 0;
@@ -2492,33 +2578,57 @@ mod app {
                         redraw = true;
                     }
                     UiEvent::SemanticAct(act) => {
-                        if app_semantic::dispatch_semantic_act(
+                        let pre_tree = semantic::build_semantic_tree(&app.eng);
+                        let mut pending_eff = SemanticEffect::None;
+                        let mut outer_log = core::mem::replace(
+                            &mut app.eng.sem_log,
+                            SemanticLogger::new("soundlab"),
+                        );
+                        let mutated = dispatch_semantic_act_logged(
                             act,
                             &win,
                             &mut client,
+                            &mut outer_log,
+                            now_ms(),
+                            Some(&pre_tree),
                             |nid, action| {
                                 let (outcome, eff) = semantic::handle_semantic_act_with_effects(
                                     &mut app.eng,
                                     nid,
                                     action,
                                 );
-                                if outcome == app_semantic::SemanticOutcome::Ok {
-                                    app.apply_semantic_effect(eff);
+                                if outcome == SemanticOutcome::Ok {
+                                    pending_eff = eff;
                                 }
                                 outcome
                             },
-                        ) {
+                        );
+                        semantic::merge_semantic_log(&mut outer_log, &app.eng.sem_log);
+                        app.eng.sem_log = outer_log;
+                        if mutated {
+                            app.apply_semantic_effect(pending_eff);
                             redraw = true;
                         }
+                        let _ = app.eng.sem_log.flush_to_os(&mut client, win.wid);
                     }
                     UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                         if app_semantic::is_alt_f4(k.vk, k.modifiers) {
                             app.persist_session();
+                            app.log_exit(&mut client, win.wid, "alt_f4");
                             app.close_audio();
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
-                        redraw |= app.handle_key(k.vk, k.modifiers);
+                        if app.handle_key(k.vk, k.modifiers) {
+                            app.eng.sem_log.log_human(
+                                now_ms(),
+                                NID_APP_CTL,
+                                "key.act",
+                                "Keyboard",
+                                &app.eng.status_msg.clone(),
+                            );
+                            redraw = true;
+                        }
                     }
                     UiEvent::Pointer(p) => {
                         let visible_files = app
@@ -2532,6 +2642,7 @@ mod app {
                                     && win.close_btn_rect().contains_point(p.x, p.y)
                                 {
                                     app.persist_session();
+                                    app.log_exit(&mut client, win.wid, "close_button");
                                     app.close_audio();
                                     let _ = client.destroy_window(win.wid);
                                     return 0;
@@ -2543,7 +2654,16 @@ mod app {
                                 let hit = layout::hit_test(p.x, p.y, app.eng.active_tab, visible_files);
                                 app.hover = hit;
                                 if let Some(target) = hit {
-                                    redraw |= app.handle_hit(target, p.x, p.buttons);
+                                    if app.handle_hit(target, p.x, p.buttons) {
+                                        app.eng.sem_log.log_human(
+                                            now_ms(),
+                                            NID_APP_CTL,
+                                            "ui.click",
+                                            "SoundLab",
+                                            &app.eng.status_msg.clone(),
+                                        );
+                                        redraw = true;
+                                    }
                                 } else {
                                     app.eng.clear_input_focus();
                                     redraw = true;
@@ -2604,22 +2724,62 @@ mod app {
                                 }
                             },
                             POINTER_KIND_UP => {
-                                if let Some(DragMode::WaveSelect {
-                                    moved: false,
-                                    anchor_frame,
-                                    ..
-                                }) = app.drag
-                                {
-                                    app.eng.sel_anchor = None;
-                                    app.eng.sel_end = None;
-                                    app.eng.seek(anchor_frame);
-                                    app.eng.status_msg = app.selection_status_text();
-                                    app.eng.status_ok = true;
-                                    redraw = true;
+                                let ts = now_ms();
+                                match app.drag {
+                                    Some(DragMode::WaveSelect {
+                                        moved: false,
+                                        anchor_frame,
+                                        ..
+                                    }) => {
+                                        app.eng.sel_anchor = None;
+                                        app.eng.sel_end = None;
+                                        app.eng.seek(anchor_frame);
+                                        app.eng.status_msg = app.selection_status_text();
+                                        app.eng.status_ok = true;
+                                        app.eng.sem_log.log_human(
+                                            ts,
+                                            semantic::ID_WAVEFORM,
+                                            "wave.seek",
+                                            "Waveform Viewport",
+                                            &app.eng.status_msg.clone(),
+                                        );
+                                        redraw = true;
+                                    }
+                                    Some(DragMode::WaveSelect { moved: true, .. }) => {
+                                        app.eng.sem_log.log_human(
+                                            ts,
+                                            semantic::ID_WAVEFORM,
+                                            "wave.select",
+                                            "Waveform Viewport",
+                                            &app.eng.status_msg.clone(),
+                                        );
+                                    }
+                                    Some(DragMode::RulerScrub) => {
+                                        app.eng.sem_log.log_human(
+                                            ts,
+                                            semantic::ID_WAVEFORM,
+                                            "ruler.scrub",
+                                            "Playhead",
+                                            &format_timecode(
+                                                app.eng.clip.frame_to_ms(app.eng.playhead),
+                                            ),
+                                        );
+                                    }
+                                    Some(DragMode::MinimapScrub) => {
+                                        app.eng.sem_log.log_human(
+                                            ts,
+                                            semantic::ID_MINIMAP,
+                                            "minimap.scrub",
+                                            "Overview Minimap",
+                                            &format!("start={}", app.eng.view_start),
+                                        );
+                                    }
+                                    _ => {}
                                 }
                                 app.drag = None;
                             }
                             POINTER_KIND_WHEEL => {
+                                let ts = now_ms();
                                 let wr = layout::waveform_rect();
                                 if wr.contains_point(p.x, p.y) {
                                     let anchor = app.eng.x_to_frame(p.x, wr.left, wr.width());
@@ -2628,6 +2788,13 @@ mod app {
                                     } else if p.wheel < 0 {
                                         app.eng.zoom_out(Some(anchor));
                                     }
+                                    app.eng.sem_log.log_human(
+                                        ts,
+                                        semantic::ID_WAVEFORM,
+                                        "wheel.zoom",
+                                        "Waveform Viewport",
+                                        &format!("{}x", app.eng.zoom_factor()),
+                                    );
                                     redraw = true;
                                 } else if app.eng.active_tab == SidebarTab::Files
                                     && layout::file_list_box_rect().contains_point(p.x, p.y)
@@ -2643,6 +2810,13 @@ mod app {
                                         app.eng.file_scroll =
                                             (app.eng.file_scroll + 1).min(max_scroll);
                                     }
+                                    app.eng.sem_log.log_human(
+                                        ts,
+                                        semantic::ID_FILE_LIST,
+                                        "wheel.scroll",
+                                        "WAV File List",
+                                        &format!("offset={}", app.eng.file_scroll),
+                                    );
                                     redraw = true;
                                 }
                             }
@@ -2659,6 +2833,7 @@ mod app {
             } else if (win.x, win.y) != app.last_win_pos {
                 app.publish_semantic(&mut client, &win);
             }
+            let _ = app.eng.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() {
                 app.close_audio();
@@ -2680,4 +2855,9 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let eng = engine::SoundLabEngine::new_demo();
+        println!("{}", semantic::schema_json(&eng));
+    }
+}

@@ -13,6 +13,10 @@ pub const WIN_H: i32 = 600;
 
 pub const TITLEBAR_H: i32 = 32;
 pub const TOOLBAR_RECT: Rect = Rect::from_xywh(0, TITLEBAR_H, WIN_W, 36);
+
+pub fn app_control_rect() -> Rect {
+    Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H)
+}
 pub const STATUS_RECT: Rect = Rect::from_xywh(0, WIN_H - 26, WIN_W, 26);
 
 pub const TOOL_RAIL_RECT: Rect = Rect::from_xywh(0, 68, 92, WIN_H - 68 - 26);
@@ -139,6 +143,7 @@ pub fn op_layer_rect(idx: usize) -> Rect {
     Rect::from_xywh(6, 330 + (idx as i32) * 28, 80, 24)
 }
 
+pub fn bridge_w_label_rect() -> Rect { Rect::from_xywh(6, 446, 80, 16) }
 pub fn bridge_w_down_rect() -> Rect { Rect::from_xywh(6, 464, 38, 22) }
 pub fn bridge_w_up_rect() -> Rect { Rect::from_xywh(48, 464, 38, 22) }
 pub fn mat_300_rect() -> Rect { Rect::from_xywh(6, 510, 38, 22) }
@@ -180,10 +185,15 @@ pub fn image_path_input_rect() -> Rect { Rect::from_xywh(658, 124, 236, 26) }
 pub fn trace_load_rect() -> Rect { Rect::from_xywh(658, 156, 116, 24) }
 pub fn trace_demo_rect() -> Rect { Rect::from_xywh(778, 156, 116, 24) }
 pub fn trace_thr_down_rect() -> Rect { Rect::from_xywh(658, 188, 48, 24) }
+pub fn trace_thr_slider_rect() -> Rect { Rect::from_xywh(710, 188, 132, 24) }
 pub fn trace_thr_up_rect() -> Rect { Rect::from_xywh(846, 188, 48, 24) }
 pub fn trace_invert_rect() -> Rect { Rect::from_xywh(658, 218, 116, 24) }
 pub fn trace_refresh_rect() -> Rect { Rect::from_xywh(778, 218, 116, 24) }
 pub fn trace_summary_rect() -> Rect { Rect::from_xywh(658, 248, 236, 36) }
+
+pub fn image_files_list_rect() -> Rect {
+    Rect::from_xywh(658, 304, 236, (MAX_VISIBLE_FILES as i32) * 26)
+}
 
 pub fn image_file_row_rect(row: usize) -> Rect {
     Rect::from_xywh(658, 304 + (row as i32) * 26, 236, 23)
@@ -198,6 +208,10 @@ pub fn export_tab_pdf_rect() -> Rect { Rect::from_xywh(778, 188, 116, 26) }
 pub fn export_tab_all_rect() -> Rect { Rect::from_xywh(658, 220, 150, 26) }
 pub fn export_tab_refresh_rect() -> Rect { Rect::from_xywh(812, 220, 82, 26) }
 pub fn export_spec_rect() -> Rect { Rect::from_xywh(658, 252, 236, 42) }
+
+pub fn export_files_list_rect() -> Rect {
+    Rect::from_xywh(658, 314, 236, (MAX_VISIBLE_FILES as i32) * 26)
+}
 
 pub fn export_file_row_rect(row: usize) -> Rect {
     Rect::from_xywh(658, 314 + (row as i32) * 26, 236, 23)

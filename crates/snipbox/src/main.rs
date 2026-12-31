@@ -5,10 +5,13 @@
 
 extern crate alloc;
 
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod engine;
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod layout;
 #[cfg(target_os = "none")]
 mod render;
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod semantic;
 #[cfg(target_os = "none")]
 mod storage;
@@ -17,9 +20,13 @@ mod storage;
 mod app {
     use alloc::format;
     use alloc::string::String;
-    use app_semantic::{dispatch_semantic_act, is_alt_f4, SemanticOutcome};
+    use app_semantic::{
+        dispatch_semantic_act_logged, is_alt_f4, LogActor, LogKind, LogLevel, SemanticLogger,
+        SemanticOutcome, NID_APP_CTL,
+    };
     use gui_core::Font8x16;
     use uitk::{key_char, vk_to_ascii, GuiClient, ShmWindow, UiEvent};
+    use userlib::syscall;
     use winproto::{
         CLIENT_FLAG_NONE, KEY_FLAG_DOWN, MK_LBUTTON, MOD_CTRL, MOD_SHIFT, POINTER_KIND_DOWN,
         POINTER_KIND_MOVE, POINTER_KIND_UP, POINTER_KIND_WHEEL, VK_BACK, VK_DOWN, VK_ESCAPE,
@@ -33,6 +40,11 @@ mod app {
 
     const VK_PRIOR: u16 = 0x21;
     const VK_NEXT: u16 = 0x22;
+
+    #[inline]
+    fn now_ms() -> u64 {
+        syscall::clock_ns() / 1_000_000
+    }
 
     struct Ui {
         state: AppState,
@@ -54,16 +66,59 @@ mod app {
             }
         }
 
-        fn flush_storage(&mut self) {
+        fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+            self.state.sem_log.record(
+                now_ms(),
+                NID_APP_CTL,
+                0,
+                LogKind::Lifecycle,
+                LogLevel::Info,
+                LogActor::Human,
+                false,
+                true,
+                "app.exit",
+                "snipbox",
+                reason,
+            );
+            let _ = self.state.sem_log.flush_to_os(client, wid);
+        }
+
+        fn flush_storage(&mut self, actor: LogActor) {
             if !self.state.dirty {
                 return;
             }
-            if storage::save_snippets(&self.state.snippets).is_ok() {
-                self.state.dirty = false;
+            let ts = now_ms();
+            let path = storage::snippets_path();
+            match storage::save_snippets(&self.state.snippets) {
+                Ok(()) => {
+                    self.state.dirty = false;
+                    self.state.sem_log.log_file(
+                        ts,
+                        actor,
+                        "snippets.save",
+                        &path,
+                        &format!("{} snippets", self.state.snippets.len()),
+                    );
+                }
+                Err(_) => {
+                    self.state.sem_log.log_error(
+                        ts,
+                        semantic::NID_BTN_EDIT_SAVE,
+                        "snippets.save",
+                        &path,
+                        "write failed",
+                    );
+                }
             }
         }
 
-        fn copy_to_clipboard(&mut self, client: &mut GuiClient, raw_mode: bool) {
+        fn copy_to_clipboard(&mut self, client: &mut GuiClient, raw_mode: bool, actor: LogActor) {
+            let ts = now_ms();
+            let nid = if raw_mode {
+                semantic::NID_BTN_COPY_RAW
+            } else {
+                semantic::NID_BTN_COPY_EXPANDED
+            };
             let text = if raw_mode {
                 self.state
                     .selected_snippet()
@@ -76,6 +131,9 @@ mod app {
             if text.is_empty() {
                 self.state
                     .set_status(StatusKind::Warning, String::from("Nothing to copy"));
+                self.state
+                    .sem_log
+                    .log_error(ts, nid, "clipboard.copy", "snippet", "empty text");
                 return;
             }
             let ok = client
@@ -84,12 +142,29 @@ mod app {
                 .is_ok();
             if ok {
                 self.clipboard_cache = Some(text.clone());
-                self.state.record_copy(text.chars().count(), raw_mode);
-                self.flush_storage();
+                let chars = text.chars().count();
+                self.state.record_copy(chars, raw_mode);
+                if actor == LogActor::Human {
+                    self.state.sem_log.log_human(
+                        ts,
+                        nid,
+                        if raw_mode { "copy.raw" } else { "copy.expanded" },
+                        "Clipboard",
+                        &format!("{} chars", chars),
+                    );
+                }
+                self.flush_storage(actor);
             } else {
                 self.state.set_status(
                     StatusKind::Warning,
                     String::from("Clipboard write failed — try again"),
+                );
+                self.state.sem_log.log_error(
+                    ts,
+                    nid,
+                    "clipboard.copy",
+                    "Clipboard",
+                    "write failed",
                 );
             }
         }
@@ -104,14 +179,21 @@ mod app {
             text
         }
 
-        fn export_expanded_txt(&mut self) {
-            let (expanded, _, _) =
-                self.state.expand_selected(self.clipboard_cache.as_deref());
+        fn export_expanded_txt(&mut self, actor: LogActor) {
+            let ts = now_ms();
+            let (expanded, _, _) = self.state.expand_selected(self.clipboard_cache.as_deref());
             match storage::export_expanded_text(&expanded) {
                 Ok(path) => {
                     self.state.set_status(
                         StatusKind::Success,
                         format!("Saved expanded text ({} chars) to {}", expanded.len(), path),
+                    );
+                    self.state.sem_log.log_file(
+                        ts,
+                        actor,
+                        "export.txt",
+                        path,
+                        &format!("{} chars", expanded.len()),
                     );
                 }
                 Err(_) => {
@@ -119,11 +201,19 @@ mod app {
                         StatusKind::Warning,
                         String::from("Could not write export file under /home/.appdata/snipbox"),
                     );
+                    self.state.sem_log.log_error(
+                        ts,
+                        semantic::NID_BTN_EXPORT_TXT,
+                        "export.txt",
+                        "/home/.appdata/snipbox/expanded.txt",
+                        "write failed",
+                    );
                 }
             }
         }
 
         fn handle_click(&mut self, hit: Hit, client: &mut GuiClient) {
+            let ts = now_ms();
             match hit {
                 Hit::SearchBox => {
                     self.state.focus = FocusTarget::Search;
@@ -131,68 +221,187 @@ mod app {
                         StatusKind::Info,
                         String::from("Search focused · Type :trigger, title, or #tag (Esc to clear)"),
                     );
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NID_INPUT_SEARCH,
+                        "focus",
+                        "Search Snippets",
+                        "click",
+                    );
                 }
                 Hit::SearchClear => {
                     self.state.set_search("");
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NID_BTN_SEARCH_CLEAR,
+                        "search.clear",
+                        "Search Snippets",
+                        "cleared",
+                    );
                 }
                 Hit::FilterTab(tab) => {
                     self.state.set_filter(tab);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NID_TAB_ALL,
+                        "filter.select",
+                        tab.label(),
+                        &format!("{} matches", self.state.filtered_ids().len()),
+                    );
                 }
                 Hit::BtnNew => {
                     self.state.start_new_editor();
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NID_BTN_NEW,
+                        "editor.new",
+                        "+ New Snippet",
+                        "opened",
+                    );
                 }
                 Hit::BtnEditToggle => {
                     if self.state.editor.is_some() {
                         self.state.cancel_editor();
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NID_BTN_EDIT_TOGGLE,
+                            "editor.cancel",
+                            "Preview Mode",
+                            "toggle",
+                        );
                     } else {
                         self.state.start_edit_selected();
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NID_BTN_EDIT_TOGGLE,
+                            "editor.open",
+                            "Edit Snippet",
+                            "toggle",
+                        );
                     }
                 }
                 Hit::SortToggle => {
                     self.state.cycle_sort();
+                    let lbl = self.state.sort.label();
+                    self.state
+                        .sem_log
+                        .log_human(ts, semantic::NID_BTN_SORT, "sort.cycle", "Sort", lbl);
                 }
                 Hit::SnippetRow(slot) => {
                     let ids = self.state.filtered_ids();
                     if let Some(&id) = ids.get(self.state.list_scroll + slot) {
                         self.state.select_snippet(id, true);
+                        let trig = self
+                            .state
+                            .selected_snippet()
+                            .map(|s| s.trigger.clone())
+                            .unwrap_or_default();
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NID_SNIPPET_ROW_BASE + (slot as u32),
+                            "snippet.select",
+                            &trig,
+                            &format!("id={}", id),
+                        );
                     }
                 }
                 Hit::PagePrev => {
                     self.state.scroll_list(-(SIDEBAR_ROWS as i32), SIDEBAR_ROWS);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NID_BTN_PAGE_PREV,
+                        "list.scroll",
+                        "Snippets List",
+                        &format!("offset={}", self.state.list_scroll),
+                    );
                 }
                 Hit::PageNext => {
                     self.state.scroll_list(SIDEBAR_ROWS as i32, SIDEBAR_ROWS);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NID_BTN_PAGE_NEXT,
+                        "list.scroll",
+                        "Snippets List",
+                        &format!("offset={}", self.state.list_scroll),
+                    );
                 }
                 Hit::BtnPin => {
                     self.state.toggle_favorite_selected();
-                    self.flush_storage();
+                    let fav = self
+                        .state
+                        .selected_snippet()
+                        .map(|s| s.favorite)
+                        .unwrap_or(false);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NID_CHK_PIN,
+                        "snippet.pin",
+                        "Pin Snippet",
+                        if fav { "pinned" } else { "unpinned" },
+                    );
+                    self.flush_storage(LogActor::Human);
                 }
                 Hit::BtnDuplicate => {
                     self.state.duplicate_selected();
-                    self.flush_storage();
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NID_BTN_DUPLICATE,
+                        "snippet.duplicate",
+                        "Duplicate Snippet",
+                        &format!("total={}", self.state.snippets.len()),
+                    );
+                    self.flush_storage(LogActor::Human);
                 }
                 Hit::BtnDelete => {
                     self.state.delete_selected();
-                    self.flush_storage();
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NID_BTN_DELETE,
+                        "snippet.delete",
+                        "Delete Snippet",
+                        &format!("total={}", self.state.snippets.len()),
+                    );
+                    self.flush_storage(LogActor::Human);
                 }
                 Hit::BtnCopyExpanded => {
-                    self.copy_to_clipboard(client, false);
+                    self.copy_to_clipboard(client, false, LogActor::Human);
                 }
                 Hit::BtnCopyRaw => {
-                    self.copy_to_clipboard(client, true);
+                    self.copy_to_clipboard(client, true, LogActor::Human);
                 }
                 Hit::BtnPasteClip => {
                     if let Some(clip) = self.read_clipboard(client) {
                         self.state.paste_into_focused(&clip);
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NID_BTN_PASTE_CLIP,
+                            "clipboard.paste",
+                            "Paste Clipboard",
+                            &format!("{} chars", clip.len()),
+                        );
                     } else {
                         self.state.set_status(
                             StatusKind::Warning,
                             String::from("FreeModOS clipboard is empty"),
                         );
+                        self.state.sem_log.log_error(
+                            ts,
+                            semantic::NID_BTN_PASTE_CLIP,
+                            "clipboard.paste",
+                            "Clipboard",
+                            "empty",
+                        );
                     }
                 }
                 Hit::BtnResetVars => {
                     self.state.reset_variables();
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NID_BTN_RESET_VARS,
+                        "vars.reset",
+                        "Reset Variables",
+                        "defaults",
+                    );
                 }
                 Hit::VarField(idx) => {
                     if idx < self.state.var_values.len() {
@@ -203,33 +412,75 @@ mod app {
                                 StatusKind::Info,
                                 format!("Editing variable {{{{{}}}}} · Type to live-update preview", name),
                             );
+                            self.state.sem_log.log_human(
+                                ts,
+                                semantic::NID_INPUT_VAR_BASE + (idx as u32),
+                                "var.focus",
+                                &name,
+                                "click",
+                            );
                         }
                     }
                 }
                 Hit::TemplateArea => {
                     self.state.start_edit_selected();
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NID_TEMPLATE_SOURCE,
+                        "editor.open",
+                        "Template Source",
+                        "click",
+                    );
                 }
                 Hit::BtnExportTxt => {
-                    self.export_expanded_txt();
+                    self.export_expanded_txt(LogActor::Human);
                 }
                 Hit::EditSave => {
                     if self.state.save_editor() {
-                        self.flush_storage();
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NID_BTN_EDIT_SAVE,
+                            "editor.save",
+                            "Save Snippet",
+                            "saved",
+                        );
+                        self.flush_storage(LogActor::Human);
                     }
                 }
                 Hit::EditCancel => {
                     self.state.cancel_editor();
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NID_BTN_EDIT_CANCEL,
+                        "editor.cancel",
+                        "Cancel Edit",
+                        "cancelled",
+                    );
                 }
                 Hit::EditTitleField => {
                     self.state.focus = FocusTarget::EditTitle;
                     self.state
                         .set_status(StatusKind::Info, String::from("Editing snippet title"));
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NID_EDIT_TITLE,
+                        "focus",
+                        "Snippet Title",
+                        "click",
+                    );
                 }
                 Hit::EditTriggerField => {
                     self.state.focus = FocusTarget::EditTrigger;
                     self.state.set_status(
                         StatusKind::Info,
                         String::from("Editing trigger keyword (e.g. :deploy)"),
+                    );
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NID_EDIT_TRIGGER,
+                        "focus",
+                        "Trigger Keyword",
+                        "click",
                     );
                 }
                 Hit::EditCat(cat) => {
@@ -240,6 +491,13 @@ mod app {
                         StatusKind::Info,
                         format!("Editor category set to {}", cat.label()),
                     );
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NID_EDIT_CAT_BASE,
+                        "editor.category",
+                        cat.label(),
+                        "click",
+                    );
                 }
                 Hit::EditTagsField => {
                     self.state.focus = FocusTarget::EditTags;
@@ -247,15 +505,36 @@ mod app {
                         StatusKind::Info,
                         String::from("Editing comma-separated tags"),
                     );
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NID_EDIT_TAGS,
+                        "focus",
+                        "Snippet Tags",
+                        "click",
+                    );
                 }
                 Hit::EditInsertVar => {
                     self.state.insert_var_placeholder_in_editor();
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NID_BTN_EDIT_INSERT_VAR,
+                        "editor.insert_var",
+                        "Insert Variable",
+                        "inserted",
+                    );
                 }
                 Hit::EditBodyField => {
                     self.state.focus = FocusTarget::EditBody;
                     self.state.set_status(
                         StatusKind::Info,
                         String::from("Editing template body · Use {{name=default}}"),
+                    );
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NID_EDIT_BODY,
+                        "focus",
+                        "Template Body",
+                        "click",
                     );
                 }
             }
@@ -268,90 +547,134 @@ mod app {
             input: u32,
             client: &mut GuiClient,
         ) -> (bool, bool) {
-            // Alt+F4 exits cleanly.
             if is_alt_f4(vk, mods) {
                 return (false, true);
             }
+            let ts = now_ms();
 
             if (mods & MOD_CTRL) != 0 {
                 match vk {
                     0x43 => {
-                        // Ctrl+C -> Copy expanded result in expand mode
                         if self.state.editor.is_none() {
-                            self.copy_to_clipboard(client, false);
+                            self.copy_to_clipboard(client, false, LogActor::Human);
                             return (true, false);
                         }
                         return (false, false);
                     }
                     0x46 => {
-                        // Ctrl+F -> Search
                         self.state.focus = FocusTarget::Search;
                         self.state.set_status(
                             StatusKind::Info,
                             String::from("Search focused · Type :trigger, title, or #tag (Esc to clear)"),
                         );
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NID_INPUT_SEARCH,
+                            "shortcut",
+                            "Search Snippets",
+                            "Ctrl+F",
+                        );
                         return (true, false);
                     }
                     0x4E => {
-                        // Ctrl+N -> New snippet
                         self.state.start_new_editor();
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NID_BTN_NEW,
+                            "shortcut",
+                            "+ New Snippet",
+                            "Ctrl+N",
+                        );
                         return (true, false);
                     }
                     0x45 => {
-                        // Ctrl+E -> Toggle editor
                         if self.state.editor.is_some() {
                             self.state.cancel_editor();
                         } else {
                             self.state.start_edit_selected();
                         }
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NID_BTN_EDIT_TOGGLE,
+                            "shortcut",
+                            "Edit Toggle",
+                            "Ctrl+E",
+                        );
                         return (true, false);
                     }
                     0x52 => {
-                        // Ctrl+R -> Reset variables in expand mode
                         if self.state.editor.is_none() && !self.state.var_specs.is_empty() {
                             self.state.reset_variables();
+                            self.state.sem_log.log_human(
+                                ts,
+                                semantic::NID_BTN_RESET_VARS,
+                                "shortcut",
+                                "Reset Variables",
+                                "Ctrl+R",
+                            );
                             return (true, false);
                         }
                         return (false, false);
                     }
                     0x53 => {
-                        // Ctrl+S -> Save
                         if self.state.editor.is_some() {
                             if self.state.save_editor() {
-                                self.flush_storage();
+                                self.flush_storage(LogActor::Human);
                             }
                         } else {
                             self.state.dirty = true;
-                            self.flush_storage();
+                            self.flush_storage(LogActor::Human);
                             self.state.set_status(
                                 StatusKind::Success,
                                 format!("Saved library to {}", storage::snippets_path()),
                             );
                         }
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NID_BTN_EDIT_SAVE,
+                            "shortcut",
+                            "Save",
+                            "Ctrl+S",
+                        );
                         return (true, false);
                     }
                     0x44 => {
-                        // Ctrl+D -> Duplicate
                         if self.state.editor.is_none() {
                             self.state.duplicate_selected();
-                            self.flush_storage();
+                            self.flush_storage(LogActor::Human);
+                            self.state.sem_log.log_human(
+                                ts,
+                                semantic::NID_BTN_DUPLICATE,
+                                "shortcut",
+                                "Duplicate Snippet",
+                                "Ctrl+D",
+                            );
                             return (true, false);
                         }
                     }
                     0x56 => {
-                        // Ctrl+V -> Paste clipboard
                         if let Some(clip) = self.read_clipboard(client) {
-                            return (self.state.paste_into_focused(&clip), false);
+                            let ok = self.state.paste_into_focused(&clip);
+                            if ok {
+                                self.state.sem_log.log_human(
+                                    ts,
+                                    semantic::NID_BTN_PASTE_CLIP,
+                                    "shortcut",
+                                    "Paste Clipboard",
+                                    "Ctrl+V",
+                                );
+                            }
+                            return (ok, false);
                         }
                         return (false, false);
                     }
                     VK_RETURN => {
                         if self.state.editor.is_some() {
                             if self.state.save_editor() {
-                                self.flush_storage();
+                                self.flush_storage(LogActor::Human);
                             }
                         } else {
-                            self.copy_to_clipboard(client, false);
+                            self.copy_to_clipboard(client, false, LogActor::Human);
                         }
                         return (true, false);
                     }
@@ -363,6 +686,13 @@ mod app {
                 VK_ESCAPE => {
                     if self.state.editor.is_some() {
                         self.state.cancel_editor();
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NID_BTN_EDIT_CANCEL,
+                            "key.esc",
+                            "Editor",
+                            "cancel",
+                        );
                         return (true, false);
                     }
                     if !self.state.search.is_empty() && self.state.focus == FocusTarget::Search {
@@ -391,26 +721,64 @@ mod app {
                 }
                 VK_UP if self.state.editor.is_none() => {
                     self.state.step_selection(-1, SIDEBAR_ROWS);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NID_LIST_SNIPPETS,
+                        "key.nav",
+                        "Snippets List",
+                        "up",
+                    );
                     return (true, false);
                 }
                 VK_DOWN if self.state.editor.is_none() => {
                     self.state.step_selection(1, SIDEBAR_ROWS);
+                    self.state.sem_log.log_human(
+                        ts,
+                        semantic::NID_LIST_SNIPPETS,
+                        "key.nav",
+                        "Snippets List",
+                        "down",
+                    );
                     return (true, false);
                 }
                 VK_PRIOR if self.state.editor.is_none() => {
-                    return (
-                        self.state.scroll_list(-(SIDEBAR_ROWS as i32), SIDEBAR_ROWS),
-                        false,
-                    );
+                    let moved = self.state.scroll_list(-(SIDEBAR_ROWS as i32), SIDEBAR_ROWS);
+                    if moved {
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NID_LIST_SNIPPETS,
+                            "key.scroll",
+                            "Snippets List",
+                            "page_up",
+                        );
+                    }
+                    return (moved, false);
                 }
                 VK_NEXT if self.state.editor.is_none() => {
-                    return (
-                        self.state.scroll_list(SIDEBAR_ROWS as i32, SIDEBAR_ROWS),
-                        false,
-                    );
+                    let moved = self.state.scroll_list(SIDEBAR_ROWS as i32, SIDEBAR_ROWS);
+                    if moved {
+                        self.state.sem_log.log_human(
+                            ts,
+                            semantic::NID_LIST_SNIPPETS,
+                            "key.scroll",
+                            "Snippets List",
+                            "page_down",
+                        );
+                    }
+                    return (moved, false);
                 }
                 VK_BACK => {
-                    return (self.state.backspace(), false);
+                    let changed = self.state.backspace();
+                    if changed {
+                        self.state.sem_log.log_human(
+                            ts,
+                            NID_APP_CTL,
+                            "key.edit",
+                            "Input",
+                            "backspace",
+                        );
+                    }
+                    return (changed, false);
                 }
                 VK_RETURN => {
                     if self.state.focus == FocusTarget::EditBody {
@@ -426,7 +794,7 @@ mod app {
                             );
                             return (true, false);
                         }
-                        self.copy_to_clipboard(client, false);
+                        self.copy_to_clipboard(client, false, LogActor::Human);
                         return (true, false);
                     }
                     self.state.focus_next_var();
@@ -439,7 +807,17 @@ mod app {
                 .or_else(|| vk_to_ascii(vk, mods).map(|b| b as char));
             if let Some(c) = ch {
                 if !c.is_control() {
-                    return (self.state.type_char(c), false);
+                    let changed = self.state.type_char(c);
+                    if changed {
+                        self.state.sem_log.log_human(
+                            ts,
+                            NID_APP_CTL,
+                            "key.edit",
+                            "Input",
+                            "type",
+                        );
+                    }
+                    return (changed, false);
                 }
             }
             (false, false)
@@ -494,6 +872,7 @@ mod app {
         let mut last_win_pos = (win.x, win.y);
         ui.draw(&mut client, &mut win, &font);
         ui.publish_semantic(&mut client, &win, &mut semantic_hash);
+        let _ = ui.state.sem_log.flush_to_os(&mut client, win.wid);
 
         loop {
             let mut redraw = false;
@@ -504,32 +883,56 @@ mod app {
                 }
                 match ev {
                     UiEvent::Disconnected => {
-                        ui.flush_storage();
+                        ui.flush_storage(LogActor::App);
                         return 0;
                     }
                     UiEvent::CloseRequest(_) => {
-                        ui.flush_storage();
+                        ui.flush_storage(LogActor::Human);
+                        ui.log_exit(&mut client, win.wid, "close_request");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
                     UiEvent::SemanticAct(act) => {
+                        let pre_tree = semantic::build_semantic_tree(
+                            &ui.state,
+                            ui.clipboard_cache.as_deref(),
+                        );
                         let mut pending_effect = SemanticSideEffect::None;
-                        if dispatch_semantic_act(act, &win, &mut client, |nid, action| {
-                            let (outcome, effect) =
-                                semantic::handle_semantic_act_with_effect(&mut ui.state, nid, action);
-                            if outcome == SemanticOutcome::Ok {
-                                pending_effect = effect;
-                            }
-                            outcome
-                        }) {
+                        let mut outer_log = core::mem::replace(
+                            &mut ui.state.sem_log,
+                            SemanticLogger::new("snipbox"),
+                        );
+                        let mutated = dispatch_semantic_act_logged(
+                            act,
+                            &win,
+                            &mut client,
+                            &mut outer_log,
+                            now_ms(),
+                            Some(&pre_tree),
+                            |nid, action| {
+                                let (outcome, effect) = semantic::handle_semantic_act_with_effect(
+                                    &mut ui.state,
+                                    nid,
+                                    action,
+                                );
+                                if outcome == SemanticOutcome::Ok {
+                                    pending_effect = effect;
+                                }
+                                outcome
+                            },
+                        );
+                        semantic::merge_semantic_log(&mut outer_log, &ui.state.sem_log);
+                        ui.state.sem_log = outer_log;
+
+                        if mutated {
                             match pending_effect {
                                 SemanticSideEffect::None => {}
-                                SemanticSideEffect::Persist => ui.flush_storage(),
+                                SemanticSideEffect::Persist => ui.flush_storage(LogActor::Agent),
                                 SemanticSideEffect::CopyExpanded => {
-                                    ui.copy_to_clipboard(&mut client, false);
+                                    ui.copy_to_clipboard(&mut client, false, LogActor::Agent);
                                 }
                                 SemanticSideEffect::CopyRaw => {
-                                    ui.copy_to_clipboard(&mut client, true);
+                                    ui.copy_to_clipboard(&mut client, true, LogActor::Agent);
                                 }
                                 SemanticSideEffect::PasteClipboard => {
                                     if let Some(clip) = ui.read_clipboard(&mut client) {
@@ -541,11 +944,14 @@ mod app {
                                         );
                                     }
                                 }
-                                SemanticSideEffect::ExportTxt => ui.export_expanded_txt(),
+                                SemanticSideEffect::ExportTxt => {
+                                    ui.export_expanded_txt(LogActor::Agent);
+                                }
                             }
-                            ui.flush_storage();
+                            ui.flush_storage(LogActor::Agent);
                             redraw = true;
                         }
+                        let _ = ui.state.sem_log.flush_to_os(&mut client, win.wid);
                     }
                     UiEvent::ThemeChanged(_) | UiEvent::Activate { .. } | UiEvent::Focus { .. } => {
                         if !win.focused {
@@ -558,7 +964,8 @@ mod app {
                         let (changed, should_close) =
                             ui.handle_key(k.vk, k.modifiers, k.input, &mut client);
                         if should_close {
-                            ui.flush_storage();
+                            ui.flush_storage(LogActor::Human);
+                            ui.log_exit(&mut client, win.wid, "alt_f4");
                             let _ = client.destroy_window(win.wid);
                             return 0;
                         }
@@ -567,7 +974,8 @@ mod app {
                     UiEvent::Pointer(p) => match p.kind {
                         POINTER_KIND_DOWN if (p.buttons & MK_LBUTTON) != 0 => {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
-                                ui.flush_storage();
+                                ui.flush_storage(LogActor::Human);
+                                ui.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -608,6 +1016,13 @@ mod app {
                             if layout::sidebar_panel_rect().contains_point(p.x, p.y) {
                                 let delta = if p.wheel > 0 { -1 } else { 1 };
                                 if ui.state.scroll_list(delta, SIDEBAR_ROWS) {
+                                    ui.state.sem_log.log_human(
+                                        now_ms(),
+                                        semantic::NID_LIST_SNIPPETS,
+                                        "wheel.scroll",
+                                        "Snippets List",
+                                        &format!("offset={}", ui.state.list_scroll),
+                                    );
                                     redraw = true;
                                 }
                             }
@@ -625,9 +1040,10 @@ mod app {
                 last_win_pos = win_pos;
                 ui.publish_semantic(&mut client, &win, &mut semantic_hash);
             }
+            let _ = ui.state.sem_log.flush_to_os(&mut client, win.wid);
             client.maybe_send_idle_ack(win.pending_commit);
             if client.is_disconnected() || client.wait_forever().is_err() {
-                ui.flush_storage();
+                ui.flush_storage(LogActor::App);
                 return 0;
             }
         }
@@ -637,4 +1053,9 @@ mod app {
 }
 
 #[cfg(not(target_os = "none"))]
-fn main() {}
+fn main() {
+    if std::env::args().any(|a| a == "--print-schema") {
+        let st = engine::AppState::new(None);
+        println!("{}", semantic::schema_json(&st, None));
+    }
+}

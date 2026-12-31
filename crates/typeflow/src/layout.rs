@@ -63,6 +63,10 @@ pub enum Hit {
 
 // ── Top navigation header ──────────────────────────────────────────────────
 
+pub fn app_control_rect() -> Rect {
+    Rect::from_xywh(0, 0, WIN_W as i32, TITLEBAR_H)
+}
+
 pub fn header_rect() -> Rect {
     Rect::new(1, HEADER_TOP, WIN_W as i32 - 1, HEADER_BOT)
 }

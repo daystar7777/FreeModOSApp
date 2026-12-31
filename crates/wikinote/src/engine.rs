@@ -12,6 +12,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger};
 use gui_core::Rect;
 
 use crate::layout::{QuickInsert, ViewMode};
@@ -758,6 +759,7 @@ pub struct VaultEngine {
     pub delete_armed: bool,
     pub status_msg: String,
     pub status_ok: bool,
+    pub sem_log: SemanticLogger,
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
 }
@@ -783,6 +785,20 @@ impl VaultEngine {
             .find('\n')
             .unwrap_or(notes[active_idx].body.len());
         let count = notes.len();
+        let mut sem_log = SemanticLogger::new("wikinote");
+        sem_log.record(
+            0,
+            0,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            false,
+            "app.start",
+            "wikinote",
+            &format!("Vault ready ({count} notes)"),
+        );
         Self {
             notes,
             active_idx,
@@ -800,6 +816,7 @@ impl VaultEngine {
             delete_armed: false,
             status_msg: format!("Vault ready — {count} linked notes in /home/.appdata/wikinote"),
             status_ok: true,
+            sem_log,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -999,21 +1016,33 @@ impl VaultEngine {
         Some(new_idx)
     }
 
-    /// Create a brand-new numbered note and select it for editing.
-    pub fn create_new_note(&mut self) -> usize {
-        let mut n = self.notes.len() + 1;
-        let title = loop {
-            let candidate = format!("Note {n}");
-            if self.resolve_link_target(&candidate).is_none() {
-                break candidate;
+    /// Create a brand-new note with an explicit title (or numbered default if empty) and select it.
+    pub fn create_note_titled(&mut self, custom_title: Option<&str>, custom_body: Option<&str>) -> usize {
+        let clean_title = custom_title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().filter(|&c| c != '\n' && c != '\r').take(48).collect::<String>());
+        let title = match clean_title {
+            Some(t) => t,
+            None => {
+                let mut n = self.notes.len() + 1;
+                loop {
+                    let candidate = format!("Note {n}");
+                    if self.resolve_link_target(&candidate).is_none() {
+                        break candidate;
+                    }
+                    n += 1;
+                }
             }
-            n += 1;
         };
         let active_title = self.active_note().title.clone();
         let slug = self.unique_slug(&slugify_title(&title));
-        let body = format!(
-            "# {title}\n\nLinked from [[{active_title}]].\n\n## Ideas\n- [ ] Capture key thoughts\n\n#wiki\n"
-        );
+        let body = match custom_body {
+            Some(b) if !b.is_empty() => String::from(b),
+            _ => format!(
+                "# {title}\n\nLinked from [[{active_title}]].\n\n## Ideas\n- [ ] Capture key thoughts\n\n#wiki\n"
+            ),
+        };
         self.notes.push(Note {
             slug,
             title: title.clone(),
@@ -1031,6 +1060,11 @@ impl VaultEngine {
         self.focus = FocusArea::Editor;
         self.set_status(format!("Created new note: {title}"), true);
         idx
+    }
+
+    /// Create a brand-new numbered note and select it for editing.
+    pub fn create_new_note(&mut self) -> usize {
+        self.create_note_titled(None, None)
     }
 
     /// Rename active note from `title_draft`. Returns `Some((old_slug, new_slug))` if slug changed.
@@ -1070,9 +1104,13 @@ impl VaultEngine {
     }
 
     pub fn toggle_pin_active(&mut self) {
+        let next = !self.active_note().pinned;
+        self.set_pin_active(next);
+    }
+
+    pub fn set_pin_active(&mut self, pinned: bool) {
         let note = self.active_note_mut();
-        note.pinned = !note.pinned;
-        let pinned = note.pinned;
+        note.pinned = pinned;
         let title = note.title.clone();
         self.set_status(
             if pinned {
@@ -1082,6 +1120,93 @@ impl VaultEngine {
             },
             true,
         );
+    }
+
+    /// Append text onto the end of the active note body with undo snapshot & size guard.
+    pub fn append_active_body(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let need_nl = !self.active_note().body.is_empty()
+            && !self.active_note().body.ends_with('\n');
+        let extra = usize::from(need_nl) + text.len();
+        if self.active_note().body.len().saturating_add(extra) > MAX_NOTE_BYTES {
+            self.set_status("Note size limit (64 KiB) reached", false);
+            return false;
+        }
+        self.push_undo();
+        let note = self.active_note_mut();
+        if need_nl {
+            note.body.push('\n');
+        }
+        note.body.push_str(text);
+        note.dirty = true;
+        self.cursor = note.body.len();
+        self.delete_armed = false;
+        let words = self.active_note().word_count();
+        self.set_status(format!("Appended text ({words}w)"), true);
+        true
+    }
+
+    /// Toggle the Nth checklist task (`0`-based) in the active note.
+    pub fn toggle_task_by_index(&mut self, task_idx: usize) -> bool {
+        let mut seen = 0usize;
+        let mut in_code = false;
+        let mut target_line = None;
+        for (line_idx, line) in self.active_note().body.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("```") {
+                in_code = !in_code;
+                continue;
+            }
+            if in_code {
+                continue;
+            }
+            if trimmed.starts_with("- [ ] ")
+                || trimmed.starts_with("- [x] ")
+                || trimmed.starts_with("- [X] ")
+            {
+                if seen == task_idx {
+                    target_line = Some(line_idx);
+                    break;
+                }
+                seen += 1;
+            }
+        }
+        match target_line {
+            Some(line_idx) => self.toggle_checkbox_at_line(line_idx),
+            None => false,
+        }
+    }
+
+    /// Export active note as standalone Markdown.
+    pub fn export_active_markdown(&self) -> String {
+        let note = self.active_note();
+        if note.body.trim_start().starts_with("# ") {
+            note.body.clone()
+        } else {
+            format!("# {}\n\n{}", note.title, note.body)
+        }
+    }
+
+    /// Export all notes in the vault as a single bundled Markdown document.
+    pub fn export_vault_markdown(&self) -> String {
+        let gs = self.graph_stats();
+        let mut out = format!(
+            "# WikiNote Vault Export\n\n> {} notes · {} wikilinks · {} tags\n\n",
+            gs.total_notes, gs.total_links, gs.unique_tags
+        );
+        for (idx, note) in self.notes.iter().enumerate() {
+            if idx > 0 {
+                out.push_str("\n---\n\n");
+            }
+            if !note.body.trim_start().starts_with("# ") {
+                out.push_str(&format!("# {}\n\n", note.title));
+            }
+            out.push_str(note.body.trim_end());
+            out.push('\n');
+        }
+        out
     }
 
     /// Two-step safe delete: first call arms confirmation, second deletes and returns removed slug.

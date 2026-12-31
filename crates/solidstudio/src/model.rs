@@ -344,6 +344,59 @@ impl SolidPart {
         }
     }
 
+    /// Directly set a parameter value with domain clamping.
+    pub fn set_param(&mut self, field: ParamField, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
+        match field {
+            ParamField::DimA => {
+                let (lo, hi) = if self.kind == PrimitiveKind::Imported {
+                    (20.0, 400.0)
+                } else {
+                    (2.0, 120.0)
+                };
+                self.dim_a = clamp_f32(value, lo, hi);
+                if self.kind == PrimitiveKind::Tube && self.dim_c >= self.dim_a - 1.5 {
+                    self.dim_c = (self.dim_a - 2.0).max(1.0);
+                }
+                if self.kind == PrimitiveKind::Torus && self.dim_b >= self.dim_a - 1.0 {
+                    self.dim_b = (self.dim_a - 1.5).max(1.0);
+                }
+            }
+            ParamField::DimB => match self.kind {
+                PrimitiveKind::Sphere => self.dim_b = clamp_f32(value, 4.0, 24.0),
+                PrimitiveKind::Torus => {
+                    let hi = (self.dim_a - 1.0).max(2.0);
+                    self.dim_b = clamp_f32(value, 1.0, hi);
+                }
+                PrimitiveKind::Imported => self.dim_b = clamp_f32(value, 20.0, 400.0),
+                _ => self.dim_b = clamp_f32(value, 2.0, 140.0),
+            },
+            ParamField::DimC => match self.kind {
+                PrimitiveKind::Box => self.dim_c = clamp_f32(value, 2.0, 120.0),
+                PrimitiveKind::Cone => self.dim_c = clamp_f32(value, 0.0, 80.0),
+                PrimitiveKind::Tube => {
+                    let hi = (self.dim_a - 1.5).max(1.0);
+                    self.dim_c = clamp_f32(value, 1.0, hi);
+                }
+                PrimitiveKind::HexPrism => {
+                    self.segments = (value as i32).clamp(3, 12) as u16;
+                }
+                PrimitiveKind::Cylinder | PrimitiveKind::Sphere | PrimitiveKind::Torus => {
+                    self.segments = (value as i32).clamp(6, 48) as u16;
+                }
+                PrimitiveKind::Imported => self.dim_c = clamp_f32(value, 20.0, 400.0),
+            },
+            ParamField::PosX => self.pos[0] = clamp_f32(value, -150.0, 150.0),
+            ParamField::PosY => self.pos[1] = clamp_f32(value, -100.0, 150.0),
+            ParamField::PosZ => self.pos[2] = clamp_f32(value, -150.0, 150.0),
+            ParamField::RotX => self.rot_deg[0] = wrap_angle_deg(value),
+            ParamField::RotY => self.rot_deg[1] = wrap_angle_deg(value),
+            ParamField::RotZ => self.rot_deg[2] = wrap_angle_deg(value),
+        }
+    }
+
     /// Generate watertight, outward-wound world-space triangles for this part (heap-allocated).
     pub fn build_world_tris(&self) -> Vec<Tri> {
         let mut local = match self.kind {
@@ -1007,6 +1060,18 @@ impl CadScene {
         }
         self.push_undo();
         self.parts[idx].step_param(field, dir);
+        true
+    }
+
+    pub fn set_selected_param(&mut self, field: ParamField, value: f32) -> bool {
+        let Some(idx) = self.selected_idx else {
+            return false;
+        };
+        if idx >= self.parts.len() {
+            return false;
+        }
+        self.push_undo();
+        self.parts[idx].set_param(field, value);
         true
     }
 

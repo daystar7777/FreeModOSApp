@@ -14,6 +14,10 @@ pub const WIN_H: i32 = 580;
 
 pub const TITLEBAR_H: i32 = 32;
 pub const TOOLBAR_RECT: Rect = Rect::from_xywh(0, TITLEBAR_H, WIN_W, 36);
+
+pub fn app_control_rect() -> Rect {
+    Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H)
+}
 pub const TOOL_RAIL_RECT: Rect = Rect::from_xywh(0, 68, 112, 344);
 pub const VIEWPORT_RECT: Rect = Rect::from_xywh(112, 68, 504, 344);
 pub const INSPECTOR_RECT: Rect = Rect::from_xywh(616, 68, WIN_W - 616, 344);
@@ -170,6 +174,10 @@ pub fn del_board_rect() -> Rect { Rect::from_xywh(350, 417, 42, 24) }
 
 pub fn strip_scroll_left_rect() -> Rect { Rect::from_xywh(814, 417, 28, 24) }
 pub fn strip_scroll_right_rect() -> Rect { Rect::from_xywh(846, 417, 28, 24) }
+
+pub fn board_strip_rect() -> Rect {
+    Rect::from_xywh(9, 446, 862, 102)
+}
 
 pub fn board_card_rect(slot: usize) -> Rect {
     Rect::from_xywh(9 + (slot as i32) * 145, 446, 137, 102)

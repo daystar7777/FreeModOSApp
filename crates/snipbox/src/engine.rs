@@ -6,6 +6,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use app_semantic::{LogActor, LogKind, LogLevel, SemanticLogger, NID_APP_CTL};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Category {
@@ -42,12 +43,21 @@ impl Category {
     }
 
     pub fn from_key(s: &str) -> Self {
-        match s.trim() {
-            "ai" | "AI" => Self::Ai,
-            "shell" | "Shell" => Self::Shell,
-            "email" | "Email" => Self::Email,
-            "code" | "Code" => Self::Code,
-            _ => Self::Ai,
+        Self::from_name(s).unwrap_or(Self::Ai)
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("ai") {
+            Some(Self::Ai)
+        } else if t.eq_ignore_ascii_case("shell") || t.eq_ignore_ascii_case("cli") {
+            Some(Self::Shell)
+        } else if t.eq_ignore_ascii_case("email") || t.eq_ignore_ascii_case("mail") {
+            Some(Self::Email)
+        } else if t.eq_ignore_ascii_case("code") || t.eq_ignore_ascii_case("dev") {
+            Some(Self::Code)
+        } else {
+            None
         }
     }
 }
@@ -93,6 +103,28 @@ impl FilterCategory {
             Self::Favorites => snip.favorite,
         }
     }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("all") {
+            Some(Self::All)
+        } else if t.eq_ignore_ascii_case("ai") {
+            Some(Self::Ai)
+        } else if t.eq_ignore_ascii_case("shell") {
+            Some(Self::Shell)
+        } else if t.eq_ignore_ascii_case("email") {
+            Some(Self::Email)
+        } else if t.eq_ignore_ascii_case("code") {
+            Some(Self::Code)
+        } else if t.eq_ignore_ascii_case("pinned")
+            || t.eq_ignore_ascii_case("favorites")
+            || t.eq_ignore_ascii_case("fav")
+        {
+            Some(Self::Favorites)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +148,27 @@ impl SortMode {
             Self::Usage => Self::Pinned,
             Self::Pinned => Self::Alpha,
             Self::Alpha => Self::Usage,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Usage => Self::Alpha,
+            Self::Pinned => Self::Usage,
+            Self::Alpha => Self::Pinned,
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("usage") || t.eq_ignore_ascii_case("top") || t.eq_ignore_ascii_case("used") {
+            Some(Self::Usage)
+        } else if t.eq_ignore_ascii_case("pinned") || t.eq_ignore_ascii_case("favorites") || t.eq_ignore_ascii_case("fav") {
+            Some(Self::Pinned)
+        } else if t.eq_ignore_ascii_case("alpha") || t.eq_ignore_ascii_case("az") || t.eq_ignore_ascii_case("a-z") {
+            Some(Self::Alpha)
+        } else {
+            None
         }
     }
 }
@@ -213,6 +266,7 @@ pub struct AppState {
     pub status_kind: StatusKind,
     pub last_copied_len: usize,
     pub dirty: bool,
+    pub sem_log: SemanticLogger,
 }
 
 /// Parses a snippet body into literal runs and `{{name}}` / `{{name=default}}` tokens.
@@ -548,15 +602,24 @@ pub fn default_snippets() -> Vec<Snippet> {
 
 impl AppState {
     pub fn new(loaded: Option<Vec<Snippet>>) -> Self {
-        let (snippets, status) = match loaded {
+        let mut sem_log = SemanticLogger::new("snipbox");
+        let (snippets, status, source) = match loaded {
             Some(list) if !list.is_empty() => {
                 let count = list.len();
+                sem_log.log_file(
+                    0,
+                    LogActor::App,
+                    "snippets.load",
+                    "/home/.appdata/snipbox/snippets.dat",
+                    &format!("{} snippets", count),
+                );
                 (
                     list,
                     format!(
                         "Loaded {} snippets from /home/.appdata/snipbox/snippets.dat",
                         count
                     ),
+                    "saved",
                 )
             }
             _ => {
@@ -568,11 +631,26 @@ impl AppState {
                         "Ready with {} starter snippets · Click a snippet or type variables to expand live",
                         count
                     ),
+                    "defaults",
                 )
             }
         };
         let next_id = snippets.iter().map(|s| s.id).max().unwrap_or(0) + 1;
         let selected_id = snippets.first().map(|s| s.id).unwrap_or(0);
+        let snippet_count = snippets.len();
+        sem_log.record(
+            0,
+            NID_APP_CTL,
+            0,
+            LogKind::Lifecycle,
+            LogLevel::Info,
+            LogActor::App,
+            false,
+            true,
+            "app.start",
+            "snipbox",
+            &format!("source={} count={}", source, snippet_count),
+        );
         let mut st = Self {
             snippets,
             next_id,
@@ -590,6 +668,7 @@ impl AppState {
             status_kind: StatusKind::Info,
             last_copied_len: 0,
             dirty: false,
+            sem_log,
         };
         // Ensure selection matches first visible item under initial sort.
         let visible = st.filtered_ids();
@@ -783,6 +862,15 @@ impl AppState {
 
     pub fn cycle_sort(&mut self) {
         self.sort = self.sort.next();
+        self.list_scroll = 0;
+        self.set_status(
+            StatusKind::Info,
+            format!("Sorted snippets by: {}", self.sort.label()),
+        );
+    }
+
+    pub fn set_sort(&mut self, sort: SortMode) {
+        self.sort = sort;
         self.list_scroll = 0;
         self.set_status(
             StatusKind::Info,
@@ -1025,6 +1113,8 @@ impl AppState {
                 StatusKind::Warning,
                 String::from("Title cannot be empty — enter a snippet title before saving"),
             );
+            self.sem_log
+                .log_error(0, 51, "editor.save", "Snippet Title", "empty title");
             self.focus = FocusTarget::EditTitle;
             return false;
         }
@@ -1033,6 +1123,8 @@ impl AppState {
                 StatusKind::Warning,
                 String::from("Template body cannot be empty"),
             );
+            self.sem_log
+                .log_error(0, 51, "editor.save", "Template Body", "empty body");
             self.focus = FocusTarget::EditBody;
             return false;
         }

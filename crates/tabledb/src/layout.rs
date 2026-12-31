@@ -48,6 +48,16 @@ impl ViewMode {
             Self::TableSchema => "5. Schema/DB",
         }
     }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::BrowseData => "browse",
+            Self::ExecuteSql => "sql",
+            Self::SessionsLocks => "locks",
+            Self::MysqlServer => "mysql",
+            Self::TableSchema => "schema",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +105,8 @@ pub enum Hit {
 
 #[derive(Debug, Clone)]
 pub struct Layout {
+    pub app_ctl_rect: Rect,
+
     pub mode_bar: Rect,
     pub tab_browse: Rect,
     pub tab_sql: Rect,
@@ -114,6 +126,7 @@ pub struct Layout {
 
     pub sidebar_tables_card: Rect,
     pub sidebar_tables_hdr: Rect,
+    pub sidebar_tables_area: Rect,
     pub table_rows: [Rect; VISIBLE_TABLES],
 
     pub sidebar_schema_card: Rect,
@@ -135,6 +148,7 @@ pub struct Layout {
     pub browse_scroll_up: Rect,
     pub browse_scroll_down: Rect,
     pub browse_col_hdr: Rect,
+    pub browse_rows_area: Rect,
     pub browse_rows: [Rect; BROWSE_VISIBLE_ROWS],
 
     // Tab 2: Execute SQL Console
@@ -145,6 +159,7 @@ pub struct Layout {
     pub sql_scroll_up: Rect,
     pub sql_scroll_down: Rect,
     pub sql_col_hdr: Rect,
+    pub sql_rows_area: Rect,
     pub sql_rows: [Rect; SQL_VISIBLE_ROWS],
 
     // Tab 3: Sessions & Locks (MVCC Multi-Connection Cockpit)
@@ -156,6 +171,7 @@ pub struct Layout {
     pub btn_demo_locks: Rect,
     pub btn_kill_session: Rect,
     pub locks_sessions_card: Rect,
+    pub sessions_area: Rect,
     pub session_rows: [Rect; VISIBLE_SESSIONS],
     pub locks_matrix_card: Rect,
     pub lock_rows: [Rect; VISIBLE_LOCKS],
@@ -172,6 +188,7 @@ pub struct Layout {
     pub schema_cols_card: Rect,
     pub schema_summary: Rect,
     pub schema_col_hdr: Rect,
+    pub schema_cols_area: Rect,
     pub schema_col_rows: [Rect; SCHEMA_VISIBLE_COLS],
     pub schema_ddl_card: Rect,
     pub schema_ddl_box: Rect,
@@ -184,6 +201,7 @@ pub struct Layout {
     pub file_hdr: Rect,
     pub btn_file_rescan: Rect,
     pub btn_file_close: Rect,
+    pub file_rows_area: Rect,
     pub file_rows: [Rect; VISIBLE_FILES],
 
     // Status bar
@@ -245,6 +263,8 @@ impl Layout {
         }
 
         Self {
+            app_ctl_rect: Rect::from_xywh(0, 0, WIN_W as i32, 32),
+
             mode_bar: Rect::from_xywh(1, 32, 958, 34),
             tab_browse: Rect::from_xywh(10, 37, 108, 24),
             tab_sql: Rect::from_xywh(124, 37, 134, 24),
@@ -264,6 +284,7 @@ impl Layout {
 
             sidebar_tables_card: Rect::from_xywh(8, 104, 222, 138),
             sidebar_tables_hdr: Rect::from_xywh(14, 108, 210, 16),
+            sidebar_tables_area: Rect::from_xywh(12, 124, 214, (VISIBLE_TABLES as i32) * 23 - 1),
             table_rows,
 
             sidebar_schema_card: Rect::from_xywh(8, 248, 222, 142),
@@ -285,6 +306,7 @@ impl Layout {
             browse_scroll_up: Rect::from_xywh(862, 157, 36, 22),
             browse_scroll_down: Rect::from_xywh(904, 157, 36, 22),
             browse_col_hdr: Rect::from_xywh(239, 185, 710, 26),
+            browse_rows_area: Rect::from_xywh(240, 212, 708, (BROWSE_VISIBLE_ROWS as i32) * 28 - 1),
             browse_rows,
 
             // Tab 2: Execute SQL Console
@@ -295,6 +317,7 @@ impl Layout {
             sql_scroll_up: Rect::from_xywh(862, 241, 36, 22),
             sql_scroll_down: Rect::from_xywh(904, 241, 36, 22),
             sql_col_hdr: Rect::from_xywh(239, 267, 710, 26),
+            sql_rows_area: Rect::from_xywh(240, 294, 708, (SQL_VISIBLE_ROWS as i32) * 28 - 1),
             sql_rows,
 
             // Tab 3: Sessions & Locks
@@ -306,6 +329,7 @@ impl Layout {
             btn_demo_locks: Rect::from_xywh(656, 115, 174, 26),
             btn_kill_session: Rect::from_xywh(836, 115, 106, 26),
             locks_sessions_card: Rect::from_xywh(238, 158, 712, 188),
+            sessions_area: Rect::from_xywh(246, 200, 696, (VISIBLE_SESSIONS as i32) * 27 - 2),
             session_rows,
             locks_matrix_card: Rect::from_xywh(238, 352, 712, 232),
             lock_rows,
@@ -322,6 +346,7 @@ impl Layout {
             schema_cols_card: Rect::from_xywh(238, 104, 712, 226),
             schema_summary: Rect::from_xywh(246, 108, 696, 22),
             schema_col_hdr: Rect::from_xywh(239, 132, 710, 23),
+            schema_cols_area: Rect::from_xywh(240, 156, 708, (SCHEMA_VISIBLE_COLS as i32) * 23 - 1),
             schema_col_rows,
             schema_ddl_card: Rect::from_xywh(238, 336, 352, 248),
             schema_ddl_box: Rect::from_xywh(246, 360, 336, 216),
@@ -334,6 +359,7 @@ impl Layout {
             file_hdr: Rect::from_xywh(246, 110, 444, 28),
             btn_file_rescan: Rect::from_xywh(702, 112, 114, 26),
             btn_file_close: Rect::from_xywh(824, 112, 118, 26),
+            file_rows_area: Rect::from_xywh(246, 174, 696, (VISIBLE_FILES as i32) * 44 - 6),
             file_rows,
 
             status_bar: Rect::from_xywh(1, 590, 958, 29),

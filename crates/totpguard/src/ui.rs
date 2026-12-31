@@ -8,6 +8,7 @@
 //! - Pure-integer anti-aliased circular countdown ring & crisp Reed-Solomon QR renderer
 
 use alloc::{boxed::Box, format, string::String};
+use app_semantic::{LogActor, SemanticLogger};
 use gui_core::{Color, Font8x16, Rect, SurfaceMut, FONT_H};
 use studio_io::NativeFs;
 use uitk::{
@@ -29,7 +30,22 @@ use crate::layout::{
 };
 use crate::model::{FilterCategory, FocusField, VaultDoc, VISIBLE_ACCOUNTS};
 use crate::otp::{Category, HashAlgo, OtpType};
-use crate::semantic;
+use crate::semantic::{
+    self, NID_ACCOUNT_BASE, NID_ACCOUNT_LIST, NID_ADD_ACCOUNT, NID_ALGO_SHA1, NID_ALGO_SHA256,
+    NID_CAT_ALL, NID_CAT_CLOUD, NID_CAT_PERSONAL, NID_CAT_WORK, NID_CLEAR_FORM, NID_CLEAR_SEARCH,
+    NID_COPY_CODE, NID_COUNTER_OR_NEXT, NID_DEL_ACCOUNT, NID_DIGITS_6, NID_DIGITS_8,
+    NID_DUP_ACCOUNT, NID_EDIT_ACCOUNT, NID_EDIT_ISSUER, NID_EDIT_SECRET, NID_EXPORT_JSON,
+    NID_FORM_CAT_CLOUD, NID_FORM_CAT_PERSONAL, NID_FORM_CAT_WORK, NID_GEN_SEED, NID_IMPORT_URI,
+    NID_LIST_NEXT, NID_LIST_PREV, NID_LIVE_CLOCK, NID_LOAD_VAULT, NID_LOCK_UNLOCK, NID_NEW_FORM,
+    NID_PASS_INPUT, NID_PERIOD_30, NID_PERIOD_60, NID_REDO, NID_SAVE_VAULT, NID_SEARCH_INPUT,
+    NID_SHOW_QR, NID_STEP_10S, NID_STEP_30S, NID_TYPE_HOTP, NID_TYPE_TOTP, NID_UNDO,
+    NID_UNLOCK_MAIN, NID_UPDATE_ACCOUNT,
+};
+
+#[inline]
+fn now_ms() -> u64 {
+    syscall::clock_ns() / 1_000_000
+}
 
 #[inline]
 fn c(rgb: u32) -> Color {
@@ -158,8 +174,12 @@ pub struct App {
 impl App {
     pub fn new() -> Self {
         let now = syscall::clock_ns();
+        let ts = now / 1_000_000;
+        let mut doc = VaultDoc::new();
+        let detail = format!("accounts={} locked={}", doc.accounts.len(), doc.locked);
+        doc.log_lifecycle(ts, LogActor::App, "app.start", &detail);
         Self {
-            doc: VaultDoc::new(),
+            doc,
             fs: NativeFs::new(),
             font: Font8x16::embedded(),
             hover: None,
@@ -167,6 +187,12 @@ impl App {
             next_tick_ns: now.saturating_add(1_000_000_000),
             semantic_hash: 0,
         }
+    }
+
+    fn log_exit(&mut self, client: &mut GuiClient, wid: u32, reason: &str) {
+        self.doc
+            .log_lifecycle(now_ms(), LogActor::Human, "app.exit", reason);
+        let _ = self.doc.sem_log.flush_to_os(client, wid);
     }
 
     fn reset_clock_timer(&mut self) {
@@ -180,92 +206,370 @@ impl App {
 
     fn handle_click(&mut self, target: UiTarget, client: &mut GuiClient) {
         let mix = syscall::clock_ns();
+        let ts = mix / 1_000_000;
+        self.doc.set_clock_ms(ts);
         match target {
             UiTarget::SaveVault => {
                 if let Err(e) = self.doc.save_vault_to_fs(&mut self.fs, mix) {
                     self.doc.status = format!("Save failed: {e}");
                 }
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_SAVE_VAULT, "ui.save_vault", "Vault", "encrypted");
             }
             UiTarget::LoadVault => {
                 if let Err(e) = self.doc.load_vault_from_fs(&self.fs) {
                     self.doc.status = format!("Load failed: {e}");
                 }
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_LOAD_VAULT, "ui.load_vault", "Vault", "load");
             }
             UiTarget::ExportJson => {
                 if let Err(e) = self.doc.export_redacted_inventory_to_fs(&mut self.fs) {
                     self.doc.status = format!("Export failed: {e}");
                 }
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_EXPORT_JSON,
+                    "ui.export_redacted",
+                    "Inventory",
+                    "0 secrets",
+                );
             }
             UiTarget::Undo => {
                 self.doc.undo();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_UNDO, "ui.undo", "Vault", &self.doc.status);
             }
             UiTarget::Redo => {
                 self.doc.redo();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_REDO, "ui.redo", "Vault", &self.doc.status);
             }
             UiTarget::LiveClock => {
                 self.doc.toggle_live_clock();
                 if self.doc.live_clock {
                     self.reset_clock_timer();
                 }
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_LIVE_CLOCK,
+                    "ui.clock_live",
+                    "TOTP Clock",
+                    if self.doc.live_clock { "on" } else { "off" },
+                );
             }
-            UiTarget::Step10s => self.doc.step_clock_secs(10),
-            UiTarget::Step30s => self.doc.step_clock_secs(30),
-            UiTarget::PassInput => self.doc.focus = FocusField::Passphrase,
+            UiTarget::Step10s => {
+                self.doc.step_clock_secs(10);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_STEP_10S, "ui.clock_step", "TOTP Clock", "+10s");
+            }
+            UiTarget::Step30s => {
+                self.doc.step_clock_secs(30);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_STEP_30S, "ui.clock_step", "TOTP Clock", "+30s");
+            }
+            UiTarget::PassInput => {
+                self.doc.focus = FocusField::Passphrase;
+                self.doc.sem_log.log_secret(
+                    ts,
+                    LogActor::Human,
+                    NID_PASS_INPUT,
+                    "ui.focus_secret",
+                    "Vault Master Passphrase",
+                );
+            }
             UiTarget::LockUnlock => {
                 if self.doc.locked {
                     let _ = self.doc.unlock_vault();
+                    self.doc.sem_log.log_secret(
+                        ts,
+                        LogActor::Human,
+                        NID_LOCK_UNLOCK,
+                        "ui.unlock",
+                        "Vault",
+                    );
                 } else {
                     self.doc.lock_vault(mix);
+                    self.doc.sem_log.log_secret(
+                        ts,
+                        LogActor::Human,
+                        NID_LOCK_UNLOCK,
+                        "ui.lock",
+                        "Vault",
+                    );
                 }
             }
             UiTarget::UnlockMain => {
                 let _ = self.doc.unlock_vault();
+                self.doc.sem_log.log_secret(
+                    ts,
+                    LogActor::Human,
+                    NID_UNLOCK_MAIN,
+                    "ui.unlock",
+                    "Vault",
+                );
             }
-            UiTarget::SearchInput => self.doc.focus = FocusField::Search,
-            UiTarget::ClearSearch => self.doc.clear_search(),
-            UiTarget::CatAll => self.doc.set_filter_cat(FilterCategory::All),
-            UiTarget::CatWork => self.doc.set_filter_cat(FilterCategory::Work),
-            UiTarget::CatCloud => self.doc.set_filter_cat(FilterCategory::Cloud),
-            UiTarget::CatPersonal => self.doc.set_filter_cat(FilterCategory::Personal),
+            UiTarget::SearchInput => {
+                self.doc.focus = FocusField::Search;
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_SEARCH_INPUT, "ui.focus", "Search", "active");
+            }
+            UiTarget::ClearSearch => {
+                self.doc.clear_search();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_CLEAR_SEARCH, "ui.search_clear", "Search", "cleared");
+            }
+            UiTarget::CatAll => {
+                self.doc.set_filter_cat(FilterCategory::All);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_CAT_ALL, "ui.filter", "Category", "All");
+            }
+            UiTarget::CatWork => {
+                self.doc.set_filter_cat(FilterCategory::Work);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_CAT_WORK, "ui.filter", "Category", "Work");
+            }
+            UiTarget::CatCloud => {
+                self.doc.set_filter_cat(FilterCategory::Cloud);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_CAT_CLOUD, "ui.filter", "Category", "Cloud");
+            }
+            UiTarget::CatPersonal => {
+                self.doc.set_filter_cat(FilterCategory::Personal);
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_CAT_PERSONAL, "ui.filter", "Category", "Personal");
+            }
             UiTarget::AccountRow(r) => {
                 self.doc.focus = FocusField::None;
                 self.doc.select_visible_row(r);
+                let iss = self
+                    .doc
+                    .selected_account()
+                    .map(|a| a.issuer.clone())
+                    .unwrap_or_default();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_ACCOUNT_BASE + r as u32,
+                    "ui.select",
+                    &iss,
+                    "account",
+                );
             }
-            UiTarget::ListPrev => self.doc.scroll_list(-1),
-            UiTarget::ListNext => self.doc.scroll_list(1),
-            UiTarget::NewForm | UiTarget::ClearForm => self.doc.prepare_new_form(),
-            UiTarget::DupAccount => self.doc.duplicate_selected(),
-            UiTarget::DelAccount => self.doc.delete_selected(),
+            UiTarget::ListPrev => {
+                self.doc.scroll_list(-1);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_LIST_PREV,
+                    "ui.scroll",
+                    "Accounts",
+                    &format!("offset={}", self.doc.list_scroll),
+                );
+            }
+            UiTarget::ListNext => {
+                self.doc.scroll_list(1);
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_LIST_NEXT,
+                    "ui.scroll",
+                    "Accounts",
+                    &format!("offset={}", self.doc.list_scroll),
+                );
+            }
+            UiTarget::NewForm => {
+                self.doc.prepare_new_form();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_NEW_FORM, "ui.form_new", "Account Form", "cleared");
+            }
+            UiTarget::ClearForm => {
+                self.doc.prepare_new_form();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_CLEAR_FORM, "ui.form_clear", "Account Form", "cleared");
+            }
+            UiTarget::DupAccount => {
+                self.doc.duplicate_selected();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_DUP_ACCOUNT, "ui.account_dup", "Account", "duplicated");
+            }
+            UiTarget::DelAccount => {
+                self.doc.delete_selected();
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_DEL_ACCOUNT, "ui.account_del", "Account", "deleted");
+            }
             UiTarget::CopyCode => {
                 if let Some(code) = self.doc.copy_selected_code() {
                     let _ = client.clipboard_set_text(&code);
                 }
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_COPY_CODE, "ui.copy_code", "2FA Code", "copied");
             }
-            UiTarget::CounterOrNext => self.doc.increment_hotp_or_step(),
-            UiTarget::ShowQr => self.doc.toggle_show_qr(),
-            UiTarget::EditIssuer => self.doc.focus = FocusField::Issuer,
-            UiTarget::EditAccount => self.doc.focus = FocusField::Account,
-            UiTarget::EditSecret => self.doc.focus = FocusField::Secret,
-            UiTarget::GenSeed => self.doc.generate_fresh_seed(mix),
+            UiTarget::CounterOrNext => {
+                self.doc.increment_hotp_or_step();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_COUNTER_OR_NEXT,
+                    "ui.step_or_hotp",
+                    "2FA Token",
+                    &self.doc.status,
+                );
+            }
+            UiTarget::ShowQr => {
+                self.doc.toggle_show_qr();
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_SHOW_QR,
+                    "ui.toggle_qr",
+                    "QR Preview",
+                    if self.doc.show_qr { "shown" } else { "hidden" },
+                );
+            }
+            UiTarget::EditIssuer => {
+                self.doc.focus = FocusField::Issuer;
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_EDIT_ISSUER, "ui.focus", "Issuer", "editing");
+            }
+            UiTarget::EditAccount => {
+                self.doc.focus = FocusField::Account;
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_EDIT_ACCOUNT, "ui.focus", "Account", "editing");
+            }
+            UiTarget::EditSecret => {
+                self.doc.focus = FocusField::Secret;
+                self.doc.sem_log.log_secret(
+                    ts,
+                    LogActor::Human,
+                    NID_EDIT_SECRET,
+                    "ui.focus_secret",
+                    "Base32 Secret",
+                );
+            }
+            UiTarget::GenSeed => {
+                self.doc.generate_fresh_seed(mix);
+                self.doc.sem_log.log_secret(
+                    ts,
+                    LogActor::Human,
+                    NID_GEN_SEED,
+                    "ui.seed_gen",
+                    "Base32 Secret",
+                );
+            }
             UiTarget::ImportUri => {
                 let _ = self.doc.import_otpauth_from_secret_field();
+                self.doc.sem_log.log_secret(
+                    ts,
+                    LogActor::Human,
+                    NID_IMPORT_URI,
+                    "ui.import_uri",
+                    "otpauth URI",
+                );
             }
-            UiTarget::TypeTotp => self.doc.form_type = OtpType::Totp,
-            UiTarget::TypeHotp => self.doc.form_type = OtpType::Hotp,
-            UiTarget::AlgoSha1 => self.doc.form_algo = HashAlgo::Sha1,
-            UiTarget::AlgoSha256 => self.doc.form_algo = HashAlgo::Sha256,
-            UiTarget::Digits6 => self.doc.form_digits = 6,
-            UiTarget::Digits8 => self.doc.form_digits = 8,
-            UiTarget::Period30 => self.doc.form_period = 30,
-            UiTarget::Period60 => self.doc.form_period = 60,
-            UiTarget::FormCatWork => self.doc.form_category = Category::Work,
-            UiTarget::FormCatCloud => self.doc.form_category = Category::Cloud,
-            UiTarget::FormCatPersonal => self.doc.form_category = Category::Personal,
+            UiTarget::TypeTotp => {
+                self.doc.form_type = OtpType::Totp;
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_TYPE_TOTP, "ui.form_type", "Type", "TOTP");
+            }
+            UiTarget::TypeHotp => {
+                self.doc.form_type = OtpType::Hotp;
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_TYPE_HOTP, "ui.form_type", "Type", "HOTP");
+            }
+            UiTarget::AlgoSha1 => {
+                self.doc.form_algo = HashAlgo::Sha1;
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_ALGO_SHA1, "ui.form_algo", "Algo", "SHA1");
+            }
+            UiTarget::AlgoSha256 => {
+                self.doc.form_algo = HashAlgo::Sha256;
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_ALGO_SHA256, "ui.form_algo", "Algo", "SHA256");
+            }
+            UiTarget::Digits6 => {
+                self.doc.form_digits = 6;
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_DIGITS_6, "ui.form_digits", "Digits", "6");
+            }
+            UiTarget::Digits8 => {
+                self.doc.form_digits = 8;
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_DIGITS_8, "ui.form_digits", "Digits", "8");
+            }
+            UiTarget::Period30 => {
+                self.doc.form_period = 30;
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_PERIOD_30, "ui.form_period", "Period", "30s");
+            }
+            UiTarget::Period60 => {
+                self.doc.form_period = 60;
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_PERIOD_60, "ui.form_period", "Period", "60s");
+            }
+            UiTarget::FormCatWork => {
+                self.doc.form_category = Category::Work;
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_FORM_CAT_WORK, "ui.form_cat", "Category", "Work");
+            }
+            UiTarget::FormCatCloud => {
+                self.doc.form_category = Category::Cloud;
+                self.doc
+                    .sem_log
+                    .log_human(ts, NID_FORM_CAT_CLOUD, "ui.form_cat", "Category", "Cloud");
+            }
+            UiTarget::FormCatPersonal => {
+                self.doc.form_category = Category::Personal;
+                self.doc.sem_log.log_human(
+                    ts,
+                    NID_FORM_CAT_PERSONAL,
+                    "ui.form_cat",
+                    "Category",
+                    "Personal",
+                );
+            }
             UiTarget::AddAccount => {
                 let _ = self.doc.add_account_from_form(mix);
+                self.doc.sem_log.log_secret(
+                    ts,
+                    LogActor::Human,
+                    NID_ADD_ACCOUNT,
+                    "ui.account_add",
+                    "Account",
+                );
             }
             UiTarget::UpdateAccount => {
                 let _ = self.doc.update_selected_from_form();
+                self.doc.sem_log.log_secret(
+                    ts,
+                    LogActor::Human,
+                    NID_UPDATE_ACCOUNT,
+                    "ui.account_update",
+                    "Account",
+                );
             }
         }
     }
@@ -273,10 +577,15 @@ impl App {
     fn handle_key(&mut self, vk: u16, modifiers: u32, input: u32, client: &mut GuiClient) -> bool {
         let ctrl = (modifiers & MOD_CTRL) != 0;
         let mix = syscall::clock_ns();
+        let ts = mix / 1_000_000;
+        self.doc.set_clock_ms(ts);
 
         if vk == VK_ESCAPE {
             self.doc.focus = FocusField::None;
             self.doc.hide_qr();
+            self.doc
+                .sem_log
+                .log_human(ts, NID_SHOW_QR, "ui.key_esc", "Vault", "clear_focus_qr");
             return true;
         }
 
@@ -286,8 +595,10 @@ impl App {
                     b'l' => {
                         if self.doc.locked {
                             let _ = self.doc.unlock_vault();
+                            self.doc.sem_log.log_secret(ts, LogActor::Human, NID_LOCK_UNLOCK, "ui.key_unlock", "Vault");
                         } else {
                             self.doc.lock_vault(mix);
+                            self.doc.sem_log.log_secret(ts, LogActor::Human, NID_LOCK_UNLOCK, "ui.key_lock", "Vault");
                         }
                         return true;
                     }
@@ -295,20 +606,24 @@ impl App {
                         if let Err(e) = self.doc.save_vault_to_fs(&mut self.fs, mix) {
                             self.doc.status = format!("Save failed: {e}");
                         }
+                        self.doc.sem_log.log_human(ts, NID_SAVE_VAULT, "ui.key_save", "Vault", "encrypted");
                         return true;
                     }
                     b'z' if !self.doc.locked => {
                         self.doc.undo();
+                        self.doc.sem_log.log_human(ts, NID_UNDO, "ui.key_undo", "Vault", "undo");
                         return true;
                     }
                     b'y' if !self.doc.locked => {
                         self.doc.redo();
+                        self.doc.sem_log.log_human(ts, NID_REDO, "ui.key_redo", "Vault", "redo");
                         return true;
                     }
                     b'c' if !self.doc.locked && self.doc.focus == FocusField::None => {
                         if let Some(code) = self.doc.copy_selected_code() {
                             let _ = client.clipboard_set_text(&code);
                         }
+                        self.doc.sem_log.log_human(ts, NID_COPY_CODE, "ui.key_copy", "2FA Code", "copied");
                         return true;
                     }
                     _ => {}
@@ -400,6 +715,13 @@ impl App {
                             if self.doc.passphrase_input.len() < 64 {
                                 self.doc.passphrase_input.push(ch);
                             }
+                            self.doc.sem_log.log_secret(
+                                ts,
+                                LogActor::Human,
+                                NID_PASS_INPUT,
+                                "ui.secret_input",
+                                "Vault Master Passphrase",
+                            );
                         }
                         FocusField::Search => {
                             if self.doc.search_query.len() < 48 {
@@ -422,6 +744,13 @@ impl App {
                             if self.doc.form_secret_input.len() < 220 {
                                 self.doc.form_secret_input.push(ch);
                             }
+                            self.doc.sem_log.log_secret(
+                                ts,
+                                LogActor::Human,
+                                NID_EDIT_SECRET,
+                                "ui.secret_input",
+                                "Base32 Secret",
+                            );
                         }
                         FocusField::None => {}
                     }
@@ -1504,6 +1833,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
     // Heap-boxed state guarantees minimal bare-metal 64 KiB user stack usage
     let mut app = Box::new(App::new());
     app.draw(&mut client, &mut win, true);
+    let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
     let mut last_win_pos = (win.x, win.y);
 
     loop {
@@ -1518,6 +1848,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             match ev {
                 UiEvent::Disconnected => return 0,
                 UiEvent::CloseRequest(_) => {
+                    app.log_exit(&mut client, win.wid, "close_request");
                     let _ = client.destroy_window(win.wid);
                     return 0;
                 }
@@ -1530,6 +1861,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 }
                 UiEvent::Key(k) if (k.flags & KEY_FLAG_DOWN) != 0 => {
                     if app_semantic::is_alt_f4(k.vk, k.modifiers) {
+                        app.log_exit(&mut client, win.wid, "alt_f4");
                         let _ = client.destroy_window(win.wid);
                         return 0;
                     }
@@ -1541,11 +1873,28 @@ pub fn run_main(_args: &[u8]) -> i32 {
                 UiEvent::SemanticAct(act) => {
                     let was_live = app.doc.live_clock;
                     let mix = syscall::clock_ns();
+                    let ts = mix / 1_000_000;
+                    let act_id = act.act_id;
+                    app.doc.set_clock_ms(ts);
+                    let arg_len = (act.arg_len as usize).min(act.arg.len());
+                    let arg_str = core::str::from_utf8(&act.arg[..arg_len]).unwrap_or("");
+                    let snap = semantic::build_semantic_tree_for_dispatch(
+                        &app.doc,
+                        act.node_id,
+                        arg_str,
+                    );
+                    let mut log_for_dispatch = core::mem::replace(
+                        &mut app.doc.sem_log,
+                        SemanticLogger::new("totpguard"),
+                    );
                     let mut copied_code: Option<String> = None;
-                    let mutated = app_semantic::dispatch_semantic_act(
+                    let mutated = app_semantic::dispatch_semantic_act_logged(
                         act,
                         &win,
                         &mut client,
+                        &mut log_for_dispatch,
+                        ts,
+                        Some(&snap),
                         |nid, action| {
                             let app_ref = &mut *app;
                             let (outcome, copied) = semantic::handle_semantic_act(
@@ -1561,6 +1910,22 @@ pub fn run_main(_args: &[u8]) -> i32 {
                             outcome
                         },
                     );
+                    let inner_logs = core::mem::replace(&mut app.doc.sem_log, log_for_dispatch);
+                    for e in inner_logs.entries() {
+                        app.doc.sem_log.record(
+                            e.ts_ms,
+                            e.node_id,
+                            if e.act_id != 0 { e.act_id } else { act_id },
+                            e.kind,
+                            e.level,
+                            e.actor,
+                            e.sensitive,
+                            e.no_coalesce,
+                            &e.verb,
+                            &e.target,
+                            &e.detail,
+                        );
+                    }
                     if let Some(code) = copied_code {
                         let _ = client.clipboard_set_text(&code);
                     }
@@ -1576,6 +1941,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     POINTER_KIND_DOWN => {
                         if (p.buttons & MK_LBUTTON) != 0 {
                             if win.close_btn_rect().contains_point(p.x, p.y) {
+                                app.log_exit(&mut client, win.wid, "close_button");
                                 let _ = client.destroy_window(win.wid);
                                 return 0;
                             }
@@ -1616,12 +1982,27 @@ pub fn run_main(_args: &[u8]) -> i32 {
                     }
                     POINTER_KIND_WHEEL => {
                         if !app.doc.locked && LEFT_COL_RECT.contains_point(p.x, p.y) {
+                            let ts = now_ms();
                             if p.wheel > 0 {
                                 app.doc.scroll_list(-1);
+                                app.doc.sem_log.log_human(
+                                    ts,
+                                    NID_ACCOUNT_LIST,
+                                    "ui.wheel_scroll",
+                                    "Accounts",
+                                    &format!("offset={}", app.doc.list_scroll),
+                                );
                                 redraw = true;
                                 user_interaction = true;
                             } else if p.wheel < 0 {
                                 app.doc.scroll_list(1);
+                                app.doc.sem_log.log_human(
+                                    ts,
+                                    NID_ACCOUNT_LIST,
+                                    "ui.wheel_scroll",
+                                    "Accounts",
+                                    &format!("offset={}", app.doc.list_scroll),
+                                );
                                 redraw = true;
                                 user_interaction = true;
                             }
@@ -1651,6 +2032,7 @@ pub fn run_main(_args: &[u8]) -> i32 {
             last_win_pos = (win.x, win.y);
         }
 
+        let _ = app.doc.sem_log.flush_to_os(&mut client, win.wid);
         client.maybe_send_idle_ack(win.pending_commit);
         if client.is_disconnected() {
             return 0;

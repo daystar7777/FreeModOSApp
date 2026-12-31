@@ -79,8 +79,10 @@ pub enum UiTarget {
 }
 
 // ============================================================================
-// Top Toolbar Rects (`y = 37..63`, `h = 26`, strictly inside `0..900`)
+// Root App Control & Top Toolbar Rects (`y = 37..63`, `h = 26`, strictly inside `0..900`)
 // ============================================================================
+
+pub fn app_control_rect() -> Rect { Rect::from_xywh(0, 0, WIN_W, TITLEBAR_H) }
 
 pub fn new_btn_rect() -> Rect { Rect::from_xywh(6, 37, 36, 26) }
 pub fn open_btn_rect() -> Rect { Rect::from_xywh(45, 37, 42, 26) }
@@ -131,6 +133,7 @@ pub fn stroke_swatch_rect(idx: usize) -> Rect {
     Rect::from_xywh(6 + col * 34, 372 + row * 20, 30, 16)
 }
 
+pub fn stroke_w_slider_rect() -> Rect { Rect::from_xywh(6, 454, 64, 18) }
 pub fn stroke_w_down_rect() -> Rect { Rect::from_xywh(6, 474, 30, 24) }
 pub fn stroke_w_up_rect() -> Rect { Rect::from_xywh(40, 474, 30, 24) }
 pub fn artboard_theme_rect() -> Rect { Rect::from_xywh(6, 506, 64, 24) }
@@ -144,6 +147,7 @@ pub fn tab_layers_rect() -> Rect { Rect::from_xywh(690, 74, 118, 26) }
 pub fn tab_files_rect() -> Rect { Rect::from_xywh(812, 74, 82, 26) }
 
 // Tab 0: Layers & Style
+pub fn layers_header_rect() -> Rect { Rect::from_xywh(690, 106, 128, 22) }
 pub fn add_layer_rect() -> Rect { Rect::from_xywh(822, 106, 72, 22) }
 
 pub fn layer_vis_rect(row: usize) -> Rect {
@@ -154,6 +158,7 @@ pub fn layer_row_rect(row: usize) -> Rect {
     Rect::from_xywh(720, 132 + (row as i32) * 26, 174, 22)
 }
 
+pub fn shapes_header_rect() -> Rect { Rect::from_xywh(690, 236, 152, 19) }
 pub fn shape_scroll_up_rect() -> Rect { Rect::from_xywh(846, 236, 22, 19) }
 pub fn shape_scroll_down_rect() -> Rect { Rect::from_xywh(872, 236, 22, 19) }
 
@@ -163,6 +168,7 @@ pub fn shape_row_rect(row: usize) -> Rect {
 
 pub fn selected_info_rect() -> Rect { Rect::from_xywh(690, 360, 204, 34) }
 pub fn opacity_down_rect() -> Rect { Rect::from_xywh(690, 398, 34, 24) }
+pub fn opacity_slider_rect() -> Rect { Rect::from_xywh(726, 398, 132, 24) }
 pub fn opacity_up_rect() -> Rect { Rect::from_xywh(860, 398, 34, 24) }
 pub fn prop_grad_toggle_rect() -> Rect { Rect::from_xywh(690, 428, 102, 24) }
 pub fn prop_grad_angle_rect() -> Rect { Rect::from_xywh(796, 428, 98, 24) }
@@ -177,6 +183,7 @@ pub fn files_load_rect() -> Rect { Rect::from_xywh(758, 162, 64, 26) }
 pub fn files_refresh_rect() -> Rect { Rect::from_xywh(826, 162, 68, 26) }
 pub fn files_export_png_rect() -> Rect { Rect::from_xywh(690, 194, 98, 26) }
 pub fn files_export_pdf_rect() -> Rect { Rect::from_xywh(796, 194, 98, 26) }
+pub fn files_header_rect() -> Rect { Rect::from_xywh(690, 224, 204, 18) }
 
 pub fn file_row_rect(row: usize) -> Rect {
     Rect::from_xywh(690, 246 + (row as i32) * 28, 204, 24)

@@ -51,6 +51,10 @@ pub enum Hit {
 
 // --- Top toolbar geometry ---
 
+pub const fn app_control_rect() -> Rect {
+    Rect::from_xywh(0, 0, WIDTH as i32, TITLEBAR_H)
+}
+
 pub const fn search_rect() -> Rect {
     Rect::from_xywh(12, 41, 246, 30)
 }
